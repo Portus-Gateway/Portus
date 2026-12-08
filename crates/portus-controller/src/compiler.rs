@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use log;
 use tokio::sync::watch;
@@ -2282,9 +2282,10 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
     let mut iterations: u64 = 0;
     loop {
         store.change_notify.notified().await;
-        let deadline = Instant::now() + COMPILE_DEBOUNCE;
+        // tokio's clock, the same one the quiet-period timeout runs on.
+        let deadline = tokio::time::Instant::now() + COMPILE_DEBOUNCE;
         while let Ok(()) = tokio::time::timeout(COMPILE_QUIET, store.change_notify.notified()).await {
-            if Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 break;
             }
         }
@@ -4055,10 +4056,12 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn compilation_loop_still_compiles_under_continuous_churn() {
         // Writes that never go quiet must not starve the loop: the quiet
-        // period is capped at COMPILE_DEBOUNCE.
+        // period is capped at COMPILE_DEBOUNCE. Paused time keeps the writes
+        // exactly 1 ms apart: on Linux a real `sleep(1ms)` lasts ~2 ms, which
+        // stretched the churn past the receive timeout and made this flaky.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
@@ -4082,9 +4085,10 @@ mod tests {
             compiles += 1;
         }
         churn.await.unwrap();
-        // ~360 ms of writes 1 ms apart: at least one compile per cap window, far fewer than writes.
+        // 360 ms of writes 1 ms apart: one compile per 100 ms cap window, then
+        // one when the writes stop (at ~100, ~200, ~300 and ~362 ms).
         assert!(compiles >= 3, "loop starved under churn: {compiles} compiles");
-        assert!(compiles <= 12, "quiet period not coalescing: {compiles} compiles");
+        assert!(compiles <= 5, "quiet period not coalescing: {compiles} compiles");
         handle.abort();
     }
 
@@ -8233,7 +8237,7 @@ mod tests {
     fn keys(store: &ConfigStore, issuer: &str, json: Option<&str>) {
         store.issuer_keys.insert(
             issuer.to_string(),
-            crate::store::IssuerKeysState { jwks_uri: None, jwks_json: json.map(str::to_string), error: None, fetched_at: Instant::now() },
+            crate::store::IssuerKeysState { jwks_uri: None, jwks_json: json.map(str::to_string), error: None, fetched_at: std::time::Instant::now() },
         );
     }
 

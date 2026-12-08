@@ -56,7 +56,6 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 arrayvec = "0.7"
 regex = "1"
 hashbrown = "0.17"
-arcstr = "1"
 
 [profile.release]
 opt-level = 3

@@ -77,7 +77,7 @@ These are the request routing and traffic management features defined in the Gat
 | Listener isolation | Supported | Extended (`GatewayHTTPListenerIsolation`). Per-listener route tables; the most-specific listener claims a request with no cross-listener fallback. |
 | HTTPS misdirected request detection | Supported | Extended (`GatewayHTTPSListenerDetectMisdirectedRequests`). 421 when the SNI-selected listener differs from the Host-selected listener. |
 | Frontend client cert validation | Supported | Extended (`GatewayFrontendClientCertificateValidation`, `...InsecureFallback`). `spec.tls.frontend.default` / `perPort` CA ConfigMaps; per-port rustls client verifier, strict or insecure-fallback mode. |
-| Backend client certificate | Not supported | Extended. Client cert presented to backends. |
+| Backend client certificate | Supported | Extended (`GatewayBackendClientCertificate`). `spec.tls.backend.clientCertificateRef` (TLS Secret) is presented on every TLS connection the Gateway's routes make. |
 
 ### GRPC Features (13/13 core)
 
@@ -178,7 +178,7 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | WebSocket | Supported | Native upgrade handling via `appProtocol: kubernetes.io/ws`. |
 | TLS termination | Supported | Certificates from Kubernetes Secrets, loaded via SNI multiplexer. |
 | TLS passthrough (SNI routing) | Supported | SNI extracted from ClientHello via rustls Acceptor. |
-| mTLS to backends | Supported | `Gateway.spec.tls.backend.clientCertificateRef` (TLS Secret) is presented on every TLS connection the Gateway's routes make (`CompiledConfig.gateway_backend_tls` → `HttpPeer.client_cert_key`, part of the connection-reuse hash). |
+| mTLS to backends | Supported | `Gateway.spec.tls.backend.clientCertificateRef` (TLS Secret) is presented on every TLS connection the Gateway's routes make (`CompiledConfig.gateway_backend_tls` → `Forward.client_identity`, presented by the upstream connector). |
 
 ### Traffic Management
 
