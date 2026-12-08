@@ -496,7 +496,7 @@ async fn order(account: &Account, challenge: Challenge, domain: &str) -> Result<
         let problem = order.state().error.as_ref().map(|p| format!(": {p}")).unwrap_or_default();
         return Err(format!("order is {status:?}{problem}"));
     }
-    let key = rcgen::KeyPair::generate().map_err(|e| format!("key generation: {e}"))?;
+    let key = certificate_key()?;
     let mut params = rcgen::CertificateParams::new(vec![domain.to_string()]).map_err(|e| format!("CSR: {e}"))?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     let csr = params.serialize_request(&key).map_err(|e| format!("CSR: {e}"))?;
@@ -505,11 +505,18 @@ async fn order(account: &Account, challenge: Challenge, domain: &str) -> Result<
     Ok((chain, key.serialize_pem()))
 }
 
+/// The key for an issued or challenge certificate: ECDSA P-256, the curve
+/// every client verifies cheaply. rcgen's default moved to P-384 in 0.14.12,
+/// so the curve is named here rather than inherited.
+fn certificate_key() -> Result<rcgen::KeyPair, String> {
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| format!("key generation: {e}"))
+}
+
 /// The self-signed certificate a TLS-ALPN-01 validation expects (RFC 8737
 /// §3): the domain as its only SAN and the key authorization's SHA-256 in a
 /// critical acmeIdentifier extension.
 fn tls_alpn01_certificate(domain: &str, digest: &[u8]) -> Result<rustls::sign::CertifiedKey, String> {
-    let key = rcgen::KeyPair::generate().map_err(|e| format!("challenge key: {e}"))?;
+    let key = certificate_key()?;
     let mut params =
         rcgen::CertificateParams::new(vec![domain.to_string()]).map_err(|e| format!("challenge certificate: {e}"))?;
     params.custom_extensions = vec![rcgen::CustomExtension::new_acme_identifier(digest)];
@@ -572,6 +579,16 @@ mod tests {
         let s: AcmeSettings = serde_yaml_ng::from_str("directory: https://localhost:14000/dir\nchallenge: tls-alpn-01\n").unwrap();
         assert_eq!(s.directory_url(), "https://localhost:14000/dir");
         assert_eq!(s.challenge, Challenge::TlsAlpn01);
+    }
+
+    #[test]
+    fn issued_and_challenge_certificates_use_p256_keys() {
+        let key = certificate_key().unwrap();
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+        let alpn = tls_alpn01_certificate("a.example.com", &[0u8; 32]).unwrap();
+        let der = alpn.cert[0].as_ref();
+        let p256_oid: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+        assert!(der.windows(p256_oid.len()).any(|w| w == p256_oid), "challenge certificate key is not P-256");
     }
 
     #[test]

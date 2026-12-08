@@ -238,7 +238,7 @@ pub(crate) mod tests {
     /// A P-256 key pair: the private key for signing tests, the public key
     /// as the issuer would publish it.
     pub(crate) fn issuer_keys(kid: &str) -> (EncodingKey, String) {
-        let pair = rcgen::KeyPair::generate().expect("p256 key");
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256 key");
         let raw = pair.public_key_raw(); // 0x04 || x || y
         assert_eq!(raw.len(), 65);
         let jwks = format!(
