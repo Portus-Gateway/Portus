@@ -6,8 +6,8 @@
 //! detection via GEP-713 rules, and sets Accepted + ResolvedRefs conditions.
 
 use super::policy_common::{find_winner_key, resolve_conflicts};
-use super::{ReconcileContext, ReconcileError};
-use crate::gateway_types::BackendTLSPolicy;
+use super::{ReconcileContext, ReconcileError, CONTROLLER_NAME};
+use crate::gateway_types::{BackendTLSPolicy, PolicyAncestorStatus};
 use crate::status;
 use crate::store::{
     BackendTLSPolicyState, ConfigStore, NamespacedName, PolicyTargetKey, SubjectAltNameState,
@@ -305,6 +305,40 @@ pub fn find_ancestor_gateways(
 /// Gateway API `PolicyStatus.ancestors` `MaxItems`.
 pub const MAX_POLICY_ANCESTORS: usize = 16;
 
+/// The controller name BackendTLSPolicy status was written under before it
+/// used `CONTROLLER_NAME`. Entries carrying it are ours: they are replaced, not
+/// kept as another controller's.
+const LEGACY_CONTROLLER_NAME: &str = "portus-gateway.dev/controller";
+
+fn is_ours(controller_name: &str) -> bool {
+    controller_name == CONTROLLER_NAME || controller_name == LEGACY_CONTROLLER_NAME
+}
+
+/// `status.ancestors` entries belong to whichever controller wrote them: keep
+/// every other controller's entries as they are and replace ours. Foreign
+/// entries count against the 16-entry cap and are never evicted for ours.
+fn merge_policy_ancestors(
+    existing: &[PolicyAncestorStatus],
+    ours: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let foreign: Vec<_> = existing
+        .iter()
+        .filter(|a| !is_ours(&a.controller_name))
+        .filter_map(|a| serde_json::to_value(a).ok())
+        .collect();
+    let room = MAX_POLICY_ANCESTORS.saturating_sub(foreign.len());
+    foreign.into_iter().chain(ours.into_iter().take(room)).collect()
+}
+
+/// The conditions this controller last wrote, for the diff-before-write.
+fn own_ancestor_conditions(existing: &[PolicyAncestorStatus]) -> Vec<Condition> {
+    existing
+        .iter()
+        .find(|a| a.controller_name == CONTROLLER_NAME)
+        .map(|a| a.conditions.clone())
+        .unwrap_or_default()
+}
+
 pub async fn reconcile_backend_tls_policy(
     policy: Arc<BackendTLSPolicy>,
     ctx: Arc<ReconcileContext>,
@@ -323,6 +357,7 @@ pub async fn reconcile_backend_tls_policy(
     // BackendTLSPolicy uses per-ancestor status format.
     let ancestor_gateways = find_ancestor_gateways(&policy, &ctx.store);
 
+    let existing_ancestors = policy.status.as_ref().map_or(&[][..], |s| &s.ancestors[..]);
     let ancestors_json: Vec<_> = ancestor_gateways.iter().map(|(gw_ns, gw_name)| {
         json!({
             "ancestorRef": {
@@ -331,7 +366,7 @@ pub async fn reconcile_backend_tls_policy(
                 "name": gw_name,
                 "namespace": gw_ns,
             },
-            "controllerName": "portus-gateway.dev/controller",
+            "controllerName": CONTROLLER_NAME,
             "conditions": desired_conditions.iter().map(|c| json!({
                 "type": c.type_,
                 "status": c.status,
@@ -347,15 +382,10 @@ pub async fn reconcile_backend_tls_policy(
         "apiVersion": "gateway.networking.k8s.io/v1",
         "kind": "BackendTLSPolicy",
         "metadata": { "name": name, "namespace": namespace },
-        "status": { "ancestors": ancestors_json }
+        "status": { "ancestors": merge_policy_ancestors(existing_ancestors, ancestors_json) }
     });
 
-    let current_conditions: Vec<Condition> = policy
-        .status
-        .as_ref()
-        .and_then(|s| s.ancestors.first())
-        .map(|a| a.conditions.clone())
-        .unwrap_or_default();
+    let current_conditions = own_ancestor_conditions(existing_ancestors);
 
     let api: Api<BackendTLSPolicy> = Api::namespaced(ctx.client.clone(), namespace);
     if let Err(e) = status::patch_status_if_changed(
@@ -386,6 +416,64 @@ pub async fn reconcile_backend_tls_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ancestor(controller: &str, gw: &str) -> crate::gateway_types::PolicyAncestorStatus {
+        crate::gateway_types::PolicyAncestorStatus {
+            ancestor_ref: crate::gateway_types::ParentReference {
+                group: Some("gateway.networking.k8s.io".into()),
+                kind: Some("Gateway".into()),
+                namespace: Some("ns".into()),
+                name: gw.into(),
+                ..Default::default()
+            },
+            controller_name: controller.into(),
+            conditions: vec![status::build_condition("Accepted", true, "Accepted", controller, 1)],
+        }
+    }
+
+    /// Gateway API v1.7 BackendTLSPolicyPreserveForeignStatus: another
+    /// controller's ancestor entry survives our status write untouched, and our
+    /// own entries (including ones written under the old controller name) are
+    /// replaced rather than duplicated.
+    #[test]
+    fn test_merge_policy_ancestors_keeps_foreign_entries_and_replaces_ours() {
+        let existing = vec![
+            ancestor(CONTROLLER_NAME, "gw-old"),
+            ancestor("gateway.networking.k8s.io/stale-controller", "unmanaged-gateway"),
+            ancestor(LEGACY_CONTROLLER_NAME, "gw-legacy"),
+        ];
+        let ours = vec![json!({"ancestorRef": {"name": "gw-new"}, "controllerName": CONTROLLER_NAME})];
+        let merged = merge_policy_ancestors(&existing, ours);
+        assert_eq!(merged.len(), 2, "foreign entry plus our one: {merged:?}");
+        assert_eq!(merged[0], serde_json::to_value(&existing[1]).unwrap(), "foreign entry kept verbatim, first");
+        assert_eq!(merged[1]["ancestorRef"]["name"], "gw-new");
+    }
+
+    /// `status.ancestors` holds at most 16 entries in total: foreign entries
+    /// count against the cap and are never evicted to make room for ours.
+    #[test]
+    fn test_merge_policy_ancestors_caps_the_total_without_evicting_foreign_entries() {
+        let existing: Vec<_> = (0..3).map(|i| ancestor("other.example/controller", &format!("theirs-{i}"))).collect();
+        let ours: Vec<_> = (0..20).map(|i| json!({"ancestorRef": {"name": format!("ours-{i:02}")}})).collect();
+        let merged = merge_policy_ancestors(&existing, ours);
+        assert_eq!(merged.len(), MAX_POLICY_ANCESTORS);
+        assert!(merged[..3].iter().all(|a| a["controllerName"] == "other.example/controller"));
+        assert_eq!(merged[3]["ancestorRef"]["name"], "ours-00");
+    }
+
+    /// The diff-before-write must compare against our own entry, not whichever
+    /// entry happens to be first (a foreign one, once foreign entries are kept).
+    #[test]
+    fn test_own_ancestor_conditions_ignores_foreign_entries() {
+        let existing = vec![
+            ancestor("gateway.networking.k8s.io/stale-controller", "unmanaged-gateway"),
+            ancestor(CONTROLLER_NAME, "gw"),
+        ];
+        let own = own_ancestor_conditions(&existing);
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].message, CONTROLLER_NAME);
+        assert!(own_ancestor_conditions(&existing[..1]).is_empty());
+    }
     use crate::gateway_types::{
         BackendTLSPolicySpec, BackendTLSPolicySubjectAltName, BackendTLSPolicyTargetRef,
         BackendTLSPolicyValidation, LocalObjectReference,
