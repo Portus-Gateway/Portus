@@ -14,13 +14,19 @@ prost = { workspace = true }
 prost-types = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
 serde_json = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+webpki-root-certs = { workspace = true, optional = true }
 
 [features]
 # Fetching issuers' JWKS (controller and ledger).
-jwks = ["dep:reqwest", "dep:serde_json", "dep:rustls"]
+jwks = ["dep:reqwest", "dep:serde_json", "dep:rustls", "dep:webpki-root-certs"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
+tokio-rustls = { workspace = true }
+rcgen = "0.14"
 
 [build-dependencies]
 tonic-build = { workspace = true }

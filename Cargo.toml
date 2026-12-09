@@ -30,6 +30,7 @@ http = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 tokio-rustls = "0.26"
 rustls-pki-types = "1"
+webpki-root-certs = "1"
 x509-parser = { version = "0.18", default-features = false }
 notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
 

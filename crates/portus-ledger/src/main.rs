@@ -581,7 +581,7 @@ fn router(shared: Arc<Shared>) -> Router {
 /// Deliver outbox events in id order: POST each one, delete it on a 2xx,
 /// back off on anything else, drop it after `events::MAX_ATTEMPTS`.
 async fn deliver_events(shared: Arc<Shared>, url: String, secret: Option<String>) {
-    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() {
+    let client = match portus_types::jwks::client_builder().timeout(std::time::Duration::from_secs(10)).build() {
         Ok(c) => c,
         Err(e) => {
             log::error!("webhook client: {e}; no events will be delivered");
