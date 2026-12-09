@@ -853,7 +853,7 @@ pub struct HTTPRouteRuleState {
     pub retry: Option<RouteRetryState>,
 }
 
-/// HTTPRoute rule-level retry (`HTTPRouteRetry`). Takes precedence over a
+/// HTTPRoute rule-level retry (`HTTPRouteRetryCodes`). Takes precedence over a
 /// RetryPolicy attached to the route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRetryState {

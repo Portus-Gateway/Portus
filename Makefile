@@ -22,7 +22,7 @@ DOCKER      := docker
 IMPORT_IMAGE = $(MISE) k3d image import $(1) -c $(K3D_CLUSTER)
 endif
 K3D_CLUSTER ?= portus-local
-# k3s (Kubernetes) version for the local cluster. Gateway API v1.6 CRDs need
+# k3s (Kubernetes) version for the local cluster. Gateway API CRDs (v1.6+) need
 # Kubernetes >= 1.32 (CEL format helpers); track the latest stable k3s.
 K3S_IMAGE   ?= rancher/k3s:v1.36.4-k3s1
 HELM_RELEASE?= portus
@@ -140,9 +140,9 @@ build-proxy-linux:
 
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 
-GATEWAY_API_VERSION ?= v1.6.2
+GATEWAY_API_VERSION ?= v1.7.0
 # Installs the pinned experimental CRD bundle. Skipped when the cluster already
-# has this bundle version: re-applying can fail on older API servers (the v1.6
+# has this bundle version: re-applying can fail on older API servers (the v1.6+
 # bundle uses CEL helpers such as format.dns1123Label() that need Kubernetes 1.32).
 gateway-api-crds:
 	@installed=$$($(MISE) kubectl get crd gateways.gateway.networking.k8s.io -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}' 2>/dev/null); \

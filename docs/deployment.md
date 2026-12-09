@@ -4,7 +4,7 @@ Portus is a Kubernetes Gateway API implementation in Rust. It deploys as a contr
 
 ## Prerequisites
 
-- Kubernetes 1.32+ (the Gateway API v1.6 CRDs use CEL helpers older API servers lack)
+- Kubernetes 1.32+ (the Gateway API CRDs use CEL `format` helpers older API servers lack)
 - Helm 3.8+ (OCI registry support)
 - `kubectl` with cluster-admin access (the controller needs a ClusterRole for Gateway API resources, Secrets, Services, Deployments and EndpointSlices)
 
@@ -16,7 +16,7 @@ Portus uses the experimental channel of the Gateway API CRDs because it depends 
 
 ```bash
 kubectl apply --server-side --force-conflicts \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/experimental-install.yaml
+  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 ```
 
 ### Helm chart

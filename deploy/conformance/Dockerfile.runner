@@ -3,7 +3,7 @@
 # cluster. Running in-cluster means Gateway addresses only need to be reachable
 # from pods (ClusterIP or LoadBalancer alike), which is what lets the suite
 # exercise one address per Gateway on k3d/kind without host port mappings.
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /src
 COPY tests/conformance/go.mod tests/conformance/go.sum ./

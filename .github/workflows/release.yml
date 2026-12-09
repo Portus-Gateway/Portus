@@ -141,7 +141,7 @@ jobs:
 
           \`\`\`bash
           kubectl apply --server-side --force-conflicts \\
-            -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/experimental-install.yaml
+            -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
           helm install portus oci://$IMAGE_NS/charts/portus-gateway --version $VERSION \\
             --namespace portus --create-namespace
           \`\`\`

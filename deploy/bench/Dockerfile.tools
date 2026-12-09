@@ -8,7 +8,7 @@ RUN apk add --no-cache git
 ARG BENCH_REF=141add64d254
 WORKDIR /src
 RUN git clone --depth 50 https://github.com/howardjohn/gateway-api-bench . && git checkout ${BENCH_REF}
-# Gateway API v1.6 rejects `retry.attempts: 0` (minimum 1); the tool wants "no
+# Gateway API v1.6 rejected `retry.attempts: 0` (minimum 1); the tool wants "no
 # retries", which is what an absent `retry` block means. Drop it.
 RUN sed -i '/^      retry:$/,/^        attempts: 0$/d' tests/backendfailover/backendfailover.go \
     && ! grep -q 'attempts: 0' tests/backendfailover/backendfailover.go

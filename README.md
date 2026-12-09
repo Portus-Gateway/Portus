@@ -4,14 +4,14 @@ A Kubernetes gateway in Rust: the Gateway API, an AI gateway for LLM providers a
 for tool servers, on one data plane.
 
 <!-- badges -->
-[![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.6.2%20%C2%B7%20130%2F130-blue)](https://gateway-api.sigs.k8s.io/)
+[![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.7.0%20%C2%B7%20141%2F141-blue)](https://gateway-api.sigs.k8s.io/)
 [![Rust](https://img.shields.io/badge/rust-1.98%2B-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](#license)
 
 ## What Portus is
 
-- **A Gateway API implementation.** Gateway API v1.6.2, experimental channel: HTTPRoute, GRPCRoute,
-  TLSRoute, TCPRoute, UDPRoute, ListenerSet, BackendTLSPolicy. 130 of 130 conformance tests across
+- **A Gateway API implementation.** Gateway API v1.7.0, experimental channel: HTTPRoute, GRPCRoute,
+  TLSRoute, TCPRoute, UDPRoute, ListenerSet, BackendTLSPolicy. 141 of 141 conformance tests across
   all five profiles, no skips. The controller compiles the CRDs straight into a protobuf config and
   streams it to the data planes over mTLS gRPC; there is no intermediate proxy config language.
 - **An AI gateway.** Point clients that speak the Anthropic Messages or OpenAI chat API at Portus.
@@ -35,7 +35,7 @@ Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
 ```bash
 # Gateway API CRDs (experimental channel: GRPCRoute, TLSRoute, TCPRoute, UDPRoute, ListenerSet)
 kubectl apply --server-side --force-conflicts \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/experimental-install.yaml
+  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # Portus: controller, GatewayClass `portus-gateway`, policy CRDs, mTLS material for the config stream
 helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.4.0 \
@@ -91,16 +91,16 @@ curl -H "Host: app.example.com" http://$ADDR/
 
 ## Gateway API
 
-Gateway API **v1.6.2** (`experimental` channel): **130 of 130 conformance tests pass, 0 failures,
+Gateway API **v1.7.0** (`experimental` channel): **141 of 141 conformance tests pass, 0 failures,
 0 skips**, run in-cluster against the per-Gateway deployment.
 
 | Profile | Core | Extended |
 |---------|------|----------|
-| HTTP    | 37/37 | 56/56 |
-| GRPC    | 15/15 | 9/9 |
-| TLS     | 20/20 | 14/14 |
-| TCP     | 19/19 | 9/9 |
-| UDP     | 20/20 | 9/9 |
+| HTTP    | 40/40 | 61/61 |
+| GRPC    | 17/17 | 11/11 |
+| TLS     | 21/21 | 16/16 |
+| TCP     | 20/20 | 10/10 |
+| UDP     | 21/21 | 10/10 |
 
 
 Extended features covered: HTTPRoute method and query matching, request mirroring (multiple and

@@ -19,7 +19,7 @@ func TestConformance(t *testing.T) {
 	// Gateway class name matching our controller
 	opts.GatewayClassName = "portus-gateway"
 
-	// Every conformance profile Gateway API v1.6 defines.
+	// Every conformance profile Gateway API v1.7 defines.
 	profiles := []suite.ConformanceProfileName{
 		suite.GatewayHTTPConformanceProfileName,
 		suite.GatewayTLSConformanceProfileName,
@@ -35,7 +35,7 @@ func TestConformance(t *testing.T) {
 		// Core
 		features.SupportGateway,
 		features.SupportGatewayHTTPListenerIsolation,
-		features.SupportGatewayInfrastructurePropagation,
+		features.SupportGatewayInfrastructure,
 		features.SupportGatewayAddressEmpty,
 		features.SupportGatewayHTTPSListenerDetectMisdirectedRequests,
 		features.SupportListenerSet,
@@ -70,9 +70,11 @@ func TestConformance(t *testing.T) {
 		features.SupportHTTPRouteBackendProtocolWebSocket,
 		// Extended: CORS
 		features.SupportHTTPRouteCORS,
-		// Extended: rule-level retry on upstream status codes (HTTPRouteRetry;
-		// backoff and connection-error variants are not claimed).
-		features.SupportHTTPRouteRetry,
+		// Extended: rule-level retry on upstream status codes and on refused
+		// connections. `backoff` is accepted but not applied, so it is not
+		// advertised (the spec forbids it for immediate retries).
+		features.SupportHTTPRouteRetryCodes,
+		features.SupportHTTPRouteRetryConnectionError,
 		// Extended: port 8080 (non-standard listener port)
 		features.SupportGatewayPort8080,
 		// TLS

@@ -1733,7 +1733,7 @@ fn apply_policies(
             });
         }
 
-        // RetryPolicy: the rule's own `retry` (HTTPRouteRetry) wins over a policy.
+        // RetryPolicy: the rule's own `retry` (HTTPRouteRetryCodes) wins over a policy.
         if route.max_retries == 0
             && route.retry_codes.is_empty()
             && let Some(idx) = find_matching_policy(&retries, &rt_ri, &rt_gi, source, |p| &p.target)
@@ -2069,7 +2069,7 @@ fn compile_http_rule(
     // Timeouts from rule state
     let request_timeout_ms = rule.request_timeout_ms.unwrap_or(0);
     let backend_request_timeout_ms = rule.backend_request_timeout_ms.unwrap_or(0);
-    // Rule-level retry (`HTTPRouteRetry`): attempts bound the retries, codes
+    // Rule-level retry (`HTTPRouteRetryCodes`): attempts bound the retries, codes
     // say which upstream statuses trigger one. A RetryPolicy on the route is
     // applied later only when the rule has no retry of its own.
     let (max_retries, retry_codes): (u32, Vec<u32>) = rule
@@ -3464,6 +3464,72 @@ mod tests {
         assert_eq!(tls.listener_name, "tls-listener");
         // Backend should be in backend groups
         assert!(config.backends.iter().any(|b| b.service_name == "tls-backend" && b.port == 8443));
+    }
+
+    /// Gateway API v1.7 BackendTLSPolicyTLSRouteTerminate: a BackendTLSPolicy
+    /// (sectionName = the Service port name) on a backend that only a TLSRoute
+    /// references reaches that backend's BackendGroup; the dataplane decides
+    /// from the route's mode whether to re-encrypt.
+    #[test]
+    fn test_compile_backend_tls_policy_on_a_tls_route_backend() {
+        let store = empty_store();
+        setup_tls_gateway(&store, "default", "my-gw", "tls-listener", None);
+        store.tls_routes.insert(
+            NamespacedName { namespace: "default".to_string(), name: "tls-route".to_string() },
+            TLSRouteState {
+                namespace: "default".to_string(),
+                hostnames: vec!["tls.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "default".to_string(),
+                    gateway_name: "my-gw".to_string(),
+                    section_name: Some("tls-listener".to_string()),
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                backend_refs: vec![BackendRefState {
+                    namespace: "default".to_string(),
+                    name: "btls-backend".to_string(),
+                    port: 8443,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                generation: 1,
+                resolved_reason: "ResolvedRefs".to_string(),
+            },
+        );
+        store.service_port_names.insert(
+            ServiceKey { namespace: "default".to_string(), name: "btls-backend".to_string(), port: 8443 },
+            "btls".to_string(),
+        );
+        let policy = |section: &str| crate::store::BackendTLSPolicyState {
+            target: PolicyTargetKey {
+                group: String::new(),
+                kind: "Service".to_string(),
+                namespace: "default".to_string(),
+                name: "btls-backend".to_string(),
+                section_name: Some(section.to_string()),
+            },
+            ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".to_string(),
+            hostname: "abc.example.com".to_string(),
+            subject_alt_names: vec![],
+            generation: 1,
+            creation_timestamp: None,
+            accepted: true,
+        };
+        store.backend_tls_policies.insert(NamespacedName { namespace: "default".to_string(), name: "btls".to_string() }, policy("btls"));
+
+        let config = compile_config(&store);
+        let group = config.backends.iter().find(|b| b.service_name == "btls-backend" && b.port == 8443).expect("backend group");
+        assert_eq!(group.backend_tls.as_ref().map(|t| t.hostname.as_str()), Some("abc.example.com"));
+
+        // A policy for another port name does not apply.
+        store.backend_tls_policies.insert(NamespacedName { namespace: "default".to_string(), name: "btls".to_string() }, policy("other"));
+        let config = compile_config(&store);
+        let group = config.backends.iter().find(|b| b.service_name == "btls-backend").expect("backend group");
+        assert!(group.backend_tls.is_none());
     }
 
     #[test]

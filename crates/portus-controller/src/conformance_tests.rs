@@ -3456,6 +3456,79 @@ mod tests {
     }
 
     #[test]
+    fn test_e2e_httproute_retry_v1_7_attempts_zero_and_connection_errors() {
+        // Gateway API v1.7: httproute-retry.yaml adds `attempts: 0` (no retry
+        // at all), and httproute-retry-connection-error.yaml gives a rule
+        // `attempts: 100` with no codes, which must retry refused connections
+        // (empty retry_on; the dataplane's should_retry_connect) and never a
+        // status. A RetryPolicy on the route must not fill in either rule.
+        let ns = "gateway-conformance-infra";
+        let store = empty_store();
+        let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
+        let rule = |prefix: &str, backend: &str, codes: Vec<u16>, attempts: u32| HTTPRouteRuleState {
+            matches: vec![HTTPRouteMatchState {
+                path: Some((prefix.to_string(), "Prefix".to_string())),
+                headers: vec![],
+                method: None,
+                query_params: vec![],
+            }],
+            filters: vec![],
+            backend_refs: vec![BackendRefState {
+                namespace: ns.to_string(),
+                name: backend.to_string(),
+                port: 8080,
+                weight: 1,
+                filters: vec![],
+            }],
+            request_timeout_ms: None,
+            backend_request_timeout_ms: None,
+            retry: Some(crate::store::RouteRetryState { codes, attempts }),
+        };
+        store.http_routes.insert(
+            NamespacedName { namespace: ns.to_string(), name: "retries".to_string() },
+            HTTPRouteState {
+                namespace: ns.to_string(),
+                hostnames: vec![],
+                parent_refs: vec![parent],
+                rules: vec![
+                    rule("/retry/code-all-attempts-0", "infra-backend-v3", vec![500, 502, 503, 504], 0),
+                    rule("/retry-on-connection-errors", "infra-backend-connection-error", vec![], 100),
+                ],
+                generation: 1,
+            },
+        );
+        add_endpoints(&store, ns, "infra-backend-v3", 8080, &["10.0.0.3"]);
+        add_endpoints(&store, ns, "infra-backend-connection-error", 8080, &["10.0.0.7", "10.0.0.8"]);
+        store.retry_policies.insert(
+            NamespacedName { namespace: ns.to_string(), name: "policy".to_string() },
+            crate::store::RetryPolicyState {
+                target: crate::store::PolicyTargetKey {
+                    group: "gateway.networking.k8s.io".to_string(),
+                    kind: "HTTPRoute".to_string(),
+                    namespace: ns.to_string(),
+                    name: "retries".to_string(),
+                    section_name: None,
+                },
+                max_retries: 7,
+                retry_on: vec!["5xx".to_string()],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: true,
+            },
+        );
+
+        let config = compile_config(&store);
+        let zero = match_request(&config, "*", "/retry/code-all-attempts-0", "GET", &[]).expect("attempts-0 rule").route;
+        assert_eq!(zero.max_retries, 0, "attempts 0 never retries");
+        assert_eq!(zero.retry_codes, vec![500, 502, 503, 504]);
+        assert!(zero.retry_on.is_empty(), "the RetryPolicy does not apply to a rule with its own retry");
+        let conn = match_request(&config, "*", "/retry-on-connection-errors", "GET", &[]).expect("connection-error rule").route;
+        assert_eq!(conn.max_retries, 100);
+        assert!(conn.retry_codes.is_empty(), "no status is retried");
+        assert!(conn.retry_on.is_empty(), "empty retry_on: connect failures are retried");
+    }
+
+    #[test]
     fn test_e2e_retry_policy_on_httproute() {
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, "default", "gw");

@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Gateway API v1.7.0 (experimental channel): 141 of 141 conformance tests pass across the HTTP, GRPC, TLS, TCP and UDP profiles, with 0 failures and 0 skips. Install the v1.7.0 CRD bundle before upgrading. Kubernetes 1.32+ is still required. The chart's ListenerSet CRD is the v1.7.0 copy.
+- Retry claims follow the v1.7 feature split: `HTTPRouteRetryCodes`, plus `HTTPRouteRetryConnectionError`, which a rule `retry` without codes already did. `attempts: 0` disables retries.
+- Dependencies: kube 5 / k8s-openapi 0.29, reqwest 0.13 (with the bundled Mozilla roots pinned, so the host trust store is ignored), jsonwebtoken 12, notify 9, rusqlite 0.43, criterion 0.8, and serde-saphyr in place of serde_yaml_ng. rustls-pemfile is dropped. OSV scan of the lockfile is clean.
+
+### Added
+- A TLSRoute in Terminate mode re-encrypts to its backend when a BackendTLSPolicy targets the backend Service. The policy CA is the only trust anchor, its hostname is the SNI and is verified, its subjectAltNames are required, and the Gateway's backend client certificate is presented (BackendTLSPolicyTLSRouteTerminate).
+
+### Fixed
+- `timeouts.request` restarted on every retry attempt, so a sequence of retries could run far past it. With both timeouts set, `backendRequest` was not applied per attempt. The request deadline now starts when the request arrives and every attempt shares it; each attempt is also bounded by `backendRequest`.
+- A Gateway with a name longer than 63 characters was never provisioned: the full name went into label values, which are limited to 63. Such names are now shortened to 54 characters plus an 8-character hash. Shorter names are unchanged, so existing Deployments keep their selectors.
+- BackendTLSPolicy status writes removed other controllers' `ancestors` entries and wrote an outdated controller name. Foreign entries are now kept, our entry is written under the GatewayClass controller name, and entries under the old name are replaced.
+- ACME-issued certificates stay on P-256 (rcgen 0.14.12 changed its default key to P-384).
+
 ## [0.4.0] - 2026-10-07
 
 ### Removed

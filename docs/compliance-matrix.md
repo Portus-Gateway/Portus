@@ -1,6 +1,6 @@
 # Portus Compliance and Feature Matrix
 
-**Living document.** Last verified against conformance suite: 2026-09-06 (Gateway API v1.6.2 experimental channel; 130/130 tests, 0 failures, 0 skips, in-cluster run, one dataplane per Gateway).
+**Living document.** Last verified against conformance suite: 2026-12-09 (Gateway API v1.7.0 experimental channel; 141/141 tests, 0 failures, 0 skips, in-cluster run, one dataplane per Gateway).
 
 This document captures what Portus supports today, what we plan to build, and what we've decided not to build. If something is marked "Supported" here, it means we have both an implementation and passing conformance tests (where applicable). If it's marked "Planned," there's a realistic path to implementation but no code yet.
 
@@ -8,7 +8,7 @@ This document captures what Portus supports today, what we plan to build, and wh
 
 ## 1. Gateway API Conformance
 
-Portus passes **130 of 130** Gateway API v1.6.2 conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips**, including mTLS (GatewayFrontendClientCertificateValidation, ...InsecureFallback, GatewayBackendClientCertificate), ListenerSet, GatewayHTTPListenerIsolation, HTTPRouteHTTPSListenerDetectMisdirectedRequests, BackendTLSPolicy, BackendTLSPolicySANValidation, TCPRoute, UDPRoute and HTTPRouteMultipleGateways (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
+Portus passes **141 of 141** Gateway API v1.7.0 conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips**, including mTLS (GatewayFrontendClientCertificateValidation, ...InsecureFallback, GatewayBackendClientCertificate), ListenerSet, GatewayHTTPListenerIsolation, HTTPRouteHTTPSListenerDetectMisdirectedRequests, BackendTLSPolicy, BackendTLSPolicySANValidation, TCPRoute, UDPRoute and HTTPRouteMultipleGateways (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
 
 ### Core HTTP Features (37/37 core, 47/47 extended)
 
@@ -44,7 +44,7 @@ These are the request routing and traffic management features defined in the Gat
 | Backend protocol H2C | Supported | Extended (`HTTPRouteBackendProtocolH2C`). Forces HTTP/2 cleartext to backend via `appProtocol: kubernetes.io/h2c`. |
 | Backend protocol WebSocket | Supported | Extended (`HTTPRouteBackendProtocolWebSocket`). Native WebSocket upgrade via `appProtocol: kubernetes.io/ws`. |
 | CORS | Supported | Extended (`HTTPRouteCORS`). Preflight and simple request handling. Configurable origins, methods, headers, credentials, max-age. |
-| Retry (`rules[].retry`) | Supported | Extended (`HTTPRouteRetry`). Upstream responses with a listed status are retried up to `attempts` more times before the last response is passed through; `backoff` is accepted but not applied (`HTTPRouteRetryBackoff` / `HTTPRouteRetryConnectionError` not claimed). Takes precedence over a `RetryPolicy` on the same route. |
+| Retry (`rules[].retry`) | Supported | Extended (`HTTPRouteRetryCodes`, `HTTPRouteRetryConnectionError`). Upstream responses with a listed status, and refused or failed connections, are retried up to `attempts` more times (default 1, `0` disables) before the last response is passed through. `timeouts.request` bounds the whole sequence and `timeouts.backendRequest` each attempt. `backoff` is accepted but not applied (`HTTPRouteRetryBackoff` not claimed). Takes precedence over a `RetryPolicy` on the same route. |
 | Named route rules | Supported | Extended (`HTTPRouteNamedRouteRule`). |
 | Destination port matching | Supported | Extended (`HTTPRouteDestinationPortMatching`). Routes keyed by `host:listener_port` for port-specific routing. |
 | ParentRef port binding | Supported | Extended (`HTTPRouteParentRefPort`). Routes bound to specific listener ports via parentRef. |

@@ -405,7 +405,7 @@ footer .sp { margin-left: auto; font-family: var(--mono); font-size: 12.5px; }
 
 <div class="stats">
   <div class="wrap">
-    <div class="stat"><div class="v">130<small>/130</small></div><div class="k">Gateway API v1.6.2 conformance tests. No skips.</div></div>
+    <div class="stat"><div class="v">141<small>/141</small></div><div class="k">Gateway API v1.7.0 conformance tests. No skips.</div></div>
     <div class="stat"><div class="v">224k</div><div class="k">Requests per second through 3 proxy pods at 256 connections</div></div>
     <div class="stat"><div class="v">2.98<small>ms</small></div><div class="k">p99 latency at 224,000 requests per second</div></div>
     <div class="stat"><div class="v">133k</div><div class="k">1 KB responses per second through 3 proxy pods</div></div>
@@ -418,7 +418,7 @@ footer .sp { margin-left: auto; font-family: var(--mono); font-size: 12.5px; }
     <div class="head">
       <span class="eyebrow">Conformance</span>
       <h2>Every test. Every profile. No skips.</h2>
-      <p>Gateway API v1.6.2, experimental channel. The upstream suite runs in-cluster against a real per-Gateway deployment. Each square below is one passing result.</p>
+      <p>Gateway API v1.7.0, experimental channel. The upstream suite runs in-cluster against a real per-Gateway deployment. Each square below is one passing result.</p>
     </div>
     <div class="wall" id="wall"></div>
     <div class="wall-key">
@@ -716,7 +716,7 @@ spec:
       <div class="stack on">
         <span class="tag">The data plane since 0.4.0</span>
         <h3>Rama 0.4</h3>
-        <p>Used unpatched, with Portus's own upstream connection pool. 130/130 conformance, and the AI and MCP gateways run on it.</p>
+        <p>Used unpatched, with Portus's own upstream connection pool. 141/141 conformance, and the AI and MCP gateways run on it.</p>
         <div class="figs"><div><b>+3–31 %</b><span>throughput vs Pingora, every rung</span></div><div><b>2–2.6×</b><span>less memory</span></div></div>
       </div>
       <div class="stack">
@@ -779,7 +779,7 @@ listeners:
       <div class="code-bar"><span>Kubernetes 1.32+ · Helm 3.8+ · amd64 &amp; arm64</span><button class="copy" type="button" data-copy="sh-install">Copy</button></div>
       <pre><code data-lang="sh" id="sh-install"># Gateway API CRDs, experimental channel
 kubectl apply --server-side --force-conflicts \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/experimental-install.yaml
+  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # Portus: controller, GatewayClass, policy CRDs, mTLS material
 helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.4.0 \
@@ -850,7 +850,7 @@ helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version
 
   /* ---------- conformance wall ---------- */
   const profiles = [
-    ['HTTP', 37, 56], ['GRPC', 15, 9], ['TLS', 20, 14], ['TCP', 19, 9], ['UDP', 20, 9],
+    ['HTTP', 40, 61], ['GRPC', 17, 11], ['TLS', 21, 16], ['TCP', 20, 10], ['UDP', 21, 10],
   ];
   const wall = document.getElementById('wall');
   let idx = 0;
