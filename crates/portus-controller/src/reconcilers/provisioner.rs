@@ -495,7 +495,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
 
     Deployment {
         metadata: metadata(gw, gw.infra_annotations.clone()),
-        spec: Some(DeploymentSpec {
+        spec: DeploymentSpec {
             replicas: Some(tpl.replicas),
             selector: LabelSelector {
                 match_labels: Some(selector),
@@ -533,7 +533,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                 }),
             },
             ..Default::default()
-        }),
+        },
         status: None,
     }
 }
@@ -811,7 +811,7 @@ mod tests {
             ]
         );
         let dep = desired_deployment(&g, &tpl());
-        let c = &dep.spec.unwrap().template.spec.unwrap().containers[0];
+        let c = &dep.spec.template.spec.unwrap().containers[0];
         let cports: Vec<(String, String)> = c.ports.clone().unwrap().into_iter().map(|p| (p.name.unwrap(), p.protocol.unwrap())).collect();
         assert!(cports.contains(&("udp-5300".to_string(), "UDP".to_string())));
         assert!(cports.contains(&("tcp-5300".to_string(), "TCP".to_string())));
@@ -847,7 +847,7 @@ mod tests {
     #[test]
     fn deployment_pins_the_gateway_and_talks_tls_to_the_controller() {
         let dep = desired_deployment(&gw(), &tpl());
-        let spec = dep.spec.unwrap();
+        let spec = dep.spec;
         assert_eq!(spec.replicas, Some(2));
         let ru = spec.strategy.unwrap().rolling_update.unwrap();
         assert_eq!(ru.max_unavailable, Some(IntOrString::Int(0)));
@@ -896,7 +896,7 @@ mod tests {
         let mut t = tpl();
         t.grpc_tls_secret = None;
         let dep = desired_deployment(&gw(), &t);
-        let pod = dep.spec.unwrap().template.spec.unwrap();
+        let pod = dep.spec.template.spec.unwrap();
         let envs: Vec<String> = pod.containers[0].env.clone().unwrap().into_iter().map(|e| e.name).collect();
         assert!(envs.contains(&"GRPC_TLS_INSECURE".to_string()));
         assert!(!envs.contains(&"GRPC_TLS_CA".to_string()));
@@ -968,7 +968,7 @@ mod tests {
         t.threads = Some(8);
         t.access_log = true;
         let dep = desired_deployment(&gw(), &t);
-        let envs: BTreeMap<String, String> = dep.spec.unwrap().template.spec.unwrap().containers[0]
+        let envs: BTreeMap<String, String> = dep.spec.template.spec.unwrap().containers[0]
             .env
             .clone()
             .unwrap()
@@ -980,7 +980,7 @@ mod tests {
     }
 
     fn pod_env(dep: Deployment) -> BTreeMap<String, String> {
-        dep.spec.unwrap().template.spec.unwrap().containers[0]
+        dep.spec.template.spec.unwrap().containers[0]
             .env
             .clone()
             .unwrap()
