@@ -128,14 +128,10 @@ fn upsert_policy(conn: &Connection, policy: &str, window: &str, s: &Shape, now_m
 
 /// Add a pod's delta to the window's counter and return the new total.
 /// `shape` (when the data plane sent one) keeps the policy table and the
-/// subject's limit current for `/v1/limits`.
-pub fn sync(conn: &Connection, policy: &str, subject: &str, window: &str, delta: u64, now_micros: u64, shape: Option<&Shape>) -> rusqlite::Result<Option<Synced>> {
-    sync_alerting(conn, policy, subject, window, delta, now_micros, shape, &[])
-}
-
-/// [`sync`], also reporting the `thresholds` (percent, ascending) the new
-/// total crossed for the first time in this window. Each threshold is
-/// reported once per subject and window, however many pods sync.
+/// subject's limit current for `/v1/limits`. Also reports the `thresholds`
+/// (percent, ascending) the new total crossed for the first time in this
+/// window. Each threshold is reported once per subject and window, however
+/// many pods sync.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_alerting(
     conn: &Connection,
@@ -254,6 +250,11 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`sync_alerting`] without thresholds.
+    fn sync(conn: &Connection, policy: &str, subject: &str, window: &str, delta: u64, now_micros: u64, shape: Option<&Shape>) -> rusqlite::Result<Option<Synced>> {
+        sync_alerting(conn, policy, subject, window, delta, now_micros, shape, &[])
+    }
 
     fn conn() -> Connection {
         let c = Connection::open_in_memory().unwrap();
