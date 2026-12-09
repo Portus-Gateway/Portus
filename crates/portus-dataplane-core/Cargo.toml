@@ -23,7 +23,6 @@ bytes = { workspace = true }
 http = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
 x509-parser = { workspace = true }
 notify = { workspace = true }

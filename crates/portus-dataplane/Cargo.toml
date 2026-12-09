@@ -31,5 +31,4 @@ rand = "0.10"
 
 [dev-dependencies]
 tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }

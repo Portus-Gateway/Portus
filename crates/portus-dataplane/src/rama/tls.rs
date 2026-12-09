@@ -203,11 +203,13 @@ fn san_matches(cert_der: &[u8], required: &[(String, String)]) -> bool {
 mod tests {
     use super::*;
     use portus_dataplane_core::tls::generate_self_signed_cert;
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
     fn self_signed_der() -> (Vec<Vec<u8>>, Vec<u8>) {
         let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
-        let chain = rustls_pemfile::certs(&mut cert_pem.as_bytes()).map(|c| c.unwrap().to_vec()).collect();
-        let key = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap().secret_der().to_vec();
+        let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes()).map(|c| c.unwrap().to_vec()).collect();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap().secret_der().to_vec();
         (chain, key)
     }
 

@@ -16,6 +16,8 @@ use log::{error, info};
 #[cfg(test)]
 use log::warn;
 use rustls::server::ResolvesServerCert;
+use rustls_pki_types::pem::{self, PemObject};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
 use std::fmt;
@@ -210,8 +212,7 @@ pub fn load_certified_key_from_pem(
     key_pem: &str,
 ) -> Result<CertifiedKey, String> {
     // Parse certificate chain from PEM string
-    let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse certs from PEM string: {}", e))?;
     if certs.is_empty() {
@@ -219,10 +220,11 @@ pub fn load_certified_key_from_pem(
     }
 
     // Parse private key from PEM string
-    let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| format!("failed to parse key from PEM string: {}", e))?
-        .ok_or_else(|| "no private key found in PEM string".to_string())?;
+    let key = match PrivateKeyDer::from_pem_slice(key_pem.as_bytes()) {
+        Ok(key) => key,
+        Err(pem::Error::NoItemsFound) => return Err("no private key found in PEM string".to_string()),
+        Err(e) => return Err(format!("failed to parse key from PEM string: {e}")),
+    };
 
     // Convert to signing key
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
@@ -243,8 +245,7 @@ pub fn load_certified_key(
     // Load certificate chain
     let cert_file = File::open(cert_path)
         .map_err(|e| format!("failed to open cert file '{}': {}", cert_path, e))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_reader_iter(BufReader::new(cert_file))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse certs from '{}': {}", cert_path, e))?;
     if certs.is_empty() {
@@ -261,10 +262,11 @@ pub fn load_certified_key(
     // Load private key
     let key_file = File::open(key_path)
         .map_err(|e| format!("failed to open key file '{}': {}", key_path, e))?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| format!("failed to parse key from '{}': {}", key_path, e))?
-        .ok_or_else(|| format!("no private key found in '{}'", key_path))?;
+    let key = match PrivateKeyDer::from_pem_reader(BufReader::new(key_file)) {
+        Ok(key) => key,
+        Err(pem::Error::NoItemsFound) => return Err(format!("no private key found in '{key_path}'")),
+        Err(e) => return Err(format!("failed to parse key from '{key_path}': {e}")),
+    };
 
     // Convert to signing key
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
@@ -427,7 +429,7 @@ pub fn build_client_cert_verifier(
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let mut roots = rustls::RootCertStore::empty();
     for pem in &spec.ca_cert_pems {
-        for cert in rustls_pemfile::certs(&mut pem.as_bytes()) {
+        for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
             match cert {
                 Ok(der) => {
                     if let Err(e) = roots.add(der) {
@@ -841,6 +843,29 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         assert!(result.is_err(), "should fail with empty cert PEM");
     }
 
+    const MALFORMED_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn test_load_certified_key_from_pem_tells_a_missing_key_from_a_malformed_one() {
+        let missing = load_certified_key_from_pem(TEST_CERT_PEM, "").err().unwrap();
+        assert!(missing.contains("no private key found"), "{missing}");
+        let cert_only = load_certified_key_from_pem(TEST_CERT_PEM, TEST_CERT_PEM).err().unwrap();
+        assert!(cert_only.contains("no private key found"), "{cert_only}");
+        let malformed = load_certified_key_from_pem(TEST_CERT_PEM, MALFORMED_KEY_PEM).err().unwrap();
+        assert!(malformed.contains("failed to parse key"), "{malformed}");
+        let bad_cert = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        let malformed_cert = load_certified_key_from_pem(bad_cert, TEST_KEY_PEM).err().unwrap();
+        assert!(malformed_cert.contains("failed to parse certs"), "{malformed_cert}");
+    }
+
+    #[test]
+    fn test_load_certified_key_from_pem_accepts_cert_and_key_in_one_bundle() {
+        // A combined PEM: each parser skips the other's sections.
+        let bundle = format!("{TEST_CERT_PEM}\n{TEST_KEY_PEM}");
+        let ck = load_certified_key_from_pem(&bundle, &bundle).unwrap();
+        assert_eq!(ck.cert.len(), 1);
+    }
+
     #[test]
     fn test_resolver_swap_with_pem_loaded_key() {
         let ck1 = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
@@ -1115,14 +1140,14 @@ mod fingerprint_tests {
     ) -> Result<bool, String> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
-        for c in rustls_pemfile::certs(&mut server_ca_pem.as_bytes()) {
+        for c in CertificateDer::pem_slice_iter(server_ca_pem.as_bytes()) {
             roots.add(c.unwrap()).unwrap();
         }
         let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
         let client_config = match client_cert {
             Some((cert_pem, key_pem)) => {
-                let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes()).map(|c| c.unwrap()).collect();
-                let key = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
+                let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes()).map(|c| c.unwrap()).collect();
+                let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
                 builder.with_client_auth_cert(certs, key).unwrap()
             }
             None => builder.with_no_client_auth(),

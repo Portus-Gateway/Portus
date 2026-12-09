@@ -1,6 +1,8 @@
 use arc_swap::ArcSwap;
 use http::{HeaderName, HeaderValue};
 use log::{info, warn};
+use rustls_pki_types::pem::{self, PemObject};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use hashbrown::HashMap;
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
@@ -942,8 +944,7 @@ pub fn build_backend_tls_map_from_proto(
         if let Some(ref tls) = group.backend_tls
             && !tls.ca_cert_pem.is_empty() {
                 // Parse PEM → DER certificates at config time
-                let mut reader = std::io::BufReader::new(tls.ca_cert_pem.as_bytes());
-                let der_certs: Vec<Vec<u8>> = rustls_pemfile::certs(&mut reader)
+                let der_certs: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(tls.ca_cert_pem.as_bytes())
                     .filter_map(|r| r.ok())
                     .map(|c| c.to_vec())
                     .collect();
@@ -1065,7 +1066,7 @@ pub fn parse_client_cert_key(
     cert_pem: &str,
     key_pem: &str,
 ) -> Result<ClientIdentity, String> {
-    let certs: Vec<Vec<u8>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+    let certs: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid certificate PEM: {e}"))?
         .into_iter()
@@ -1074,9 +1075,11 @@ pub fn parse_client_cert_key(
     if certs.is_empty() || certs[0].is_empty() {
         return Err("no certificate in PEM".to_string());
     }
-    let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-        .map_err(|e| format!("invalid private key PEM: {e}"))?
-        .ok_or_else(|| "no private key in PEM".to_string())?;
+    let key = match PrivateKeyDer::from_pem_slice(key_pem.as_bytes()) {
+        Ok(key) => key,
+        Err(pem::Error::NoItemsFound) => return Err("no private key in PEM".to_string()),
+        Err(e) => return Err(format!("invalid private key PEM: {e}")),
+    };
     Ok(ClientIdentity::new(certs, key.secret_der().to_vec()))
 }
 
@@ -2006,6 +2009,23 @@ async fn connect_and_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_client_cert_key_tells_missing_from_malformed_pem() {
+        let issued = rcgen::generate_simple_self_signed(vec!["client.example.com".to_string()]).unwrap();
+        let (cert, key) = (issued.cert.pem(), issued.signing_key.serialize_pem());
+        let id = parse_client_cert_key(&cert, &key).unwrap();
+        assert_eq!(id.cert_chain_der.len(), 1);
+        let bundle = format!("{cert}{key}");
+        let from_bundle = parse_client_cert_key(&bundle, &bundle).unwrap();
+        assert_eq!((from_bundle.cert_chain_der.as_slice(), from_bundle.key_der.as_slice()), (id.cert_chain_der.as_slice(), id.key_der.as_slice()), "one bundle");
+        assert_eq!(parse_client_cert_key(&cert, "").unwrap_err(), "no private key in PEM");
+        assert_eq!(parse_client_cert_key("", &key).unwrap_err(), "no certificate in PEM");
+        let bad_key = "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n";
+        assert!(parse_client_cert_key(&cert, bad_key).unwrap_err().starts_with("invalid private key PEM"));
+        let bad_cert = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+        assert!(parse_client_cert_key(bad_cert, &key).unwrap_err().starts_with("invalid certificate PEM"));
+    }
     use crate::router::lookup_domain_wildcard;
     use portus_types::*;
 
