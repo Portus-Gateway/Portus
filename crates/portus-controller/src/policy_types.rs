@@ -503,7 +503,7 @@ mod crd_manifest_tests {
             .map(|path| {
                 let text = std::fs::read_to_string(&path).unwrap();
                 let body: String = text.lines().filter(|l| !l.trim_start().starts_with("{{")).collect::<Vec<_>>().join("\n");
-                (path.file_name().unwrap().to_string_lossy().into_owned(), serde_yaml_ng::from_str(&body).unwrap())
+                (path.file_name().unwrap().to_string_lossy().into_owned(), serde_saphyr::from_str(&body).unwrap())
             })
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));

@@ -31,7 +31,7 @@ ipnet = "2"
 rustls = { workspace = true }
 
 [dev-dependencies]
-serde_yaml_ng = { workspace = true }
+serde-saphyr = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 http = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

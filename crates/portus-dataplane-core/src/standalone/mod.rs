@@ -923,7 +923,7 @@ listeners:
       - backends:
           - address: "10.0.0.1:8080"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         assert_eq!(config.listeners.len(), 1);
         assert_eq!(config.listeners[0].port, 80);
         assert_eq!(config.listeners[0].protocol, "HTTP");
@@ -1003,7 +1003,7 @@ listeners:
           - address: "10.0.0.5:9090"
             percent: 10
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         assert_eq!(config.listeners.len(), 1);
 
         let route = &config.listeners[0].routes[0];
@@ -1063,7 +1063,7 @@ listeners:
       - backends:
           - address: "127.0.0.1:3000"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let listener = &config.listeners[0];
         assert_eq!(listener.protocol, "HTTP");
         assert!(listener.tls.is_none());
@@ -1094,7 +1094,7 @@ listeners:
         backends:
           - address: "10.0.0.1:8080"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         assert_eq!(compiled.schema_version, "1.0.0");
@@ -1127,7 +1127,7 @@ listeners:
         backends:
           - address: "10.0.0.1:8080"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         // One RouteConfig per host
@@ -1147,7 +1147,7 @@ listeners:
         backends:
           - address: "10.0.0.1:8080"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
         assert_eq!(compiled.routes[0].host, "*");
     }
@@ -1161,7 +1161,7 @@ listeners:
       - backends:
           - address: "10.0.0.1:8080"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
         assert_eq!(compiled.routes[0].host, "*");
         assert_eq!(compiled.routes[0].paths[0].path, "/");
@@ -1230,7 +1230,7 @@ listeners:
           scheme: https
           status_code: 301
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         assert_eq!(compiled.routes.len(), 1);
@@ -1253,7 +1253,7 @@ listeners:
           requests_per_second: 50
           per_client: true
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let rl = compiled.routes[0].rate_limit.as_ref().unwrap();
@@ -1274,7 +1274,7 @@ listeners:
           success_threshold: 2
           timeout_secs: 60
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let cb = compiled.routes[0].circuit_breaker.as_ref().unwrap();
@@ -1297,7 +1297,7 @@ listeners:
             credentials:
               admin: "$2b$10$hash"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let auth = compiled.routes[0].auth.as_ref().unwrap();
@@ -1324,7 +1324,7 @@ listeners:
             header: X-Custom-Key
             keys: ["key1", "key2"]
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let auth = compiled.routes[0].auth.as_ref().unwrap();
@@ -1352,7 +1352,7 @@ listeners:
           allow_credentials: true
           max_age: 3600
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let cors = compiled.routes[0].cors.as_ref().unwrap();
@@ -1374,7 +1374,7 @@ listeners:
           allow: ["10.0.0.0/8"]
           deny: ["10.0.0.99/32"]
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let ip = compiled.routes[0].ip_allowlist.as_ref().unwrap();
@@ -1395,7 +1395,7 @@ listeners:
           backend_request_ms: 10000
           connect_ms: 5000
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let route = &compiled.routes[0];
@@ -1418,7 +1418,7 @@ listeners:
           on: ["connect-failure", "5xx"]
           codes: [502, 503]
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         assert_eq!(compiled.routes[0].max_retries, 3);
@@ -1442,7 +1442,7 @@ listeners:
           set:
             X-Served-By: portus
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let req = compiled.routes[0].request_headers.as_ref().unwrap();
@@ -1465,7 +1465,7 @@ listeners:
           - address: "10.0.0.5:9090"
             percent: 10
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         assert_eq!(compiled.routes[0].mirror_backends.len(), 1);
@@ -1508,7 +1508,7 @@ listeners:
             key_path.display()
         );
 
-        let config: StandaloneConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(&yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let listener = &compiled.listeners[0];
@@ -1524,7 +1524,7 @@ listeners:
     #[test]
     fn test_invalid_yaml_returns_error() {
         let yaml = "this is not: [valid: yaml: {{}";
-        let result: Result<StandaloneConfig, _> = serde_yaml_ng::from_str(yaml);
+        let result: Result<StandaloneConfig, _> = serde_saphyr::from_str(yaml);
         assert!(result.is_err());
     }
 
@@ -1537,7 +1537,7 @@ listeners:
       - backends:
           - address: "no-port-here"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let result = compile(&config);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("expected host:port"));
@@ -1546,7 +1546,7 @@ listeners:
     #[test]
     fn test_empty_listeners() {
         let yaml = "listeners: []";
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
         assert!(compiled.routes.is_empty());
         assert!(compiled.backends.is_empty());
@@ -1568,7 +1568,7 @@ listeners:
         backends:
           - address: "10.0.0.2:9090"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         assert_eq!(compiled.listeners.len(), 2);
@@ -1593,7 +1593,7 @@ listeners:
           path_type: ReplaceFullPath
           hostname: internal.example.com
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let rw = compiled.routes[0].url_rewrite.as_ref().unwrap();
@@ -1622,7 +1622,7 @@ listeners:
           - name: format
             value: json
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         let route = &compiled.routes[0];
@@ -1645,7 +1645,7 @@ listeners:
         circuit_breaker:
           failure_threshold: 3
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let cb = config.listeners[0].routes[0].circuit_breaker.as_ref().unwrap();
         assert_eq!(cb.failure_threshold, 3);
         assert_eq!(cb.success_threshold, 1); // default
@@ -1662,7 +1662,7 @@ listeners:
         redirect:
           scheme: https
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let redir = config.listeners[0].routes[0].redirect.as_ref().unwrap();
         assert_eq!(redir.status_code, 302); // default
         assert_eq!(redir.scheme, Some("https".to_string()));
@@ -1685,7 +1685,7 @@ listeners:
           - address: "10.0.0.1:8080"
           - address: "10.0.0.2:8080"
 "#;
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
         // Both routes should share the same service name and backend group
@@ -1771,7 +1771,7 @@ mod pipeline_tests {
     #[test]
     fn dns_named_backend_gets_a_pool() {
         let state = proxy_state();
-        let config: StandaloneConfig = serde_yaml_ng::from_str(
+        let config: StandaloneConfig = serde_saphyr::from_str(
             "listeners:\n  - port: 80\n    routes:\n      - hosts: [\"app.example.com\"]\n        backends:\n          - address: \"localhost:8080\"\n",
         )
         .unwrap();
@@ -1794,7 +1794,7 @@ mod pipeline_tests {
     #[test]
     fn backend_weights_reach_the_router() {
         let state = proxy_state();
-        let config: StandaloneConfig = serde_yaml_ng::from_str(
+        let config: StandaloneConfig = serde_saphyr::from_str(
             "listeners:\n  - port: 80\n    routes:\n      - hosts: [\"api.example.com\"]\n        backends:\n          - address: \"10.0.1.1:8080\"\n            weight: 3\n          - address: \"10.0.1.2:8080\"\n            weight: 1\n",
         )
         .unwrap();
@@ -1817,7 +1817,7 @@ mod pipeline_tests {
     /// endpoint, no weighted split).
     #[test]
     fn equal_weights_keep_one_pool() {
-        let config: StandaloneConfig = serde_yaml_ng::from_str(
+        let config: StandaloneConfig = serde_saphyr::from_str(
             "listeners:\n  - port: 80\n    routes:\n      - backends:\n          - address: \"10.0.1.1:8080\"\n          - address: \"10.0.1.2:8080\"\n",
         )
         .unwrap();
@@ -1916,11 +1916,37 @@ mod pipeline_tests {
     }
 
 
+    /// Hand-written configs reuse blocks with YAML anchors and aliases.
+    #[test]
+    fn anchors_and_aliases_expand() {
+        let yaml = r#"
+listeners:
+  - port: 8080
+    protocol: HTTP
+    routes:
+      - hosts: [a.example.com]
+        backends: &app
+          - address: "10.0.1.1:8080"
+            weight: 3
+          - address: "10.0.1.2:8080"
+            weight: 1
+      - hosts: [b.example.com]
+        backends: *app
+"#;
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
+        let compiled = compile(&config).unwrap();
+        for host in ["a.example.com", "b.example.com"] {
+            let route = compiled.routes.iter().find(|r| r.host == host).unwrap();
+            let weights: Vec<u32> = route.weighted_backends.iter().map(|wb| wb.weight).collect();
+            assert_eq!(weights, [3, 1], "{host}");
+        }
+    }
+
     /// The example shipped in the repo must keep compiling as the schema grows.
     #[test]
     fn the_shipped_example_compiles() {
         let yaml = include_str!("../../../../examples/standalone.yaml");
-        let config: StandaloneConfig = serde_yaml_ng::from_str(yaml).unwrap();
+        let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
         crate::config_receiver::validate_config(&compiled).unwrap();
         assert!(compiled.routes.iter().any(|r| r.host == "api.example.com" && r.weighted_backends.len() == 2));

@@ -529,7 +529,7 @@ mod tests {
     use super::*;
 
     fn listener(yaml: &str) -> YamlListener {
-        serde_yaml_ng::from_str(yaml).unwrap()
+        serde_saphyr::from_str(yaml).unwrap()
     }
 
     #[test]
@@ -572,11 +572,11 @@ mod tests {
 
     #[test]
     fn settings_reject_unknown_fields_and_name_the_directories() {
-        assert!(serde_yaml_ng::from_str::<AcmeSettings>("emial: a@b.c\n").is_err());
-        let s: AcmeSettings = serde_yaml_ng::from_str("directory: letsencrypt-staging\n").unwrap();
+        assert!(serde_saphyr::from_str::<AcmeSettings>("emial: a@b.c\n").is_err());
+        let s: AcmeSettings = serde_saphyr::from_str("directory: letsencrypt-staging\n").unwrap();
         assert_eq!(s.directory_url(), LetsEncrypt::Staging.url());
         assert_eq!(AcmeSettings::default().directory_url(), LetsEncrypt::Production.url());
-        let s: AcmeSettings = serde_yaml_ng::from_str("directory: https://localhost:14000/dir\nchallenge: tls-alpn-01\n").unwrap();
+        let s: AcmeSettings = serde_saphyr::from_str("directory: https://localhost:14000/dir\nchallenge: tls-alpn-01\n").unwrap();
         assert_eq!(s.directory_url(), "https://localhost:14000/dir");
         assert_eq!(s.challenge, Challenge::TlsAlpn01);
     }
@@ -677,7 +677,7 @@ mod tests {
 
     fn acme_config(cache_dir: &Path, challenge: &str, with_http: bool) -> super::super::StandaloneConfig {
         let http = if with_http { "  - port: 80\n    routes: [{hosts: ['*'], redirect: {scheme: https}}]\n" } else { "" };
-        serde_yaml_ng::from_str(&format!(
+        serde_saphyr::from_str(&format!(
             "acme:\n  cache_dir: {}\n  challenge: {challenge}\nlisteners:\n{http}  - port: 443\n    protocol: HTTPS\n    tls: {{acme: {{domains: [a.example.com, b.example.com]}}}}\n    routes: [{{hosts: [a.example.com, b.example.com], backends: [{{address: '10.0.0.1:8080'}}]}}]\n",
             cache_dir.display()
         ))
@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn tls_needs_exactly_files_or_acme() {
         for tls in ["{}", "{cert_file: /c.pem}", "{cert_file: /c.pem, key_file: /k.pem, acme: {}}"] {
-            let config: super::super::StandaloneConfig = serde_yaml_ng::from_str(&format!(
+            let config: super::super::StandaloneConfig = serde_saphyr::from_str(&format!(
                 "listeners:\n  - port: 443\n    protocol: HTTPS\n    tls: {tls}\n    hostname: a.example.com\n"
             ))
             .unwrap();

@@ -159,7 +159,7 @@ impl Reloader {
         // retried (and re-logged) on every unrelated event.
         self.seen.insert(self.path.clone(), content_hash(yaml.as_bytes()));
         let config: StandaloneConfig =
-            serde_yaml_ng::from_str(&yaml).map_err(|e| format!("failed to parse YAML config '{path}': {e}"))?;
+            serde_saphyr::from_str(&yaml).map_err(|e| format!("failed to parse YAML config '{path}': {e}"))?;
         let dns = resolve_backend_hosts(&config, &self.dns, self.lookup);
         self.apply(config, dns)
     }

@@ -18,7 +18,7 @@ prometheus = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml_ng = { workspace = true }
+serde-saphyr = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 rustls = { workspace = true }
