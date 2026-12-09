@@ -1018,6 +1018,23 @@ pub fn should_retry_status(status: u16, retry_codes: &[u16], retries_left: u32) 
     retries_left > 0 && retry_codes.contains(&status)
 }
 
+/// How long one upstream attempt may take: the per-attempt timeout (the
+/// route's `backendRequest`, else the connect timeout) cut to what remains
+/// of the request's deadline (`timeouts.request`, started when the request
+/// arrived), which every retry shares. `Some(Duration::ZERO)` means the
+/// deadline has passed and no attempt should start.
+pub fn attempt_budget(
+    per_attempt: Option<Duration>,
+    request_deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<Duration> {
+    let remaining = request_deadline.map(|d| d.saturating_duration_since(now));
+    match (per_attempt, remaining) {
+        (Some(attempt), Some(left)) => Some(attempt.min(left)),
+        (attempt, left) => attempt.or(left),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CORS helper functions
 // ---------------------------------------------------------------------------
@@ -4457,6 +4474,25 @@ mod tests {
         assert!(!should_retry_status(200, &[500, 502, 503, 504], 2));
         assert!(should_retry_status(504, &[500, 502, 503, 504], 2));
         assert!(!should_retry_status(500, &[], 5), "no codes: status responses are never retried");
+    }
+
+    #[test]
+    fn test_attempt_budget_shares_the_request_timeout_across_retries() {
+        use std::time::Instant;
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        assert_eq!(attempt_budget(None, None, t0), None, "no timeouts: unbounded");
+        assert_eq!(attempt_budget(Some(ms(500)), None, t0), Some(ms(500)), "backendRequest alone bounds each attempt");
+        let deadline = Some(t0 + ms(500));
+        assert_eq!(attempt_budget(None, deadline, t0), Some(ms(500)), "request alone: the first attempt gets all of it");
+        // httproute-retry-with-timeouts: request 500ms, each retry ~300ms. The
+        // third attempt starts at 600ms with nothing left, so the client gets
+        // a 504 instead of the late success.
+        assert_eq!(attempt_budget(Some(ms(500)), deadline, t0 + ms(300)), Some(ms(200)), "a retry gets what is left");
+        assert_eq!(attempt_budget(Some(ms(500)), deadline, t0 + ms(600)), Some(Duration::ZERO), "the deadline has passed");
+        // backendRequest 500ms under request 15s: each attempt is still cut at 500ms.
+        let long = Some(t0 + Duration::from_secs(15));
+        assert_eq!(attempt_budget(Some(ms(500)), long, t0 + ms(400)), Some(ms(500)));
     }
 
     #[test]

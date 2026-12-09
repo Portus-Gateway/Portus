@@ -37,7 +37,7 @@ use portus_dataplane_core::plan::{
     apply_cors_response_headers, plan_request, should_retry_connect, Forward, HeaderSink, Plan, Reply,
     RequestFacts,
 };
-use portus_dataplane_core::router::{access_log_enabled, should_retry_status, BodyFields, RequestHeaders, SnapshotSlot};
+use portus_dataplane_core::router::{access_log_enabled, attempt_budget, should_retry_status, BodyFields, RequestHeaders, SnapshotSlot};
 use portus_dataplane_core::types::BackendProtocol;
 
 use super::body::scan_body;
@@ -491,7 +491,7 @@ impl ProxyService {
         });
         let mut response = match federation {
             Some((fed, snap)) => self.federate(req, &plan, &fed, &snap.lbs, body_fields.as_ref(), request_id).await,
-            None => self.forward(req, &plan, peer_ip, authority).await,
+            None => self.forward(req, &plan, peer_ip, authority, start).await,
         };
         if let Some((model, _)) = &fallback
             && let (Some(n), Ok(v)) = (rama_name_str(FALLBACK_HEADER), HeaderValue::from_str(model))
@@ -551,6 +551,7 @@ impl ProxyService {
         plan: &Forward,
         peer_ip: Option<IpAddr>,
         authority: Option<String>,
+        arrived: Instant,
     ) -> Response {
         let Some(pool) = plan.pool.as_ref() else {
             return status_response(StatusCode::INTERNAL_SERVER_ERROR);
@@ -637,6 +638,10 @@ impl ProxyService {
         }
         let retrying = buffered.is_some();
         let mut retries_left = if retrying { plan.max_retries } else { 0 };
+        // `timeouts.request` runs from the request's arrival across every
+        // retry; each attempt is also held to `backendRequest` (folded into
+        // read_timeout), else the connect timeout.
+        let request_deadline = plan.request_timeout.map(|t| arrived + t);
         let mut incoming = Incoming { method, version, uri };
         // An MCP session stays on the endpoint that created it: the session
         // id a client holds is the endpoint's tag in front of the server's own
@@ -682,10 +687,13 @@ impl ProxyService {
                 (std::mem::take(&mut headers), std::mem::take(&mut incoming.uri))
             };
             let (upstream, target) = self.upstream_request(&incoming, attempt_uri, attempt_headers, plan, backend, body);
-            // One deadline for the whole exchange: the route's request timeout,
-            // else its backend-request (read) timeout, else the connect timeout.
-            let deadline = plan.request_timeout.or(plan.read_timeout).or(plan.connect_timeout);
-            match self.attempt(upstream, target, deadline).await {
+            let budget = attempt_budget(plan.read_timeout.or(plan.connect_timeout), request_deadline, Instant::now());
+            let outcome = if budget == Some(Duration::ZERO) {
+                Err(AttemptError::Timeout)
+            } else {
+                self.attempt(upstream, target, budget).await
+            };
+            match outcome {
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     if pin_sessions {
