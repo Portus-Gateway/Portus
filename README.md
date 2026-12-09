@@ -38,7 +38,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # Portus: controller, GatewayClass `portus-gateway`, policy CRDs, mTLS material for the config stream
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.4.0 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.5.0 \
   --namespace portus --create-namespace
 ```
 
@@ -107,7 +107,10 @@ Extended features covered: HTTPRoute method and query matching, request mirrorin
 percentage-based), path and host rewrite, request and response header modification, H2C and
 WebSocket backends, destination port matching, request and backend timeouts, redirect status codes,
 CORS, ListenerSet, HTTP listener isolation, misdirected-request detection, BackendTLSPolicy with SAN
-validation, TLS terminate, passthrough and mixed mode, HTTPRoute retry, TCPRoute and UDPRoute. Full
+validation (on HTTPRoute, GRPCRoute and TLSRoute Terminate backends), frontend client certificate
+validation, backend client certificates, Gateway infrastructure labels and annotations, TLS
+terminate, passthrough and mixed mode, HTTPRoute retry on status codes and connection errors (bounded
+by the request timeout), TCPRoute and UDPRoute. Full
 [conformance report](tests/conformance/conformance-report.yaml).
 
 ### Policies
@@ -361,7 +364,7 @@ budget syncs and usage records on the ledger stream.
 ### Helm Values
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.4.0 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.5.0 \
   --namespace portus --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```
@@ -433,7 +436,7 @@ pods can reach, so the suite is built into an image and run as a Job.
 
 ```bash
 make k3d-up build deploy          # cluster, images, chart
-make conformance-image            # build + import the runner
+make conformance-image            # build + import the runner (Go 1.27)
 make conformance-run              # all five profiles; report -> tests/conformance/conformance-report.yaml
 make conformance-run CONFORMANCE_RUN='TestConformance/HTTPRouteSimpleSameNamespace$$'
 ```

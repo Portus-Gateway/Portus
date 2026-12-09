@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
 ### Changed
 - Gateway API v1.7.0 (experimental channel): 141 of 141 conformance tests pass across the HTTP, GRPC, TLS, TCP and UDP profiles, with 0 failures and 0 skips. Install the v1.7.0 CRD bundle before upgrading. Kubernetes 1.32+ is still required. The chart's ListenerSet CRD is the v1.7.0 copy.
 - Retry claims follow the v1.7 feature split: `HTTPRouteRetryCodes`, plus `HTTPRouteRetryConnectionError`, which a rule `retry` without codes already did. `attempts: 0` disables retries.

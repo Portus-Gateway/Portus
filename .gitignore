@@ -1,9 +1,9 @@
 # Rust
 target/
 
-# Benchmark raw output and conformance report are produced locally
+# Benchmark raw output is produced locally. The conformance report is
+# committed: it is the record of the release's run.
 benchmarks/results/
-tests/conformance/conformance-report.yaml
 
 # Task runner cache
 .task/
