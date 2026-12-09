@@ -551,6 +551,94 @@ pub fn generate_self_signed_cert() -> Result<(String, String), Box<dyn std::erro
 }
 
 // ---------------------------------------------------------------------------
+// Backend certificate validation (BackendTLSPolicy subjectAltNames)
+// ---------------------------------------------------------------------------
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls_pki_types::{ServerName, UnixTime};
+
+/// Standard WebPKI validation (chain + hostname) followed by a check that
+/// the end-entity certificate carries at least one required SubjectAltName.
+#[derive(Debug)]
+pub struct SanCheckingVerifier {
+    delegate: Arc<WebPkiServerVerifier>,
+    required_sans: Arc<Vec<(String, String)>>, // (type, value)
+}
+
+impl SanCheckingVerifier {
+    pub fn new(delegate: Arc<WebPkiServerVerifier>, required_sans: Arc<Vec<(String, String)>>) -> Self {
+        Self { delegate, required_sans }
+    }
+}
+
+impl ServerCertVerifier for SanCheckingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.delegate.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+        if san_matches(end_entity.as_ref(), &self.required_sans) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!(
+                "backend certificate does not match required SubjectAltNames: {:?}",
+                self.required_sans
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.delegate.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.delegate.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.delegate.supported_verify_schemes()
+    }
+}
+
+/// At least one required (type, value) SAN appears in the certificate.
+pub fn san_matches(cert_der: &[u8], required: &[(String, String)]) -> bool {
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert_der) else { return false };
+    let cert_sans: Vec<(&str, String)> = parsed
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .map(|ext| {
+            ext.value
+                .general_names
+                .iter()
+                .filter_map(|gn| match gn {
+                    x509_parser::prelude::GeneralName::DNSName(dns) => Some(("Hostname", dns.to_string())),
+                    x509_parser::prelude::GeneralName::URI(uri) => Some(("URI", uri.to_string())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    required.iter().any(|(t, v)| cert_sans.iter().any(|(ct, cv)| ct == t && cv == v))
+}
+
+// ---------------------------------------------------------------------------
 // TLS cert hot-reload from controller config stream
 // ---------------------------------------------------------------------------
 
@@ -691,6 +779,18 @@ fn read_cert_expiry_from_pem(cert_pem: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn san_check_matches_the_generated_localhost_name_only() {
+        use rustls_pki_types::pem::PemObject;
+        let (cert_pem, _) = generate_self_signed_cert().unwrap();
+        let leaf = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
+        assert!(san_matches(&leaf, &[("Hostname".into(), "localhost".into())]));
+        assert!(!san_matches(&leaf, &[("Hostname".into(), "other".into())]));
+        assert!(!san_matches(&leaf, &[("URI".into(), "localhost".into())]), "type must match too");
+        assert!(!san_matches(b"not a cert", &[("Hostname".into(), "localhost".into())]));
+    }
+
 
     const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIC/zCCAeegAwIBAgIUO6iOI0P6T4JEa3FQbF3xvHBRaaswDQYJKoZIhvcNAQEL

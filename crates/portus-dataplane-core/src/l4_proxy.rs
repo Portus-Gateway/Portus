@@ -217,6 +217,61 @@ pub async fn peek_client_hello(
 /// Shared L4 configuration slot, updated atomically from gRPC config stream.
 pub type L4ConfigSlot = Arc<ArcSwap<L4Config>>;
 
+/// Re-encryption to an L4 backend: a TLSRoute in Terminate mode whose
+/// backend Service has a BackendTLSPolicy. Built once per config.
+pub struct L4UpstreamTls {
+    pub connector: tokio_rustls::TlsConnector,
+    /// The policy's `validation.hostname`: sent as SNI and verified against
+    /// the backend certificate.
+    pub server_name: rustls_pki_types::ServerName<'static>,
+}
+
+impl std::fmt::Debug for L4UpstreamTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("L4UpstreamTls").field("server_name", &self.server_name).finish_non_exhaustive()
+    }
+}
+
+/// The client side of a BackendTLSPolicy for an L4 backend: the policy's CA
+/// bundle as the only trust anchors, its subjectAltNames (if any) required on
+/// the certificate, and the Gateway's backend client certificate if it has one.
+pub fn l4_upstream_tls(
+    info: &crate::router::BackendTlsInfo,
+    identity: Option<&crate::router::ClientIdentity>,
+) -> Result<Arc<L4UpstreamTls>, String> {
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for der in info.ca_certs_der.iter() {
+        roots.add(CertificateDer::from(der.clone())).map_err(|e| format!("invalid CA certificate: {e}"))?;
+    }
+    let roots = Arc::new(roots);
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS client config: {e}"))?;
+    let builder = if info.subject_alt_names.is_empty() {
+        builder.with_root_certificates(roots)
+    } else {
+        let delegate = rustls::client::WebPkiServerVerifier::builder(roots)
+            .build()
+            .map_err(|e| format!("backend certificate verifier: {e}"))?;
+        builder.dangerous().with_custom_certificate_verifier(Arc::new(crate::tls::SanCheckingVerifier::new(
+            delegate,
+            Arc::clone(&info.subject_alt_names),
+        )))
+    };
+    let config = match identity {
+        Some(id) => {
+            let key = PrivateKeyDer::try_from(id.key_der.clone()).map_err(|e| format!("backend client key: {e}"))?;
+            let chain = id.cert_chain_der.iter().map(|d| CertificateDer::from(d.clone())).collect();
+            builder.with_client_auth_cert(chain, key).map_err(|e| format!("backend client certificate: {e}"))?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let server_name = ServerName::try_from(info.hostname.to_string())
+        .map_err(|e| format!("invalid backend TLS hostname {:?}: {e}", info.hostname))?;
+    Ok(Arc::new(L4UpstreamTls { connector: tokio_rustls::TlsConnector::from(Arc::new(config)), server_name }))
+}
+
 /// L4 routing configuration for TLS passthrough and TCP proxy.
 #[derive(Debug, Clone, Default)]
 pub struct L4Config {
@@ -245,6 +300,9 @@ pub struct L4Config {
     /// Ports with at least one UDP Gateway listener, bound even before a
     /// UDPRoute attaches (datagrams are dropped until one does).
     pub udp_ports: std::collections::BTreeSet<u16>,
+    /// (backend service, port) -> re-encryption, for the backends of TLSRoutes
+    /// in Terminate mode that a BackendTLSPolicy targets.
+    pub backend_tls: HashMap<(String, u16), Arc<L4UpstreamTls>>,
 }
 
 /// One TCPRoute/UDPRoute backendRef.
@@ -511,12 +569,14 @@ pub struct Handoffs {
 ///
 /// 1. Build a rustls ServerConfig with the provided cert
 /// 2. Accept the TLS handshake on the incoming stream
-/// 3. Connect to the backend as plain TCP
+/// 3. Connect to the backend: plain TCP, or TLS when a BackendTLSPolicy
+///    targets it (`upstream_tls`)
 /// 4. Copy bidirectionally between the decrypted TLS stream and the backend
 async fn handle_tls_terminate(
     stream: tokio::net::TcpStream,
     cert: Arc<rustls::sign::CertifiedKey>,
     backend_addr: &str,
+    upstream_tls: Option<&L4UpstreamTls>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tokio_rustls::TlsAcceptor;
 
@@ -530,7 +590,15 @@ async fn handle_tls_terminate(
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
     let tls_stream = acceptor.accept(stream).await?;
     let upstream = connect_upstream(backend_addr).await?;
-    proxy_streams(tls_stream, upstream).await?;
+    match upstream_tls {
+        Some(tls) => {
+            let upstream = tls.connector.connect(tls.server_name.clone(), upstream).await.map_err(|e| {
+                format!("TLS to backend {backend_addr} ({:?}) failed: {e}", tls.server_name)
+            })?;
+            proxy_streams(tls_stream, upstream).await?;
+        }
+        None => proxy_streams(tls_stream, upstream).await?,
+    }
     Ok(())
 }
 
@@ -841,8 +909,15 @@ async fn handle_l4_connection(
                             service, backend_port, sni
                         )
                     })?;
-                    info!("L4 proxy: TLS terminate {:?} {} -> {}", sni, peer, addr);
-                    handle_tls_terminate(stream, cert, &addr).await?;
+                    let upstream_tls = cfg.backend_tls.get(&(service.clone(), backend_port)).cloned();
+                    info!(
+                        "L4 proxy: TLS terminate {:?} {} -> {}{}",
+                        sni,
+                        peer,
+                        addr,
+                        if upstream_tls.is_some() { " (re-encrypted)" } else { "" }
+                    );
+                    handle_tls_terminate(stream, cert, &addr, upstream_tls.as_deref()).await?;
                 }
                 MuxDecision::Terminate => {
                     if cfg.https_ports.contains(&port) {
@@ -923,6 +998,110 @@ pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A CA and a leaf it signs for `name`, as (CA PEM, leaf CertifiedKey,
+    /// leaf DER chain, leaf key DER).
+    fn ca_and_leaf(name: &str) -> (String, Arc<rustls::sign::CertifiedKey>) {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
+        let certified = crate::tls::load_certified_key_from_pem(&leaf.pem(), &leaf_key.serialize_pem()).unwrap();
+        (ca.pem(), Arc::new(certified))
+    }
+
+    fn backend_tls_info(ca_pem: &str, hostname: &str) -> crate::router::BackendTlsInfo {
+        use rustls_pki_types::pem::PemObject;
+        crate::router::BackendTlsInfo {
+            ca_certs_der: Arc::new(
+                rustls_pki_types::CertificateDer::pem_slice_iter(ca_pem.as_bytes()).map(|c| c.unwrap().to_vec()).collect(),
+            ),
+            hostname: Arc::from(hostname),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        }
+    }
+
+    /// A TLS backend that answers each connection with the SNI it was sent.
+    async fn sni_echo_backend(cert: Arc<rustls::sign::CertifiedKey>) -> std::net::SocketAddr {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertResolver(cert)));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let sni = tls.get_ref().1.server_name().unwrap_or("<none>").to_string();
+                        let _ = tls.write_all(format!("sni={sni}\n").as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Client -> (TLS) -> Gateway terminating `tls.example.com` -> backend;
+    /// returns the first line the client reads back, or the error.
+    async fn through_terminate(
+        upstream: Option<Arc<L4UpstreamTls>>,
+        backend: std::net::SocketAddr,
+    ) -> Result<String, String> {
+        use tokio::io::AsyncReadExt;
+        let (front_ca, front_cert) = ca_and_leaf("tls.example.com");
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = gateway.accept().await.unwrap();
+            let _ = handle_tls_terminate(tcp, front_cert, &backend.to_string(), upstream.as_deref()).await;
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        use rustls_pki_types::pem::PemObject;
+        roots.add(rustls_pki_types::CertificateDer::from_pem_slice(front_ca.as_bytes()).unwrap()).unwrap();
+        let client = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(gateway_addr).await.unwrap();
+        let name = rustls_pki_types::ServerName::try_from("tls.example.com").unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, tcp).await.map_err(|e| e.to_string())?;
+        let mut out = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(3), tls.read_to_string(&mut out))
+            .await
+            .map_err(|_| "timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
+    /// Gateway API v1.7 BackendTLSPolicyTLSRouteTerminate: a TLSRoute in
+    /// Terminate mode re-encrypts to a backend that has a BackendTLSPolicy,
+    /// sending the policy hostname as SNI and validating against its CA.
+    #[tokio::test]
+    async fn test_tls_terminate_re_encrypts_to_a_backend_with_backend_tls_policy() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (backend_ca, backend_cert) = ca_and_leaf("abc.example.com");
+        let backend = sni_echo_backend(backend_cert).await;
+
+        let upstream = l4_upstream_tls(&backend_tls_info(&backend_ca, "abc.example.com"), None).unwrap();
+        assert_eq!(through_terminate(Some(upstream), backend).await.as_deref(), Ok("sni=abc.example.com\n"));
+
+        // A backend certificate the policy's CA did not sign: nothing reaches the client.
+        let (other_ca, _) = ca_and_leaf("abc.example.com");
+        let untrusted = l4_upstream_tls(&backend_tls_info(&other_ca, "abc.example.com"), None).unwrap();
+        assert_ne!(through_terminate(Some(untrusted), backend).await.as_deref(), Ok("sni=abc.example.com\n"));
+
+        // The policy hostname must match the backend certificate.
+        let wrong_name = l4_upstream_tls(&backend_tls_info(&backend_ca, "other.example.com"), None).unwrap();
+        assert_ne!(through_terminate(Some(wrong_name), backend).await.as_deref(), Ok("sni=abc.example.com\n"));
+
+        // Without a policy the backend sees plaintext and never answers.
+        assert_ne!(through_terminate(None, backend).await.as_deref(), Ok("sni=abc.example.com\n"));
+    }
 
     #[tokio::test]
     async fn hand_off_keeps_peeked_bytes_and_peer_addr() {

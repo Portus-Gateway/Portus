@@ -5,7 +5,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rama::crypto::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rama::crypto::pki_types::{CertificateDer, PrivateKeyDer};
 use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
 use rama::net::stream::SocketInfo;
@@ -14,12 +14,13 @@ use rama::tls::client::{ClientAuth, ClientAuthData, TlsServerTrust, TlsServerTru
 use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService, TlsStream};
 use rama::tls::server::TlsServerConfig;
 use rama::Service;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
-use rustls::{DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{RootCertStore, ServerConfig};
 
 use portus_dataplane_core::bootstrap::FrontendTls;
 use portus_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
+use portus_dataplane_core::tls::SanCheckingVerifier;
 
 /// Terminates TLS with the `ServerConfig` the core holds for the port the
 /// connection arrived on (frontend client-certificate validation is per
@@ -100,7 +101,7 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
             .build()
             .ok()
             .map(|delegate| {
-                Arc::new(SanCheckingVerifier { delegate, required_sans: Arc::clone(&info.subject_alt_names) })
+                Arc::new(SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names)))
                     as Arc<dyn ServerCertVerifier>
             })
     };
@@ -126,78 +127,6 @@ pub fn client_auth_for(identity: &ClientIdentity) -> Arc<Option<ClientAuth>> {
     })
 }
 
-/// Standard WebPKI validation (chain + hostname) followed by a check that
-/// the end-entity certificate carries at least one required SubjectAltName.
-#[derive(Debug)]
-struct SanCheckingVerifier {
-    delegate: Arc<WebPkiServerVerifier>,
-    required_sans: Arc<Vec<(String, String)>>, // (type, value)
-}
-
-impl ServerCertVerifier for SanCheckingVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        self.delegate.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
-        if san_matches(end_entity.as_ref(), &self.required_sans) {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General(format!(
-                "backend certificate does not match required SubjectAltNames: {:?}",
-                self.required_sans
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.delegate.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.delegate.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.delegate.supported_verify_schemes()
-    }
-}
-
-/// At least one required (type, value) SAN appears in the certificate.
-fn san_matches(cert_der: &[u8], required: &[(String, String)]) -> bool {
-    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert_der) else { return false };
-    let cert_sans: Vec<(&str, String)> = parsed
-        .subject_alternative_name()
-        .ok()
-        .flatten()
-        .map(|ext| {
-            ext.value
-                .general_names
-                .iter()
-                .filter_map(|gn| match gn {
-                    x509_parser::prelude::GeneralName::DNSName(dns) => Some(("Hostname", dns.to_string())),
-                    x509_parser::prelude::GeneralName::URI(uri) => Some(("URI", uri.to_string())),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    required.iter().any(|(t, v)| cert_sans.iter().any(|(ct, cv)| ct == t && cv == v))
-}
 
 #[cfg(test)]
 mod tests {
@@ -211,15 +140,6 @@ mod tests {
         let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes()).map(|c| c.unwrap().to_vec()).collect();
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap().secret_der().to_vec();
         (chain, key)
-    }
-
-    #[test]
-    fn san_check_matches_the_generated_localhost_name_only() {
-        let (chain, _) = self_signed_der();
-        assert!(san_matches(&chain[0], &[("Hostname".into(), "localhost".into())]));
-        assert!(!san_matches(&chain[0], &[("Hostname".into(), "other".into())]));
-        assert!(!san_matches(&chain[0], &[("URI".into(), "localhost".into())]), "type must match too");
-        assert!(!san_matches(b"not a cert", &[("Hostname".into(), "localhost".into())]));
     }
 
     #[test]

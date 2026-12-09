@@ -1259,7 +1259,41 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
         }
     }
 
+    l4.backend_tls = l4_backend_tls(config);
     l4
+}
+
+/// Re-encryption for the backends of TLSRoutes in Terminate mode that a
+/// BackendTLSPolicy targets. Passthrough backends never get it: the client's
+/// own TLS session goes to them untouched.
+fn l4_backend_tls(
+    config: &portus_types::CompiledConfig,
+) -> HashMap<(String, u16), Arc<crate::l4_proxy::L4UpstreamTls>> {
+    let terminate_backends: std::collections::BTreeSet<(&str, u16)> = config
+        .tls_passthrough_routes
+        .iter()
+        .filter(|r| r.tls_mode == "Terminate")
+        .filter_map(|r| Some((r.backend_service.as_str(), u16::try_from(r.backend_port).ok()?)))
+        .collect();
+    if terminate_backends.is_empty() {
+        return HashMap::new();
+    }
+    let policies = build_backend_tls_map_from_proto(&config.backends);
+    let (gw_ns, gw_name) = gateway_identity();
+    let identity = build_backend_client_cert_from_proto(config, (&gw_ns, &gw_name));
+    terminate_backends
+        .into_iter()
+        .filter_map(|(service, port)| {
+            let info = policies.get(&(Arc::from(service), port))?;
+            match crate::l4_proxy::l4_upstream_tls(info, identity.as_deref()) {
+                Ok(tls) => Some(((service.to_string(), port), tls)),
+                Err(e) => {
+                    warn!("BackendTLSPolicy for TLSRoute backend {service}:{port} not applied: {e}");
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 /// Listener port -> weighted backends for the TCPRoute or UDPRoute list.
@@ -5644,6 +5678,52 @@ mod tests {
     // -----------------------------------------------------------------------
     // Conformance: TLSRouteMixedTerminationSameNamespace — build_l4_config
     // -----------------------------------------------------------------------
+
+    /// BackendTLSPolicy on a TLSRoute backend: a Terminate route's backend
+    /// gets upstream TLS (SNI = the policy hostname); a Passthrough route's
+    /// backend does not (the client's own TLS goes through untouched), nor does
+    /// a Terminate backend without a policy.
+    #[test]
+    fn test_build_l4_config_backend_tls_only_for_terminate_backends_with_a_policy() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cert = crate::tls::generate_self_signed_cert().unwrap();
+        let route = |svc: &str, mode: &str, host: &str| portus_types::TlsPassthroughRoute {
+            sni_hostnames: vec![host.to_string()],
+            backend_service: svc.to_string(),
+            backend_port: 8443,
+            listener_name: host.to_string(),
+            listener_hostname: host.to_string(),
+            tls_mode: mode.to_string(),
+            cert_pem: if mode == "Terminate" { cert.0.clone() } else { String::new() },
+            key_pem: if mode == "Terminate" { cert.1.clone() } else { String::new() },
+            listener_port: 8443,
+            ..Default::default()
+        };
+        let group = |svc: &str, policy: bool| portus_types::BackendGroup {
+            service_name: svc.to_string(),
+            port: 8443,
+            backend_tls: policy.then(|| portus_types::BackendTlsConfig {
+                ca_cert_pem: cert.0.clone(),
+                hostname: "abc.example.com".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = portus_types::CompiledConfig {
+            tls_passthrough_routes: vec![
+                route("btls-terminate", "Terminate", "tls.example.com"),
+                route("btls-passthrough", "Passthrough", "pass.example.com"),
+                route("plain-terminate", "Terminate", "plain.example.com"),
+            ],
+            backends: vec![group("btls-terminate", true), group("btls-passthrough", true), group("plain-terminate", false)],
+            ..Default::default()
+        };
+        let l4 = build_l4_config_from_proto(&config);
+        let upstream = l4.backend_tls.get(&("btls-terminate".to_string(), 8443)).expect("terminate backend re-encrypts");
+        assert_eq!(upstream.server_name.to_str(), "abc.example.com");
+        assert!(!l4.backend_tls.contains_key(&("btls-passthrough".to_string(), 8443)), "passthrough is never re-encrypted");
+        assert!(!l4.backend_tls.contains_key(&("plain-terminate".to_string(), 8443)), "no policy, no TLS");
+    }
 
     /// Feed build_l4_config_from_proto with 2 TLS routes (one Terminate, one
     /// Passthrough) on the same port 8883 and verify the resulting L4Config.
