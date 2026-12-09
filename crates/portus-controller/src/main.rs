@@ -148,6 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gw_reader_for_cm = gw_ctrl.store();
     let gw_reader_for_secret = gw_ctrl.store();
     let gw_reader_for_events = gw_ctrl.store();
+    let gw_reader_for_eps = gw_ctrl.store();
     let gw_event_store = ctx.store.clone();
     let gw_ctrl = gw_ctrl
         .watches(Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
@@ -175,15 +176,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                 .collect::<Vec<_>>()
         }))
-        .watches(Api::<EndpointSlice>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_endpointslice_inner, |eps| {
-            let labels = eps.metadata.labels.as_ref();
-            match (
-                labels.and_then(|l| l.get(reconcilers::provisioner::LABEL_GATEWAY_NAME)),
-                labels.and_then(|l| l.get(reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE)),
-            ) {
-                (Some(name), Some(ns)) => vec![ObjectRef::new(name).within(ns)],
-                _ => Vec::new(),
-            }
+        .watches(Api::<EndpointSlice>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_endpointslice_inner, move |eps| {
+            let Some(labels) = eps.metadata.labels.as_ref() else { return Vec::new() };
+            let gateways = gw_reader_for_eps.state();
+            let names = gateways.iter().filter_map(|gw| Some((gw.metadata.namespace.as_deref()?, gw.metadata.name.as_deref()?)));
+            reconcilers::provisioner::gateway_for_labels(labels, names)
+                .map(|(ns, name)| ObjectRef::new(&name).within(&ns))
+                .into_iter()
+                .collect::<Vec<_>>()
         }))
         .reconcile_on(on_events(&ctx.store, gw_reader_for_events, move |event, reader| {
             gateways_for(event, &reader.state(), &gw_event_store)

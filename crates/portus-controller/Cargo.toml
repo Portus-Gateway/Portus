@@ -10,6 +10,7 @@ keywords = ["kubernetes", "gateway-api", "controller", "networking"]
 categories = ["network-programming"]
 
 [dependencies]
+sha2 = { workspace = true }
 portus-types = { path = "../portus-types", features = ["jwks"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 tonic = { workspace = true }

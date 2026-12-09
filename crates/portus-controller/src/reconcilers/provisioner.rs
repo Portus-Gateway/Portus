@@ -255,15 +255,45 @@ fn owner_reference(gw: &GatewayRef) -> OwnerReference {
     }
 }
 
+/// A Gateway name as a label value. Names up to 63 characters (every name a
+/// label could hold before) are used verbatim, so the selectors of existing
+/// Deployments never change; a longer name (up to 253) keeps its first 54
+/// characters and gets 8 hex characters of its SHA-256, which keeps it unique.
+pub fn gateway_label_value(name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const MAX: usize = 63;
+    if name.len() <= MAX {
+        return name.to_string();
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let keep = name.get(..MAX - hash.len() - 1).unwrap_or(name);
+    format!("{}-{hash}", keep.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()))
+}
+
+/// The Gateway (namespace, name) a labelled generated object belongs to, among
+/// `gateways` (namespace, name). Matched through `gateway_label_value`, since a
+/// long name is not recoverable from its label.
+pub fn gateway_for_labels<'a>(
+    labels: &BTreeMap<String, String>,
+    mut gateways: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<(String, String)> {
+    let value = labels.get(LABEL_GATEWAY_NAME)?;
+    let namespace = labels.get(LABEL_GATEWAY_NAMESPACE)?;
+    gateways
+        .find(|(ns, name)| ns == namespace && gateway_label_value(name) == *value)
+        .map(|(ns, name)| (ns.to_string(), name.to_string()))
+}
+
 /// Labels on every generated object. `infra_labels` first so the Gateway
 /// cannot override the identity labels.
 pub fn common_labels(gw: &GatewayRef) -> BTreeMap<String, String> {
     let mut labels = gw.infra_labels.clone();
     labels.insert(LABEL_MANAGED_BY.into(), "portus-gateway".into());
     labels.insert(LABEL_COMPONENT.into(), "dataplane".into());
-    labels.insert(LABEL_GATEWAY_NAME.into(), gw.name.clone());
+    labels.insert(LABEL_GATEWAY_NAME.into(), gateway_label_value(&gw.name));
     labels.insert(LABEL_GATEWAY_NAMESPACE.into(), gw.namespace.clone());
-    labels.insert(LABEL_GATEWAY_API_NAME.into(), gw.name.clone());
+    labels.insert(LABEL_GATEWAY_API_NAME.into(), gateway_label_value(&gw.name));
     labels
 }
 
@@ -272,7 +302,7 @@ pub fn pod_selector(gw: &GatewayRef) -> BTreeMap<String, String> {
     BTreeMap::from([
         (LABEL_MANAGED_BY.to_string(), "portus-gateway".to_string()),
         (LABEL_COMPONENT.to_string(), "dataplane".to_string()),
-        (LABEL_GATEWAY_NAME.to_string(), gw.name.clone()),
+        (LABEL_GATEWAY_NAME.to_string(), gateway_label_value(&gw.name)),
         (LABEL_GATEWAY_NAMESPACE.to_string(), gw.namespace.clone()),
     ])
 }
@@ -1108,6 +1138,52 @@ mod tests {
         // Untyped current addresses default to IPAddress.
         let untyped = vec![GatewayAddress { type_: None, value: "10.43.0.5".into() }];
         assert!(!addresses_changed(&untyped, &[("IPAddress".into(), "10.43.0.5".into())]));
+    }
+
+    /// Gateway API v1.7 GatewayNameMaximumLength: a Gateway name may be 253
+    /// characters, a label value at most 63. Every name label on the generated
+    /// objects stays a valid label value, short names are used verbatim (so
+    /// selectors of existing Deployments do not change), and two long names
+    /// that share a 63-character prefix still get different values.
+    #[test]
+    fn gateway_name_labels_stay_valid_label_values_for_253_character_names() {
+        let prefix = "gateway-name-maximum-length-";
+        let long = format!("{prefix}{}", "a".repeat(253 - prefix.len()));
+        let other = format!("{}b", &long[..252]);
+        let value = gateway_label_value(&long);
+        assert!(value.len() <= 63, "{value}");
+        assert!(value.starts_with(prefix));
+        assert!(value.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()), "{value}");
+        assert_ne!(value, gateway_label_value(&other), "distinct names, distinct values");
+        assert_eq!(value, gateway_label_value(&long), "stable");
+        assert_eq!(gateway_label_value("same-namespace"), "same-namespace");
+        let exactly_63 = "g".repeat(63);
+        assert_eq!(gateway_label_value(&exactly_63), exactly_63);
+
+        let gw = GatewayRef { name: long.clone(), ..gw() };
+        for (k, v) in common_labels(&gw).iter().chain(pod_selector(&gw).iter()) {
+            assert!(v.len() <= 63, "label {k}={v} longer than 63");
+        }
+        assert_eq!(common_labels(&gw)[LABEL_GATEWAY_API_NAME], value);
+        assert_eq!(pod_selector(&gw)[LABEL_GATEWAY_NAME], value);
+    }
+
+    /// The EndpointSlice of a Gateway's dataplane Service carries the Service's
+    /// labels; the watch maps it back to the Gateway by those labels, which for
+    /// a name over 63 characters hold the shortened value, not the name.
+    #[test]
+    fn labelled_objects_map_back_to_their_gateway_including_253_character_names() {
+        let long = format!("gw-{}", "a".repeat(250));
+        let names = [("infra", "short"), ("infra", long.as_str()), ("other", "short")];
+        let labels = |name: &str, ns: &str| BTreeMap::from([
+            (LABEL_GATEWAY_NAME.to_string(), gateway_label_value(name)),
+            (LABEL_GATEWAY_NAMESPACE.to_string(), ns.to_string()),
+        ]);
+        let find = |l: &BTreeMap<String, String>| gateway_for_labels(l, names.iter().copied());
+        assert_eq!(find(&labels(&long, "infra")), Some(("infra".to_string(), long.clone())));
+        assert_eq!(find(&labels("short", "other")), Some(("other".to_string(), "short".to_string())));
+        assert_eq!(find(&labels("missing", "infra")), None);
+        assert_eq!(find(&BTreeMap::new()), None, "unlabelled slices map to nothing");
     }
 
     #[test]
