@@ -323,6 +323,11 @@ pub(crate) mod tests {
         assert_eq!(check(&early).unwrap_err(), JwtRefusal::Invalid, "not yet valid");
         let no_sub = token(&key, "k1", serde_json::json!({"iss":DEX,"aud":"api","exp":now()+600}));
         assert_eq!(check(&no_sub).unwrap_err(), JwtRefusal::Invalid, "a subject is required");
+        let mut crit = Header::new(Algorithm::ES256);
+        crit.kid = Some("k1".to_string());
+        crit.crit = Some(vec!["https://example.com/must-understand".to_string()]);
+        let with_crit = encode(&crit, &claims("api", DEX, now() + 60), &key).expect("sign");
+        assert_eq!(check(&with_crit).unwrap_err(), JwtRefusal::Invalid, "an unknown critical header extension");
         assert!(check(&token(&key, "k1", claims("api", DEX, now() + 60))).is_ok());
         // No keys for the issuer (the controller could not fetch them): closed.
         assert_eq!(auth.authenticate(Some(&bearer(&token(&key, "k1", claims("api", DEX, now() + 60)))), &Jwks::default(), now()).unwrap_err(), JwtRefusal::Invalid);
