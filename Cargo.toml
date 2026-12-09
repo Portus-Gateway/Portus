@@ -32,7 +32,7 @@ tokio-rustls = "0.26"
 rustls-pki-types = "1"
 webpki-root-certs = "1"
 x509-parser = { version = "0.18", default-features = false }
-notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
+notify = { version = "9", default-features = false, features = ["macos_kqueue"] }
 
 # NEW for Phase 7 (Gateway API)
 # gateway-api: deferred -- 0.19 requires kube 2.x/k8s-openapi 0.26, incompatible with workspace kube 3.x/k8s-openapi 0.27

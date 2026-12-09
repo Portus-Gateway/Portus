@@ -442,6 +442,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The real file watcher: an edit on disk reaches the proxy without a
+    /// restart.
+    #[test]
+    fn an_edit_on_disk_is_applied_by_the_watcher() {
+        let dir = std::env::temp_dir().join(format!("portus-reload-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("portus.yaml");
+        let config = |host: &str| format!("listeners:\n  - port: 80\n    routes:\n      - hosts: [{host}]\n        backends: [{{address: \"10.0.0.1:80\"}}]\n");
+        std::fs::write(&path, config("before.example.com")).unwrap();
+        let state = super::super::test_support::proxy_state();
+        start_with_lookup(path.to_str().unwrap(), state.clone(), table_lookup).unwrap();
+        let serves = |host: &str| state.snapshot.load().listeners_by_port.get(&80).is_some_and(|l| l.iter().any(|b| b.exact.contains_key(host)));
+        assert!(serves("before.example.com"));
+        // The reload thread adds its watches after start returns, so an edit
+        // made at once could land before them: write again until it is seen.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !serves("after.example.com") && Instant::now() < deadline {
+            std::fs::write(&path, config("after.example.com")).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(serves("after.example.com"), "the edit was not applied within 10 s");
+        assert!(!serves("before.example.com"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A broken edit keeps the previous config, and a later reapply (ACME,
     /// DNS) still has it.
     #[test]
