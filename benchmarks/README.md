@@ -17,7 +17,7 @@ make bench-upload GATEWAYS=bench/portus       # POST bodies of the same sizes, e
 make bench-https GATEWAYS=bench/portus        # download ladder over the HTTPS listener
 make bench-h2 GATEWAYS=bench/portus           # download ladder over h2c
 kubectl delete -f deploy/bench/portus.yaml    # one implementation at a time keeps the box to itself
-make bench-agentgateway                       # agentgateway chart v1.5.0, scaled to BENCH_REPLICAS
+make bench-agentgateway                       # agentgateway chart v1.8.1, scaled to BENCH_REPLICAS
 make bench-traffic GATEWAYS=bench/agentgateway
 make bench-latency GATEWAYS=bench/agentgateway
 make bench-teardown                           # everything above, dataplane template back to defaults
@@ -57,7 +57,7 @@ implementation (stub CRDs in `deploy/bench/stub-crds.yaml`, namespace `envoy`) a
 per-request results at debug level; `routechange` reuses the `app=backend` selector and must not
 see the failover test's single-port pods (the target deletes them). ListenerSet scale is not
 wired: the tool drives `XListenerSet`, Portus implements `ListenerSet` v1. Results: the
-current head-to-head is `head-to-head-machine-2026-09-11.md` (Portus 0.2.3 vs agentgateway v1.5.0, three interleaved rounds on an apple/container machine, fortio for every ladder); `head-to-head-0.2.2-2026-09-10-k3d.md` (Portus 0.2.2 vs agentgateway v1.5.0 on Docker Desktop, evening, gated on a quiet host) and `head-to-head-2026-09-10-k3d.md` is the 0.2.1 record (Portus 0.2.1 vs agentgateway v1.5.0 on a
+current head-to-head is `head-to-head-aws-2026-12-09.md` (Portus 0.5.0 vs agentgateway v1.8.1, three interleaved rounds on an AWS c7a.8xlarge, plus Portus 0.4.0 vs 0.5.0 and CPU per request at fixed rates); `head-to-head-aws-2026-10-06.md` is the 0.2.12 record (vs agentgateway v1.5.0, same instance type); `head-to-head-machine-2026-09-11.md` (Portus 0.2.3 vs agentgateway v1.5.0, three interleaved rounds on an apple/container machine, fortio for every ladder); `head-to-head-0.2.2-2026-09-10-k3d.md` (Portus 0.2.2 vs agentgateway v1.5.0 on Docker Desktop, evening, gated on a quiet host) and `head-to-head-2026-09-10-k3d.md` is the 0.2.1 record (Portus 0.2.1 vs agentgateway v1.5.0 on a
 clean box, every table above). Older files: `portus-0.2.0-clean-box-2026-09-09.md` (Portus only),
 `gateway-comparison-2026-09-06-k3d.md` and `gateway-api-bench-v2-2026-09-06.md` (superseded; their
 propagation figures were measured with the catch-all route attached).

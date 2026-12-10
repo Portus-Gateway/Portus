@@ -213,7 +213,7 @@ bench-portus: bench-backend
 
 # agentgateway (its own chart since kgateway 2.2 stopped bundling it; class `agentgateway`).
 # Replicas and Service type come from the AgentgatewayParameters in agentgateway.yaml.
-AGENTGATEWAY_VERSION ?= v1.5.0
+AGENTGATEWAY_VERSION ?= v1.8.1
 bench-agentgateway: bench-backend
 	$(MISE) helm upgrade -i --create-namespace --namespace agentgateway-system --version $(AGENTGATEWAY_VERSION) agentgateway-crds oci://cr.agentgateway.dev/charts/agentgateway-crds
 	$(MISE) helm upgrade -i --namespace agentgateway-system --version $(AGENTGATEWAY_VERSION) agentgateway oci://cr.agentgateway.dev/charts/agentgateway --wait

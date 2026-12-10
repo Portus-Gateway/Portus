@@ -8,13 +8,17 @@ spec:
 # Per-Gateway proxy shape: 3 replicas (matching the Portus bench template) and a
 # ClusterIP Service, so the load generator reaches the proxy pods directly like
 # it does for every other implementation instead of through the cluster's
-# LoadBalancer hop.
+# LoadBalancer hop. Logging at `warn`: agentgateway's default `info` writes an
+# access log line per request (about 1.5 cores at 50k QPS on 3 pods, 2026-12-09)
+# and Portus logs no requests, so `info` would not compare like for like.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayParameters
 metadata:
   name: bench
   namespace: bench
 spec:
+  logging:
+    level: warn
   deployment:
     spec:
       replicas: 3

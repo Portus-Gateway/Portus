@@ -249,37 +249,44 @@ Field reference for the three CRDs, the key API and the refusal shapes:
 ## Performance
 
 Measured with the [howardjohn/gateway-api-bench](https://github.com/howardjohn/gateway-api-bench) method on an
-AWS `c7a.8xlarge` (32 vCPUs, AMD EPYC 9R14, one thread per core; single-node k3s, pods at MTU 65000): **Portus 0.2.12**
-and agentgateway v1.5.0, the fastest gateway in that benchmark's own ranking, three interleaved rounds each against the
-same backend pods, fortio in-cluster with one pod per rung, `kubectl top` sampled every 5 s. Medians of the three
-rounds; per-round values, spread and method are in [`benchmarks/`](benchmarks/head-to-head-aws-2026-10-06.md). Numbers
-from one machine are only comparable with each other.
+AWS `c7a.8xlarge` (32 vCPUs, AMD EPYC 9R14, one thread per core; single-node k3s, pods at MTU 65000): **Portus 0.5.0**
+and agentgateway v1.8.1, the fastest gateway in that benchmark's own ranking, against the same backend pods, fortio
+in-cluster with one pod per rung. agentgateway logs every request at its default `info` level and Portus logs none, so
+agentgateway runs at `warn` here (`deploy/bench/agentgateway.yaml`). Medians of interleaved rounds (three for Portus,
+two for agentgateway); per-round values, spread, method and the default-logging numbers are in
+[`benchmarks/`](benchmarks/head-to-head-aws-2026-12-09.md). Numbers from one machine are only comparable with each other.
 
 **Traffic** (bare `GET /`; 3 proxy pods each, Portus 2-CPU request, agentgateway unlimited):
 
 | Connections | Portus QPS | agentgateway QPS | | p99, Portus / agentgateway |
 |---|---|---|---|---|
-| 1 | **14,218** | 9,103 | +56 % | 0.99 / 0.75 ms |
-| 64 | **169,317** | 127,988 | +32 % | 1.00 / 1.76 ms |
-| 128 | **196,390** | 150,218 | +31 % | 1.96 / 2.54 ms |
-| 256 | **224,173** | 168,099 | +33 % | 2.98 / 3.94 ms |
+| 1 | **14,838** | 9,352 | +59 % | 0.65 / 0.61 ms |
+| 64 | **171,097** | 135,171 | +27 % | 1.01 / 1.65 ms |
+| 128 | **198,607** | 155,946 | +27 % | 1.95 / 2.26 ms |
+| 256 | **226,043** | 171,879 | +32 % | 2.98 / 3.83 ms |
 
-At a fixed 30,000 QPS both p99s sit inside fortio's 1 ms histogram bucket (0.99 ms each).
+**CPU at a fixed rate** (bare `GET /`, 64 connections, 60 s; proxy CPU of the 3 pods at steady state, median of three
+rounds):
+
+| Rate | Portus | agentgateway | |
+|---|---|---|---|
+| 50,000 QPS | **3.4 cores** (68 µs per request) | 6.1 cores (122 µs) | 1.8× |
+| 100,000 QPS | **7.1 cores** (71 µs) | 10.9 cores at 97,500 QPS, its ceiling here (112 µs) | 1.6× per request |
 
 **Payloads** (fortio echo backend, 64 connections, 10 s per rung, all requests `200`; QPS, Portus / agentgateway):
 
 | Response size | Download | Upload (POST, echoed) | HTTPS download | HTTP/2 download |
 |---|---|---|---|---|
-| 1 KB | **133,077** / 105,345 | **123,596** / 98,902 | **127,918** / 101,157 | **90,857** / 75,676 |
-| 16 KB | **107,546** / 87,697 | **67,989** / 57,557 | **101,416** / 82,979 | **74,824** / 64,439 |
-| 128 KiB | **59,288** / 55,645 | **25,830** / 24,791 | **50,882** / 45,646 | **32,095** / 30,949 |
-| 1 MiB | 12,874 / **13,937** | 16,228 / 15,999 | 11,221 / 11,110 | 6,842 / 6,598 |
+| 1 KB | **133,403** / 110,215 | **122,621** / 103,107 | **128,882** / 105,491 | **90,234** / 78,939 |
+| 16 KB | **107,515** / 93,118 | **67,243** / 59,793 | **101,830** / 86,659 | **74,670** / 67,512 |
+| 128 KiB | **59,598** / 57,723 | 25,827 / 25,585 | **51,046** / 46,532 | 32,254 / 31,823 |
+| 1 MiB | 12,961 / **14,037** | 16,247 / 16,332 | 11,306 / 11,286 | 6,945 / **7,204** |
 
-Portus leads on 15 of 16 payload rungs, by 16–26 % at 1 KB and 16 KB; at 1 MiB the two are level over upload, TLS and
-HTTP/2, and agentgateway is 8 % ahead on plain-HTTP downloads. Proxy CPU (3 pods, mean per suite): Portus 3.2–7.7 cores,
-agentgateway 4.1–8.3, lower for Portus on every suite while it serves more requests. Peak memory per proxy pod: Portus
-155–181 Mi, agentgateway 51–145 Mi. The previous run, 0.2.3 on a 10-vCPU VM on an Apple M4, is in
-[`benchmarks/head-to-head-machine-2026-09-11.md`](benchmarks/head-to-head-machine-2026-09-11.md).
+Portus leads by 11–22 % at 1 KB and 16 KB and by 3–10 % at 128 KiB over plain HTTP and TLS; at 1 MiB the two are level
+over upload and TLS, and agentgateway is ahead on plain-HTTP (8 %) and HTTP/2 (4 %) downloads. agentgateway uses less
+memory: peak per proxy pod, Portus 133–173 Mi, agentgateway 57–154 Mi. Portus 0.4.0 and 0.5.0 measure within 1 % of
+each other on the same box. The previous run, Portus 0.2.12 vs agentgateway v1.5.0 on the same instance type, is in
+[`benchmarks/head-to-head-aws-2026-10-06.md`](benchmarks/head-to-head-aws-2026-10-06.md).
 
 **Control plane and availability** (gateway-api-bench suite, Portus 0.2.2 vs agentgateway on Docker Desktop, 2026-09-10;
 the bench catch-all route removed before the attached-routes and propagation tests):
@@ -292,7 +299,7 @@ the bench catch-all route removed before the attached-routes and propagation tes
 | Backend failover, 1 of 4 endpoints blackholed, no policy | **0.025 % errors** (passive outlier ejection) | 2.0 % errors |
 | Backend failover with a Gateway `RetryPolicy` | **0 errors** | not applicable |
 
-Details: [`benchmarks/head-to-head-aws-2026-10-06.md`](benchmarks/head-to-head-aws-2026-10-06.md) and
+Details: [`benchmarks/head-to-head-aws-2026-12-09.md`](benchmarks/head-to-head-aws-2026-12-09.md) and
 [`benchmarks/head-to-head-0.2.2-2026-09-10-k3d.md`](benchmarks/head-to-head-0.2.2-2026-09-10-k3d.md). Reproduce with
 `make bench-backend bench-portus bench-traffic-fortio bench-latency-fortio bench-download bench-upload bench-https bench-h2`
 and the `bench-*` control-plane targets.
