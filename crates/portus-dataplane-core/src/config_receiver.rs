@@ -950,9 +950,11 @@ pub fn build_lb_map_from_proto(
         let addrs: Vec<std::net::SocketAddr> = group
             .endpoints
             .iter()
-            .filter_map(|ep| match format!("{}:{}", ep.address, ep.port).parse() {
-                Ok(addr) => Some(addr),
-                Err(_) => {
+            // An IPv6 address arrives bare (`2001:db8::1`) or bracketed; it is
+            // parsed apart from the port, as `2001:db8::1:443` is ambiguous.
+            .filter_map(|ep| match (ep.address.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>(), u16::try_from(ep.port)) {
+                (Ok(ip), Ok(port)) => Some(std::net::SocketAddr::new(ip, port)),
+                _ => {
                     warn!(
                         "backend {}:{}: endpoint '{}:{}' is not an IP address and port; skipped",
                         group.service_name, group.port, ep.address, ep.port
@@ -1474,8 +1476,10 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
             ));
         }
 
-        // Duplicate route key detection (host + path + method + listener_port).
-        // Duplicates indicate a compiler bug.
+        // Duplicate route key detection (host + path + method + listener_port
+        // + header, query and gRPC matches): rules on one path told apart by
+        // their matches are distinct. Duplicates indicate a compiler bug.
+        let matches = format!("{:?}{:?}{:?}", route.header_matches, route.query_param_matches, route.grpc_match);
         for path_rule in &route.paths {
             let key = (
                 route.host.as_str(),
@@ -1483,6 +1487,7 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
                 path_rule.match_type.as_str(),
                 route.method_match.as_str(),
                 route.listener_port,
+                matches.clone(),
             );
             if !seen_keys.insert(key) {
                 return Err(format!(
@@ -2297,6 +2302,16 @@ mod tests {
             health_check: hc,
             backend_tls: None,
         }
+    }
+
+    #[test]
+    fn ipv6_endpoints_are_kept_bracketed_or_not() {
+        let backends = vec![backend_group(&["2001:db8::1", "[2001:db8::2]", "10.0.0.1", "not-an-ip"], None)];
+        let (lbs, _) = build_lb_map_from_proto(&backends, &HashMap::new(), &HashMap::new());
+        let lb = lbs.get(&(Arc::from("svc") as Arc<str>, 80u16)).expect("the group has usable endpoints");
+        let mut addrs: Vec<String> = lb.endpoints().iter().map(|e| e.addr.to_string()).collect();
+        addrs.sort();
+        assert_eq!(addrs, vec!["10.0.0.1:80", "[2001:db8::1]:80", "[2001:db8::2]:80"]);
     }
 
     #[test]
@@ -6147,6 +6162,36 @@ mod tests {
         let result = validate_config(&config);
         assert!(result.is_err(), "empty hostname with paths should be rejected");
         assert!(result.unwrap_err().contains("empty hostname"));
+    }
+
+    #[test]
+    fn rules_on_one_path_told_apart_by_their_matches_are_not_duplicates() {
+        use portus_types::{HeaderMatch, QueryParamMatch};
+        let rule = |service: &str, header: Option<&str>, query: Option<&str>| RouteConfig {
+            host: "mcp.example.com".into(),
+            paths: vec![PathRule { path: "/mcp".into(), match_type: "Exact".into() }],
+            service_name: service.into(),
+            port: 80,
+            header_matches: header
+                .map(|v| vec![HeaderMatch { name: "x-mcp-upstream".into(), value: v.into(), match_type: "Exact".into() }])
+                .unwrap_or_default(),
+            query_param_matches: query
+                .map(|v| vec![QueryParamMatch { name: "upstream".into(), value: v.into(), match_type: "Exact".into() }])
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        let config = |routes| portus_types::CompiledConfig { routes, ..Default::default() };
+
+        let distinct = config(vec![
+            rule("deepwiki", Some("deepwiki"), None),
+            rule("context7", Some("context7"), None),
+            rule("by-query", None, Some("a")),
+            rule("fallback", None, None),
+        ]);
+        assert!(validate_config(&distinct).is_ok(), "{:?}", validate_config(&distinct));
+
+        let same = config(vec![rule("deepwiki", Some("deepwiki"), None), rule("other", Some("deepwiki"), None)]);
+        assert!(validate_config(&same).unwrap_err().contains("duplicate route key"), "identical matches still collide");
     }
 
     #[test]
