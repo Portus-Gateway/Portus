@@ -164,6 +164,13 @@ pub async fn run<H: RequestHeaders + ?Sized>(
                 };
                 match ext.check(pool.map(Arc::as_ref), &original).await {
                     Decision::Allow(set) => {
+                        // The listed headers come from the service only: a
+                        // client's own copy is dropped even when the service
+                        // does not send one, or a client could forge the
+                        // identity routes match on.
+                        for name in ext.response_headers.iter() {
+                            changes.remove(name.clone());
+                        }
                         for (name, value) in set.iter() {
                             changes.set(name.clone(), value.clone());
                         }
@@ -217,6 +224,63 @@ mod tests {
         let h = HeaderMap::new();
         let err = run(&[ListenerFilter::Unresolved, set("x-after", "1")], &snap, &ctx(), &h, 0).await.unwrap_err();
         assert_eq!(err.status, 500, "an unresolved reference fails closed");
+    }
+
+    /// A one-shot authorization service answering `reply`.
+    async fn service(reply: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn ext_auth_snapshot(addr: std::net::SocketAddr) -> (ProxySnapshot, ListenerFilter) {
+        let mut snap = ProxySnapshot::default();
+        snap.lbs.insert((Arc::from("authz"), 9000), Arc::new(crate::pool::Pool::new([addr], None)));
+        let ext = ExtAuth {
+            service_name: Arc::from("authz"),
+            port: 9000,
+            path: String::new(),
+            style: crate::ext_auth::CheckStyle::Gateway,
+            timeout: std::time::Duration::from_secs(1),
+            fail_open: false,
+            request_headers: Some(Vec::new()),
+            response_headers: Arc::new(vec![HeaderName::from_static("x-user")]),
+        };
+        (snap, ListenerFilter::ExtAuth(Arc::new(ext)))
+    }
+
+    #[tokio::test]
+    async fn a_client_cannot_forge_a_header_the_auth_service_owns() {
+        let mut h = HeaderMap::new();
+        h.insert("x-user", HeaderValue::from_static("mallory"));
+        let (snap, filter) = ext_auth_snapshot(service("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await);
+        let changes = run(&[filter], &snap, &ctx(), &h, 0).await.unwrap();
+        assert!(!Mutated { base: &h, changes: &changes }.contains("x-user"), "the service sent none, so there is none");
+
+        let (snap, filter) = ext_auth_snapshot(service("HTTP/1.1 200 OK\r\nx-user: alice\r\ncontent-length: 0\r\n\r\n").await);
+        let changes = run(&[filter], &snap, &ctx(), &h, 0).await.unwrap();
+        assert_eq!(Mutated { base: &h, changes: &changes }.get("x-user"), Some(&b"alice"[..]));
+        let mut upstream = h.clone();
+        changes.into_mutations().apply(&mut upstream);
+        assert_eq!(upstream.get_all("x-user").iter().collect::<Vec<_>>(), vec!["alice"]);
+    }
+
+    #[tokio::test]
+    async fn an_auth_denial_is_the_answer_and_later_filters_do_not_run() {
+        let h = HeaderMap::new();
+        let (snap, filter) = ext_auth_snapshot(service("HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno").await);
+        let err = run(&[filter, ListenerFilter::Unresolved], &snap, &ctx(), &h, 0).await.unwrap_err();
+        assert_eq!(err.status, 403, "the service's answer, not the next filter's 500");
     }
 
     #[test]
