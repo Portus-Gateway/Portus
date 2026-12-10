@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
+### Fixed
+- Endpoints with an IPv6 address were skipped (`not an IP address and port`), so an upstream that resolves only to IPv6 had no endpoints. Bare and bracketed IPv6 addresses are now accepted.
+- Rules on one path that differ only by their header, query or gRPC matches (two MCP rules on `/mcp` told apart by a header, for example) were reported as a `duplicate route key -- possible compiler bug`, and each report incremented `proxy_watcher_errors_total{watcher="config_validation"}`. Both rules always routed; the false warning and count are gone.
+- An unreachable ledger was visible only as a log warning, while usage was buffered and then dropped. The data plane now exports `proxy_ledger_connected{stream}`, `proxy_ledger_pending_records`, `proxy_ledger_records_sent_total`, `proxy_ledger_send_failures_total` and `proxy_ledger_records_discarded_total` (see `docs/deployment.md`).
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
