@@ -2944,17 +2944,21 @@ dependencies = [
 name = "portus-controller"
 version = "0.6.1"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
  "criterion",
  "dashmap",
  "env_logger",
  "futures",
  "http",
  "ipnet",
+ "jsonwebtoken",
  "k8s-openapi",
  "kube",
  "log",
  "portus-types",
  "prost",
+ "rand",
  "regex",
  "reqwest",
  "rustls",
@@ -3038,6 +3042,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "portus-idp"
+version = "0.6.1"
+dependencies = [
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "env_logger",
+ "futures",
+ "http-body-util",
+ "jsonwebtoken",
+ "k8s-openapi",
+ "kube",
+ "log",
+ "portus-types",
+ "prometheus",
+ "rand",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "portus-ledger"
 version = "0.6.1"
 dependencies = [
@@ -3068,6 +3102,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
@@ -4149,6 +4184,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

@@ -11,7 +11,7 @@ categories = ["network-programming"]
 
 [dependencies]
 sha2 = { workspace = true }
-portus-types = { path = "../portus-types", features = ["jwks"] }
+portus-types = { path = "../portus-types", features = ["jwks", "idp"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 tonic = { workspace = true }
 tokio = { workspace = true }
@@ -30,8 +30,12 @@ schemars = { workspace = true }
 regex = { workspace = true }
 ipnet = "2"
 rustls = { workspace = true }
+aws-lc-rs = "1"
+base64 = "0.22"
+rand = "0.10"
 
 [dev-dependencies]
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 serde-saphyr = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 http = { workspace = true }

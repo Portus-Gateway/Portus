@@ -3,6 +3,7 @@ pub mod compiler;
 #[cfg(test)]
 mod conformance_tests;
 pub mod gateway_types;
+pub mod idp_types;
 mod grpc_server;
 mod triggers;
 pub mod leader_election;
@@ -308,6 +309,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::request_filter::forget(store, ns.unwrap_or_default(), name))),
     );
+    // Portus as an OpenID provider: IdentityProviders (keys, issuer route)
+    // and the OIDCClients registered with them; OIDCClients re-run when
+    // their IdentityProvider changes. bundle_loop hands portus-idp the result.
+    let idp_reader = spawn(
+        "IdentityProvider",
+        controller::<crate::idp_types::IdentityProvider>(&client),
+        reconcilers::identity_provider::reconcile_identity_provider,
+        ctx.clone(),
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::identity_provider::forget(store, ns.unwrap_or_default(), name))),
+    );
+    let oc_ctrl = controller::<crate::idp_types::OIDCClient>(&client);
+    let oc_event_reader = oc_ctrl.store();
+    let oc_ctrl = oc_ctrl.reconcile_on(on_events(&ctx.store, oc_event_reader, |event, reader| match event {
+        Event::IdentityProvider(idp) => reader
+            .state()
+            .iter()
+            .filter(|c| {
+                let ns = c.metadata.namespace.as_deref().unwrap_or_default();
+                c.spec.identity_provider_ref.name == idp.name && c.spec.identity_provider_ref.namespace.as_deref().unwrap_or(ns) == idp.namespace
+            })
+            .map(|c| ObjectRef::from_obj(c.as_ref()))
+            .collect(),
+        Event::Namespace(ns) => reader.state().iter().filter(|c| c.metadata.namespace.as_deref() == Some(ns.as_str())).map(|c| ObjectRef::from_obj(c.as_ref())).collect(),
+        _ => Vec::new(),
+    }));
+    let oc_reader = spawn(
+        "OIDCClient",
+        oc_ctrl,
+        reconcilers::oidc_client::reconcile_oidc_client,
+        ctx.clone(),
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::oidc_client::forget(store, ns.unwrap_or_default(), name))),
+    );
+    tokio::spawn(reconcilers::identity_provider::bundle_loop(ctx.store.clone(), client.clone()));
     let tp_reader = spawn("TimeoutPolicy", policy_controller::<TimeoutPolicy>(&client, &ctx.store), reconcile_timeout_policy, ctx.clone(), Some(gone_policy("TimeoutPolicy", |s| &s.timeout_policies)));
 
     // BackendTLSPolicy: re-run when the ConfigMap holding its CA changes, and
@@ -375,6 +409,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             jwt_auth_policies: jwt_reader,
             ext_auth_policies: eap_reader,
             request_filters: rf_reader,
+            identity_providers: idp_reader,
+            oidc_clients: oc_reader,
             retry_policies: rp_reader,
             ip_allowlist_policies: iap_reader,
             request_body_size_limit_policies: bsl_reader,
@@ -563,6 +599,8 @@ struct PruneReaders {
     jwt_auth_policies: kube::runtime::reflector::Store<JWTAuthPolicy>,
     ext_auth_policies: kube::runtime::reflector::Store<ExtAuthPolicy>,
     request_filters: kube::runtime::reflector::Store<RequestFilter>,
+    identity_providers: kube::runtime::reflector::Store<crate::idp_types::IdentityProvider>,
+    oidc_clients: kube::runtime::reflector::Store<crate::idp_types::OIDCClient>,
     retry_policies: kube::runtime::reflector::Store<RetryPolicy>,
     ip_allowlist_policies: kube::runtime::reflector::Store<IPAllowlistPolicy>,
     request_body_size_limit_policies: kube::runtime::reflector::Store<RequestBodySizeLimitPolicy>,
@@ -629,6 +667,9 @@ impl PruneReaders {
         self.api_key_auth_policies.wait_until_ready().await?;
         self.jwt_auth_policies.wait_until_ready().await?;
         self.ext_auth_policies.wait_until_ready().await?;
+        self.request_filters.wait_until_ready().await?;
+        self.identity_providers.wait_until_ready().await?;
+        self.oidc_clients.wait_until_ready().await?;
         self.retry_policies.wait_until_ready().await?;
         self.ip_allowlist_policies.wait_until_ready().await?;
         self.request_body_size_limit_policies.wait_until_ready().await?;
@@ -664,6 +705,17 @@ impl PruneReaders {
         pruned += prune_map(&store.jwt_auth_policies, &live_names(&self.jwt_auth_policies), "JWTAuthPolicy");
         pruned += prune_map(&store.ext_auth_policies, &live_names(&self.ext_auth_policies), "ExtAuthPolicy");
         pruned += prune_map(&store.request_filters, &live_names(&self.request_filters), "RequestFilter");
+        // These two clean up after themselves (issuer keys, portus-idp's config).
+        let live_idps = live_names(&self.identity_providers);
+        let stale_idps: Vec<_> = store.identity_providers.iter().map(|e| e.key().clone()).filter(|k| !live_idps.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        for k in stale_idps {
+            pruned += usize::from(reconcilers::identity_provider::forget(store, &k.namespace, &k.name));
+        }
+        let live_clients = live_names(&self.oidc_clients);
+        let stale_clients: Vec<_> = store.oidc_clients.iter().map(|e| e.key().clone()).filter(|k| !live_clients.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        for k in stale_clients {
+            pruned += usize::from(reconcilers::oidc_client::forget(store, &k.namespace, &k.name));
+        }
         pruned += prune_map(&store.retry_policies, &live_names(&self.retry_policies), "RetryPolicy");
         pruned += prune_map(&store.ip_allowlist_policies, &live_names(&self.ip_allowlist_policies), "IPAllowlistPolicy");
         pruned += prune_map(&store.request_body_size_limit_policies, &live_names(&self.request_body_size_limit_policies), "RequestBodySizeLimitPolicy");

@@ -85,10 +85,15 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
 }
 
 /// Fetch the keys of every provider's issuer that has not been fetched in
-/// the last minute (or whose JWKS URI changed). A changed key set triggers a
+/// the last minute (or whose JWKS URI changed); issuers served by a Portus
+/// IdentityProvider are never fetched. A changed key set triggers a
 /// compile; a failed fetch keeps the keys already held.
 pub async fn refresh_issuer_keys(store: &ConfigStore, providers: &[JwtProviderState], client: &reqwest::Client) {
     for p in providers {
+        // A Portus IdentityProvider's keys come from the IdentityProvider.
+        if store.idp_issuers.contains_key(&p.issuer) {
+            continue;
+        }
         let previous = store.issuer_keys.get(&p.issuer).map(|e| e.clone());
         if let Some(prev) = &previous
             && prev.jwks_uri == p.jwks_uri
@@ -437,6 +442,16 @@ mod tests {
         age(&store, &base);
         refresh_issuer_keys(&store, &state(&base, Some(format!("{base}/elsewhere"))), &client).await;
         assert!(store.issuer_keys.get(&base).unwrap().jwks_json.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_issuer_served_by_an_identity_provider_is_never_fetched() {
+        let (base, _, hits) = issuer(vec![("/keys", 200, JWKS.to_string())]).await;
+        let store = ConfigStore::new();
+        store.idp_issuers.insert(base.clone(), crate::store::NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        refresh_issuer_keys(&store, &state(&base, None), &portus_types::jwks::client()).await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(store.issuer_keys.get(&base).is_none(), "the IdentityProvider supplies the keys");
     }
 
     #[tokio::test]

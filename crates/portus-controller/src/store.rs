@@ -31,6 +31,15 @@ pub struct ConfigStore {
     pub ext_auth_policies: DashMap<NamespacedName, ExtAuthPolicyState>,
     /// RequestFilters: the targets of listener filters' `extensionRef`.
     pub request_filters: DashMap<NamespacedName, RequestFilterState>,
+    /// IdentityProviders, as portus-idp is to serve them.
+    pub identity_providers: DashMap<NamespacedName, IdentityProviderState>,
+    /// OIDCClients that are registered with an IdentityProvider.
+    pub oidc_clients: DashMap<NamespacedName, OidcClientState>,
+    /// Issuer URL -> the IdentityProvider serving it. These issuers' keys
+    /// come from the IdentityProvider, never from a fetch.
+    pub idp_issuers: DashMap<String, NamespacedName>,
+    /// Signalled when what portus-idp serves changed (providers or clients).
+    pub idp_changed: Notify,
     /// Issuers' public keys for JWTAuthPolicies, by issuer, as last fetched.
     pub issuer_keys: DashMap<String, IssuerKeysState>,
     pub retry_policies: DashMap<NamespacedName, RetryPolicyState>,
@@ -127,6 +136,8 @@ pub enum Event {
     Service(NamespacedName),
     /// A RequestFilter changed or was removed.
     RequestFilter(NamespacedName),
+    /// An IdentityProvider changed or was removed; its OIDCClients re-run.
+    IdentityProvider(NamespacedName),
     /// A Namespace's labels changed or the Namespace was removed.
     Namespace(String),
     /// A policy's state changed or it was removed; siblings on the same target
@@ -190,6 +201,10 @@ impl ConfigStore {
             jwt_auth_policies: DashMap::new(),
             ext_auth_policies: DashMap::new(),
             request_filters: DashMap::new(),
+            identity_providers: DashMap::new(),
+            oidc_clients: DashMap::new(),
+            idp_issuers: DashMap::new(),
+            idp_changed: Notify::new(),
             issuer_keys: DashMap::new(),
             retry_policies: DashMap::new(),
             ip_allowlist_policies: DashMap::new(),
@@ -1093,6 +1108,32 @@ pub struct ExtAuthPolicyState {
     pub generation: i64,
     pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
     pub accepted: bool,
+}
+
+/// An IdentityProvider as the store keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdentityProviderState {
+    pub issuer: String,
+    /// What portus-idp serves for it, without clients; None while it cannot
+    /// serve (upstream secret missing), so it fails closed.
+    pub provider: Option<portus_types::idp::Provider>,
+    pub allowed_clients: AllowedClientsState,
+}
+
+/// Which namespaces may register OIDCClients with an IdentityProvider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowedClientsState {
+    None,
+    Same,
+    All,
+    Selector(std::collections::BTreeMap<String, String>),
+}
+
+/// A registered OIDCClient.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OidcClientState {
+    pub identity_provider: NamespacedName,
+    pub client: portus_types::idp::Client,
 }
 
 /// One issuer's keys as the controller last fetched them.

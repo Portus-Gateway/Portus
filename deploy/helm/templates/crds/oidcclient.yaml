@@ -1,0 +1,96 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    # A CRD deletion deletes every object of its kind: uninstall keeps them.
+    helm.sh/resource-policy: keep
+  name: oidcclients.portus-gateway.dev
+spec:
+  group: portus-gateway.dev
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Client ID
+          type: string
+          jsonPath: .status.clientID
+        - name: Accepted
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Accepted")].status
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            An application registered with an IdentityProvider. Portus writes
+            its client_id, client_secret (Confidential clients) and issuer into
+            the Secret secretName in this namespace.
+          properties:
+            spec:
+              type: object
+              required: [identityProviderRef, redirectURIs]
+              properties:
+                identityProviderRef:
+                  type: object
+                  required: [name]
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                type:
+                  type: string
+                  enum: [Confidential, Public]
+                  description: Confidential (default) clients get a secret; Public clients (SPAs, CLIs) use PKCE only.
+                redirectURIs:
+                  type: array
+                  description: Exact redirect URIs. https, or http on a loopback address.
+                  minItems: 1
+                  maxItems: 16
+                  items:
+                    type: string
+                    maxLength: 2048
+                allowedGroups:
+                  type: array
+                  description: Only users in one of these groups may log in. Empty allows anyone.
+                  items:
+                    type: string
+                requirePKCE:
+                  type: boolean
+                  description: Refuse code requests without PKCE (S256). Default true; always true for Public clients.
+                secretName:
+                  type: string
+                  description: Where Portus writes the credentials. Default <name>-oidc.
+            status:
+              type: object
+              properties:
+                clientID:
+                  type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+  scope: Namespaced
+  names:
+    plural: oidcclients
+    singular: oidcclient
+    kind: OIDCClient
+    listKind: OIDCClientList
+{{- end }}

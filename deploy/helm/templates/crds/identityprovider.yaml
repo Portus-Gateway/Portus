@@ -1,0 +1,160 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    # A CRD deletion deletes every object of its kind: uninstall keeps them.
+    helm.sh/resource-policy: keep
+  name: identityproviders.portus-gateway.dev
+spec:
+  group: portus-gateway.dev
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Issuer
+          type: string
+          jsonPath: .spec.issuer
+        - name: Accepted
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Accepted")].status
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            An OpenID Connect issuer served by portus-idp on a Gateway listener.
+            Logins are handed to one upstream OpenID provider; applications
+            register as OIDCClients. Must live in the Portus release namespace.
+          properties:
+            spec:
+              type: object
+              required: [issuer, upstream, parentRefs]
+              properties:
+                parentRefs:
+                  type: array
+                  description: The Gateway listeners that serve the issuer.
+                  minItems: 1
+                  maxItems: 8
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      group:
+                        type: string
+                      kind:
+                        type: string
+                      namespace:
+                        type: string
+                      name:
+                        type: string
+                      sectionName:
+                        type: string
+                      port:
+                        type: integer
+                        minimum: 1
+                        maximum: 65535
+                issuer:
+                  type: string
+                  description: The issuer URL, the iss of every token. Its host must be served by parentRefs.
+                  pattern: '^https?://[^/?#]+(/[^?#]*)?$'
+                  maxLength: 512
+                upstream:
+                  type: object
+                  required: [oidc]
+                  properties:
+                    oidc:
+                      type: object
+                      required: [issuer, clientID, clientSecretRef]
+                      properties:
+                        issuer:
+                          type: string
+                          pattern: '^https?://'
+                        clientID:
+                          type: string
+                          minLength: 1
+                        clientSecretRef:
+                          type: object
+                          description: A Secret in the IdentityProvider's namespace.
+                          required: [name, key]
+                          properties:
+                            name:
+                              type: string
+                            key:
+                              type: string
+                        scopes:
+                          type: array
+                          description: Scopes asked of the upstream; openid is always added.
+                          items:
+                            type: string
+                claims:
+                  type: object
+                  properties:
+                    groups:
+                      type: object
+                      required: [from]
+                      properties:
+                        from:
+                          type: string
+                          description: The upstream claim the groups claim is copied from (default groups).
+                tokens:
+                  type: object
+                  description: Lifetimes as Gateway API durations (1h, 30m, 90s).
+                  properties:
+                    accessTTL:
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                    idTTL:
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                    sessionTTL:
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                allowedClients:
+                  type: object
+                  description: Which namespaces may register OIDCClients. None when unset.
+                  required: [namespaces]
+                  properties:
+                    namespaces:
+                      type: object
+                      properties:
+                        from:
+                          type: string
+                          enum: [None, Same, Selector, All]
+                        selector:
+                          type: object
+                          properties:
+                            matchLabels:
+                              type: object
+                              additionalProperties:
+                                type: string
+            status:
+              type: object
+              properties:
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+  scope: Namespaced
+  names:
+    plural: identityproviders
+    singular: identityprovider
+    kind: IdentityProvider
+    listKind: IdentityProviderList
+{{- end }}

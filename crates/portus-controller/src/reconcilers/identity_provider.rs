@@ -1,0 +1,739 @@
+//! IdentityProvider reconciler: Portus as an OpenID Connect provider.
+//!
+//! For each IdentityProvider the controller
+//! - validates the spec (it must live in the Portus namespace, where
+//!   portus-idp runs);
+//! - reads the upstream client secret;
+//! - owns the signing keys: a Secret `<name>-signing-keys` it creates,
+//!   rotates every 30 days (a new key is published an hour before it signs)
+//!   and prunes once nothing it signed can still be valid;
+//! - puts the public keys in `issuer_keys`, so routes that trust the issuer
+//!   get them in the compiled config without fetching anything;
+//! - writes an HTTPRoute `idp-<name>` sending the issuer's host and path to
+//!   the portus-idp Service on the IdentityProvider's `parentRefs`;
+//! - and hands portus-idp its configuration ([`bundle_loop`]).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aws_lc_rs::rsa::{KeyPair, KeySize};
+use aws_lc_rs::signature::KeyPair as _;
+use base64::Engine as _;
+use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference};
+use k8s_openapi::ByteString;
+use kube::api::{Api, Patch, PatchParams, PostParams};
+use kube::runtime::controller::Action;
+use kube::Resource;
+use portus_types::idp::{IdpConfig, Provider, SigningKey, Upstream};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use super::{ReconcileContext, ReconcileError};
+use crate::idp_types::{IdentityProvider, IdentityProviderSpec};
+use crate::status;
+use crate::store::{AllowedClientsState, ConfigStore, Event, IdentityProviderState, IssuerKeysState, NamespacedName};
+
+/// A signing key is replaced after this long.
+pub const ROTATE_AFTER_SECS: u64 = 30 * 86_400;
+/// A new key is published this long before it signs, so every data plane
+/// and relying party has it first.
+pub const PUBLISH_AHEAD_SECS: u64 = 3_600;
+/// Re-run this often: rotation and the upstream secret are checked here.
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
+
+const DEFAULT_ACCESS_TTL: u64 = 3_600;
+const DEFAULT_ID_TTL: u64 = 3_600;
+const DEFAULT_SESSION_TTL: u64 = 8 * 3_600;
+/// Lifetimes are capped: a token outliving a day defeats rotation and
+/// offboarding.
+const MAX_TOKEN_TTL: u64 = 86_400;
+const MAX_SESSION_TTL: u64 = 30 * 86_400;
+
+/// Where portus-idp runs, from the chart (`PORTUS_IDP_SERVICE=name:port`);
+/// None when it is not deployed.
+pub fn idp_service() -> Option<(String, u16)> {
+    let v = std::env::var("PORTUS_IDP_SERVICE").ok()?;
+    let (name, port) = v.trim().rsplit_once(':')?;
+    Some((name.to_string(), port.parse().ok()?))
+}
+
+/// The namespace IdentityProviders must live in (the controller's own).
+pub fn portus_namespace() -> String {
+    std::env::var("PORTUS_NAMESPACE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "portus".into())
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// What the spec says, checked: everything but the secrets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidSpec {
+    pub issuer: String,
+    pub host: String,
+    pub path: String,
+    pub upstream_issuer: String,
+    pub scopes: Vec<String>,
+    pub groups_claim: String,
+    pub access_ttl: u64,
+    pub id_ttl: u64,
+    pub session_ttl: u64,
+    pub allowed_clients: AllowedClientsState,
+}
+
+/// Split an http(s) URL into (host[:port], path without trailing slash).
+pub fn split_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    if rest.contains(['?', '#']) {
+        return None;
+    }
+    let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+    if host.is_empty() || host.contains(['@', ' ']) {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    Some((host.to_ascii_lowercase(), if path.is_empty() { String::new() } else { format!("/{path}") }))
+}
+
+fn duration_secs(v: Option<&str>, default: u64, max: u64, what: &str) -> Result<u64, String> {
+    let Some(v) = v else { return Ok(default) };
+    let ms = parse_gateway_duration(v).ok_or_else(|| format!("{what} {v:?} is not a duration such as 1h or 30m"))?;
+    let secs = ms / 1000;
+    if secs == 0 || secs > max {
+        return Err(format!("{what} must be between 1s and {max}s"));
+    }
+    Ok(secs)
+}
+
+/// A Gateway API duration: a sequence of `<n>h|m|s|ms`.
+pub fn parse_gateway_duration(s: &str) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut rest = s.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let n: u64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let (unit, len) = if rest.starts_with("ms") {
+            (1, 2)
+        } else if rest.starts_with('s') {
+            (1_000, 1)
+        } else if rest.starts_with('m') {
+            (60_000, 1)
+        } else if rest.starts_with('h') {
+            (3_600_000, 1)
+        } else {
+            return None;
+        };
+        total = total.checked_add(n.checked_mul(unit)?)?;
+        rest = &rest[len..];
+    }
+    Some(total)
+}
+
+pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
+    let issuer = spec.issuer.trim_end_matches('/').to_string();
+    let (host, path) = split_url(&issuer).ok_or_else(|| format!("issuer {:?} is not an http(s) URL without query or fragment", spec.issuer))?;
+    if spec.parent_refs.is_empty() {
+        return Err("parentRefs must name the Gateway listener that serves the issuer".into());
+    }
+    let up = &spec.upstream.oidc;
+    let upstream_issuer = up.issuer.trim_end_matches('/').to_string();
+    let upstream_parts = split_url(&upstream_issuer).ok_or_else(|| format!("upstream issuer {:?} is not an http(s) URL", up.issuer))?;
+    if upstream_parts == (host.clone(), path.clone()) {
+        return Err("the upstream issuer cannot be this issuer".into());
+    }
+    if up.client_id.is_empty() || up.client_secret_ref.name.is_empty() || up.client_secret_ref.key.is_empty() {
+        return Err("upstream.oidc needs clientID and clientSecretRef (name and key)".into());
+    }
+    let mut scopes = vec!["openid".to_string()];
+    for s in &up.scopes {
+        if s.is_empty() || s.contains(' ') {
+            return Err(format!("upstream scope {s:?} is not a single scope"));
+        }
+        if !scopes.contains(s) {
+            scopes.push(s.clone());
+        }
+    }
+    let groups_claim = spec.claims.as_ref().and_then(|c| c.groups.as_ref()).map_or_else(|| "groups".to_string(), |g| g.from.clone());
+    if groups_claim.is_empty() {
+        return Err("claims.groups.from names no claim".into());
+    }
+    let tokens = spec.tokens.clone().unwrap_or_default();
+    let access_ttl = duration_secs(tokens.access_ttl.as_deref(), DEFAULT_ACCESS_TTL, MAX_TOKEN_TTL, "tokens.accessTTL")?;
+    let id_ttl = duration_secs(tokens.id_ttl.as_deref(), DEFAULT_ID_TTL, MAX_TOKEN_TTL, "tokens.idTTL")?;
+    let session_ttl = duration_secs(tokens.session_ttl.as_deref(), DEFAULT_SESSION_TTL, MAX_SESSION_TTL, "tokens.sessionTTL")?;
+    let allowed_clients = match spec.allowed_clients.as_ref().map(|a| (a.namespaces.from.as_deref().unwrap_or("None"), &a.namespaces.selector)) {
+        None | Some(("None", _)) => AllowedClientsState::None,
+        Some(("Same", _)) => AllowedClientsState::Same,
+        Some(("All", _)) => AllowedClientsState::All,
+        Some(("Selector", Some(sel))) if !sel.match_labels.is_empty() => AllowedClientsState::Selector(sel.match_labels.clone()),
+        Some(("Selector", _)) => return Err("allowedClients from Selector needs selector.matchLabels".into()),
+        Some((other, _)) => return Err(format!("allowedClients.namespaces.from {other:?} is not None, Same, Selector or All")),
+    };
+    Ok(ValidSpec { issuer, host, path, upstream_issuer, scopes, groups_claim, access_ttl, id_ttl, session_ttl, allowed_clients })
+}
+
+/// Whether a client in `client_ns` may register with an IdentityProvider in
+/// `idp_ns`; `labels` are the client namespace's labels.
+pub fn client_allowed(allowed: &AllowedClientsState, idp_ns: &str, client_ns: &str, labels: &BTreeMap<String, String>) -> bool {
+    match allowed {
+        AllowedClientsState::None => false,
+        AllowedClientsState::Same => idp_ns == client_ns,
+        AllowedClientsState::All => true,
+        AllowedClientsState::Selector(want) => want.iter().all(|(k, v)| labels.get(k) == Some(v)),
+    }
+}
+
+// ---- Signing keys ----
+
+/// A new RSA-2048 key; its kid is derived from the public key.
+pub fn generate_key(now: u64, sign_from: u64) -> Result<SigningKey, String> {
+    let pair = KeyPair::generate(KeySize::Rsa2048).map_err(|_| "RSA key generation failed".to_string())?;
+    let der = aws_lc_rs::encoding::AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&pair).map_err(|_| "PKCS#8 encoding failed".to_string())?;
+    let kid = kid_for(pair.public_key().modulus().big_endian_without_leading_zero());
+    Ok(SigningKey { kid, pkcs8_b64: base64::engine::general_purpose::STANDARD.encode(der.as_ref()), created_unix: now, sign_from_unix: sign_from })
+}
+
+fn kid_for(modulus: &[u8]) -> String {
+    let digest = Sha256::digest(modulus);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..12])
+}
+
+/// Bring the key list up to date at `now`. The first key signs at once; a
+/// key older than [`ROTATE_AFTER_SECS`] gets a successor that signs
+/// [`PUBLISH_AHEAD_SECS`] later; a key superseded for longer than
+/// `max_token_ttl` is dropped. Returns whether anything changed.
+pub fn rotate(
+    keys: &mut Vec<SigningKey>,
+    now: u64,
+    max_token_ttl: u64,
+    mut generate: impl FnMut(u64, u64) -> Result<SigningKey, String>,
+) -> Result<bool, String> {
+    let mut changed = false;
+    match keys.iter().map(|k| k.created_unix).max() {
+        None => {
+            keys.push(generate(now, now)?);
+            changed = true;
+        }
+        Some(newest) if now.saturating_sub(newest) >= ROTATE_AFTER_SECS => {
+            keys.push(generate(now, now + PUBLISH_AHEAD_SECS)?);
+            changed = true;
+        }
+        Some(_) => {}
+    }
+    let probe = Provider { keys: keys.clone(), ..Default::default() };
+    if let Some(current) = probe.signing_key(now) {
+        let since = current.sign_from_unix;
+        let before = keys.len();
+        keys.retain(|k| !(k.sign_from_unix < since && now >= since + max_token_ttl));
+        changed |= keys.len() != before;
+    }
+    Ok(changed)
+}
+
+/// The public JWKS for a provider's keys.
+pub fn public_jwks(keys: &[SigningKey]) -> Result<String, String> {
+    let jwks: Vec<serde_json::Value> = keys
+        .iter()
+        .map(|k| {
+            let der = base64::engine::general_purpose::STANDARD.decode(&k.pkcs8_b64).map_err(|e| format!("key {}: {e}", k.kid))?;
+            let pair = KeyPair::from_pkcs8(&der).map_err(|e| format!("key {}: {e}", k.kid))?;
+            let public = pair.public_key();
+            let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+            Ok(json!({
+                "kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.kid,
+                "n": b64(public.modulus().big_endian_without_leading_zero()),
+                "e": b64(public.exponent().big_endian_without_leading_zero()),
+            }))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(json!({ "keys": jwks }).to_string())
+}
+
+pub fn keys_secret_name(idp: &str) -> String {
+    format!("{idp}-signing-keys")
+}
+
+fn owner_ref(idp: &IdentityProvider) -> Option<OwnerReference> {
+    Some(OwnerReference {
+        api_version: IdentityProvider::api_version(&()).to_string(),
+        kind: IdentityProvider::kind(&()).to_string(),
+        name: idp.metadata.name.clone()?,
+        uid: idp.metadata.uid.clone()?,
+        controller: Some(true),
+        block_owner_deletion: Some(true),
+    })
+}
+
+/// Read, rotate and (if changed) write the provider's keys Secret.
+async fn ensure_keys(api: &Api<Secret>, idp: &IdentityProvider, name: &str, max_token_ttl: u64) -> Result<Vec<SigningKey>, String> {
+    let secret_name = keys_secret_name(name);
+    let existing = api.get_opt(&secret_name).await.map_err(|e| format!("reading Secret {secret_name}: {e}"))?;
+    let mut keys: Vec<SigningKey> = existing
+        .as_ref()
+        .and_then(|s| s.data.as_ref()?.get("keys.json").cloned())
+        .map(|b| serde_json::from_slice(&b.0).map_err(|e| format!("Secret {secret_name} keys.json: {e}")))
+        .transpose()?
+        .unwrap_or_default();
+    let changed = rotate(&mut keys, now_unix(), max_token_ttl, generate_key)?;
+    if changed || existing.is_none() {
+        let body = serde_json::to_vec(&keys).map_err(|e| e.to_string())?;
+        let mut secret = existing.clone().unwrap_or_default();
+        secret.metadata.name = Some(secret_name.clone());
+        secret.metadata.namespace = idp.metadata.namespace.clone();
+        secret.metadata.owner_references = owner_ref(idp).map(|o| vec![o]);
+        secret.metadata.labels.get_or_insert_with(Default::default).insert("app.kubernetes.io/managed-by".into(), "portus-gateway".into());
+        secret.type_ = Some("Opaque".into());
+        secret.data = Some(BTreeMap::from([("keys.json".to_string(), ByteString(body))]));
+        let result = if existing.is_some() {
+            status::with_write_timeout("replace signing keys", api.replace(&secret_name, &PostParams::default(), &secret)).await
+        } else {
+            status::with_write_timeout("create signing keys", api.create(&PostParams::default(), &secret)).await
+        };
+        result.map_err(|e| format!("writing Secret {secret_name}: {e}"))?;
+        log::info!("IdentityProvider {name}: signing keys now {:?}", keys.iter().map(|k| &k.kid).collect::<Vec<_>>());
+    }
+    Ok(keys)
+}
+
+/// The HTTPRoute sending the issuer to portus-idp.
+pub fn issuer_route(idp: &IdentityProvider, valid: &ValidSpec, service: &(String, u16)) -> serde_json::Value {
+    let name = idp.metadata.name.as_deref().unwrap_or_default();
+    let namespace = idp.metadata.namespace.as_deref().unwrap_or_default();
+    let parent_refs: Vec<serde_json::Value> = idp
+        .spec
+        .parent_refs
+        .iter()
+        .map(|p| {
+            let mut v = serde_json::to_value(p).unwrap_or_default();
+            if p.namespace.is_none() {
+                v["namespace"] = json!(namespace);
+            }
+            v
+        })
+        .collect();
+    let host = valid.host.split(':').next().unwrap_or_default();
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "HTTPRoute",
+        "metadata": {
+            "name": format!("idp-{name}"),
+            "namespace": namespace,
+            "labels": { "app.kubernetes.io/managed-by": "portus-gateway", "portus-gateway.dev/identity-provider": name },
+            "ownerReferences": owner_ref(idp).map(|o| vec![o]).unwrap_or_default(),
+        },
+        "spec": {
+            "parentRefs": parent_refs,
+            "hostnames": [host],
+            "rules": [{
+                "matches": [{ "path": { "type": "PathPrefix", "value": if valid.path.is_empty() { "/" } else { valid.path.as_str() } } }],
+                "backendRefs": [{ "name": service.0, "port": service.1 }],
+            }],
+        },
+    })
+}
+
+/// Store the provider, its issuer's keys, and tell its clients and portus-idp.
+pub fn publish(store: &ConfigStore, key: &NamespacedName, state: IdentityProviderState) {
+    let jwks = state.provider.as_ref().and_then(|p| public_jwks(&p.keys).ok());
+    if let Some(prev) = store.identity_providers.get(key).map(|s| s.issuer.clone())
+        && prev != state.issuer
+    {
+        store.idp_issuers.remove(&prev);
+        store.remove_and_notify(&store.issuer_keys, &prev);
+    }
+    store.idp_issuers.insert(state.issuer.clone(), key.clone());
+    let keys_changed = store.issuer_keys.get(&state.issuer).map(|k| k.jwks_json.clone()) != Some(jwks.clone());
+    if keys_changed {
+        let error = if jwks.is_none() { Some(format!("IdentityProvider {key} is not serving")) } else { None };
+        store.issuer_keys.insert(state.issuer.clone(), IssuerKeysState { jwks_uri: None, jwks_json: jwks, error, fetched_at: std::time::Instant::now() });
+        store.notify_change();
+    }
+    if store.insert_and_notify(&store.identity_providers, key.clone(), state) {
+        store.idp_changed.notify_one();
+        store.publish(Event::IdentityProvider(key.clone()));
+    }
+}
+
+/// Eviction hook: the IdentityProvider is gone.
+pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
+    let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
+    let Some((_, gone)) = store.remove_and_notify(&store.identity_providers, &key) else { return false };
+    store.idp_issuers.remove(&gone.issuer);
+    store.remove_and_notify(&store.issuer_keys, &gone.issuer);
+    store.idp_changed.notify_one();
+    store.publish(Event::IdentityProvider(key));
+    true
+}
+
+pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
+    let name = idp.metadata.name.clone().ok_or_else(|| ReconcileError::MissingField("metadata.name".into()))?;
+    let namespace = idp.metadata.namespace.clone().ok_or_else(|| ReconcileError::MissingField("metadata.namespace".into()))?;
+    let generation = idp.metadata.generation.unwrap_or(0);
+    let key = NamespacedName { namespace: namespace.clone(), name: name.clone() };
+    let cond = |t: &str, ok: bool, reason: &str, msg: &str| status::build_condition(t, ok, reason, msg, generation);
+
+    let conditions: Vec<Condition> = match validate(&idp.spec) {
+        Err(why) => {
+            forget(&ctx.store, &namespace, &name);
+            vec![cond("Accepted", false, "Invalid", &why)]
+        }
+        Ok(_) if namespace != portus_namespace() => {
+            forget(&ctx.store, &namespace, &name);
+            let msg = format!("IdentityProviders must live in the {} namespace, where portus-idp runs", portus_namespace());
+            vec![cond("Accepted", false, "WrongNamespace", &msg)]
+        }
+        Ok(valid) => {
+            let secrets: Api<Secret> = Api::namespaced(ctx.client.clone(), &namespace);
+            let up = &idp.spec.upstream.oidc;
+            let upstream_secret = match secrets.get_opt(&up.client_secret_ref.name).await {
+                Ok(Some(s)) => s
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get(&up.client_secret_ref.key))
+                    .and_then(|b| String::from_utf8(b.0.clone()).ok())
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("Secret {} has no key {}", up.client_secret_ref.name, up.client_secret_ref.key)),
+                Ok(None) => Err(format!("Secret {} not found", up.client_secret_ref.name)),
+                Err(e) => return Err(e.into()),
+            };
+            let max_ttl = valid.access_ttl.max(valid.id_ttl);
+            let keys = ensure_keys(&secrets, &idp, &name, max_ttl).await;
+            let mut conditions = vec![cond("Accepted", true, "Accepted", "IdentityProvider accepted")];
+            let provider = match (&upstream_secret, &keys) {
+                (Ok(secret), Ok(keys)) => {
+                    conditions.push(cond("ResolvedRefs", true, "ResolvedRefs", "Upstream secret and signing keys resolved"));
+                    Some(Provider {
+                        key: key.to_string(),
+                        issuer: valid.issuer.clone(),
+                        upstream: Upstream {
+                            issuer: valid.upstream_issuer.clone(),
+                            client_id: up.client_id.clone(),
+                            client_secret: secret.clone(),
+                            scopes: valid.scopes.clone(),
+                        },
+                        groups_claim: valid.groups_claim.clone(),
+                        access_ttl_secs: valid.access_ttl,
+                        id_ttl_secs: valid.id_ttl,
+                        session_ttl_secs: valid.session_ttl,
+                        keys: keys.clone(),
+                        clients: Vec::new(),
+                    })
+                }
+                (Err(why), _) | (_, Err(why)) => {
+                    conditions.push(cond("ResolvedRefs", false, "InvalidRef", why));
+                    None
+                }
+            };
+            match idp_service() {
+                Some(service) => {
+                    let route = issuer_route(&idp, &valid, &service);
+                    let routes: Api<crate::gateway_types::HTTPRoute> = Api::namespaced(ctx.client.clone(), &namespace);
+                    let params = PatchParams::apply("portus-controller").force();
+                    match status::with_write_timeout("apply issuer route", routes.patch(&format!("idp-{name}"), &params, &Patch::Apply(&route))).await {
+                        Ok(_) => conditions.push(cond("Programmed", provider.is_some(), if provider.is_some() { "Programmed" } else { "Pending" }, &format!("Served by HTTPRoute idp-{name}"))),
+                        Err(e) => {
+                            log::warn!("IdentityProvider {key}: writing HTTPRoute idp-{name}: {e}");
+                            conditions.push(cond("Programmed", false, "RouteError", &format!("writing HTTPRoute idp-{name}: {e}")));
+                        }
+                    }
+                }
+                None => conditions.push(cond("Programmed", false, "NotDeployed", "portus-idp is not deployed (chart value idp.enabled)")),
+            }
+            publish(&ctx.store, &key, IdentityProviderState { issuer: valid.issuer.clone(), provider, allowed_clients: valid.allowed_clients.clone() });
+            conditions
+        }
+    };
+
+    let current: Vec<Condition> = idp.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
+    let desired_status = json!({
+        "apiVersion": "portus-gateway.dev/v1alpha1",
+        "kind": "IdentityProvider",
+        "metadata": { "name": name, "namespace": namespace },
+        "status": { "conditions": conditions.iter().map(status_json).collect::<Vec<_>>() }
+    });
+    let api: Api<IdentityProvider> = Api::namespaced(ctx.client.clone(), &namespace);
+    status::patch_status_if_changed(&api, &name, desired_status, &current, &conditions).await?;
+    Ok(Action::requeue(REFRESH_INTERVAL))
+}
+
+pub fn status_json(c: &Condition) -> serde_json::Value {
+    json!({
+        "type": c.type_,
+        "status": c.status,
+        "reason": c.reason,
+        "message": c.message,
+        "observedGeneration": c.observed_generation,
+        "lastTransitionTime": c.last_transition_time.0.to_string(),
+    })
+}
+
+// ---- portus-idp's configuration ----
+
+/// What portus-idp serves: every provider that can serve, with its clients.
+pub fn build_config(store: &ConfigStore) -> IdpConfig {
+    let mut providers: Vec<Provider> = store
+        .identity_providers
+        .iter()
+        .filter_map(|e| {
+            let mut p = e.value().provider.clone()?;
+            let idp_key = e.key().clone();
+            p.clients = store.oidc_clients.iter().filter(|c| c.identity_provider == idp_key).map(|c| c.client.clone()).collect();
+            p.clients.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+            Some(p)
+        })
+        .collect();
+    providers.sort_by(|a, b| a.key.cmp(&b.key));
+    IdpConfig { providers }
+}
+
+pub const CONFIG_SECRET: &str = "portus-idp-config";
+
+/// Write portus-idp's configuration Secret whenever what it serves changes.
+pub async fn bundle_loop(store: Arc<ConfigStore>, client: kube::Client) {
+    if idp_service().is_none() {
+        return;
+    }
+    let namespace = portus_namespace();
+    let api: Api<Secret> = Api::namespaced(client, &namespace);
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let body = match serde_json::to_vec(&build_config(&store)) {
+            Ok(b) => b,
+            Err(e) => {
+                log::error!("portus-idp config: {e}");
+                Vec::new()
+            }
+        };
+        if last.as_ref() != Some(&body) {
+            let secret = json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": CONFIG_SECRET, "namespace": namespace, "labels": { "app.kubernetes.io/managed-by": "portus-gateway" } },
+                "type": "Opaque",
+                "data": { "config.json": base64::engine::general_purpose::STANDARD.encode(&body) },
+            });
+            let params = PatchParams::apply("portus-controller").force();
+            match status::with_write_timeout("write portus-idp config", api.patch(CONFIG_SECRET, &params, &Patch::Apply(&secret))).await {
+                Ok(_) => last = Some(body),
+                Err(e) => {
+                    log::warn!("writing Secret {CONFIG_SECRET}: {e}; retrying");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
+        }
+        // Wake on a change; re-check every few minutes regardless.
+        let _ = tokio::time::timeout(Duration::from_secs(300), store.idp_changed.notified()).await;
+        // Coalesce a burst of changes into one write.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::idp_types::{AllowedClients, AllowedNamespaces, LabelSelector, SecretKeyRef, TokensSpec, UpstreamOidcSpec, UpstreamSpec};
+
+    pub(crate) fn spec() -> IdentityProviderSpec {
+        IdentityProviderSpec {
+            parent_refs: vec![crate::gateway_types::ParentReference { name: "shared".into(), section_name: Some("https".into()), ..Default::default() }],
+            issuer: "https://Login.Example.com/".into(),
+            upstream: UpstreamSpec {
+                oidc: UpstreamOidcSpec {
+                    issuer: "https://example.okta.com".into(),
+                    client_id: "0oa1".into(),
+                    client_secret_ref: SecretKeyRef { name: "okta".into(), key: "secret".into() },
+                    scopes: vec!["email".into(), "groups".into(), "email".into()],
+                },
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_valid_spec_gets_defaults_and_openid_is_always_asked_for() {
+        let v = validate(&spec()).unwrap();
+        assert_eq!(v.issuer, "https://Login.Example.com");
+        assert_eq!((v.host.as_str(), v.path.as_str()), ("login.example.com", ""));
+        assert_eq!(v.scopes, ["openid", "email", "groups"], "openid first, duplicates dropped");
+        assert_eq!((v.access_ttl, v.id_ttl, v.session_ttl), (3600, 3600, 8 * 3600));
+        assert_eq!(v.groups_claim, "groups");
+        assert_eq!(v.allowed_clients, AllowedClientsState::None, "no namespace may register clients until the owner says so");
+    }
+
+    #[test]
+    fn invalid_specs_say_what_is_wrong() {
+        let bad = |f: &dyn Fn(&mut IdentityProviderSpec)| {
+            let mut s = spec();
+            f(&mut s);
+            validate(&s).unwrap_err()
+        };
+        assert!(bad(&|s| s.issuer = "login.example.com".into()).contains("not an http(s) URL"));
+        assert!(bad(&|s| s.issuer = "https://login.example.com/?x=1".into()).contains("query"));
+        assert!(bad(&|s| s.parent_refs.clear()).contains("parentRefs"));
+        assert!(bad(&|s| s.upstream.oidc.issuer = "https://login.example.com".into()).contains("cannot be this issuer"));
+        assert!(bad(&|s| s.upstream.oidc.client_secret_ref.key = String::new()).contains("clientSecretRef"));
+        assert!(bad(&|s| s.upstream.oidc.scopes = vec!["a b".into()]).contains("single scope"));
+        assert!(bad(&|s| s.tokens = Some(TokensSpec { access_ttl: Some("2d".into()), ..Default::default() })).contains("accessTTL"));
+        assert!(bad(&|s| s.tokens = Some(TokensSpec { id_ttl: Some("25h".into()), ..Default::default() })).contains("between"));
+        assert!(bad(&|s| s.allowed_clients = Some(AllowedClients { namespaces: AllowedNamespaces { from: Some("Selector".into()), selector: None } })).contains("matchLabels"));
+    }
+
+    #[test]
+    fn issuer_paths_are_kept_without_a_trailing_slash() {
+        assert_eq!(split_url("https://h.example:8443/corp/"), Some(("h.example:8443".into(), "/corp".into())));
+        assert_eq!(split_url("http://h"), Some(("h".into(), String::new())));
+        assert_eq!(split_url("ftp://h"), None);
+        assert_eq!(split_url("https://user@h"), None);
+    }
+
+    #[test]
+    fn durations_compose_like_gateway_api_durations() {
+        assert_eq!(parse_gateway_duration("1h30m"), Some(5_400_000));
+        assert_eq!(parse_gateway_duration("90s"), Some(90_000));
+        assert_eq!(parse_gateway_duration("500ms"), Some(500));
+        assert_eq!(parse_gateway_duration("1d"), None);
+        assert_eq!(parse_gateway_duration(""), None);
+        assert_eq!(parse_gateway_duration("h"), None);
+    }
+
+    #[test]
+    fn clients_are_allowed_only_from_namespaces_the_owner_names() {
+        let labels = BTreeMap::from([("idp".to_string(), "corp".to_string())]);
+        assert!(!client_allowed(&AllowedClientsState::None, "portus", "portus", &labels));
+        assert!(client_allowed(&AllowedClientsState::Same, "portus", "portus", &labels));
+        assert!(!client_allowed(&AllowedClientsState::Same, "portus", "notes", &labels));
+        assert!(client_allowed(&AllowedClientsState::All, "portus", "notes", &BTreeMap::new()));
+        let sel = AllowedClientsState::Selector(labels.clone());
+        assert!(client_allowed(&sel, "portus", "notes", &labels));
+        assert!(!client_allowed(&sel, "portus", "notes", &BTreeMap::new()));
+        let spec = IdentityProviderSpec {
+            allowed_clients: Some(AllowedClients {
+                namespaces: AllowedNamespaces { from: Some("Selector".into()), selector: Some(LabelSelector { match_labels: labels.clone() }) },
+            }),
+            ..spec()
+        };
+        assert_eq!(validate(&spec).unwrap().allowed_clients, sel);
+    }
+
+    fn fake(now: u64, from: u64) -> Result<SigningKey, String> {
+        Ok(SigningKey { kid: format!("k{now}"), pkcs8_b64: String::new(), created_unix: now, sign_from_unix: from })
+    }
+
+    #[test]
+    fn the_first_key_signs_at_once_and_a_successor_is_published_an_hour_early() {
+        let mut keys = Vec::new();
+        assert!(rotate(&mut keys, 1_000, 3_600, fake).unwrap());
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].sign_from_unix, 1_000);
+        assert!(!rotate(&mut keys, 1_000 + ROTATE_AFTER_SECS - 1, 3_600, fake).unwrap(), "nothing to do before 30 days");
+        let t = 1_000 + ROTATE_AFTER_SECS;
+        assert!(rotate(&mut keys, t, 3_600, fake).unwrap());
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[1].sign_from_unix, t + PUBLISH_AHEAD_SECS);
+        let p = Provider { keys: keys.clone(), ..Default::default() };
+        assert_eq!(p.signing_key(t + 10).unwrap().kid, "k1000", "the old key signs until the new one's hour is up");
+        assert_eq!(p.signing_key(t + PUBLISH_AHEAD_SECS).unwrap().kid, format!("k{t}"));
+    }
+
+    #[test]
+    fn a_superseded_key_stays_published_until_its_tokens_have_expired() {
+        let mut keys = Vec::new();
+        rotate(&mut keys, 0, 3_600, fake).unwrap();
+        let t = ROTATE_AFTER_SECS;
+        rotate(&mut keys, t, 3_600, fake).unwrap();
+        let switched = t + PUBLISH_AHEAD_SECS;
+        assert!(!rotate(&mut keys, switched + 3_599, 3_600, fake).unwrap());
+        assert_eq!(keys.len(), 2, "tokens signed just before the switch are still valid");
+        assert!(rotate(&mut keys, switched + 3_600, 3_600, fake).unwrap());
+        assert_eq!(keys.iter().map(|k| k.kid.as_str()).collect::<Vec<_>>(), [format!("k{t}")]);
+    }
+
+    #[test]
+    fn a_generated_key_publishes_as_an_rs256_jwk_that_jsonwebtoken_reads() {
+        let key = generate_key(5, 5).unwrap();
+        let jwks: serde_json::Value = serde_json::from_str(&public_jwks(std::slice::from_ref(&key)).unwrap()).unwrap();
+        let jwk = &jwks["keys"][0];
+        assert_eq!((jwk["kty"].as_str(), jwk["alg"].as_str(), jwk["kid"].as_str()), (Some("RSA"), Some("RS256"), Some(key.kid.as_str())));
+        assert_eq!(jwk["e"], "AQAB");
+        let set: jsonwebtoken::jwk::JwkSet = serde_json::from_value(jwks.clone()).unwrap();
+        assert!(jsonwebtoken::DecodingKey::from_jwk(&set.keys[0]).is_ok());
+    }
+
+    #[test]
+    fn the_issuer_route_sends_the_issuer_host_and_path_to_portus_idp() {
+        let mut idp = IdentityProvider::new("corp", spec());
+        idp.metadata.namespace = Some("portus".into());
+        idp.metadata.uid = Some("u1".into());
+        let mut s = spec();
+        s.issuer = "https://login.example.com:8443/corp".into();
+        let v = validate(&s).unwrap();
+        let route = issuer_route(&idp, &v, &("portus-idp".into(), 8080));
+        assert_eq!(route["metadata"]["name"], "idp-corp");
+        assert_eq!(route["metadata"]["ownerReferences"][0]["uid"], "u1");
+        assert_eq!(route["spec"]["parentRefs"][0]["namespace"], "portus", "defaults to the IdentityProvider's namespace");
+        assert_eq!(route["spec"]["hostnames"][0], "login.example.com", "no port in a hostname");
+        assert_eq!(route["spec"]["rules"][0]["matches"][0]["path"]["value"], "/corp");
+        assert_eq!(route["spec"]["rules"][0]["backendRefs"][0], json!({"name": "portus-idp", "port": 8080}));
+    }
+
+    fn state(issuer: &str, keys: Vec<SigningKey>) -> IdentityProviderState {
+        IdentityProviderState {
+            issuer: issuer.into(),
+            provider: Some(Provider { key: "portus/corp".into(), issuer: issuer.into(), keys, ..Default::default() }),
+            allowed_clients: AllowedClientsState::All,
+        }
+    }
+
+    #[test]
+    fn an_issuer_s_keys_reach_the_store_without_a_fetch_and_leave_with_it() {
+        let store = ConfigStore::new();
+        let key = NamespacedName { namespace: "portus".into(), name: "corp".into() };
+        let mut rx = store.events.subscribe();
+        publish(&store, &key, state("https://login.example.com", vec![generate_key(1, 1).unwrap()]));
+        let held = store.issuer_keys.get("https://login.example.com").unwrap().clone();
+        assert!(held.jwks_json.as_deref().is_some_and(portus_types::jwks::looks_like_jwks));
+        assert_eq!(store.idp_issuers.get("https://login.example.com").map(|k| k.clone()), Some(key.clone()));
+        assert_eq!(rx.try_recv().unwrap(), Event::IdentityProvider(key.clone()));
+
+        // An issuer that cannot serve publishes no keys: its routes refuse everything.
+        let mut down = state("https://login.example.com", Vec::new());
+        down.provider = None;
+        publish(&store, &key, down);
+        assert!(store.issuer_keys.get("https://login.example.com").unwrap().jwks_json.is_none());
+
+        assert!(forget(&store, "portus", "corp"));
+        assert!(store.issuer_keys.get("https://login.example.com").is_none());
+        assert!(store.idp_issuers.is_empty());
+    }
+
+    #[test]
+    fn the_config_lists_serving_providers_with_their_clients_only() {
+        let store = ConfigStore::new();
+        let corp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
+        publish(&store, &corp, state("https://login.example.com", Vec::new()));
+        let mut down = state("https://other.example.com", Vec::new());
+        down.provider = None;
+        publish(&store, &NamespacedName { namespace: "portus".into(), name: "down".into() }, down);
+        let client = |id: &str, idp: &NamespacedName| crate::store::OidcClientState {
+            identity_provider: idp.clone(),
+            client: portus_types::idp::Client { client_id: id.into(), ..Default::default() },
+        };
+        store.oidc_clients.insert(NamespacedName { namespace: "b".into(), name: "x".into() }, client("b.x", &corp));
+        store.oidc_clients.insert(NamespacedName { namespace: "a".into(), name: "y".into() }, client("a.y", &corp));
+        store.oidc_clients.insert(NamespacedName { namespace: "a".into(), name: "z".into() }, client("a.z", &NamespacedName { namespace: "portus".into(), name: "gone".into() }));
+        let config = build_config(&store);
+        assert_eq!(config.providers.len(), 1, "a provider that cannot serve is left out");
+        assert_eq!(config.providers[0].clients.iter().map(|c| c.client_id.as_str()).collect::<Vec<_>>(), ["a.y", "b.x"]);
+    }
+}

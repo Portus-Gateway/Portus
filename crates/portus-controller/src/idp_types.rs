@@ -1,0 +1,160 @@
+//! IdentityProvider and OIDCClient: Portus as an OpenID Connect provider.
+//!
+//! An IdentityProvider is an issuer that portus-idp serves on a Gateway
+//! listener and that hands logins to one upstream OpenID provider (Okta,
+//! Keycloak, ...). An OIDCClient registers an application with it; the
+//! controller writes the client's id and secret into a Secret next to it.
+
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use kube::CustomResource;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::gateway_types::ParentReference;
+
+#[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[kube(
+    group = "portus-gateway.dev",
+    version = "v1alpha1",
+    kind = "IdentityProvider",
+    plural = "identityproviders",
+    namespaced,
+    status = "IdentityProviderStatus",
+    derive = "Default"
+)]
+pub struct IdentityProviderSpec {
+    /// The Gateway listeners that serve the issuer.
+    #[serde(rename = "parentRefs", default)]
+    pub parent_refs: Vec<ParentReference>,
+    /// The issuer URL (https), the `iss` of every token. Its host must be
+    /// served by one of `parentRefs`.
+    pub issuer: String,
+    pub upstream: UpstreamSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<ClaimsSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<TokensSpec>,
+    /// Which namespaces may register OIDCClients. None by default.
+    #[serde(rename = "allowedClients", default, skip_serializing_if = "Option::is_none")]
+    pub allowed_clients: Option<AllowedClients>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct UpstreamSpec {
+    pub oidc: UpstreamOidcSpec,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct UpstreamOidcSpec {
+    pub issuer: String,
+    #[serde(rename = "clientID")]
+    pub client_id: String,
+    /// A Secret in the IdentityProvider's namespace.
+    #[serde(rename = "clientSecretRef")]
+    pub client_secret_ref: SecretKeyRef,
+    /// Scopes asked of the upstream; `openid` is always added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SecretKeyRef {
+    pub name: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ClaimsSpec {
+    /// The upstream claim the issued `groups` claim is copied from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<ClaimFrom>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ClaimFrom {
+    pub from: String,
+}
+
+/// Lifetimes as Gateway API durations (`1h`, `30m`, `90s`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TokensSpec {
+    #[serde(rename = "accessTTL", default, skip_serializing_if = "Option::is_none")]
+    pub access_ttl: Option<String>,
+    #[serde(rename = "idTTL", default, skip_serializing_if = "Option::is_none")]
+    pub id_ttl: Option<String>,
+    #[serde(rename = "sessionTTL", default, skip_serializing_if = "Option::is_none")]
+    pub session_ttl: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AllowedClients {
+    pub namespaces: AllowedNamespaces,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AllowedNamespaces {
+    /// `None` (default), `Same`, `Selector` or `All`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// For `Selector`: namespaces carrying all of these labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<LabelSelector>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LabelSelector {
+    #[serde(rename = "matchLabels", default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub match_labels: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityProviderStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
+}
+
+#[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[kube(
+    group = "portus-gateway.dev",
+    version = "v1alpha1",
+    kind = "OIDCClient",
+    plural = "oidcclients",
+    namespaced,
+    status = "OIDCClientStatus",
+    derive = "Default"
+)]
+pub struct OIDCClientSpec {
+    #[serde(rename = "identityProviderRef")]
+    pub identity_provider_ref: IdentityProviderRef,
+    /// `Confidential` (default: has a secret) or `Public` (PKCE only).
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    #[serde(rename = "redirectURIs")]
+    pub redirect_uris: Vec<String>,
+    /// Only users in one of these groups may log in; empty = anyone.
+    #[serde(rename = "allowedGroups", default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_groups: Vec<String>,
+    /// Refuse code requests without PKCE. Default true; always true for a
+    /// Public client.
+    #[serde(rename = "requirePKCE", default, skip_serializing_if = "Option::is_none")]
+    pub require_pkce: Option<bool>,
+    /// The Secret Portus writes `client_id`, `client_secret` and `issuer`
+    /// into. Default `<name>-oidc`.
+    #[serde(rename = "secretName", default, skip_serializing_if = "Option::is_none")]
+    pub secret_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityProviderRef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct OIDCClientStatus {
+    #[serde(rename = "clientID", default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
+}

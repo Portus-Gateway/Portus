@@ -1,5 +1,7 @@
 #[cfg(feature = "jwks")]
 pub mod jwks;
+#[cfg(feature = "idp")]
+pub mod idp;
 
 pub mod proto {
     pub mod portus {
