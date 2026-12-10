@@ -7,8 +7,7 @@
 //! ring and a few retained batches hold, then the oldest are dropped and
 //! counted.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -19,6 +18,10 @@ use portus_types::proto::portus::ledger::v1::{KeyWatchRequest, UsageBatch, Usage
 use super::budget::Budgets;
 use super::keys::KeySet;
 use super::usage::{UsageRecord, UsageRing};
+
+/// Builds the gRPC endpoint for the ledger's address (TLS per the pod's
+/// settings); a parameter so tests can reach a plain-text address.
+type EndpointFor = fn(&str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Verified OAuth tokens remembered per pod.
 const TOKEN_CACHE_CAPACITY: usize = 65_536;
@@ -32,21 +35,47 @@ pub const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 pub const RETAINED_BATCHES: usize = 8;
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
-/// Where the drain task stands, for :9090.
-#[derive(Default)]
-pub struct LedgerStats {
-    pub batches_sent: AtomicU64,
-    pub records_sent: AtomicU64,
-    pub send_failures: AtomicU64,
-    /// Records discarded because retained batches overflowed during an outage.
-    pub records_discarded: AtomicU64,
+/// How the pod's link to the ledger stands, on the data plane's `/metrics`.
+/// A ledger outage does not fail requests (usage is buffered), so these are
+/// how it is noticed: alert on `proxy_ledger_connected{stream="keys"} == 0`
+/// or a growing `proxy_ledger_pending_records`.
+pub struct LedgerMetrics {
+    /// 1 while the stream is up. `keys`: the key-snapshot stream, held open
+    /// all the time. `usage`: whether the last usage report got through (0
+    /// until the first one does).
+    pub connected: prometheus::IntGaugeVec,
+    /// Usage records waiting to be sent: retained batches plus the ring.
+    pub pending_records: prometheus::IntGauge,
+    pub records_sent: prometheus::IntCounter,
+    pub send_failures: prometheus::IntCounter,
+    /// Records dropped because retained batches overflowed during an outage.
+    pub records_discarded: prometheus::IntCounter,
 }
+
+pub static METRICS: LazyLock<LedgerMetrics> = LazyLock::new(|| LedgerMetrics {
+    connected: prometheus::register_int_gauge_vec!(
+        "proxy_ledger_connected",
+        "1 while the stream to the ledger is up (keys: key snapshots; usage: the last usage report succeeded)",
+        &["stream"]
+    )
+    .expect("proxy_ledger_connected metric registration failed (duplicate?)"),
+    pending_records: prometheus::register_int_gauge!("proxy_ledger_pending_records", "Usage records not yet sent to the ledger")
+        .expect("proxy_ledger_pending_records metric registration failed (duplicate?)"),
+    records_sent: prometheus::register_int_counter!("proxy_ledger_records_sent_total", "Usage records the ledger accepted")
+        .expect("proxy_ledger_records_sent_total metric registration failed (duplicate?)"),
+    send_failures: prometheus::register_int_counter!("proxy_ledger_send_failures_total", "Usage reports that could not reach the ledger")
+        .expect("proxy_ledger_send_failures_total metric registration failed (duplicate?)"),
+    records_discarded: prometheus::register_int_counter!(
+        "proxy_ledger_records_discarded_total",
+        "Usage records dropped after the retained batches overflowed during a ledger outage"
+    )
+    .expect("proxy_ledger_records_discarded_total metric registration failed (duplicate?)"),
+});
 
 /// The pod's ring and the drain task feeding the ledger, plus the API key
 /// snapshot the ledger pushes back.
 pub struct LedgerReporter {
     pub ring: Arc<UsageRing>,
-    pub stats: Arc<LedgerStats>,
     /// Replaced whole on every snapshot; empty until the first arrives, so
     /// key-requiring routes fail closed while the ledger is unreachable.
     pub keys: Arc<ArcSwap<KeySet>>,
@@ -90,15 +119,15 @@ impl LedgerReporter {
         let node = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
         let reporter = Arc::new(Self {
             ring: Arc::new(UsageRing::new(RING_CAPACITY)),
-            stats: Arc::new(LedgerStats::default()),
             keys: Arc::new(ArcSwap::from_pointee(KeySet::default())),
             budgets: Budgets::start(addr.clone(), node.clone()),
             tokens: Arc::new(super::jwt::TokenCache::new(TOKEN_CACHE_CAPACITY)),
             addr: addr.clone(),
             node: node.clone(),
         });
-        tokio::spawn(drain_loop(addr.clone(), node.clone(), Arc::clone(&reporter.ring), Arc::clone(&reporter.stats)));
-        tokio::spawn(watch_keys_loop(addr, node, Arc::clone(&reporter.keys)));
+        let endpoint_for: EndpointFor = crate::config_receiver::grpc_client_endpoint;
+        tokio::spawn(drain_loop(addr.clone(), node.clone(), Arc::clone(&reporter.ring), endpoint_for));
+        tokio::spawn(watch_keys_loop(addr, node, Arc::clone(&reporter.keys), endpoint_for));
         log::info!("usage records are reported to the ledger at {}", reporter_addr_for_log());
         reporter
     }
@@ -189,7 +218,9 @@ pub fn to_wire(r: &UsageRecord) -> WireRecord {
     }
 }
 
-async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, stats: Arc<LedgerStats>) {
+async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, endpoint_for: EndpointFor) {
+    let m = &*METRICS;
+    m.connected.with_label_values(&["usage"]).set(0);
     let mut client: Option<LedgerIngestClient<tonic::transport::Channel>> = None;
     let mut pending: std::collections::VecDeque<Vec<WireRecord>> = std::collections::VecDeque::new();
     let mut backoff = Duration::from_secs(1);
@@ -206,13 +237,14 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, stats: Arc
         }
         while pending.len() > RETAINED_BATCHES {
             if let Some(dropped) = pending.pop_front() {
-                stats.records_discarded.fetch_add(dropped.len() as u64, Ordering::Relaxed);
+                m.records_discarded.inc_by(dropped.len() as u64);
             }
         }
+        m.pending_records.set((pending.iter().map(Vec::len).sum::<usize>() + ring.len()) as i64);
         let Some(batch) = pending.front() else { continue };
 
         if client.is_none() {
-            match crate::config_receiver::grpc_client_endpoint(&addr) {
+            match endpoint_for(&addr) {
                 Ok(endpoint) => match endpoint.connect().await {
                     Ok(channel) => client = Some(LedgerIngestClient::new(channel)),
                     Err(e) => {
@@ -221,13 +253,15 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, stats: Arc
                 },
                 Err(e) => {
                     log::error!("ledger endpoint {addr} is invalid: {e}; usage records will be discarded");
+                    m.send_failures.inc();
                     tokio::time::sleep(RETRY_MAX).await;
                     continue;
                 }
             }
         }
         let Some(c) = client.as_mut() else {
-            stats.send_failures.fetch_add(1, Ordering::Relaxed);
+            m.send_failures.inc();
+            m.connected.with_label_values(&["usage"]).set(0);
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(RETRY_MAX);
             continue;
@@ -237,13 +271,15 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, stats: Arc
             Ok(_) => {
                 let sent = batch.len() as u64;
                 pending.pop_front();
-                stats.batches_sent.fetch_add(1, Ordering::Relaxed);
-                stats.records_sent.fetch_add(sent, Ordering::Relaxed);
+                m.records_sent.inc_by(sent);
+                m.connected.with_label_values(&["usage"]).set(1);
+                m.pending_records.set((pending.iter().map(Vec::len).sum::<usize>() + ring.len()) as i64);
                 backoff = Duration::from_secs(1);
             }
             Err(e) => {
                 log::warn!("ledger report failed: {e}; {} batches retained", pending.len());
-                stats.send_failures.fetch_add(1, Ordering::Relaxed);
+                m.send_failures.inc();
+                m.connected.with_label_values(&["usage"]).set(0);
                 client = None;
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(RETRY_MAX);
@@ -254,10 +290,12 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, stats: Arc
 
 /// Hold a key-snapshot stream open to the ledger, applying each newer
 /// snapshot; reconnect with backoff when it drops.
-async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>) {
+async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>, endpoint_for: EndpointFor) {
+    let connected = METRICS.connected.with_label_values(&["keys"]);
+    connected.set(0);
     let mut backoff = Duration::from_secs(1);
     loop {
-        let endpoint = match crate::config_receiver::grpc_client_endpoint(&addr) {
+        let endpoint = match endpoint_for(&addr) {
             Ok(e) => e,
             Err(e) => {
                 log::error!("ledger endpoint {addr} is invalid: {e}; API keys cannot be validated");
@@ -272,6 +310,7 @@ async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>)
         match stream {
             Ok(response) => {
                 backoff = Duration::from_secs(1);
+                connected.set(1);
                 let mut inbound = response.into_inner();
                 // The first message of a stream is the ledger's current truth,
                 // whatever version number it carries (the ledger may have
@@ -295,6 +334,7 @@ async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>)
                         }
                     }
                 }
+                connected.set(0);
             }
             Err(e) => log::warn!(
                 "cannot watch API keys at {addr}: {e}; retrying in {backoff:?}. Until a snapshot arrives every key is refused (401). \
@@ -311,6 +351,60 @@ mod tests {
     use super::*;
     use crate::ai::usage::{Dialect, Tokens};
     use arrayvec::ArrayString;
+
+    /// A ledger address nothing listens on.
+    fn dead_ledger() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr.to_string()
+    }
+
+    fn plain_text(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?)
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_ledger_shows_on_metrics_not_only_in_the_log() {
+        let ring = Arc::new(UsageRing::new(16));
+        ring.push(UsageRecord {
+            ts_unix_micros: 0,
+            duration_micros: 0,
+            status: 200,
+            dialect: Dialect::Anthropic,
+            stream: false,
+            provider: UsageRecord::name("anthropic"),
+            route_host: UsageRecord::name("llm.example.com"),
+            requested_model: ArrayString::new(),
+            served_model: ArrayString::new(),
+            tokens: None,
+            tenant: ArrayString::new(),
+            subject: ArrayString::new(),
+            request_bytes: 0,
+            response_bytes: 0,
+            key_id: 0,
+            request_id: 1,
+            refusal: None,
+            rule: ArrayString::new(),
+            client_request_id: ArrayString::new(),
+            first_byte_micros: 0,
+            on_behalf_of: ArrayString::new(),
+        });
+        let (drain, keys) = (
+            tokio::spawn(drain_loop(dead_ledger(), "n".into(), Arc::clone(&ring), plain_text)),
+            tokio::spawn(watch_keys_loop(dead_ledger(), "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), plain_text)),
+        );
+        let failures = METRICS.send_failures.get();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        drain.abort();
+        keys.abort();
+        assert_eq!(METRICS.connected.with_label_values(&["usage"]).get(), 0);
+        assert_eq!(METRICS.connected.with_label_values(&["keys"]).get(), 0);
+        assert!(METRICS.pending_records.get() >= 1, "the buffered record is counted");
+        assert!(METRICS.send_failures.get() > failures, "the failed report is counted");
+        let text = prometheus::TextEncoder::new().encode_to_string(&prometheus::gather()).unwrap();
+        assert!(text.contains("proxy_ledger_connected{stream=\"keys\"} 0"), "exported on /metrics");
+    }
 
     #[test]
     fn declared_policies_carry_the_route_limit_not_a_key_override() {

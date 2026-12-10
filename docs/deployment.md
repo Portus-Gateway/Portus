@@ -232,17 +232,24 @@ The dataplane exposes Prometheus metrics on port 9090 (configurable via `datapla
 | `proxy_request_duration_seconds` | Histogram | `host`, `protocol` | Request latency. Buckets: 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 5s, 30s |
 | `proxy_routes_loaded` | Gauge | -- | Number of routes in the current route map |
 | `proxy_endpoints_loaded` | Gauge | `service` | Number of endpoints per backend service |
-| `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config applied with validation warnings) |
+| `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config applied despite a failed validation check) |
 | `proxy_tls_cert_expiry_seconds` | Gauge | -- | TLS certificate expiry as unix timestamp |
 | `proxy_upstream_connect_errors_total` | Counter | `service` | Upstream connection failures per service |
 | `proxy_rate_limit_rejected_total` | Counter | `host` | Rate limit rejections; the `host` label carries the route's backend service, matching `proxy_requests_total` |
 | `proxy_circuit_breaker_state` | Gauge | `service` | Circuit breaker state per service: 0=closed, 1=open, 2=half-open |
 | `config_last_update_timestamp` | Gauge | -- | Unix timestamp of the last config update from the controller |
 | `grpc_stream_connected` | Gauge | -- | 1 if the gRPC stream to the controller is connected, 0 if disconnected |
+| `proxy_ledger_connected` | Gauge | `stream` | AI gateway only. `keys`: 1 while the key-snapshot stream to the ledger is open (held all the time). `usage`: 1 when the last usage report reached the ledger (0 until the first one does) |
+| `proxy_ledger_pending_records` | Gauge | -- | Usage records buffered for the ledger and not yet sent |
+| `proxy_ledger_records_sent_total` | Counter | -- | Usage records the ledger accepted |
+| `proxy_ledger_send_failures_total` | Counter | -- | Usage reports that could not reach the ledger |
+| `proxy_ledger_records_discarded_total` | Counter | -- | Usage records dropped because the buffer overflowed during a ledger outage |
 
 #### Key Metrics to Alert On
 
 The two most important operational metrics are `grpc_stream_connected` and `config_last_update_timestamp`. If `grpc_stream_connected` drops to 0 and stays there, the dataplane is running on stale config. If `config_last_update_timestamp` stops advancing, the compilation loop in the controller may have stalled (see Troubleshooting below).
+
+With the AI gateway on, also alert on `proxy_ledger_connected{stream="keys"} == 0` and on a growing `proxy_ledger_pending_records`. A ledger outage does not fail requests (usage is buffered, then the oldest is dropped and counted in `proxy_ledger_records_discarded_total`), so the metrics are where it shows. Keys issued while the ledger is unreachable do not reach the data plane.
 
 `proxy_tls_cert_expiry_seconds` is useful for certificate rotation monitoring. The dataplane hot-reloads TLS certs without restart -- the controller pushes new certs over the gRPC stream and the dataplane swaps them atomically via `ArcSwap`. But if the controller isn't sending updated certs, this metric will tell you how much time you have.
 
