@@ -273,3 +273,6 @@ ExtAuthPolicy, namespace: <policy namespace>}` and `to: {group: "", kind: Servic
 Without one the route refuses every request with `500` (it is never left open) and the
 policy reports `ResolvedRefs: False`, reason `RefNotPermitted`. Connections to the service
 are plain HTTP and kept alive.
+
+To ask a service for every request a Gateway listener accepts, before route matching, use
+a listener `ExternalAuth` filter ([listener-filters.md](listener-filters.md)).
