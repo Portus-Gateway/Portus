@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
 ### Added
 - Gateway listener filters (Gateway API v1.7 experimental, GEP-5224) on HTTP and HTTPS listeners, run in order before route matching: `ExternalAuth` over HTTP, and `ExtensionRef` to the new `RequestFilter` kind (`portus-gateway.dev/v1alpha1`), which sets a request header or verifies a JWT as JWTAuthPolicy does. gRPC authorization, `forwardBody` and filters on ListenerSet listeners are rejected with `UnsupportedValue`. See `docs/listener-filters.md`.
 
