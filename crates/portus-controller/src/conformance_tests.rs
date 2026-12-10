@@ -286,6 +286,7 @@ mod tests {
                 name: name.to_string(),
                 namespace: ns.to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "http".to_string(),
                     port: 80,
                     protocol: "HTTP".to_string(),
@@ -334,6 +335,7 @@ mod tests {
                 name: name.to_string(),
                 namespace: ns.to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "http".to_string(),
                     port: 80,
                     protocol: "HTTP".to_string(),
@@ -384,6 +386,7 @@ mod tests {
         let listener_states: Vec<ListenerState> = listeners
             .iter()
             .map(|(lname, lhost)| ListenerState {
+                filters: Vec::new(),
                 name: (*lname).to_string(),
                 port,
                 protocol: "HTTP".to_string(),
@@ -1820,6 +1823,7 @@ mod tests {
                 namespace: "default".to_string(),
                 listeners: vec![
                     ListenerState {
+                        filters: Vec::new(),
                         name: "api".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -1835,6 +1839,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "web".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -2104,6 +2109,7 @@ mod tests {
                 name: "gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "http".to_string(),
                     port: 80,
                     protocol: "HTTP".to_string(),
@@ -2206,6 +2212,7 @@ mod tests {
                 namespace: "default".to_string(),
                 listeners: vec![
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-1".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -2221,6 +2228,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-2".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -2236,6 +2244,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-3".to_string(),
                         port: 8080,
                         protocol: "HTTP".to_string(),
@@ -2251,6 +2260,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-4".to_string(),
                         port: 8080,
                         protocol: "HTTP".to_string(),
@@ -2266,6 +2276,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-5".to_string(),
                         port: 8090,
                         protocol: "HTTP".to_string(),
@@ -2486,6 +2497,7 @@ mod tests {
                 namespace: "default".to_string(),
                 listeners: vec![
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-1".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -2501,6 +2513,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-2".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -2516,6 +2529,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-3".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -2531,6 +2545,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-4".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -3022,6 +3037,7 @@ mod tests {
                 namespace: "default".to_string(),
                 listeners: vec![
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-1".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -3037,6 +3053,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-2".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -3052,6 +3069,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-3".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -3067,6 +3085,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "listener-4".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -5636,6 +5655,7 @@ mod tests {
         )];
         vec![
             ListenerState {
+                filters: Vec::new(),
                 name: "https".to_string(),
                 port: 443,
                 protocol: "HTTPS".to_string(),
@@ -5651,6 +5671,7 @@ mod tests {
                 tls_mode: Some("Terminate".to_string()),
             },
             ListenerState {
+                filters: Vec::new(),
                 name: "https-with-hostname".to_string(),
                 port: 443,
                 protocol: "HTTPS".to_string(),
@@ -5666,6 +5687,7 @@ mod tests {
                 tls_mode: Some("Terminate".to_string()),
             },
             ListenerState {
+                filters: Vec::new(),
                 name: "https-with-wildcard-hostname".to_string(),
                 port: 443,
                 protocol: "HTTPS".to_string(),
@@ -5681,6 +5703,7 @@ mod tests {
                 tls_mode: Some("Terminate".to_string()),
             },
             ListenerState {
+                filters: Vec::new(),
                 name: "https-with-hostname-matching-wildcard".to_string(),
                 port: 443,
                 protocol: "HTTPS".to_string(),
@@ -5819,6 +5842,7 @@ mod tests {
 
 fn make_http_listener(name: &str, port: u16, hostname: Option<&str>) -> crate::store::ListenerState {
     crate::store::ListenerState {
+        filters: Vec::new(),
         name: name.to_string(),
         port,
         protocol: "HTTP".to_string(),
@@ -5925,6 +5949,7 @@ fn insert_http_route_multi_parent(
     fn client_validation_gateway(store: &ConfigStore, ns: &str, name: &str) {
         let cert_ref = vec![(ns.to_string(), "tls-validity-checks-certificate".to_string())];
         let https = |lname: &str, port: u16, hostname: Option<&str>| ListenerState {
+            filters: Vec::new(),
             name: lname.to_string(),
             port,
             protocol: "HTTPS".to_string(),

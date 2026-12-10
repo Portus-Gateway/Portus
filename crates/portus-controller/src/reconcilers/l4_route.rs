@@ -425,6 +425,7 @@ mod tests {
 
     fn make_listener(name: &str, protocol: &str, port: u16, accepted: bool) -> ListenerState {
         ListenerState {
+            filters: Vec::new(),
             name: name.to_string(),
             port,
             protocol: protocol.to_string(),

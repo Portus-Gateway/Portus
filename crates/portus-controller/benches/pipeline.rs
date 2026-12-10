@@ -30,6 +30,7 @@ fn setup_gateway_with_hostname(
             name: name.to_string(),
             namespace: ns.to_string(),
             listeners: vec![ListenerState {
+                filters: Vec::new(),
                 name: "http".to_string(),
                 port: 80,
                 protocol: "HTTP".to_string(),

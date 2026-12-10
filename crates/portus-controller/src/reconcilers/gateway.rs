@@ -416,6 +416,10 @@ fn evaluate_gateway(
         let mut tls_cert_refs: Vec<(String, String)> = Vec::new();
 
         let mut conditions = Vec::new();
+        // Listener filters (GEP-5224): what Portus cannot run rejects the
+        // listener; an unresolved reference fails ResolvedRefs (and the
+        // filter fails closed in the data plane).
+        let filter_resolution = crate::reconcilers::listener_filters::resolve(store, namespace, l);
 
         if !gc_accepted {
             // GatewayClass not accepted -- reject all listeners
@@ -444,6 +448,11 @@ fn evaluate_gateway(
                         generation,
                     ));
                 }
+            }
+
+            if accepted && let Some((reason, message)) = &filter_resolution.rejected {
+                accepted = false;
+                conditions.push(status::build_condition("Accepted", false, reason, message, generation));
             }
 
             if accepted {
@@ -628,6 +637,11 @@ fn evaluate_gateway(
         if !client_validation_message.is_empty() {
             resolved_refs_message = client_validation_message.as_str();
         }
+        if resolved_refs && let Some((reason, message)) = &filter_resolution.unresolved {
+            resolved_refs = false;
+            resolved_refs_reason = reason;
+            resolved_refs_message = message.as_str();
+        }
 
         // Programmed check: once the compiler has produced config, the listener is
         // considered programmed. The data plane DaemonSet binds all configured ports
@@ -734,6 +748,7 @@ fn evaluate_gateway(
             allowed_routes,
             tls_cert_refs,
             tls_mode,
+            filters: filter_resolution.filters,
         });
 
         per_listener_conditions.push((l.name.clone(), conditions, supported_kinds));
@@ -1592,6 +1607,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
     fn make_listener_spec(name: &str, port: u16, protocol: &str, hostname: Option<&str>) -> crate::gateway_types::Listener {
         crate::gateway_types::Listener {
+            filters: None,
             name: name.to_string(),
             port,
             protocol: protocol.to_string(),
@@ -1777,6 +1793,63 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let entry = store.gateways.get(&key).unwrap();
         assert_eq!(entry.listeners.len(), 1);
         assert_eq!(entry.generation, 1);
+    }
+
+    fn listener_with_filter(name: &str, filter: crate::gateway_types::ListenerFilter) -> crate::gateway_types::Listener {
+        crate::gateway_types::Listener {
+            filters: Some(crate::gateway_types::ListenerFilters { requests: vec![filter] }),
+            ..make_listener_spec(name, 80, "HTTP", Some(&format!("{name}.example.com")))
+        }
+    }
+
+    fn ext_auth_filter(service: &str, protocol: &str) -> crate::gateway_types::ListenerFilter {
+        crate::gateway_types::ListenerFilter {
+            type_: "ExternalAuth".to_string(),
+            external_auth: Some(crate::gateway_types::HTTPExternalAuthFilter {
+                protocol: protocol.to_string(),
+                backend_ref: crate::gateway_types::BackendObjectReference { name: service.to_string(), port: Some(9000), ..Default::default() },
+                ..Default::default()
+            }),
+            extension_ref: None,
+        }
+    }
+
+    /// GEP-5224 status: an unresolved filter ref fails ResolvedRefs with the
+    /// filter named and keeps the listener accepted (it fails closed); a
+    /// filter Portus cannot run rejects the listener; neighbours are untouched.
+    #[test]
+    fn test_listener_filter_status_follows_gep_5224() {
+        let store = make_store_with_class();
+        store.service_port_map.insert(crate::store::ServiceKey { namespace: "default".into(), name: "authz".into(), port: 9000 }, 9000);
+        let listeners = vec![
+            listener_with_filter("good", ext_auth_filter("authz", "HTTP")),
+            listener_with_filter("missing", ext_auth_filter("nope", "HTTP")),
+            listener_with_filter("grpc", ext_auth_filter("authz", "GRPC")),
+            make_listener_spec("plain", 80, "HTTP", Some("plain.example.com")),
+        ];
+        let (state, per_listener, _) =
+            evaluate_gateway("my-gw", "default", 1, "my-class", &listeners, &GatewayTlsState::default(), None, Vec::new(), &store);
+        let cond = |listener: &str, type_: &str| {
+            let (_, conds, _) = per_listener.iter().find(|(n, _, _)| n == listener).unwrap();
+            let c = conds.iter().find(|c| c.type_ == type_).unwrap();
+            (c.status.clone(), c.reason.clone(), c.message.clone())
+        };
+        assert_eq!(cond("good", "Accepted").1, "Accepted");
+        assert_eq!(cond("good", "ResolvedRefs").1, "ResolvedRefs");
+        assert!(matches!(&state.listeners[0].filters[..], [crate::store::ListenerFilterState::ExtAuth { service_name, .. }] if service_name == "authz"));
+
+        let (status, reason, message) = cond("missing", "ResolvedRefs");
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "InvalidListenerFilterRef"));
+        assert!(message.starts_with("filters.requests[0]: "), "{message}");
+        assert_eq!(cond("missing", "Accepted").0, "True");
+        assert_eq!(state.listeners[1].filters, vec![crate::store::ListenerFilterState::Unresolved]);
+
+        let (status, reason, _) = cond("grpc", "Accepted");
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "UnsupportedValue"));
+        assert!(!state.listeners[2].accepted);
+
+        assert_eq!(cond("plain", "Accepted").1, "Accepted");
+        assert_eq!(cond("plain", "ResolvedRefs").1, "ResolvedRefs", "no filter reasons on a listener without filters");
     }
 
     #[test]
@@ -1965,6 +2038,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             name: "gw".to_string(),
         };
         let listener1 = crate::store::ListenerState {
+            filters: Vec::new(),
             name: "listener-1".to_string(),
             port: 80,
             protocol: "HTTP".to_string(),
@@ -2108,6 +2182,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             name: "gw".to_string(),
         };
         let listener = crate::store::ListenerState {
+            filters: Vec::new(),
             name: "http".to_string(),
             port: 80,
             protocol: "HTTP".to_string(),
@@ -2211,6 +2286,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         };
 
         let listener_terminate = crate::store::ListenerState {
+            filters: Vec::new(),
             name: "tls-terminate".to_string(),
             port: 8883,
             protocol: "TLS".to_string(),
@@ -2227,6 +2303,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         };
 
         let listener_passthrough = crate::store::ListenerState {
+            filters: Vec::new(),
             name: "tls-passthrough".to_string(),
             port: 8883,
             protocol: "TLS".to_string(),

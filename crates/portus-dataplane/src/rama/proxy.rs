@@ -611,6 +611,9 @@ impl ProxyService {
         {
             headers.insert(HOST, v);
         }
+        if let Some(listener) = &plan.listener_headers {
+            listener.apply(&mut HeadersMut(&mut headers));
+        }
         plan.request_headers.apply(&mut HeadersMut(&mut headers));
         if let Some(auth) = &plan.auth_headers {
             auth.apply(&mut HeadersMut(&mut headers));

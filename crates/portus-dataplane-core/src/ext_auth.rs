@@ -51,14 +51,30 @@ static CLIENT: LazyLock<Client<HttpConnector, Empty<Bytes>>> = LazyLock::new(|| 
     Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector)
 });
 
-/// A route's ExtAuthPolicy.
+/// How the check request is shaped and judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckStyle {
+    /// ExtAuthPolicy (forward-auth): a `GET` to `path` with the client's
+    /// headers and `X-Forwarded-*`; any 2xx allows.
+    ForwardAuth,
+    /// Gateway API `ExternalAuth` with `protocol: HTTP`: the original method
+    /// to `path` + the original path, with `Host`, `Authorization`,
+    /// `Content-Length: 0` and the allowed headers; only a 200 allows. An
+    /// empty response list copies every answer header but `Host`.
+    Gateway,
+}
+
+/// A route's ExtAuthPolicy, or a listener's ExternalAuth filter.
 #[derive(Debug)]
 pub struct ExtAuth {
     /// The authorization Service (a `ProxySnapshot::lbs` key with `port`).
     /// Empty when the reference was not permitted: every request is refused.
     pub service_name: Arc<str>,
     pub port: u16,
+    /// The check path ([`CheckStyle::ForwardAuth`]) or the prefix put before
+    /// the original path ([`CheckStyle::Gateway`]).
     pub path: String,
+    pub style: CheckStyle,
     pub timeout: Duration,
     pub fail_open: bool,
     /// Client headers sent to the service; `None` sends all of them.
@@ -115,12 +131,19 @@ impl ExtAuth {
             }
         };
         let (parts, body) = response.into_parts();
-        if parts.status.is_success() {
-            let set = self
-                .response_headers
-                .iter()
-                .flat_map(|name| parts.headers.get_all(name).iter().map(move |v| (name.clone(), v.clone())))
-                .collect();
+        let allowed = match self.style {
+            CheckStyle::ForwardAuth => parts.status.is_success(),
+            CheckStyle::Gateway => parts.status == http::StatusCode::OK,
+        };
+        if allowed {
+            let set = if self.style == CheckStyle::Gateway && self.response_headers.is_empty() {
+                parts.headers.iter().filter(|(n, _)| !is_hop_header(n.as_str())).map(|(n, v)| (n.clone(), v.clone())).collect()
+            } else {
+                self.response_headers
+                    .iter()
+                    .flat_map(|name| parts.headers.get_all(name).iter().map(move |v| (name.clone(), v.clone())))
+                    .collect()
+            };
             return Decision::Allow(Arc::new(set));
         }
         let body = match tokio::time::timeout(self.timeout, Limited::new(body, MAX_DENIAL_BODY).collect()).await {
@@ -141,6 +164,35 @@ impl ExtAuth {
     }
 
     fn request<H: RequestHeaders + ?Sized>(&self, endpoint: SocketAddr, original: &Original<'_, H>) -> Result<http::Request<Empty<Bytes>>, http::Error> {
+        match self.style {
+            CheckStyle::ForwardAuth => self.forward_auth_request(endpoint, original),
+            CheckStyle::Gateway => self.gateway_request(endpoint, original),
+        }
+    }
+
+    fn gateway_request<H: RequestHeaders + ?Sized>(&self, endpoint: SocketAddr, original: &Original<'_, H>) -> Result<http::Request<Empty<Bytes>>, http::Error> {
+        let method = Method::from_bytes(original.method.as_bytes())?;
+        let prefix = self.path.trim_end_matches('/');
+        let mut builder = http::Request::builder().method(method).uri(format!("http://{endpoint}{prefix}{}", original.path_and_query));
+        let headers = builder.headers_mut().expect("a fresh builder has headers");
+        let always = [http::header::AUTHORIZATION];
+        let allowed = self.request_headers.as_deref().unwrap_or(&[]);
+        original.headers.for_each(&mut |name, value| {
+            let wanted = always.iter().chain(allowed).any(|h| h.as_str().eq_ignore_ascii_case(name)) && !is_hop_header(name);
+            if wanted
+                && let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_bytes(value))
+            {
+                headers.append(n, v);
+            }
+        });
+        if let Ok(v) = HeaderValue::from_str(original.host) {
+            headers.insert(http::header::HOST, v);
+        }
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        builder.body(Empty::new())
+    }
+
+    fn forward_auth_request<H: RequestHeaders + ?Sized>(&self, endpoint: SocketAddr, original: &Original<'_, H>) -> Result<http::Request<Empty<Bytes>>, http::Error> {
         let mut builder = http::Request::builder().method(Method::GET).uri(format!("http://{endpoint}{}", self.path));
         let headers = builder.headers_mut().expect("a fresh builder has headers");
         original.headers.for_each(&mut |name, value| {
@@ -210,6 +262,7 @@ mod tests {
             path: "/oauth2/auth".to_string(),
             timeout: Duration::from_millis(timeout_ms),
             fail_open,
+            style: CheckStyle::ForwardAuth,
             request_headers: None,
             response_headers: Arc::new(vec![HeaderName::from_static("x-auth-request-user"), HeaderName::from_static("x-auth-request-groups")]),
         }
@@ -283,6 +336,70 @@ mod tests {
         let refused = ExtAuth { service_name: Arc::from(""), ..ext_auth(100, true) };
         let Decision::Deny(reply) = refused.check(None, &original(&h)).await else { panic!("expected deny") };
         assert_eq!(reply.status, 500, "a reference that is not permitted never fails open");
+    }
+
+    fn gateway_style(prefix: &str, allowed: &[&'static str], response: &[&'static str]) -> ExtAuth {
+        ExtAuth {
+            style: CheckStyle::Gateway,
+            path: prefix.to_string(),
+            request_headers: Some(allowed.iter().map(|h| HeaderName::from_static(h)).collect()),
+            response_headers: Arc::new(response.iter().map(|h| HeaderName::from_static(h)).collect()),
+            ..ext_auth(1000, false)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gateway_style_sends_the_original_method_and_the_prefixed_path() {
+        let (addr, seen) = service("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", Duration::ZERO).await;
+        let mut h = headers();
+        h.insert("x-tenant", HeaderValue::from_static("acme"));
+        let auth = gateway_style("/authz", &["x-tenant"], &[]);
+        assert!(matches!(auth.check(Some(&pool_for(addr)), &original(&h)).await, Decision::Allow(_)));
+        let request = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(request.starts_with("post /authz/orders?id=7 http/1.1\r\n"), "{request}");
+        for line in ["host: app.example.com", "authorization: bearer t", "content-length: 0", "x-tenant: acme"] {
+            assert!(request.contains(line), "missing {line:?} in {request}");
+        }
+        assert!(!request.contains("cookie:"), "headers outside the allow list stay home: {request}");
+        assert!(!request.contains("x-forwarded-"), "the forward-auth headers belong to the other style: {request}");
+        assert!(!request.contains("content-length: 5"), "the body is not forwarded, so its length is not either");
+    }
+
+    #[tokio::test]
+    async fn the_gateway_style_without_a_prefix_keeps_the_path_as_sent() {
+        let (addr, seen) = service("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", Duration::ZERO).await;
+        let h = headers();
+        assert!(matches!(gateway_style("", &[], &[]).check(Some(&pool_for(addr)), &original(&h)).await, Decision::Allow(_)));
+        assert!(seen.lock().unwrap()[0].to_ascii_lowercase().starts_with("post /orders?id=7 http/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn the_gateway_style_allows_on_200_only() {
+        let (addr, _) = service("HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\n\r\nno", Duration::ZERO).await;
+        let h = headers();
+        let Decision::Deny(reply) = gateway_style("", &[], &[]).check(Some(&pool_for(addr)), &original(&h)).await else {
+            panic!("a 202 is not a 200")
+        };
+        assert_eq!(reply.status, 202);
+        assert_eq!(&reply.body[..], b"no");
+    }
+
+    #[tokio::test]
+    async fn the_gateway_style_without_a_response_list_copies_every_header_but_host() {
+        let (addr, _) = service(
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nx-user: alice\r\nhost: evil.example.com\r\nconnection: keep-alive\r\n\r\n",
+            Duration::ZERO,
+        )
+        .await;
+        let h = headers();
+        let Decision::Allow(set) = gateway_style("", &[], &[]).check(Some(&pool_for(addr)), &original(&h)).await else { panic!("expected allow") };
+        let names: Vec<&str> = set.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["x-user"], "host, framing and hop headers are never copied");
+
+        let (addr, _) = service("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nx-user: alice\r\nx-other: 1\r\n\r\n", Duration::ZERO).await;
+        let Decision::Allow(set) = gateway_style("", &[], &["x-other"]).check(Some(&pool_for(addr)), &original(&h)).await else { panic!("expected allow") };
+        let names: Vec<&str> = set.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["x-other"], "a list limits the copy");
     }
 
     #[tokio::test]

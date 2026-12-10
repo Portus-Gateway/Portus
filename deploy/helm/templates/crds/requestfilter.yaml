@@ -1,0 +1,113 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    # A CRD deletion deletes every object of its kind: uninstall keeps them.
+    helm.sh/resource-policy: keep
+  name: requestfilters.portus-gateway.dev
+spec:
+  group: portus-gateway.dev
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Accepted
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Accepted")].status
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            A pre-routing step for a Gateway listener's filters.requests
+            (Gateway API GEP-5224), named by an ExtensionRef with group
+            portus-gateway.dev and kind RequestFilter. Exactly one of
+            setRequestHeader and jwt is set.
+          properties:
+            spec:
+              type: object
+              x-kubernetes-validations:
+                - message: exactly one of setRequestHeader and jwt must be set
+                  rule: has(self.setRequestHeader) != has(self.jwt)
+              properties:
+                setRequestHeader:
+                  type: object
+                  description: Set a request header before routes are matched. Host cannot be set.
+                  required: [name, value]
+                  properties:
+                    name:
+                      type: string
+                      pattern: "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
+                    value:
+                      type: string
+                      maxLength: 4096
+                jwt:
+                  type: object
+                  description: A bearer token must verify against one provider (401 otherwise); its claims become request headers routes can match on.
+                  required: [providers]
+                  properties:
+                    providers:
+                      type: array
+                      minItems: 1
+                      maxItems: 8
+                      items:
+                        type: object
+                        required: [issuer]
+                        properties:
+                          issuer:
+                            type: string
+                            description: The iss claim tokens carry; an http(s) URL.
+                            pattern: '^https?://'
+                          audiences:
+                            type: array
+                            description: Accepted aud values (any one). Empty accepts any audience.
+                            items:
+                              type: string
+                          jwksUri:
+                            type: string
+                            description: Where the issuer publishes its keys. Found by OpenID discovery when unset.
+                            pattern: '^https?://'
+                          claimToHeaders:
+                            type: array
+                            description: Claims copied into request headers. Client-supplied copies of these headers are removed.
+                            items:
+                              type: object
+                              required: [claim, header]
+                              properties:
+                                claim:
+                                  type: string
+                                  minLength: 1
+                                header:
+                                  type: string
+                                  pattern: "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
+            status:
+              type: object
+              properties:
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+  scope: Namespaced
+  names:
+    plural: requestfilters
+    singular: requestfilter
+    kind: RequestFilter
+    listKind: RequestFilterList
+{{- end }}

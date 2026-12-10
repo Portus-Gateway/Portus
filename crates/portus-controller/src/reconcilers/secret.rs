@@ -123,6 +123,7 @@ mod tests {
             name: name.to_string(),
             namespace: ns.to_string(),
             listeners: vec![ListenerState {
+                filters: Vec::new(),
                 name: "https".to_string(),
                 port: 443,
                 protocol: "HTTPS".to_string(),

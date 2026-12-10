@@ -218,6 +218,37 @@ pub struct ClaimToHeader {
     pub header: String,
 }
 
+// ---- RequestFilter ----
+
+/// The target of a Gateway listener filter's `extensionRef` (GEP-5224):
+/// a pre-routing step that runs before route matching. Exactly one of
+/// `setRequestHeader` and `jwt` is set.
+#[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[kube(
+    group = "portus-gateway.dev",
+    version = "v1alpha1",
+    kind = "RequestFilter",
+    plural = "requestfilters",
+    namespaced,
+    status = "PolicyStatus",
+    derive = "Default"
+)]
+pub struct RequestFilterSpec {
+    /// Set a request header (not `Host`) before routes are matched.
+    #[serde(rename = "setRequestHeader", default, skip_serializing_if = "Option::is_none")]
+    pub set_request_header: Option<SetRequestHeaderSpec>,
+    /// A bearer token must verify against one provider; its claims become
+    /// request headers that routes can match on. Refused with 401 otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt: Option<JwtSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SetRequestHeaderSpec {
+    pub name: String,
+    pub value: String,
+}
+
 // ---- ExtAuthPolicy ----
 
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -491,7 +522,7 @@ mod crd_manifest_tests {
         }
         of!(RateLimitPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy,
             ExtAuthPolicy, RetryPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy, CORSPolicy,
-            TimeoutPolicy, AIProvider, AIRoute, AIUsagePolicy)
+            TimeoutPolicy, AIProvider, AIRoute, AIUsagePolicy, RequestFilter)
     }
 
     /// The chart's CRD manifests with the `crds.install` guard stripped.
@@ -510,8 +541,8 @@ mod crd_manifest_tests {
         out
     }
 
-    /// Every CRD stores the version the controller watches and still serves
-    /// the deprecated v1alpha1 with the same schema, so objects written
+    /// Every CRD stores the version the controller watches; a promoted one
+    /// still serves the deprecated v1alpha1 with the same schema, so objects written
     /// before the promotion keep working without a conversion webhook.
     #[test]
     fn chart_crds_store_the_watched_version_and_serve_v1alpha1_unchanged() {
@@ -527,6 +558,11 @@ mod crd_manifest_tests {
             assert_eq!(storage.len(), 1, "{file}");
             assert_eq!(storage[0]["name"], version.as_str(), "{file}: stores what the controller watches");
             assert_eq!(storage[0]["served"], true, "{file}");
+            if version == "v1alpha1" {
+                // A kind that has not been promoted yet stores v1alpha1 itself.
+                assert_eq!(versions.len(), 1, "{file}");
+                continue;
+            }
             let alpha = versions.iter().find(|v| v["name"] == "v1alpha1").unwrap_or_else(|| panic!("{file}: v1alpha1 dropped"));
             assert_eq!(alpha["served"], true, "{file}");
             assert_eq!(alpha["deprecated"], true, "{file}");

@@ -26,7 +26,7 @@ use crate::router::{
     detect_misdirected_request, extract_client_ip, header_str, listener_scheme_and_port,
     lookup_domain_wildcard_bucket, select_listener_bucket, select_weighted_backend,
     spawn_mirror_request, BackendTlsInfo, BodyFields, ClientIdentity, CorsConfig, ListenerBucket,
-    PathRoute, ProxySnapshot, RequestHeaders, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    HostRoutes, PathRoute, ProxySnapshot, RequestHeaders, DEFAULT_MAX_REQUEST_BODY_BYTES,
 };
 use crate::ext_auth::{Decision, Original};
 use crate::jwt::JwtRefusal;
@@ -259,6 +259,8 @@ pub struct Forward {
     pub retry_codes: Arc<Vec<u16>>,
     /// Effective request body limit (route policy or the global default).
     pub max_request_body_bytes: u64,
+    /// Header changes the listener's filters made (GEP-5224), applied first.
+    pub listener_headers: Option<HeaderMutations>,
     pub request_headers: HeaderMutations,
     /// Headers the route's authentication sets from the verified identity
     /// (JWT claims, the ExtAuth service's answer), applied after
@@ -349,6 +351,16 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     }
 
     let (original_scheme, local_port) = listener_scheme_and_port(facts.local_port, facts.socket_is_tls);
+    // Hostnames are case-insensitive (RFC 9110 §4.2.3) and the routes' are
+    // lowercase, so the request's is lowercased to look them up. Most hosts
+    // arrive lowercase and are not copied.
+    let lowered;
+    let facts = if facts.host.bytes().any(|b| b.is_ascii_uppercase()) {
+        lowered = facts.host.to_ascii_lowercase();
+        RequestFacts { host: &lowered, ..facts }
+    } else {
+        facts
+    };
     let host = facts.host;
 
     // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
@@ -385,6 +397,67 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
             .or_else(|| lookup_domain_wildcard_bucket(host, &b.domain_wildcards))
             .or(b.catch_all.as_ref())
     });
+    if facts.body_fields.is_none()
+        && host_routes.is_some_and(|hr| hr.needs_body)
+        && has_request_body(facts.headers)
+    {
+        return Plan::NeedsBody(BodyNeed { keys: AI_BODY_KEYS, max_bytes: AI_BODY_SCAN_LIMIT });
+    }
+    // Listener filters (GEP-5224) run once the listener is known and before
+    // route matching, which then reads the request as they left it. They run
+    // after the body check above, so a body-scanning second pass does not ask
+    // an authorization service twice. The listener is not chosen again.
+    let changes = match bucket.filter(|b| !b.filters.is_empty()) {
+        Some(b) => {
+            let request = crate::listener_filter::FilterContext {
+                method: facts.method,
+                scheme: original_scheme,
+                host,
+                path_and_query: facts.path_and_query,
+                client_ip: facts.peer_ip,
+            };
+            match crate::listener_filter::run(&b.filters, snap, &request, facts.headers, unix_now()).await {
+                Ok(changes) => Some(changes),
+                Err(reply) => return Plan::Respond(reply),
+            }
+        }
+        None => None,
+    };
+    match changes {
+        None => plan_matched(snap, facts, metrics, original_scheme, local_port, host_routes, None).await,
+        Some(changes) => {
+            let view = crate::listener_filter::Mutated { base: facts.headers, changes: &changes };
+            let facts = RequestFacts {
+                host: facts.host,
+                path: facts.path,
+                path_and_query: facts.path_and_query,
+                query: facts.query,
+                method: facts.method,
+                headers: &view,
+                local_port: facts.local_port,
+                socket_is_tls: facts.socket_is_tls,
+                sni: facts.sni,
+                peer_ip: facts.peer_ip,
+                body_fields: facts.body_fields,
+            };
+            let mutations = changes.clone().into_mutations();
+            plan_matched(snap, facts, metrics, original_scheme, local_port, host_routes, Some(mutations)).await
+        }
+    }
+}
+
+/// Plan a request once its listener is known and its listener filters ran:
+/// match a route and apply the route's filters and policies.
+async fn plan_matched<H: RequestHeaders + ?Sized>(
+    snap: &ProxySnapshot,
+    facts: RequestFacts<'_, H>,
+    metrics: &ProxyMetrics,
+    original_scheme: &str,
+    local_port: u16,
+    host_routes: Option<&HostRoutes>,
+    listener_headers: Option<HeaderMutations>,
+) -> Plan {
+    let host = facts.host;
     // OAuth protected-resource metadata (RFC 9728): how an MCP client finds
     // the authorization server for a host whose routes accept its tokens.
     // `/.well-known/oauth-protected-resource` describes the host,
@@ -397,12 +470,6 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         let resource = format!("{original_scheme}://{host}{}", suffix.trim_end_matches('/'));
         let body = crate::ai::jwt::metadata_document(&resource, &oauth.issuer, &oauth.scopes);
         return Plan::Respond(Reply::json(200, body));
-    }
-    if facts.body_fields.is_none()
-        && host_routes.is_some_and(|hr| hr.needs_body)
-        && has_request_body(facts.headers)
-    {
-        return Plan::NeedsBody(BodyNeed { keys: AI_BODY_KEYS, max_bytes: AI_BODY_SCAN_LIMIT });
     }
     let Some(pr) = host_routes
         .and_then(|hr| hr.match_request_with_body(facts.path, facts.method, facts.headers, facts.query, facts.body_fields))
@@ -675,6 +742,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         retry_on: Arc::clone(&pr.retry_on),
         retry_codes: Arc::clone(&pr.retry_codes),
         max_request_body_bytes,
+        listener_headers,
         request_headers,
         auth_headers,
         response_headers: HeaderMutations {
@@ -868,6 +936,7 @@ mod tests {
             exact: HashMap::from([("llm.example.com".to_string(), host_routes)]),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            filters: Arc::default(),
         };
         let mut snap = ProxySnapshot::default();
         snap.listeners_by_port.insert(80, vec![bucket]);
@@ -1082,6 +1151,7 @@ mod tests {
             exact: HashMap::from([(host.to_string(), host_routes)]),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            filters: Arc::default(),
         };
         let mut snap = ProxySnapshot::default();
         snap.listeners_by_port.insert(80, vec![bucket]);
@@ -1216,6 +1286,7 @@ mod tests {
                 service_name: Arc::from("authz"),
                 port: 4180,
                 path: "/check".to_string(),
+                style: crate::ext_auth::CheckStyle::ForwardAuth,
                 timeout: Duration::from_secs(1),
                 fail_open: false,
                 request_headers: None,
@@ -1247,6 +1318,117 @@ mod tests {
         let mut upstream = headers.clone();
         f.auth_headers.as_ref().expect("service headers").apply(&mut upstream);
         assert_eq!(upstream.get_all("x-user").iter().collect::<Vec<_>>(), vec!["alice"]);
+    }
+
+    async fn routed(snap: &ProxySnapshot, host: &str) -> String {
+        let h = HeaderMap::new();
+        let facts = RequestFacts { host, ..challenge_facts(&h, "/", false) };
+        match plan_request(snap, facts, metrics()).await {
+            Plan::Forward(f) => f.service_name.to_string(),
+            Plan::Respond(r) => format!("status {}", r.status),
+            Plan::NeedsBody(_) => "needs body".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_routes_whatever_its_letter_case() {
+        let snap = catch_all_snapshot("acme.example.com", "api");
+        for host in ["acme.example.com", "ACME.Example.com", "ACME.EXAMPLE.COM"] {
+            assert_eq!(routed(&snap, host).await, "api", "Host: {host}");
+        }
+        assert_eq!(routed(&snap, "other.example.com").await, "status 404", "a different host still misses");
+
+        let mut wildcard = catch_all_snapshot("unused.example.com", "api");
+        let bucket = &mut wildcard.listeners_by_port.get_mut(&80).unwrap()[0];
+        let routes = bucket.exact.remove("unused.example.com").unwrap();
+        bucket.domain_wildcards.insert(".example.com".to_string(), routes);
+        assert_eq!(routed(&wildcard, "Shop.Example.COM").await, "api", "a wildcard route too");
+    }
+
+    /// A listener whose routes split on `x-env`: `one` → svc-one, `two` →
+    /// svc-two, anything else → svc-default.
+    fn env_split_snapshot(filters: Vec<crate::listener_filter::ListenerFilter>) -> ProxySnapshot {
+        let env_route = |value: &str, service: &str| {
+            let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+            route.service_name = Arc::from(service);
+            route.header_matches = vec![HeaderMatchEntry {
+                name: HeaderName::from_static("x-env"),
+                value: value.to_string(),
+                match_type: HeaderMatchType::Exact,
+            }];
+            route
+        };
+        let mut fallback = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        fallback.service_name = Arc::from("svc-default");
+        let host_routes = HostRoutes {
+            exact_map: HashMap::new(),
+            rules: vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback],
+            catch_all: None,
+            needs_body: false,
+            oauth: None,
+        };
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: HashMap::from([("acme.example.com".to_string(), host_routes)]),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+            filters: Arc::from(filters),
+        };
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap
+    }
+
+    fn set_env(value: &'static str) -> crate::listener_filter::ListenerFilter {
+        crate::listener_filter::ListenerFilter::SetHeader(HeaderName::from_static("x-env"), HeaderValue::from_static(value))
+    }
+
+    async fn routed_to(snap: &ProxySnapshot, headers: &HeaderMap) -> String {
+        match plan_request(snap, challenge_facts(headers, "/", false), metrics()).await {
+            Plan::Forward(f) => f.service_name.to_string(),
+            Plan::Respond(r) => format!("status {}", r.status),
+            Plan::NeedsBody(_) => "needs body".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn route_matching_sees_the_header_a_listener_filter_set() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-env", HeaderValue::from_static("one"));
+        assert_eq!(routed_to(&env_split_snapshot(vec![]), &headers).await, "svc-one", "no filter: the client's value routes");
+        assert_eq!(routed_to(&env_split_snapshot(vec![set_env("two")]), &headers).await, "svc-two", "the route for the original value is not chosen");
+        assert_eq!(routed_to(&env_split_snapshot(vec![set_env("one"), set_env("two")]), &headers).await, "svc-two", "the last filter wins");
+        assert_eq!(routed_to(&env_split_snapshot(vec![set_env("two"), set_env("one")]), &headers).await, "svc-one", "reversing the list reverses the outcome");
+    }
+
+    #[tokio::test]
+    async fn the_upstream_request_carries_the_listener_filters_changes_before_the_routes() {
+        let headers = HeaderMap::new();
+        let Plan::Forward(f) = plan_request(&env_split_snapshot(vec![set_env("two")]), challenge_facts(&headers, "/", false), metrics()).await else {
+            panic!("expected a forward")
+        };
+        let mut upstream = headers.clone();
+        f.listener_headers.as_ref().expect("listener changes").apply(&mut upstream);
+        f.request_headers.apply(&mut upstream);
+        assert_eq!(upstream.get("x-env").unwrap(), "two");
+        let Plan::Forward(plain) = plan_request(&env_split_snapshot(vec![]), challenge_facts(&headers, "/", false), metrics()).await else {
+            panic!("expected a forward")
+        };
+        assert!(plain.listener_headers.is_none(), "a listener without filters adds nothing");
+    }
+
+    #[tokio::test]
+    async fn a_listener_filter_denial_ends_the_request_before_route_matching() {
+        let headers = HeaderMap::new();
+        let snap = env_split_snapshot(vec![crate::listener_filter::ListenerFilter::Unresolved, set_env("one")]);
+        assert_eq!(routed_to(&snap, &headers).await, "status 500");
+        // Even a host with no routes on this listener gets the filter's answer.
+        let mut other = headers.clone();
+        other.insert("host", HeaderValue::from_static("acme.example.com"));
+        let snap = env_split_snapshot(vec![crate::listener_filter::ListenerFilter::Unresolved]);
+        let facts = RequestFacts { host: "nobody.example.com", ..challenge_facts(&other, "/", false) };
+        let Plan::Respond(r) = plan_request(&snap, facts, metrics()).await else { panic!("expected a reply") };
+        assert_eq!(r.status, 500, "the filter, not the 404, answers");
     }
 
     /// Tracing off (no tracer installed): no span, and the client's

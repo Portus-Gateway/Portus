@@ -134,7 +134,9 @@ controller compiles them into the route config and the data plane enforces them 
 | `ExtAuthPolicy` | Ask an authorization service first (forward-auth: oauth2-proxy, Authelia, Authentik) |
 | `AIUsagePolicy` | Token or call budgets on an AIRoute |
 
-Fields, examples and semantics: [`docs/policies.md`](docs/policies.md).
+Fields, examples and semantics: [`docs/policies.md`](docs/policies.md). Gateway listener filters (v1.7
+experimental: `ExternalAuth` and a `RequestFilter` that sets a header or verifies a JWT,
+before route matching): [`docs/listener-filters.md`](docs/listener-filters.md).
 
 ## AI gateway
 

@@ -695,6 +695,7 @@ pub fn build_listener_buckets_from_proto(
                 exact: HashMap::new(),
                 domain_wildcards: HashMap::new(),
                 catch_all: None,
+                filters: Arc::default(),
             });
 
         if host == "*" {
@@ -801,20 +802,76 @@ pub fn budget_policies_from_proto(routes: &[portus_types::RouteConfig]) -> Vec<c
     out
 }
 
-/// A route's ExtAuthPolicy. Header names that do not parse (the controller
-/// validates them) are dropped.
-fn ext_auth_from_proto(e: &portus_types::ExtAuthConfig) -> crate::ext_auth::ExtAuth {
+/// A route's ExtAuthPolicy or a listener's ExternalAuth filter. Header names
+/// that do not parse (the controller validates them) are dropped.
+pub(crate) fn ext_auth_from_proto(e: &portus_types::ExtAuthConfig) -> crate::ext_auth::ExtAuth {
+    use crate::ext_auth::CheckStyle;
     let names = |list: &[String]| -> Vec<http::HeaderName> {
         list.iter().filter_map(|h| http::HeaderName::from_bytes(h.to_ascii_lowercase().as_bytes()).ok()).collect()
     };
+    let style = if e.gateway_style { CheckStyle::Gateway } else { CheckStyle::ForwardAuth };
     crate::ext_auth::ExtAuth {
         service_name: Arc::from(e.service_name.as_str()),
         port: e.port as u16,
-        path: if e.path.is_empty() { "/".to_string() } else { e.path.clone() },
+        path: match style {
+            CheckStyle::ForwardAuth if e.path.is_empty() => "/".to_string(),
+            _ => e.path.clone(),
+        },
+        style,
         timeout: Duration::from_millis(if e.timeout_ms == 0 { 1000 } else { u64::from(e.timeout_ms) }),
         fail_open: e.fail_open,
-        request_headers: (!e.request_headers.is_empty()).then(|| names(&e.request_headers)),
+        // The Gateway style always sends its fixed headers plus the list,
+        // so an empty list there means "no others", not "all".
+        request_headers: match style {
+            CheckStyle::Gateway => Some(names(&e.request_headers)),
+            CheckStyle::ForwardAuth => (!e.request_headers.is_empty()).then(|| names(&e.request_headers)),
+        },
         response_headers: Arc::new(names(&e.response_headers)),
+    }
+}
+
+/// Put each HTTP(S) listener's `filters.requests` on its bucket, making an
+/// empty bucket for a listener that has filters but no routes yet (its
+/// filters still answer first; the request then finds no route).
+pub fn attach_listener_filters(listeners: &[portus_types::Listener], by_port: &mut HashMap<u16, Vec<ListenerBucket>>) {
+    for listener in listeners {
+        if listener.request_filters.is_empty() || !matches!(listener.protocol.as_str(), "HTTP" | "HTTPS") {
+            continue;
+        }
+        let filters: Arc<[crate::listener_filter::ListenerFilter]> =
+            listener.request_filters.iter().map(listener_filter_from_proto).collect();
+        let buckets = by_port.entry(listener.port as u16).or_default();
+        match buckets.iter_mut().find(|b| b.listener_hostname.as_ref() == listener.hostname) {
+            Some(bucket) => bucket.filters = filters,
+            None => {
+                buckets.push(ListenerBucket {
+                    listener_hostname: Arc::from(listener.hostname.as_str()),
+                    exact: HashMap::new(),
+                    domain_wildcards: HashMap::new(),
+                    catch_all: None,
+                    filters,
+                });
+                buckets.sort_by_key(|b| std::cmp::Reverse(listener_specificity(&b.listener_hostname)));
+            }
+        }
+    }
+}
+
+fn listener_filter_from_proto(f: &portus_types::ListenerFilter) -> crate::listener_filter::ListenerFilter {
+    use crate::listener_filter::ListenerFilter;
+    use portus_types::listener_filter::Kind;
+    match &f.kind {
+        Some(Kind::ExtAuth(e)) => ListenerFilter::ExtAuth(Arc::new(ext_auth_from_proto(e))),
+        Some(Kind::Jwt(j)) => ListenerFilter::Jwt(Arc::new(jwt_auth_from_proto(j))),
+        Some(Kind::SetHeader(h)) => match (
+            http::HeaderName::from_bytes(h.name.to_ascii_lowercase().as_bytes()),
+            http::HeaderValue::from_str(&h.value),
+        ) {
+            (Ok(name), Ok(value)) => ListenerFilter::SetHeader(name, value),
+            _ => ListenerFilter::Unresolved,
+        },
+        // Unresolved, or a kind this data plane does not know: fail closed.
+        Some(Kind::Unresolved(_)) | None => ListenerFilter::Unresolved,
     }
 }
 
@@ -1545,6 +1602,8 @@ pub fn apply_config(mut config: portus_types::CompiledConfig, state: &ProxyState
         &new_cbs,
         &new_cls,
     );
+    let (mut new_listeners_by_port, new_any_port_listeners) = (new_listeners_by_port, new_any_port_listeners);
+    attach_listener_filters(&config.listeners, &mut new_listeners_by_port);
     let (new_lbs, new_lb_signatures) = build_lb_map_from_proto(
         &config.backends,
         &current_snap.lbs,
@@ -2074,6 +2133,7 @@ mod tests {
             exact: HashMap::new(),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            filters: Arc::default(),
         };
         for (host, hr) in flat {
             if host == "*" {
@@ -5273,6 +5333,7 @@ mod tests {
                 gateway_namespace: String::new(),
                 gateway_name: String::new(),
                 client_validation: None,
+                request_filters: Vec::new(),
             }],
             ..Default::default()
         };
@@ -5304,6 +5365,7 @@ mod tests {
                 gateway_namespace: String::new(),
                 gateway_name: String::new(),
                 client_validation: None,
+                request_filters: Vec::new(),
             }],
             ..Default::default()
         };
@@ -6442,6 +6504,7 @@ mod tests {
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
             client_validation: cv,
+            request_filters: Vec::new(),
         }
     }
 
@@ -6659,5 +6722,56 @@ mod tests {
         let limited = ext_auth_from_proto(&portus_types::ExtAuthConfig { request_headers: vec!["Cookie".to_string()], timeout_ms: 250, path: "/check".to_string(), ..Default::default() });
         assert_eq!(limited.request_headers, Some(vec![http::HeaderName::from_static("cookie")]));
         assert_eq!((limited.timeout, limited.path.as_str()), (Duration::from_millis(250), "/check"));
+    }
+
+    fn filtered_listener(port: u32, protocol: &str, hostname: &str, filters: Vec<portus_types::ListenerFilter>) -> portus_types::Listener {
+        portus_types::Listener { name: "web".into(), port, protocol: protocol.into(), hostname: hostname.into(), request_filters: filters, ..Default::default() }
+    }
+
+    fn set_header_filter(name: &str, value: &str) -> portus_types::ListenerFilter {
+        portus_types::ListenerFilter {
+            kind: Some(portus_types::listener_filter::Kind::SetHeader(portus_types::SetRequestHeader { name: name.into(), value: value.into() })),
+        }
+    }
+
+    #[test]
+    fn listener_filters_land_on_their_listeners_bucket_in_order() {
+        use crate::listener_filter::ListenerFilter;
+        let mut by_port: HashMap<u16, Vec<ListenerBucket>> = HashMap::new();
+        by_port.entry(80).or_default().push(ListenerBucket {
+            listener_hostname: Arc::from("a.example.com"),
+            exact: HashMap::new(),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+            filters: Arc::default(),
+        });
+        let unresolved = portus_types::ListenerFilter { kind: Some(portus_types::listener_filter::Kind::Unresolved(true)) };
+        attach_listener_filters(
+            &[
+                filtered_listener(80, "HTTP", "a.example.com", vec![set_header_filter("X-Env", "one"), unresolved]),
+                // No routes yet: a bucket is made so its filters still run.
+                filtered_listener(80, "HTTP", "", vec![set_header_filter("x-env", "two")]),
+                // A TCP listener's filters are not HTTP filters.
+                filtered_listener(9000, "TCP", "", vec![set_header_filter("x-env", "three")]),
+            ],
+            &mut by_port,
+        );
+        let buckets = &by_port[&80];
+        assert_eq!(buckets.iter().map(|b| b.listener_hostname.as_ref()).collect::<Vec<_>>(), vec!["a.example.com", ""], "most specific first");
+        assert!(matches!(&buckets[0].filters[..], [ListenerFilter::SetHeader(n, v), ListenerFilter::Unresolved] if n == "x-env" && v == "one"));
+        assert!(matches!(&buckets[1].filters[..], [ListenerFilter::SetHeader(_, v)] if v == "two"));
+        assert!(!by_port.contains_key(&9000));
+    }
+
+    #[test]
+    fn a_filter_this_data_plane_cannot_build_fails_closed() {
+        use crate::listener_filter::ListenerFilter;
+        assert!(matches!(listener_filter_from_proto(&portus_types::ListenerFilter { kind: None }), ListenerFilter::Unresolved));
+        assert!(matches!(listener_filter_from_proto(&set_header_filter("bad name", "v")), ListenerFilter::Unresolved));
+        let ext = listener_filter_from_proto(&portus_types::ListenerFilter {
+            kind: Some(portus_types::listener_filter::Kind::ExtAuth(portus_types::ExtAuthConfig { gateway_style: true, service_name: "authz".into(), port: 9000, ..Default::default() })),
+        });
+        let ListenerFilter::ExtAuth(e) = ext else { panic!("expected ext auth") };
+        assert_eq!((e.style, e.path.as_str(), e.request_headers.as_deref()), (crate::ext_auth::CheckStyle::Gateway, "", Some(&[][..])), "no prefix, no extra headers");
     }
 }
