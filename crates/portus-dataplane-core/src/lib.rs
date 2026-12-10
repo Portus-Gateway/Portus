@@ -22,6 +22,7 @@ pub mod config_receiver;
 pub mod h2;
 pub mod jwt;
 pub mod l4_proxy;
+pub mod listener_filter;
 pub mod metrics;
 pub mod otel;
 pub mod outlier;

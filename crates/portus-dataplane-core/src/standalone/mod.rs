@@ -614,6 +614,7 @@ pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<C
             gateway_namespace: String::new(),
             gateway_name: String::new(),
             client_validation: None,
+            request_filters: Vec::new(),
         });
         proto.listeners.extend(acme_listeners);
 

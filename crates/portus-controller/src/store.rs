@@ -29,6 +29,8 @@ pub struct ConfigStore {
     pub api_key_auth_policies: DashMap<NamespacedName, ApiKeyAuthPolicyState>,
     pub jwt_auth_policies: DashMap<NamespacedName, JwtAuthPolicyState>,
     pub ext_auth_policies: DashMap<NamespacedName, ExtAuthPolicyState>,
+    /// RequestFilters: the targets of listener filters' `extensionRef`.
+    pub request_filters: DashMap<NamespacedName, RequestFilterState>,
     /// Issuers' public keys for JWTAuthPolicies, by issuer, as last fetched.
     pub issuer_keys: DashMap<String, IssuerKeysState>,
     pub retry_policies: DashMap<NamespacedName, RetryPolicyState>,
@@ -123,6 +125,8 @@ pub enum Event {
     ReferenceGrant { namespace: String },
     /// A Service's ports changed or the Service was removed.
     Service(NamespacedName),
+    /// A RequestFilter changed or was removed.
+    RequestFilter(NamespacedName),
     /// A Namespace's labels changed or the Namespace was removed.
     Namespace(String),
     /// A policy's state changed or it was removed; siblings on the same target
@@ -185,6 +189,7 @@ impl ConfigStore {
             api_key_auth_policies: DashMap::new(),
             jwt_auth_policies: DashMap::new(),
             ext_auth_policies: DashMap::new(),
+            request_filters: DashMap::new(),
             issuer_keys: DashMap::new(),
             retry_policies: DashMap::new(),
             ip_allowlist_policies: DashMap::new(),
@@ -794,6 +799,37 @@ pub struct ListenerState {
     /// TLS mode for TLS protocol listeners: "Passthrough" or "Terminate".
     /// None for non-TLS listeners.
     pub tls_mode: Option<String>,
+    /// `filters.requests`, resolved, in order (HTTP and HTTPS listeners).
+    pub filters: Vec<ListenerFilterState>,
+}
+
+/// One resolved entry of a listener's `filters.requests`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListenerFilterState {
+    /// `ExternalAuth` with `protocol: HTTP`.
+    ExtAuth {
+        service_namespace: String,
+        service_name: String,
+        port: u16,
+        /// `http.path`: prefix put before the client's path.
+        path_prefix: String,
+        allowed_headers: Vec<String>,
+        allowed_response_headers: Vec<String>,
+    },
+    /// `ExtensionRef` to a RequestFilter; its content is read at compile time.
+    RequestFilter(NamespacedName),
+    /// The reference did not resolve: the data plane refuses every request.
+    Unresolved,
+}
+
+/// A RequestFilter (`portus-gateway.dev/v1alpha1`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestFilterState {
+    SetHeader { name: String, value: String },
+    Jwt(Vec<JwtProviderState>),
+    /// Neither or both of `setRequestHeader` and `jwt`, or a bad header
+    /// name: the message says which.
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1666,6 +1702,7 @@ mod tests {
                 name: "gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "https".to_string(),
                     port: 443,
                     protocol: "HTTPS".to_string(),

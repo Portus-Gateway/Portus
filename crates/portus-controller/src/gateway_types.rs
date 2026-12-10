@@ -212,6 +212,81 @@ pub struct Listener {
     /// Routes allowed to bind to this listener.
     #[serde(rename = "allowedRoutes", default, skip_serializing_if = "Option::is_none")]
     pub allowed_routes: Option<AllowedRoutes>,
+
+    /// Pre-routing filters (GEP-5224, experimental), HTTP and HTTPS only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<ListenerFilters>,
+}
+
+/// `Listener.filters`: today only the request phase.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ListenerFilters {
+    /// Run in this exact order on every request, before route matching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<ListenerFilter>,
+}
+
+/// One entry of `filters.requests`: `ExternalAuth` or `ExtensionRef`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ListenerFilter {
+    #[serde(rename = "type")]
+    pub type_: String,
+    #[serde(rename = "externalAuth", default, skip_serializing_if = "Option::is_none")]
+    pub external_auth: Option<HTTPExternalAuthFilter>,
+    #[serde(rename = "extensionRef", default, skip_serializing_if = "Option::is_none")]
+    pub extension_ref: Option<LocalObjectReference>,
+}
+
+/// Gateway API `HTTPExternalAuthFilter`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HTTPExternalAuthFilter {
+    /// `HTTP` or `GRPC`.
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(rename = "backendRef")]
+    pub backend_ref: BackendObjectReference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<ExternalAuthGRPCConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<ExternalAuthHTTPConfig>,
+    #[serde(rename = "forwardBody", default, skip_serializing_if = "Option::is_none")]
+    pub forward_body: Option<ExternalAuthForwardBody>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BackendObjectReference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalAuthGRPCConfig {
+    #[serde(rename = "allowedHeaders", default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_headers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalAuthHTTPConfig {
+    /// Prefix put before the client's path on the check request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(rename = "allowedHeaders", default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_headers: Vec<String>,
+    #[serde(rename = "allowedResponseHeaders", default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_response_headers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalAuthForwardBody {
+    #[serde(rename = "maxSize", default)]
+    pub max_size: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -348,6 +348,7 @@ mod tests {
                 name: "gw".into(),
                 namespace: "llm".into(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "http".into(),
                     port: 80,
                     protocol: "HTTP".into(),

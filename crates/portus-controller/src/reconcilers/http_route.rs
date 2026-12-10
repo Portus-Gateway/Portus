@@ -953,6 +953,7 @@ mod tests {
         namespaces_from: &str,
     ) -> ListenerState {
         ListenerState {
+            filters: Vec::new(),
             name: name.to_string(),
             port,
             protocol: protocol.to_string(),

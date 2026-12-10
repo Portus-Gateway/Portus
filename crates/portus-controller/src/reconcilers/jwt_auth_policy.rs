@@ -31,10 +31,15 @@ const MIN_REFETCH: Duration = Duration::from_secs(60);
 
 /// The providers as the store keeps them, or what is wrong with the spec.
 pub fn validate(spec: &JWTAuthPolicySpec) -> Result<Vec<JwtProviderState>, String> {
-    if spec.jwt.providers.is_empty() {
+    validate_jwt(&spec.jwt)
+}
+
+/// A `jwt` block (JWTAuthPolicy, RequestFilter) as the store keeps it.
+pub fn validate_jwt(jwt: &crate::policy_types::JwtSpec) -> Result<Vec<JwtProviderState>, String> {
+    if jwt.providers.is_empty() {
         return Err("jwt.providers must name at least one issuer".to_string());
     }
-    spec.jwt
+    jwt
         .providers
         .iter()
         .map(|p| {
@@ -74,7 +79,7 @@ pub fn validate(spec: &JWTAuthPolicySpec) -> Result<Vec<JwtProviderState>, Strin
         .collect()
 }
 
-fn http_client() -> &'static reqwest::Client {
+pub(crate) fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(portus_types::jwks::client)
 }
@@ -125,7 +130,7 @@ fn programmed_condition(store: &ConfigStore, generation: i64) -> Condition {
 }
 
 /// `ResolvedRefs`: whether every issuer has keys.
-fn keys_condition(store: &ConfigStore, providers: &[JwtProviderState], generation: i64) -> Condition {
+pub(crate) fn keys_condition(store: &ConfigStore, providers: &[JwtProviderState], generation: i64) -> Condition {
     let mut missing = Vec::new();
     let mut stale = Vec::new();
     for p in providers {

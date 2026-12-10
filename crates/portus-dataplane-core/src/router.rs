@@ -802,6 +802,8 @@ pub struct ListenerBucket {
     pub domain_wildcards: HashMap<String, HostRoutes>,
     /// Route host "*" catch-all within this listener.
     pub catch_all: Option<HostRoutes>,
+    /// The listener's pre-routing filters (`filters.requests`), in order.
+    pub filters: Arc<[crate::listener_filter::ListenerFilter]>,
 }
 
 pub struct ProxySnapshot {
@@ -4612,6 +4614,7 @@ mod tests {
             exact: HashMap::new(),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            filters: Arc::default(),
         }
     }
 

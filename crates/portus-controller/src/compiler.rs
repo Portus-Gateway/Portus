@@ -99,6 +99,9 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
             wanted.insert((ext.service_name.as_str(), ext.port));
         }
     }
+    for ext in listeners.iter().flat_map(listener_ext_auths) {
+        wanted.insert((ext.service_name.as_str(), ext.port));
+    }
     for t in &tls_passthrough_routes {
         if !t.backend_service.is_empty() {
             wanted.insert((t.backend_service.as_str(), t.backend_port));
@@ -135,7 +138,8 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
     let wanted: std::collections::HashSet<&str> = routes.iter().map(|r| r.ai_federation.as_str()).filter(|f| !f.is_empty()).collect();
     let mcp_federations: Vec<portus_types::McpFederation> = config.mcp_federations.iter().filter(|f| wanted.contains(f.name.as_str())).cloned().collect();
     // Keys of the issuers the slice's routes trust.
-    let wanted: std::collections::HashSet<&str> = routes.iter().flat_map(jwt_issuers).collect();
+    let wanted: std::collections::HashSet<&str> =
+        routes.iter().flat_map(jwt_issuers).chain(listeners.iter().flat_map(listener_jwt_issuers)).collect();
     let issuer_keys: Vec<IssuerKeys> = config.issuer_keys.iter().filter(|k| wanted.contains(k.issuer.as_str())).cloned().collect();
     let mut scoped = CompiledConfig {
         schema_version: config.schema_version.clone(),
@@ -326,6 +330,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     gateway_namespace: gw_ns.clone(),
                     gateway_name: gw_name.clone(),
                     client_validation,
+                    request_filters: compile_listener_filters(store, &listener.filters),
                 });
             }
         }
@@ -831,8 +836,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
     // Apply policies to compiled routes
     apply_policies(store, &mut routes, &route_sources);
-    // ExtAuthPolicy Services need endpoint pools like any backend.
-    for ext in routes.iter().filter_map(|r| r.ext_auth.as_ref()).filter(|e| !e.service_name.is_empty()) {
+    // ExtAuthPolicy and listener ExternalAuth Services need endpoint pools like any backend.
+    let listener_ext_auths = listeners.iter().flat_map(listener_ext_auths);
+    for ext in routes.iter().filter_map(|r| r.ext_auth.as_ref()).chain(listener_ext_auths).filter(|e| !e.service_name.is_empty()) {
         backend_keys.insert(ServiceKey { namespace: ext.service_namespace.clone(), name: ext.service_name.clone(), port: ext.port as u16 });
     }
 
@@ -1211,7 +1217,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         }
     }
 
-    let issuer_keys = compile_issuer_keys(store, &routes);
+    let issuer_keys = compile_issuer_keys(store, &routes, &listeners);
     CompiledConfig {
         schema_version: "1.0.0".to_string(),
         version,
@@ -1231,8 +1237,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
 /// The issuers JWTAuthPolicies on `routes` trust, each once, sorted, with the
 /// keys the controller last fetched (empty when it has none yet).
-fn compile_issuer_keys(store: &ConfigStore, routes: &[RouteConfig]) -> Vec<IssuerKeys> {
-    let issuers: std::collections::BTreeSet<&str> = routes.iter().flat_map(jwt_issuers).collect();
+fn compile_issuer_keys(store: &ConfigStore, routes: &[RouteConfig], listeners: &[Listener]) -> Vec<IssuerKeys> {
+    let issuers: std::collections::BTreeSet<&str> =
+        routes.iter().flat_map(jwt_issuers).chain(listeners.iter().flat_map(listener_jwt_issuers)).collect();
     issuers
         .into_iter()
         .map(|issuer| IssuerKeys {
@@ -1240,6 +1247,69 @@ fn compile_issuer_keys(store: &ConfigStore, routes: &[RouteConfig]) -> Vec<Issue
             jwks_json: store.issuer_keys.get(issuer).and_then(|k| k.jwks_json.clone()).unwrap_or_default(),
         })
         .collect()
+}
+
+/// A listener's `filters.requests` as the data plane runs them: ExternalAuth
+/// in the Gateway API style, RequestFilters inlined (a RequestFilter that
+/// went away since the Gateway's status was written fails closed).
+fn compile_listener_filters(store: &ConfigStore, filters: &[crate::store::ListenerFilterState]) -> Vec<ListenerFilter> {
+    use crate::store::{ListenerFilterState, RequestFilterState};
+    use portus_types::listener_filter::Kind;
+    let unresolved = Kind::Unresolved(true);
+    filters
+        .iter()
+        .map(|f| {
+            let kind = match f {
+                ListenerFilterState::ExtAuth { service_namespace, service_name, port, path_prefix, allowed_headers, allowed_response_headers } => {
+                    Kind::ExtAuth(ExtAuthConfig {
+                        service_name: service_name.clone(),
+                        service_namespace: service_namespace.clone(),
+                        port: u32::from(*port),
+                        path: path_prefix.clone(),
+                        request_headers: allowed_headers.clone(),
+                        response_headers: allowed_response_headers.clone(),
+                        gateway_style: true,
+                        ..Default::default()
+                    })
+                }
+                ListenerFilterState::RequestFilter(key) => match store.request_filters.get(key).map(|e| e.value().clone()) {
+                    Some(RequestFilterState::SetHeader { name, value }) => Kind::SetHeader(SetRequestHeader { name, value }),
+                    Some(RequestFilterState::Jwt(providers)) => Kind::Jwt(JwtAuthConfig { providers: providers.iter().map(jwt_provider).collect() }),
+                    Some(RequestFilterState::Invalid(_)) | None => unresolved.clone(),
+                },
+                ListenerFilterState::Unresolved => unresolved.clone(),
+            };
+            ListenerFilter { kind: Some(kind) }
+        })
+        .collect()
+}
+
+fn jwt_provider(p: &crate::store::JwtProviderState) -> JwtProvider {
+    JwtProvider {
+        issuer: p.issuer.clone(),
+        audiences: p.audiences.clone(),
+        claim_to_headers: p.claim_to_headers.iter().map(|(claim, header)| JwtClaimHeader { claim: claim.clone(), header: header.clone() }).collect(),
+    }
+}
+
+/// The ExternalAuth services a listener's filters call.
+fn listener_ext_auths(listener: &Listener) -> impl Iterator<Item = &ExtAuthConfig> {
+    listener.request_filters.iter().filter_map(|f| match &f.kind {
+        Some(listener_filter::Kind::ExtAuth(e)) => Some(e),
+        _ => None,
+    })
+}
+
+/// The issuers a listener's JWT RequestFilters trust.
+fn listener_jwt_issuers(listener: &Listener) -> impl Iterator<Item = &str> {
+    listener
+        .request_filters
+        .iter()
+        .filter_map(|f| match &f.kind {
+            Some(listener_filter::Kind::Jwt(j)) => Some(j.providers.iter().map(|p| p.issuer.as_str())),
+            _ => None,
+        })
+        .flatten()
 }
 
 /// The issuers a route's JWTAuthPolicy names.
@@ -1698,19 +1768,7 @@ fn apply_policies(
         {
             route.auth = Some(AuthConfig {
                 auth_type: Some(auth_config::AuthType::Jwt(JwtAuthConfig {
-                    providers: jwt_auths[idx]
-                        .providers
-                        .iter()
-                        .map(|p| JwtProvider {
-                            issuer: p.issuer.clone(),
-                            audiences: p.audiences.clone(),
-                            claim_to_headers: p
-                                .claim_to_headers
-                                .iter()
-                                .map(|(claim, header)| JwtClaimHeader { claim: claim.clone(), header: header.clone() })
-                                .collect(),
-                        })
-                        .collect(),
+                    providers: jwt_auths[idx].providers.iter().map(jwt_provider).collect(),
                 })),
             });
         }
@@ -1730,6 +1788,7 @@ fn apply_policies(
                 fail_open: p.fail_open,
                 request_headers: p.request_headers.clone(),
                 response_headers: p.response_headers.clone(),
+                gateway_style: false,
             });
         }
 
@@ -2414,6 +2473,7 @@ mod tests {
                 name: "test-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "http".to_string(),
                     port: 80,
                     protocol: "HTTP".to_string(),
@@ -2971,6 +3031,7 @@ mod tests {
                 namespace: "default".to_string(),
                 listeners: vec![
                     ListenerState {
+                        filters: Vec::new(),
                         name: "http".to_string(),
                         port: 80,
                         protocol: "HTTP".to_string(),
@@ -2986,6 +3047,7 @@ mod tests {
                         tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "https".to_string(),
                         port: 443,
                         protocol: "HTTPS".to_string(),
@@ -3402,6 +3464,7 @@ mod tests {
     /// Helper: add a TLS Passthrough gateway with a single listener
     fn setup_tls_gateway(store: &ConfigStore, ns: &str, name: &str, listener_name: &str, hostname: Option<&str>) {
         setup_gateway_with_listeners(store, ns, name, vec![ListenerState {
+            filters: Vec::new(),
             name: listener_name.to_string(),
             port: 443,
             protocol: "TLS".to_string(),
@@ -3629,6 +3692,7 @@ mod tests {
                 name: "my-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "tcp-db".to_string(),
                     port: 5432,
                     protocol: "TCP".to_string(),
@@ -3708,6 +3772,7 @@ mod tests {
                 listeners: listeners
                     .iter()
                     .map(|(ln, port)| ListenerState {
+                        filters: Vec::new(),
                         name: (*ln).into(),
                         port: *port,
                         protocol: protocol.into(),
@@ -3881,12 +3946,14 @@ mod tests {
                 namespace: "default".into(),
                 listeners: vec![
                     ListenerState {
+                        filters: Vec::new(),
                         name: "coredns".into(), port: 5300, protocol: "UDP".into(), hostname: None,
                         accepted: true, conflicted: false, resolved_refs: true,
                         allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
                         tls_cert_refs: vec![], tls_mode: None,
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "tcp".into(), port: 5300, protocol: "TCP".into(), hostname: None,
                         accepted: true, conflicted: false, resolved_refs: true,
                         allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
@@ -4068,6 +4135,7 @@ mod tests {
             listeners: ports
                 .iter()
                 .map(|port| ListenerState {
+                    filters: Vec::new(),
                     name: format!("l{port}"),
                     port: *port,
                     protocol: "HTTP".into(),
@@ -4176,6 +4244,7 @@ mod tests {
                 name: "test-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "http".to_string(),
                     port: 80,
                     protocol: "HTTP".to_string(),
@@ -4851,6 +4920,7 @@ mod tests {
 
     fn make_listener(name: &str, hostname: Option<&str>) -> ListenerState {
         ListenerState {
+            filters: Vec::new(),
             name: name.to_string(),
             port: 80,
             protocol: "HTTP".to_string(),
@@ -5735,6 +5805,7 @@ mod tests {
                 name: "https-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "https".to_string(),
                     port: 443,
                     protocol: "HTTPS".to_string(),
@@ -5782,6 +5853,7 @@ mod tests {
                 name: "https-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "https".to_string(),
                     port: 443,
                     protocol: "HTTPS".to_string(),
@@ -6365,6 +6437,7 @@ mod tests {
                 name: "tls-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "tls-pass".to_string(),
                     port: 443,
                     protocol: "TLS".to_string(),
@@ -6444,6 +6517,7 @@ mod tests {
                 name: "tls-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "tls-pass".to_string(),
                     port: 443,
                     protocol: "TLS".to_string(),
@@ -6538,6 +6612,7 @@ mod tests {
                 name: "tls-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "tls-terminate".to_string(),
                     port: 8443,
                     protocol: "TLS".to_string(),
@@ -6614,6 +6689,7 @@ mod tests {
                 name: "tls-gw".to_string(),
                 namespace: "default".to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "tls-passthrough".to_string(),
                     port: 443,
                     protocol: "TLS".to_string(),
@@ -6707,6 +6783,7 @@ mod tests {
                 namespace: "default".to_string(),
                 listeners: vec![
                     ListenerState {
+                        filters: Vec::new(),
                         name: "tls-terminate".to_string(),
                         port: 8883,
                         protocol: "TLS".to_string(),
@@ -6722,6 +6799,7 @@ mod tests {
                         tls_mode: Some("Terminate".to_string()),
                     },
                     ListenerState {
+                        filters: Vec::new(),
                         name: "tls-passthrough".to_string(),
                         port: 8883,
                         protocol: "TLS".to_string(),
@@ -6877,6 +6955,7 @@ mod tests {
         // Helper to make a TLS Passthrough listener on port 443
         fn make_tls_listener(name: &str, hostname: Option<&str>) -> ListenerState {
             ListenerState {
+                filters: Vec::new(),
                 name: name.to_string(),
                 port: 443,
                 protocol: "TLS".to_string(),
@@ -7177,6 +7256,7 @@ mod tests {
                 name: "tls-gw".to_string(),
                 namespace: ns.to_string(),
                 listeners: vec![ListenerState {
+                    filters: Vec::new(),
                     name: "tls-listener".to_string(),
                     port: 443,
                     protocol: "TLS".to_string(),
@@ -7271,6 +7351,7 @@ mod tests {
         // 2 HTTPS listeners on port 443
         setup_gateway_with_listeners(&store, ns, "same-namespace-with-https-listener", vec![
             ListenerState {
+                filters: Vec::new(),
                 name: "https".to_string(),
                 port: 443,
                 protocol: "HTTPS".to_string(),
@@ -7286,6 +7367,7 @@ mod tests {
                 tls_mode: Some("Terminate".to_string()),
             },
             ListenerState {
+                filters: Vec::new(),
                 name: "https-with-hostname".to_string(),
                 port: 443,
                 protocol: "HTTPS".to_string(),
@@ -8426,6 +8508,71 @@ mod tests {
             creation_timestamp: None,
             accepted: true,
         }
+    }
+
+    /// Listener filters (GEP-5224) compile onto the proto listener in order:
+    /// ExternalAuth in the Gateway API style with a pool for its Service, a
+    /// RequestFilter inlined, a jwt RequestFilter with its issuer's keys; a
+    /// RequestFilter gone since status was written fails closed. The Gateway's
+    /// slice carries all of it.
+    #[test]
+    fn test_listener_filters_compile_in_order_with_their_services_and_keys() {
+        use crate::store::{JwtProviderState, ListenerFilterState, RequestFilterState};
+        use portus_types::listener_filter::Kind;
+        let store = empty_store();
+        setup_default_gateway(&store);
+        let key = NamespacedName { namespace: "default".to_string(), name: "test-gw".to_string() };
+        let rf = |name: &str| NamespacedName { namespace: "default".to_string(), name: name.to_string() };
+        store.gateways.get_mut(&key).unwrap().listeners[0].filters = vec![
+            ListenerFilterState::ExtAuth {
+                service_namespace: "auth".into(),
+                service_name: "authz".into(),
+                port: 9000,
+                path_prefix: "/check".into(),
+                allowed_headers: vec!["x-tenant".into()],
+                allowed_response_headers: vec![],
+            },
+            ListenerFilterState::RequestFilter(rf("env")),
+            ListenerFilterState::RequestFilter(rf("tenant")),
+            ListenerFilterState::RequestFilter(rf("gone")),
+        ];
+        store.request_filters.insert(rf("env"), RequestFilterState::SetHeader { name: "x-env".into(), value: "canary".into() });
+        store.request_filters.insert(
+            rf("tenant"),
+            RequestFilterState::Jwt(vec![JwtProviderState {
+                issuer: "https://dex.example.com".into(),
+                audiences: vec![],
+                jwks_uri: None,
+                claim_to_headers: vec![("tenant".into(), "x-tenant".into())],
+            }]),
+        );
+        store.issuer_keys.insert(
+            "https://dex.example.com".into(),
+            crate::store::IssuerKeysState { jwks_uri: None, jwks_json: Some("{\"keys\":[]}".into()), error: None, fetched_at: std::time::Instant::now() },
+        );
+        store.endpoints.insert(
+            ServiceKey { namespace: "auth".to_string(), name: "authz".to_string(), port: 9000 },
+            vec![BackendEndpoint { address: "10.1.0.9".to_string(), port: 9000 }],
+        );
+
+        let config = compile_config(&store);
+        let listener = config.listeners.iter().find(|l| l.name == "http").unwrap();
+        let kinds: Vec<&Kind> = listener.request_filters.iter().map(|f| f.kind.as_ref().unwrap()).collect();
+        assert!(matches!(kinds[0], Kind::ExtAuth(e) if e.gateway_style && e.service_name == "authz" && e.path == "/check" && e.request_headers == vec!["x-tenant".to_string()]));
+        assert!(matches!(kinds[1], Kind::SetHeader(h) if h.name == "x-env" && h.value == "canary"));
+        assert!(matches!(kinds[2], Kind::Jwt(j) if j.providers[0].issuer == "https://dex.example.com"));
+        assert!(matches!(kinds[3], Kind::Unresolved(true)), "a RequestFilter that went away fails closed");
+        assert!(config.backends.iter().any(|b| b.service_name == "authz"), "the auth Service gets a pool");
+        assert!(config.issuer_keys.iter().any(|k| k.issuer == "https://dex.example.com"));
+
+        let slice = scope_config(&config, "default", "test-gw");
+        assert_eq!(slice.listeners[0].request_filters.len(), 4);
+        assert!(slice.backends.iter().any(|b| b.service_name == "authz"));
+        assert!(slice.issuer_keys.iter().any(|k| k.issuer == "https://dex.example.com"));
+
+        // A changed filter changes the fingerprint, so data planes get it.
+        store.request_filters.insert(rf("env"), RequestFilterState::SetHeader { name: "x-env".into(), value: "stable".into() });
+        assert_ne!(config_fingerprint(&compile_config(&store)), config_fingerprint(&config));
     }
 
     #[test]

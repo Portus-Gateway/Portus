@@ -342,11 +342,16 @@ pub fn evaluate_listener_set(
 
         let resolved_refs =
             !invalid_route_kinds && !ref_not_permitted && frontend_validation_error.is_none();
+        // Listener filters (GEP-5224) run on Gateway listeners only so far;
+        // a filter is never skipped, so a ListenerSet listener with filters
+        // is rejected rather than served unfiltered.
+        let has_filters = l.filters.as_ref().is_some_and(|f| !f.requests.is_empty());
         let l_accepted =
-            attach_allowed && protocol_supported && !conflicted && resolved_refs && !no_valid_ca;
+            attach_allowed && protocol_supported && !has_filters && !conflicted && resolved_refs && !no_valid_ca;
         let l_programmed = l_accepted;
 
         listener_states.push(ListenerState {
+            filters: Vec::new(),
             name: l.name.clone(),
             port: l.port,
             protocol: l.protocol.clone(),
@@ -366,6 +371,8 @@ pub fn evaluate_listener_set(
             ("NotAllowed", "ListenerSet not allowed on parent Gateway")
         } else if !protocol_supported {
             ("UnsupportedProtocol", "Protocol not supported")
+        } else if has_filters {
+            ("UnsupportedValue", "filters.requests: listener filters are not supported on ListenerSet listeners yet")
         } else if hostname_conflicted {
             ("HostnameConflict", "Hostname conflicts with higher-precedence listener")
         } else if protocol_conflicted {
@@ -860,6 +867,29 @@ mod tests {
     }
 
     #[test]
+    fn listener_set_listener_with_filters_is_rejected_not_served_unfiltered() {
+        let store = ConfigStore::new();
+        let parent = NamespacedName { namespace: "infra".to_string(), name: "gw".to_string() };
+        store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
+        let listener = Listener {
+            filters: Some(crate::gateway_types::ListenerFilters {
+                requests: vec![crate::gateway_types::ListenerFilter { type_: "ExtensionRef".to_string(), ..Default::default() }],
+            }),
+            name: "http".to_string(),
+            port: 8080,
+            protocol: "HTTP".to_string(),
+            ..Default::default()
+        };
+        let ls = ls_with_listener("infra", "ls", &parent, listener);
+        let (state, _top, per_listener) = evaluate_listener_set(&ls, &store, &empty());
+        assert!(!state.listeners[0].accepted);
+        let (_, conds, _kinds) = &per_listener[0];
+        let accepted = conds.iter().find(|c| c.type_ == "Accepted").unwrap();
+        assert_eq!((accepted.status.as_str(), accepted.reason.as_str()), ("False", "UnsupportedValue"));
+        assert!(accepted.message.starts_with("filters.requests"), "{}", accepted.message);
+    }
+
+    #[test]
     fn listener_set_invalid_route_kinds_on_tls_passthrough() {
         // Mirror of ListenerSetAllowedRoutesSupportedKinds: TLS Passthrough
         // listener with allowedRoutes.kinds: [HTTPRoute] must emit
@@ -872,6 +902,7 @@ mod tests {
         store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
 
         let listener = Listener {
+            filters: None,
             name: "tls-only".to_string(),
             port: 443,
             protocol: "TLS".to_string(),
@@ -915,6 +946,7 @@ mod tests {
         store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
 
         let listener = Listener {
+            filters: None,
             name: "https".to_string(),
             port: 443,
             protocol: "HTTPS".to_string(),
@@ -971,6 +1003,7 @@ mod tests {
         );
 
         let listener = Listener {
+            filters: None,
             name: "https".to_string(),
             port: 443,
             protocol: "HTTPS".to_string(),

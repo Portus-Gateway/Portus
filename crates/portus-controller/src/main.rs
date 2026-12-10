@@ -27,7 +27,7 @@ use crate::ai_types::{AIProvider, AIRoute, AIUsagePolicy};
 use crate::gateway_types::{GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute, UDPRoute};
 use crate::policy_types::{
     APIKeyAuthPolicy, BasicAuthPolicy, CORSPolicy, CircuitBreakerPolicy, ConnectionPolicy,
-    ExtAuthPolicy, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RateLimitPolicy, RequestBodySizeLimitPolicy,
+    ExtAuthPolicy, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RateLimitPolicy, RequestBodySizeLimitPolicy, RequestFilter,
     RetryPolicy, TimeoutPolicy,
 };
 use crate::gateway_types::BackendTLSPolicy;
@@ -39,6 +39,7 @@ use crate::reconcilers::ai_usage_policy::reconcile_ai_usage_policy;
 use crate::reconcilers::api_key_auth_policy::reconcile_api_key_auth_policy;
 use crate::reconcilers::basic_auth_policy::reconcile_basic_auth_policy;
 use crate::reconcilers::jwt_auth_policy::reconcile_jwt_auth_policy;
+use crate::reconcilers::request_filter::reconcile_request_filter;
 use crate::reconcilers::ext_auth_policy::reconcile_ext_auth_policy;
 use crate::reconcilers::circuit_breaker_policy::reconcile_circuit_breaker_policy;
 use crate::reconcilers::connection_policy::reconcile_connection_policy;
@@ -298,6 +299,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bsl_reader = spawn("RequestBodySizeLimitPolicy", policy_controller::<RequestBodySizeLimitPolicy>(&client, &ctx.store), reconcile_request_body_size_limit_policy, ctx.clone(), Some(gone_policy("RequestBodySizeLimitPolicy", |s| &s.request_body_size_limit_policies)));
     let hcp_reader = spawn("HealthCheckPolicy", policy_controller::<HealthCheckPolicy>(&client, &ctx.store), reconcile_health_check_policy, ctx.clone(), Some(gone_policy("HealthCheckPolicy", |s| &s.health_check_policies)));
     let cors_reader = spawn("CORSPolicy", policy_controller::<CORSPolicy>(&client, &ctx.store), reconcile_cors_policy, ctx.clone(), Some(gone_policy("CORSPolicy", |s| &s.cors_policies)));
+    // RequestFilters (listener filters' extensionRef targets): their Gateways
+    // re-run through Event::RequestFilter.
+    let rf_reader = spawn(
+        "RequestFilter",
+        controller::<RequestFilter>(&client),
+        reconcile_request_filter,
+        ctx.clone(),
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::request_filter::forget(store, ns.unwrap_or_default(), name))),
+    );
     let tp_reader = spawn("TimeoutPolicy", policy_controller::<TimeoutPolicy>(&client, &ctx.store), reconcile_timeout_policy, ctx.clone(), Some(gone_policy("TimeoutPolicy", |s| &s.timeout_policies)));
 
     // BackendTLSPolicy: re-run when the ConfigMap holding its CA changes, and
@@ -364,6 +374,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             api_key_auth_policies: akp_reader,
             jwt_auth_policies: jwt_reader,
             ext_auth_policies: eap_reader,
+            request_filters: rf_reader,
             retry_policies: rp_reader,
             ip_allowlist_policies: iap_reader,
             request_body_size_limit_policies: bsl_reader,
@@ -551,6 +562,7 @@ struct PruneReaders {
     api_key_auth_policies: kube::runtime::reflector::Store<APIKeyAuthPolicy>,
     jwt_auth_policies: kube::runtime::reflector::Store<JWTAuthPolicy>,
     ext_auth_policies: kube::runtime::reflector::Store<ExtAuthPolicy>,
+    request_filters: kube::runtime::reflector::Store<RequestFilter>,
     retry_policies: kube::runtime::reflector::Store<RetryPolicy>,
     ip_allowlist_policies: kube::runtime::reflector::Store<IPAllowlistPolicy>,
     request_body_size_limit_policies: kube::runtime::reflector::Store<RequestBodySizeLimitPolicy>,
@@ -651,6 +663,7 @@ impl PruneReaders {
         pruned += prune_map(&store.api_key_auth_policies, &live_names(&self.api_key_auth_policies), "ApiKeyAuthPolicy");
         pruned += prune_map(&store.jwt_auth_policies, &live_names(&self.jwt_auth_policies), "JWTAuthPolicy");
         pruned += prune_map(&store.ext_auth_policies, &live_names(&self.ext_auth_policies), "ExtAuthPolicy");
+        pruned += prune_map(&store.request_filters, &live_names(&self.request_filters), "RequestFilter");
         pruned += prune_map(&store.retry_policies, &live_names(&self.retry_policies), "RetryPolicy");
         pruned += prune_map(&store.ip_allowlist_policies, &live_names(&self.ip_allowlist_policies), "IPAllowlistPolicy");
         pruned += prune_map(&store.request_body_size_limit_policies, &live_names(&self.request_body_size_limit_policies), "RequestBodySizeLimitPolicy");

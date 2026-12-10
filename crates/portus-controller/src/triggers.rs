@@ -212,7 +212,7 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
                 route.backend_services().iter().any(|s| s.namespace != ns && s.namespace == *namespace)
             }
             Event::Namespace(name) => ns == *name,
-            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) => false,
+            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) => false,
         }
     };
     routes.iter().filter(|r| affected(r)).map(|r| ObjectRef::from_obj(r.as_ref())).collect()
@@ -243,7 +243,29 @@ fn gateway_references_namespace(gw: &Gateway, namespace: &str) -> bool {
         .flat_map(|c| c.validation.iter())
         .flat_map(|v| v.ca_certificate_refs.iter())
         .any(|r| in_ns(&r.namespace));
-    listener_refs || backend_ref || frontend_refs
+    let filter_refs = listener_filters(gw)
+        .filter_map(|f| f.external_auth.as_ref())
+        .any(|a| in_ns(&a.backend_ref.namespace));
+    listener_refs || backend_ref || frontend_refs || filter_refs
+}
+
+/// Every `filters.requests` entry on the Gateway's listeners.
+fn listener_filters(gw: &Gateway) -> impl Iterator<Item = &crate::gateway_types::ListenerFilter> {
+    gw.spec.listeners.iter().flat_map(|l| l.filters.iter()).flat_map(|f| f.requests.iter())
+}
+
+/// The Gateway has a listener filter whose ExternalAuth names `svc`.
+fn gateway_filters_use_service(gw: &Gateway, svc: &NamespacedName) -> bool {
+    let ns = gw.meta().namespace.clone().unwrap_or_default();
+    listener_filters(gw).filter_map(|f| f.external_auth.as_ref()).any(|a| {
+        a.backend_ref.name == svc.name && a.backend_ref.namespace.as_deref().unwrap_or(&ns) == svc.namespace
+    })
+}
+
+/// The Gateway has a listener filter whose ExtensionRef names `filter`.
+fn gateway_filters_use_request_filter(gw: &Gateway, filter: &NamespacedName) -> bool {
+    gw.meta().namespace.as_deref() == Some(filter.namespace.as_str())
+        && listener_filters(gw).filter_map(|f| f.extension_ref.as_ref()).any(|r| r.kind == "RequestFilter" && r.name == filter.name)
 }
 
 fn gateway_uses_selectors(gw: &Gateway) -> bool {
@@ -303,7 +325,17 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
             .filter(|gw| gateway_uses_selectors(gw))
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
-        Event::Gateway(_) | Event::Service(_) | Event::Policy { .. } => Vec::new(),
+        Event::Service(svc) => gateways
+            .iter()
+            .filter(|gw| gateway_filters_use_service(gw, svc))
+            .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+            .collect(),
+        Event::RequestFilter(key) => gateways
+            .iter()
+            .filter(|gw| gateway_filters_use_request_filter(gw, key))
+            .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+            .collect(),
+        Event::Gateway(_) | Event::Policy { .. } => Vec::new(),
     }
 }
 
@@ -333,7 +365,7 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
                 parents.iter().any(|(k, p)| *k == ParentKind::ListenerSet && *p == me)
             }
             Event::Namespace(_) => true,
-            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } => false,
+            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } | Event::RequestFilter(_) => false,
         }
     };
     sets.iter().filter(|ls| affected(ls)).map(|ls| ObjectRef::from_obj(ls.as_ref())).collect()
@@ -531,6 +563,44 @@ mod tests {
             spec: GatewaySpec { gateway_class_name: class.into(), ..Default::default() },
             status: None,
         }
+    }
+
+    #[test]
+    fn gateways_follow_the_services_grants_and_request_filters_their_listener_filters_name() {
+        use crate::gateway_types::{BackendObjectReference, HTTPExternalAuthFilter, Listener, ListenerFilter, ListenerFilters, LocalObjectReference};
+        let store = ConfigStore::new();
+        let mut gw = gateway("infra", "gw", "portus");
+        gw.spec.listeners = vec![Listener {
+            name: "http".into(),
+            protocol: "HTTP".into(),
+            port: 80,
+            filters: Some(ListenerFilters {
+                requests: vec![
+                    ListenerFilter {
+                        type_: "ExternalAuth".into(),
+                        external_auth: Some(HTTPExternalAuthFilter {
+                            protocol: "HTTP".into(),
+                            backend_ref: BackendObjectReference { name: "authz".into(), namespace: Some("auth".into()), port: Some(9000), ..Default::default() },
+                            ..Default::default()
+                        }),
+                        extension_ref: None,
+                    },
+                    ListenerFilter {
+                        type_: "ExtensionRef".into(),
+                        external_auth: None,
+                        extension_ref: Some(LocalObjectReference { group: "portus-gateway.dev".into(), kind: "RequestFilter".into(), name: "tenant".into() }),
+                    },
+                ],
+            }),
+            ..Default::default()
+        }];
+        let plain = gateway("infra", "plain", "portus");
+        let gws = vec![Arc::new(gw), Arc::new(plain)];
+        assert_eq!(names(gateways_for(&Event::Service(nn("auth", "authz")), &gws, &store)), vec!["infra/gw"]);
+        assert!(gateways_for(&Event::Service(nn("infra", "authz")), &gws, &store).is_empty());
+        assert_eq!(names(gateways_for(&Event::ReferenceGrant { namespace: "auth".into() }, &gws, &store)), vec!["infra/gw"]);
+        assert_eq!(names(gateways_for(&Event::RequestFilter(nn("infra", "tenant")), &gws, &store)), vec!["infra/gw"]);
+        assert!(gateways_for(&Event::RequestFilter(nn("other", "tenant")), &gws, &store).is_empty(), "an extensionRef is local");
     }
 
     #[test]

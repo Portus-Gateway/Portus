@@ -84,6 +84,26 @@ message Listener {
   // Frontend client certificate validation (Gateway `spec.tls.frontend`),
   // HTTPS listeners only. Absent = clients are not asked for a certificate.
   optional ClientValidation client_validation = 8;
+  // `filters.requests` (GEP-5224), HTTP and HTTPS listeners only: run in
+  // order on every request before route matching.
+  repeated ListenerFilter request_filters = 9;
+}
+
+// One pre-routing filter of a listener.
+message ListenerFilter {
+  oneof kind {
+    ExtAuthConfig ext_auth = 1;       // ExternalAuth (gateway_style set)
+    JwtAuthConfig jwt = 2;            // ExtensionRef to a RequestFilter with `jwt`
+    SetRequestHeader set_header = 3;  // ExtensionRef to a RequestFilter with `setRequestHeader`
+    // The filter's reference did not resolve: every request on the listener
+    // is refused (500) rather than let through unfiltered.
+    bool unresolved = 4;
+  }
+}
+
+message SetRequestHeader {
+  string name = 1;
+  string value = 2;
 }
 
 message TlsCertRef {
@@ -442,6 +462,11 @@ message ExtAuthConfig {
   repeated string request_headers = 6;   // client headers sent; empty = all
   repeated string response_headers = 7;  // service headers copied to the backend request on 2xx
   string service_namespace = 8;     // for the controller's backend set; unused by data planes
+  // Gateway API ExternalAuth (protocol HTTP) instead of forward-auth: the
+  // original method to `path` (a prefix) + the original path; Host,
+  // Authorization, Content-Length: 0 and request_headers are sent; only a 200
+  // allows; an empty response_headers copies every answer header but Host.
+  bool gateway_style = 9;
 }
 
 // One issuer's JWKS document as the controller fetched it; empty when it
