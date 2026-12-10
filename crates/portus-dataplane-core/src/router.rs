@@ -868,10 +868,12 @@ pub fn listener_hostname_claims(listener_hostname: &str, host: &str) -> bool {
         return true;
     }
     if let Some(suffix) = listener_hostname.strip_prefix("*.") {
-        let host_lc = host.to_ascii_lowercase();
-        let suffix_lc = suffix.to_ascii_lowercase();
-        let dot_suffix = format!(".{}", suffix_lc);
-        return host_lc.ends_with(&dot_suffix) && host_lc.len() > dot_suffix.len();
+        // `host` is `<label>.<suffix>` with a non-empty label: compared in
+        // place, as this runs for every request on a wildcard listener.
+        let (host, suffix) = (host.as_bytes(), suffix.as_bytes());
+        return host.len() > suffix.len() + 1
+            && host[host.len() - suffix.len() - 1] == b'.'
+            && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix);
     }
     host.eq_ignore_ascii_case(listener_hostname)
 }
@@ -4620,6 +4622,19 @@ mod tests {
 
     /// Build the four-listener bucket list in the same specificity-sorted
     /// order that config_receiver produces (exact > wildcard > catch-all).
+    #[test]
+    fn a_wildcard_listener_claims_one_or_more_labels_before_its_suffix_in_any_case() {
+        for host in ["a.example.com", "A.Example.COM", "a.b.example.com"] {
+            assert!(listener_hostname_claims("*.example.com", host), "{host}");
+        }
+        for host in ["example.com", ".example.com", "aexample.com", "a.example.org", "com", ""] {
+            assert!(!listener_hostname_claims("*.example.com", host), "{host}");
+        }
+        assert!(listener_hostname_claims("Foo.Example.com", "foo.example.COM"));
+        assert!(!listener_hostname_claims("foo.example.com", "bar.example.com"));
+        assert!(listener_hostname_claims("", "anything"));
+    }
+
     fn misdirected_gateway_buckets() -> Vec<ListenerBucket> {
         let mut buckets = vec![
             mk_misdirected_bucket("second-example.org"),

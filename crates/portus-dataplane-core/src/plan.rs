@@ -351,6 +351,16 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     }
 
     let (original_scheme, local_port) = listener_scheme_and_port(facts.local_port, facts.socket_is_tls);
+    // Hostnames are case-insensitive (RFC 9110 §4.2.3) and the routes' are
+    // lowercase, so the request's is lowercased to look them up. Most hosts
+    // arrive lowercase and are not copied.
+    let lowered;
+    let facts = if facts.host.bytes().any(|b| b.is_ascii_uppercase()) {
+        lowered = facts.host.to_ascii_lowercase();
+        RequestFacts { host: &lowered, ..facts }
+    } else {
+        facts
+    };
     let host = facts.host;
 
     // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
@@ -1308,6 +1318,31 @@ mod tests {
         let mut upstream = headers.clone();
         f.auth_headers.as_ref().expect("service headers").apply(&mut upstream);
         assert_eq!(upstream.get_all("x-user").iter().collect::<Vec<_>>(), vec!["alice"]);
+    }
+
+    async fn routed(snap: &ProxySnapshot, host: &str) -> String {
+        let h = HeaderMap::new();
+        let facts = RequestFacts { host, ..challenge_facts(&h, "/", false) };
+        match plan_request(snap, facts, metrics()).await {
+            Plan::Forward(f) => f.service_name.to_string(),
+            Plan::Respond(r) => format!("status {}", r.status),
+            Plan::NeedsBody(_) => "needs body".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_routes_whatever_its_letter_case() {
+        let snap = catch_all_snapshot("acme.example.com", "api");
+        for host in ["acme.example.com", "ACME.Example.com", "ACME.EXAMPLE.COM"] {
+            assert_eq!(routed(&snap, host).await, "api", "Host: {host}");
+        }
+        assert_eq!(routed(&snap, "other.example.com").await, "status 404", "a different host still misses");
+
+        let mut wildcard = catch_all_snapshot("unused.example.com", "api");
+        let bucket = &mut wildcard.listeners_by_port.get_mut(&80).unwrap()[0];
+        let routes = bucket.exact.remove("unused.example.com").unwrap();
+        bucket.domain_wildcards.insert(".example.com".to_string(), routes);
+        assert_eq!(routed(&wildcard, "Shop.Example.COM").await, "api", "a wildcard route too");
     }
 
     /// A listener whose routes split on `x-env`: `one` → svc-one, `two` →
