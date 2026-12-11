@@ -66,6 +66,8 @@ rules:
       - aiproviders
       - airoutes
       - aiusagepolicies
+      - identityproviders
+      - oidcclients
     verbs: ["get", "list", "watch"]
   # Policy CRDs - portus-gateway.dev (status write)
   - apiGroups: ["portus-gateway.dev"]
@@ -87,7 +89,15 @@ rules:
       - aiproviders/status
       - airoutes/status
       - aiusagepolicies/status
+      - identityproviders/status
+      - oidcclients/status
     verbs: ["get", "patch", "update"]
+  # HTTPRoutes the controller owns: one per IdentityProvider, routing its
+  # issuer URL to portus-idp (server-side apply).
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources:
+      - httproutes
+    verbs: ["create", "patch", "update"]
   # Services: read for port mapping (service port → target port); write for
   # the per-Gateway Services the provisioner owns.
   - apiGroups: [""]

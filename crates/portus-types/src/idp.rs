@@ -78,6 +78,30 @@ pub struct Client {
     pub require_pkce: bool,
 }
 
+impl SigningKey {
+    /// The key's public half as a JWK (RS256).
+    pub fn public_jwk(&self) -> Result<serde_json::Value, String> {
+        use aws_lc_rs::signature::KeyPair as _;
+        use base64::Engine as _;
+        let der = base64::engine::general_purpose::STANDARD.decode(&self.pkcs8_b64).map_err(|e| format!("key {}: {e}", self.kid))?;
+        let pair = aws_lc_rs::rsa::KeyPair::from_pkcs8(&der).map_err(|e| format!("key {}: {e}", self.kid))?;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let public = pair.public_key();
+        Ok(serde_json::json!({
+            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": self.kid,
+            "n": b64(public.modulus().big_endian_without_leading_zero()),
+            "e": b64(public.exponent().big_endian_without_leading_zero()),
+        }))
+    }
+}
+
+/// The JWKS of `keys`: what the issuer serves at `/keys` and what the
+/// controller hands data planes for JWTAuthPolicy.
+pub fn public_jwks(keys: &[SigningKey]) -> Result<String, String> {
+    let keys = keys.iter().map(SigningKey::public_jwk).collect::<Result<Vec<_>, _>>()?;
+    Ok(serde_json::json!({ "keys": keys }).to_string())
+}
+
 impl Provider {
     /// The key to sign with at `now`: the newest whose time has come.
     pub fn signing_key(&self, now_unix: u64) -> Option<&SigningKey> {

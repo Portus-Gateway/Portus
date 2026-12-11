@@ -38,6 +38,9 @@ DATAPLANE_IMAGE  := $(DATAPLANE_REPO):$(DATAPLANE_TAG)
 LEDGER_REPO      := portus-gateway/ledger
 LEDGER_TAG       ?= dev
 LEDGER_IMAGE     := $(LEDGER_REPO):$(LEDGER_TAG)
+IDP_REPO         := portus-gateway/idp
+IDP_TAG          ?= dev
+IDP_IMAGE        := $(IDP_REPO):$(IDP_TAG)
 PROXY_IMAGE      := portus/proxy:dev
 NODES       ?= 10
 RPS         ?= 1000
@@ -83,9 +86,9 @@ disk-report:
 # image it provisions (`PORTUS_DATAPLANE_IMAGE`), plus the runner and bench
 # tools tags the Makefile targets use, so an idle cluster with no Gateway does
 # not lose the dataplane image it will need for the next one.
-OUR_IMAGES := ^portus-gateway/(controller|dataplane|ledger)|^portus/(conformance|bench-tools)
+OUR_IMAGES := ^portus-gateway/(controller|dataplane|ledger|idp)|^portus/(conformance|bench-tools)
 disk-prune:
-	@keep="$$($(MISE) kubectl get deploy -n $(NAMESPACE) -o jsonpath='{.items[*].spec.template.spec.containers[*].image} {.items[*].spec.template.spec.containers[*].env[?(@.name=="PORTUS_DATAPLANE_IMAGE")].value}' 2>/dev/null) $(CONTROLLER_IMAGE) $(DATAPLANE_IMAGE) $(LEDGER_IMAGE) $(CONFORMANCE_IMAGE) $(BENCH_TOOLS_IMAGE)"; \
+	@keep="$$($(MISE) kubectl get deploy -n $(NAMESPACE) -o jsonpath='{.items[*].spec.template.spec.containers[*].image} {.items[*].spec.template.spec.containers[*].env[?(@.name=="PORTUS_DATAPLANE_IMAGE")].value}' 2>/dev/null) $(CONTROLLER_IMAGE) $(DATAPLANE_IMAGE) $(LEDGER_IMAGE) $(IDP_IMAGE) $(CONFORMANCE_IMAGE) $(BENCH_TOOLS_IMAGE)"; \
 	echo "keeping: $$keep"; \
 	for img in $$($(DOCKER) images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | awk '$$0 ~ "$(OUR_IMAGES)"'); do \
 	  case " $$keep " in *" $$img "*) ;; *) $(DOCKER) rmi "$$img" >/dev/null 2>&1 && echo "removed $$img";; esac; done
@@ -131,6 +134,10 @@ build-dataplane: disk-check
 # The AI gateway ledger (deployed by the chart when aiGateway.enabled).
 build-ledger: disk-check
 	$(DOCKER) build -t $(LEDGER_IMAGE) -f deploy/docker/Dockerfile.ledger .
+
+# The OpenID provider (deployed by the chart when idp.enabled).
+build-idp: disk-check
+	$(DOCKER) build -t $(IDP_IMAGE) -f deploy/docker/Dockerfile.idp .
 
 build-proxy: disk-check
 	$(DOCKER) build -t $(PROXY_IMAGE) -f deploy/docker/Dockerfile.proxy .

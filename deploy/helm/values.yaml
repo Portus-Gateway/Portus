@@ -146,3 +146,28 @@ aiGateway:
   # issuer's JWKS every 5 minutes and pushes it to the data planes.
   jwt:
     issuers: []
+
+# OpenID Connect provider. Off by default. When enabled the chart deploys
+# portus-idp, which serves every IdentityProvider (discovery, keys, login,
+# token, userinfo) behind the HTTPRoute the controller writes for its issuer,
+# and hands each login to the IdentityProvider's upstream OpenID provider.
+# IdentityProviders must be created in the release namespace.
+idp:
+  enabled: false
+  image:
+    repository: ghcr.io/portus-gateway/idp
+    tag: ""  # defaults to the chart's appVersion
+    pullPolicy: IfNotPresent
+  httpPort: 8080
+  opsPort: 8081
+  # Sessions, authorization codes and issued tokens (SQLite). Empty
+  # storageClassName uses the cluster default.
+  storage:
+    size: 1Gi
+    storageClassName: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi

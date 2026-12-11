@@ -1,0 +1,14 @@
+[
+  {
+    "test-name": "oidcc-refresh-token",
+    "variant": "*",
+    "configuration-filename": "*",
+    "comment": "Refresh tokens are slice 2."
+  },
+  {
+    "test-name": "oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported",
+    "variant": "*",
+    "configuration-filename": "*",
+    "comment": "Request objects are not supported (request_not_supported)."
+  }
+]

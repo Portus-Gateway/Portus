@@ -3056,6 +3056,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "log",
+ "portus-dataplane-core",
  "portus-types",
  "prometheus",
  "rand",
@@ -3097,6 +3098,8 @@ dependencies = [
 name = "portus-types"
 version = "0.6.1"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
  "prost",
  "prost-types",
  "rcgen",

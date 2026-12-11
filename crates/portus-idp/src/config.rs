@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use aws_lc_rs::rsa::KeyPair;
-use aws_lc_rs::signature::KeyPair as _;
 use base64::Engine as _;
 use portus_types::idp::{IdpConfig, Provider};
 
@@ -77,19 +76,17 @@ impl ProviderRt {
         }
         let mut keys = HashMap::new();
         let mut verify = HashMap::new();
-        let mut jwks = Vec::new();
         for k in &cfg.keys {
             let der = base64::engine::general_purpose::STANDARD.decode(&k.pkcs8_b64).map_err(|e| format!("key {}: {e}", k.kid))?;
             let pair = KeyPair::from_pkcs8(&der).map_err(|e| format!("key {}: {e}", k.kid))?;
-            let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
-            let (n, e) = (b64(pair.public_key().modulus().big_endian_without_leading_zero()), b64(pair.public_key().exponent().big_endian_without_leading_zero()));
-            verify.insert(k.kid.clone(), jsonwebtoken::DecodingKey::from_rsa_components(&n, &e).map_err(|e| format!("key {}: {e}", k.kid))?);
-            jwks.push(serde_json::json!({ "kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.kid, "n": n, "e": e }));
+            let jwk = k.public_jwk()?;
+            let (n, e) = (jwk["n"].as_str().unwrap_or_default(), jwk["e"].as_str().unwrap_or_default());
+            verify.insert(k.kid.clone(), jsonwebtoken::DecodingKey::from_rsa_components(n, e).map_err(|e| format!("key {}: {e}", k.kid))?);
             keys.insert(k.kid.clone(), Arc::new(pair));
         }
         let digest = <sha2::Sha256 as sha2::Digest>::digest(cfg.issuer.as_bytes());
         let cookie_tag = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-        Ok(Self { cfg: cfg.clone(), host, path, keys, verify, jwks_json: serde_json::json!({ "keys": jwks }).to_string(), cookie_tag })
+        Ok(Self { cfg: cfg.clone(), host, path, keys, verify, jwks_json: portus_types::idp::public_jwks(&cfg.keys)?, cookie_tag })
     }
 
     /// `<issuer><suffix>`.

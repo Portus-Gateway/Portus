@@ -19,12 +19,14 @@ serde_json = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 webpki-root-certs = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+aws-lc-rs = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
 
 [features]
 # Fetching issuers' JWKS (controller and ledger).
 jwks = ["dep:reqwest", "dep:serde_json", "dep:rustls", "dep:webpki-root-certs"]
 # The controller -> portus-idp configuration document.
-idp = ["dep:serde", "dep:serde_json"]
+idp = ["dep:serde", "dep:serde_json", "dep:aws-lc-rs", "dep:base64"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }

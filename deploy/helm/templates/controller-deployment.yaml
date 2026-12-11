@@ -98,6 +98,11 @@ spec:
             - name: PORTUS_DATAPLANE_LEDGER_ADDR
               value: {{ include "portus-gateway.ledgerAddr" . | quote }}
             {{- end }}
+            {{- if .Values.idp.enabled }}
+            # IdentityProvider issuer routes point here.
+            - name: PORTUS_IDP_SERVICE
+              value: "{{ include "portus-gateway.idpServiceName" . }}:{{ .Values.idp.httpPort }}"
+            {{- end }}
             # Per-Gateway dataplane pods run under their namespace's default
             # ServiceAccount with token automount disabled; they need no API access.
             - name: PORTUS_DATAPLANE_CPU_REQUEST

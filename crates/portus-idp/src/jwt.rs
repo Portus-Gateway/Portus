@@ -77,4 +77,18 @@ mod tests {
         v.set_audience(&["c"]);
         assert!(jsonwebtoken::decode::<Value>(&token, &key, &v).is_ok());
     }
+
+    /// A JWTAuthPolicy naming the issuer verifies its access tokens with the
+    /// keys the controller hands the data plane (the same JWKS as `/keys`).
+    #[test]
+    fn a_data_plane_accepts_issued_access_tokens_for_its_audience() {
+        let p = ProviderRt::build(&provider("https://login.example.com", "https://up")).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let claims = serde_json::json!({ "iss": p.cfg.issuer, "sub": "alice", "aud": "notes.notes", "client_id": "notes.notes", "exp": now + 60 });
+        let token = sign(&p, "at+jwt", &claims, now).unwrap();
+        let jwks = portus_dataplane_core::jwt::Jwks::from_entries([(p.cfg.issuer.as_str(), portus_types::idp::public_jwks(&p.cfg.keys).unwrap().as_str())]);
+        let (verified, exp) = portus_dataplane_core::jwt::verify_claims(&token, &p.cfg.issuer, &["notes.notes"], &jwks, now).unwrap();
+        assert_eq!((verified["sub"].as_str(), exp), (Some("alice"), now + 60));
+        assert!(portus_dataplane_core::jwt::verify_claims(&token, &p.cfg.issuer, &["other.app"], &jwks, now).is_none(), "another audience");
+    }
 }

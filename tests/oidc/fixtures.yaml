@@ -1,0 +1,100 @@
+# The OpenID conformance run's Portus side: a Gateway serving the issuer
+# https://login.oidc.test:30443 (the suite reaches it on the k3d node's
+# NodePort), the IdentityProvider handing logins to a mock upstream
+# (oidc-upstream, a container on the k3d network) and the three static
+# clients the Basic plan uses. The TLS Secret is created by run.sh.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: oidc-test
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: login
+  namespace: oidc-test
+spec:
+  gatewayClassName: portus-gateway
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: login.oidc.test
+      tls:
+        certificateRefs:
+          - name: login-tls
+      allowedRoutes:
+        namespaces:
+          from: All
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: oidc-upstream
+  namespace: portus
+stringData:
+  client-secret: upstream-secret
+---
+apiVersion: portus-gateway.dev/v1alpha1
+kind: IdentityProvider
+metadata:
+  name: login
+  namespace: portus
+spec:
+  parentRefs:
+    - name: login
+      namespace: oidc-test
+  issuer: https://login.oidc.test:30443
+  upstream:
+    oidc:
+      issuer: http://oidc-upstream:8080/default
+      clientID: portus
+      clientSecretRef:
+        name: oidc-upstream
+        key: client-secret
+      scopes: [openid, profile, email]
+  allowedClients:
+    namespaces:
+      from: All
+---
+apiVersion: portus-gateway.dev/v1alpha1
+kind: OIDCClient
+metadata:
+  name: suite
+  namespace: oidc-test
+spec:
+  identityProviderRef:
+    name: login
+    namespace: portus
+  type: Confidential
+  requirePKCE: false
+  redirectURIs:
+    - https://localhost.emobix.co.uk:8443/test/a/portus/callback
+---
+apiVersion: portus-gateway.dev/v1alpha1
+kind: OIDCClient
+metadata:
+  name: suite2
+  namespace: oidc-test
+spec:
+  identityProviderRef:
+    name: login
+    namespace: portus
+  type: Confidential
+  requirePKCE: false
+  redirectURIs:
+    - https://localhost.emobix.co.uk:8443/test/a/portus/callback
+---
+apiVersion: portus-gateway.dev/v1alpha1
+kind: OIDCClient
+metadata:
+  name: suite-post
+  namespace: oidc-test
+spec:
+  identityProviderRef:
+    name: login
+    namespace: portus
+  type: Confidential
+  requirePKCE: false
+  redirectURIs:
+    - https://localhost.emobix.co.uk:8443/test/a/portus/callback

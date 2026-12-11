@@ -1,0 +1,158 @@
+{{- if .Values.idp.enabled }}
+{{- /*
+portus-idp, the OpenID provider: one replica (the single writer of its SQLite
+file), Recreate so two never share the volume. It reads one Secret, the
+configuration the controller writes (portus-idp-config); nothing else.
+*/ -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+rules:
+  # A watch on one named Secret: list and watch with a field selector on its
+  # name are authorized by resourceNames.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["portus-idp-config"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "portus-gateway.idpServiceName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "portus-gateway.idpServiceName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.idp.storage.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.idp.storage.size }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.idp.httpPort }}
+      targetPort: http
+      protocol: TCP
+    - name: ops
+      port: {{ .Values.idp.opsPort }}
+      targetPort: ops
+      protocol: TCP
+  selector:
+    {{- include "portus-gateway.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "portus-gateway.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: idp
+  template:
+    metadata:
+      labels:
+        {{- include "portus-gateway.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: idp
+    spec:
+      serviceAccountName: {{ include "portus-gateway.idpServiceName" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: idp
+          image: {{ include "portus-gateway.idpImage" . | quote }}
+          imagePullPolicy: {{ .Values.idp.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: {{ .Values.idp.httpPort }}
+              protocol: TCP
+            - name: ops
+              containerPort: {{ .Values.idp.opsPort }}
+              protocol: TCP
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.controller.logLevel }}
+            - name: IDP_HTTP_ADDR
+              value: "0.0.0.0:{{ .Values.idp.httpPort }}"
+            - name: IDP_OPS_ADDR
+              value: "0.0.0.0:{{ .Values.idp.opsPort }}"
+            - name: IDP_DB_PATH
+              value: /data/idp.db
+            - name: IDP_NAMESPACE
+              value: {{ .Release.Namespace }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: ops
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ops
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.idp.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "portus-gateway.idpServiceName" . }}
+{{- end }}

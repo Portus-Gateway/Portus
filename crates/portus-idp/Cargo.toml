@@ -36,3 +36,4 @@ jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_r
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+portus-dataplane-core = { path = "../portus-dataplane-core" }

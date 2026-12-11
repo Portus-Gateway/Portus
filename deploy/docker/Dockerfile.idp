@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1.98-alpine AS builder
+
+RUN apk add --no-cache musl-dev cmake make perl build-base protoc
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY proto/ proto/
+
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=cargo-target-idp-release,target=/src/target \
+    cargo build --release -p portus-idp \
+    && mkdir -p /out && cp /src/target/release/portus-idp /out/portus-idp
+
+FROM scratch
+
+COPY --from=builder /out/portus-idp /idp
+
+USER 1000
+
+EXPOSE 8080 8081
+ENTRYPOINT ["/idp"]

@@ -102,3 +102,11 @@ host:port the data planes report usage to.
 {{- define "portus-gateway.ledgerAddr" -}}
 {{- printf "%s.%s:%d" (include "portus-gateway.ledgerServiceName" .) .Release.Namespace (.Values.aiGateway.ledger.grpcPort | int) }}
 {{- end }}
+
+{{- define "portus-gateway.idpServiceName" -}}
+{{- printf "%s-idp" (include "portus-gateway.fullname" .) }}
+{{- end }}
+
+{{- define "portus-gateway.idpImage" -}}
+{{- printf "%s:%s" .Values.idp.image.repository (default .Chart.AppVersion .Values.idp.image.tag) }}
+{{- end }}

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- OpenID Connect provider. `IdentityProvider` (`portus-gateway.dev/v1alpha1`, in the release namespace) serves an issuer through a Gateway and hands each login to one upstream OpenID provider; `OIDCClient` registers an application, with its credentials written to a Secret in its namespace. The controller creates and rotates the RS256 signing keys and hands them to the data planes, so a JWTAuthPolicy naming the issuer needs no fetch. The new `portus-idp` component (chart value `idp.enabled`, image `ghcr.io/portus-gateway/idp`) serves discovery, keys, authorize, token and userinfo: authorization code with PKCE, `client_secret_basic`/`client_secret_post`/public clients, sessions with `prompt` and `max_age`. The OpenID Foundation conformance suite's Basic OP and Config OP plans pass. See `docs/identity-provider.md`.
+
 ## [0.6.1] - 2026-12-10
 
 ### Fixed

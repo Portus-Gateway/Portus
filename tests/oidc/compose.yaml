@@ -1,0 +1,36 @@
+# The OpenID Foundation conformance suite (prebuilt images), on the k3d
+# network so it reaches the Gateway's NodePort and the mock upstream.
+# LOGIN_IP is the k3d node's address on that network (run.sh sets it).
+services:
+  mongodb:
+    image: mongo:6.0.13
+  nginx:
+    image: registry.gitlab.com/openid/conformance-suite/nginx:latest
+    ports:
+      - "8443:8443"
+    networks:
+      default:
+        aliases:
+          - localhost.emobix.co.uk
+    depends_on:
+      - server
+  server:
+    image: registry.gitlab.com/openid/conformance-suite:latest
+    environment:
+      BASE_URL: https://localhost.emobix.co.uk:8443
+      BASE_MTLS_URL: https://localhost.emobix.co.uk:8444
+      MONGODB_HOST: mongodb
+      SPRING_PROFILES_ACTIVE: dev
+      # The suite's own login wants these set; any value works locally.
+      OIDC_GOOGLE_CLIENTID: google-client
+      OIDC_GOOGLE_SECRET: google-secret
+      OIDC_GITLAB_CLIENTID: gitlab-client
+      OIDC_GITLAB_SECRET: gitlab-secret
+    extra_hosts:
+      - "login.oidc.test:${LOGIN_IP:?}"
+    depends_on:
+      - mongodb
+networks:
+  default:
+    name: k3d-portus-local
+    external: true

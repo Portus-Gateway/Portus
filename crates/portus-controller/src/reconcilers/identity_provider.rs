@@ -26,7 +26,7 @@ use k8s_openapi::ByteString;
 use kube::api::{Api, Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::Resource;
-use portus_types::idp::{IdpConfig, Provider, SigningKey, Upstream};
+use portus_types::idp::{self, IdpConfig, Provider, SigningKey, Upstream};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -240,24 +240,6 @@ pub fn rotate(
 }
 
 /// The public JWKS for a provider's keys.
-pub fn public_jwks(keys: &[SigningKey]) -> Result<String, String> {
-    let jwks: Vec<serde_json::Value> = keys
-        .iter()
-        .map(|k| {
-            let der = base64::engine::general_purpose::STANDARD.decode(&k.pkcs8_b64).map_err(|e| format!("key {}: {e}", k.kid))?;
-            let pair = KeyPair::from_pkcs8(&der).map_err(|e| format!("key {}: {e}", k.kid))?;
-            let public = pair.public_key();
-            let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
-            Ok(json!({
-                "kty": "RSA", "use": "sig", "alg": "RS256", "kid": k.kid,
-                "n": b64(public.modulus().big_endian_without_leading_zero()),
-                "e": b64(public.exponent().big_endian_without_leading_zero()),
-            }))
-        })
-        .collect::<Result<_, String>>()?;
-    Ok(json!({ "keys": jwks }).to_string())
-}
-
 pub fn keys_secret_name(idp: &str) -> String {
     format!("{idp}-signing-keys")
 }
@@ -343,7 +325,7 @@ pub fn issuer_route(idp: &IdentityProvider, valid: &ValidSpec, service: &(String
 
 /// Store the provider, its issuer's keys, and tell its clients and portus-idp.
 pub fn publish(store: &ConfigStore, key: &NamespacedName, state: IdentityProviderState) {
-    let jwks = state.provider.as_ref().and_then(|p| public_jwks(&p.keys).ok());
+    let jwks = state.provider.as_ref().and_then(|p| idp::public_jwks(&p.keys).ok());
     if let Some(prev) = store.identity_providers.get(key).map(|s| s.issuer.clone())
         && prev != state.issuer
     {
@@ -662,7 +644,7 @@ mod tests {
     #[test]
     fn a_generated_key_publishes_as_an_rs256_jwk_that_jsonwebtoken_reads() {
         let key = generate_key(5, 5).unwrap();
-        let jwks: serde_json::Value = serde_json::from_str(&public_jwks(std::slice::from_ref(&key)).unwrap()).unwrap();
+        let jwks: serde_json::Value = serde_json::from_str(&idp::public_jwks(std::slice::from_ref(&key)).unwrap()).unwrap();
         let jwk = &jwks["keys"][0];
         assert_eq!((jwk["kty"].as_str(), jwk["alg"].as_str(), jwk["kid"].as_str()), (Some("RSA"), Some("RS256"), Some(key.kid.as_str())));
         assert_eq!(jwk["e"], "AQAB");

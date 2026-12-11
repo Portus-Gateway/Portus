@@ -21,6 +21,11 @@ for tool servers, on one data plane.
   gateway: routing on the JSON-RPC method and tool, sessions pinned to the server pod that created
   them, per-key tool allow lists, call budgets, and OAuth bearer tokens verified against an issuer
   such as dex.
+- **An OpenID Connect provider.** An `IdentityProvider` is an issuer served by your Gateway that
+  hands each login to one upstream (Okta, Entra ID, Google, Keycloak); applications register as
+  `OIDCClient`s and get their credentials in a Secret. Signing keys are created and rotated by the
+  controller and reach the data planes directly, so JWTAuthPolicy verifies the issuer's tokens
+  without a fetch.
 
 Three rules shape the design. The data plane never calls anything on the request path: keys,
 budgets and token verification are local lookups against state the ledger pushes in. Config
@@ -248,6 +253,14 @@ spec:
 Field reference for the three CRDs, the key API and the refusal shapes:
 [`docs/ai-gateway.md`](docs/ai-gateway.md). Examples: [`deploy/examples/ai-gateway/`](deploy/examples/ai-gateway/).
 
+## OpenID Connect provider
+
+Enable with `idp.enabled=true`. Authorization code with PKCE, `client_secret_basic` and
+`client_secret_post`, browser sessions with `prompt` and `max_age`, userinfo. The OpenID
+Foundation conformance suite's Basic OP and Config OP plans pass (`tests/oidc/run.sh`); Portus is
+not certified. Refresh tokens and logout are not there yet.
+Reference: [`docs/identity-provider.md`](docs/identity-provider.md).
+
 ## Performance
 
 Measured with the [howardjohn/gateway-api-bench](https://github.com/howardjohn/gateway-api-bench) method on an
@@ -401,6 +414,8 @@ helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway
 | `aiGateway.ledger.adminTokenSecretName` | `""` | Bring your own admin token Secret (key `token`) for the key API and the usage reads |
 | `aiGateway.ledger.openReads` | `false` | Serve `/export.jsonl`, `/v1/summary`, `/v1/series` and `/v1/limits` without the token |
 | `aiGateway.ledger.webhook.url` | `""` | POST budget-threshold and refusal events here (at least once, HMAC-signed with `webhook.secretName`) |
+| `idp.enabled` | `false` | Deploy portus-idp, the OpenID provider for `IdentityProvider` objects ([`docs/identity-provider.md`](docs/identity-provider.md)) |
+| `idp.storage.size` | `1Gi` | PersistentVolumeClaim for portus-idp's sessions, codes and issued tokens |
 | `aiGateway.jwt.issuers` | `[]` | OAuth issuers whose tokens `AIRoute.auth.jwt` may accept; the ledger fetches their JWKS every 5 minutes |
 
 Full reference: [`docs/deployment.md`](docs/deployment.md). Policies: [`docs/policies.md`](docs/policies.md).
