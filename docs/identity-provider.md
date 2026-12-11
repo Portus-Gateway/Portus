@@ -259,6 +259,33 @@ it shows a page. A hint that does not verify, or a return address without a
 hint, gets an error page and no logout. Refresh-token families survive logout
 (that is what `offline_access` asks for); revoke them at `/revoke`.
 
+With `upstream.oidc.logout`, logging out here also ends the user's session at
+the upstream, so the next login asks for credentials again. portus-idp ends
+its own session, sends the browser to the upstream's logout, and takes it
+back at `<issuer>/logout/callback`, which goes on to the application's
+`post_logout_redirect_uri` (with `state`) or shows the page. Register
+`<issuer>/logout/callback` with the upstream as a logout return address.
+
+| `type` | Upstream request | Needs |
+|---|---|---|
+| `EndSession` | OpenID RP-Initiated Logout at the upstream's `end_session_endpoint`: `id_token_hint` (the upstream's ID token from the login), `client_id`, `post_logout_redirect_uri` | the upstream advertises `end_session_endpoint` |
+| `Redirect` | `url` with the session id in `sessionIDParam` (default `session_id`) and the return address in `returnToParam` (default `return_to`) | a session id in `sessionIDClaim` (default `sid`) of the upstream's access token, else its ID token |
+
+```yaml
+upstream:
+  oidc:
+    issuer: https://auth.example.com
+    # ...
+    logout:                      # WorkOS AuthKit
+      type: Redirect
+      url: https://api.workos.com/user_management/sessions/logout
+```
+
+The upstream's ID token or session id is kept with the session, sealed with
+the provider's key. A session from before the setting, a login that carried
+no session id, or an upstream that cannot be reached ends only the session
+here, as without the setting.
+
 ## Agents and services
 
 Three grants issue tokens without a browser.

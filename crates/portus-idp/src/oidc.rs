@@ -253,6 +253,14 @@ fn session_cookie_name(p: &ProviderRt) -> String {
     format!("{}pidp-{}", if secure(p) { "__Host-" } else { "" }, p.cookie_tag)
 }
 
+/// Carries where a logout returns to while the browser visits the upstream.
+fn logout_cookie_name(p: &ProviderRt) -> String {
+    format!("{}pidp-logout-{}", if secure(p) { "__Host-" } else { "" }, p.cookie_tag)
+}
+
+/// How long the browser has to come back from the upstream's logout.
+const LOGOUT_RETURN_SECS: u64 = 600;
+
 fn login_cookie_name(p: &ProviderRt) -> String {
     format!("{}pidp-login-{}", if secure(p) { "__Host-" } else { "" }, p.cookie_tag)
 }
@@ -518,6 +526,7 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
         auth_time: login.auth_time.filter(|t| *t <= now).unwrap_or(now),
         expires: now + p.cfg.session_ttl_secs,
         upstream_refresh: if p.cfg.upstream.revalidate { login.refresh_token.as_deref().and_then(|t| p.seal(t)) } else { None },
+        upstream_logout: login.logout_hint.as_deref().and_then(|t| p.seal(t)),
     };
     let sid = random_token();
     if let Err(e) = app.store.put_session(&sid, &session) {
@@ -1039,25 +1048,72 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
             }
         }
     };
+    let mut upstream_hint = None;
     if let Some(sid) = cookie(headers, &session_cookie_name(p)) {
         if let Ok(Some(s)) = app.store.session(sid, &p.cfg.key, now()) {
             log::info!("{}: logout sub={}", p.cfg.key, s.sub);
+            upstream_hint = s.upstream_logout.as_deref().and_then(|h| p.open(h));
         }
         if let Err(e) = app.store.delete_session(sid) {
             log::error!("{}: {e}", p.cfg.key);
         }
     }
-    let clear = vec![set_cookie(p, &session_cookie_name(p), "", 0)];
-    match target {
+    let mut cookies = vec![set_cookie(p, &session_cookie_name(p), "", 0)];
+    // The upstream's session ends too: the browser goes there and comes back
+    // to /logout/callback, which finishes with what this request asked for.
+    if p.cfg.upstream.logout.is_some() {
+        let upstream_url = match app.upstreams.discovery(&p.cfg.upstream).await {
+            Ok(d) => upstream::logout_url(&d, &p.cfg.upstream, upstream_hint.as_deref(), &p.url("/logout/callback")),
+            Err(e) => {
+                log::warn!("{}: upstream logout skipped: {e}", p.cfg.key);
+                None
+            }
+        };
+        let back = LogoutReturn { uri: target.cloned(), state: q.get("state").cloned() };
+        if let Some(url) = upstream_url
+            && let Some(sealed) = serde_json::to_string(&back).ok().and_then(|b| p.seal(&b))
+        {
+            METRICS.logouts.with_label_values(&["upstream"]).inc();
+            cookies.push(set_cookie(p, &logout_cookie_name(p), &sealed, LOGOUT_RETURN_SECS));
+            return redirect(&url, &cookies);
+        }
+    }
+    finish_logout(target.map(String::as_str), q.get("state").map(String::as_str), &cookies)
+}
+
+/// Where a logout that visits the upstream returns to: the application's
+/// `post_logout_redirect_uri` (already checked) and its `state`.
+#[derive(Serialize, Deserialize)]
+struct LogoutReturn {
+    uri: Option<String>,
+    state: Option<String>,
+}
+
+fn finish_logout(uri: Option<&str>, state: Option<&str>, cookies: &[String]) -> Response {
+    match uri {
         Some(uri) => {
             METRICS.logouts.with_label_values(&["redirected"]).inc();
-            let state: Vec<(&str, &str)> = q.get("state").map(|s| vec![("state", s.as_str())]).unwrap_or_default();
-            redirect(&if state.is_empty() { uri.clone() } else { with_query(uri, &state) }, &clear)
+            redirect(&match state {
+                Some(s) => with_query(uri, &[("state", s)]),
+                None => uri.to_string(),
+            }, cookies)
         }
         None => {
             METRICS.logouts.with_label_values(&["ok"]).inc();
-            logged_out_page(&clear)
+            logged_out_page(cookies)
         }
+    }
+}
+
+/// Back from the upstream's logout: on to the application, as the logout
+/// request asked. Without the cookie (expired, another browser) the user
+/// gets the logged-out page.
+fn logout_callback(p: &ProviderRt, headers: &HeaderMap) -> Response {
+    let cookies = vec![set_cookie(p, &logout_cookie_name(p), "", 0)];
+    let back: Option<LogoutReturn> = cookie(headers, &logout_cookie_name(p)).and_then(|c| p.open(c)).and_then(|b| serde_json::from_str(&b).ok());
+    match back {
+        Some(b) => finish_logout(b.uri.as_deref(), b.state.as_deref(), &cookies),
+        None => finish_logout(None, None, &cookies),
     }
 }
 
@@ -1133,7 +1189,8 @@ pub async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, heade
         ("/userinfo", &Method::GET | &Method::POST) => userinfo(&app, &p, &headers, &method, &form()),
         ("/logout", &Method::GET) => logout(&app, &p, query, &headers).await,
         ("/logout", &Method::POST) => logout(&app, &p, &form(), &headers).await,
-        ("/.well-known/openid-configuration" | "/.well-known/oauth-authorization-server" | "/keys" | "/authorize" | "/callback" | "/token" | "/revoke" | "/consent" | "/userinfo" | "/logout", _) => {
+        ("/logout/callback", &Method::GET) => logout_callback(&p, &headers),
+        ("/.well-known/openid-configuration" | "/.well-known/oauth-authorization-server" | "/keys" | "/authorize" | "/callback" | "/token" | "/revoke" | "/consent" | "/userinfo" | "/logout" | "/logout/callback", _) => {
             respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "method not allowed")
         }
         _ => respond(StatusCode::NOT_FOUND, "text/plain", "not found"),
@@ -1183,6 +1240,7 @@ mod tests {
         let disc = json!({
             "issuer": base, "authorization_endpoint": format!("{base}/auth"), "token_endpoint": format!("{base}/token"),
             "jwks_uri": format!("{base}/keys"), "userinfo_endpoint": format!("{base}/userinfo"),
+            "end_session_endpoint": format!("{base}/end-session"),
         });
         let jwks = signer.jwks_json.clone();
         let (s2, b2) = (signer.clone(), base.clone());
@@ -1792,6 +1850,63 @@ mod tests {
         let expired = jwt::sign(&p, "JWT", &json!({ "iss": ISSUER, "sub": "alice", "aud": "notes.notes", "exp": now() - 3600 }), now()).unwrap();
         let (status, _, _) = h.send(Method::POST, "/logout", &[("content-type", "application/x-www-form-urlencoded".into())], &format!("id_token_hint={expired}&post_logout_redirect_uri={bye}")).await;
         assert_eq!(status, StatusCode::FOUND, "logout by POST, with an expired hint");
+    }
+
+    #[tokio::test]
+    async fn logout_ends_the_upstream_session_and_comes_back_to_the_application() {
+        use portus_types::idp::UpstreamLogout;
+        let bye = form_encode("https://notes.example.com/bye");
+        let back_here = form_encode(&format!("{ISSUER}/logout/callback"));
+
+        // OpenID RP-Initiated Logout with the upstream's own ID token.
+        let h = Harness::new(|p| p.upstream.logout = Some(UpstreamLogout::EndSession)).await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        let hint = tokens["id_token"].as_str().unwrap().to_string();
+        let (status, headers, _) = h.get(&format!("/logout?id_token_hint={hint}&post_logout_redirect_uri={bye}&state=s-1"), &session).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let up = location(&headers);
+        assert!(up.starts_with(&format!("{}/end-session?id_token_hint=", h.upstream)), "{up}");
+        assert!(up.ends_with(&format!("&client_id=up-client&post_logout_redirect_uri={back_here}")), "{up}");
+        let up_hint = &query_of(&up)["id_token_hint"];
+        assert_ne!(up_hint, &hint, "the upstream gets its own ID token, not ours");
+        let up_claims: Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(up_hint.split('.').nth(1).unwrap()).unwrap()).unwrap();
+        assert_eq!(up_claims["iss"], json!(h.upstream));
+        let (_, headers2, _) = h.get(&authorize_path("&prompt=none"), &session).await;
+        assert_eq!(query_of(&location(&headers2))["error"], "login_required", "our session ended before the browser left");
+        let returning = cookies(&headers);
+        assert!(returning.contains("pidp-logout-"), "{returning}");
+        let (status, headers, _) = h.get("/logout/callback", &returning).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(location(&headers), "https://notes.example.com/bye?state=s-1", "on to the application, with its state");
+        assert!(headers.get_all(header::SET_COOKIE).iter().any(|c| c.to_str().unwrap().contains("pidp-logout-") && c.to_str().unwrap().contains("Max-Age=0")));
+        let (status, _, body) = h.get("/logout/callback", "").await;
+        assert_eq!((status, body.contains("logged out")), (StatusCode::OK, true), "no cookie (another browser, expired): the page");
+        let (status, _, _) = h.get("/logout/callback", &format!("{returning}A")).await;
+        assert_eq!(status, StatusCode::OK, "a cookie that does not open goes nowhere");
+
+        // A provider's own logout URL, given the session id from the access token (WorkOS).
+        let workos = || UpstreamLogout::Redirect {
+            url: "https://api.workos.example/user_management/sessions/logout".into(),
+            session_id_claim: "sid".into(),
+            session_id_param: "session_id".into(),
+            return_to_param: "return_to".into(),
+        };
+        let h = Harness::new(|p| p.upstream.logout = Some(workos())).await;
+        h.ctl.lock().unwrap().access_claims = Some(json!({ "sid": "session_01J&x" }));
+        let (_, session) = login(&h, &authorize_path(""), alice()).await;
+        let (status, headers, _) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(location(&headers), format!("https://api.workos.example/user_management/sessions/logout?session_id=session_01J%26x&return_to={back_here}"));
+        let (status, _, body) = h.get("/logout/callback", &cookies(&headers)).await;
+        assert_eq!((status, body.contains("logged out")), (StatusCode::OK, true), "no application asked: the page");
+
+        // The login carried no session id: only our session ends, as before.
+        let h = Harness::new(|p| p.upstream.logout = Some(workos())).await;
+        let (_, session) = login(&h, &authorize_path(""), alice()).await;
+        let (status, headers, body) = h.get("/logout", &session).await;
+        assert_eq!((status, body.contains("logged out")), (StatusCode::OK, true));
+        assert!(!cookies(&headers).contains("pidp-logout-"));
     }
 
     // ---- Clients known by their metadata documents ----

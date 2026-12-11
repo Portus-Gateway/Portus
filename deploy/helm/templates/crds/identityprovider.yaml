@@ -95,6 +95,27 @@ spec:
                         accessTokenAudience:
                           type: string
                           description: The aud the upstream's access token must carry when claims are read from it. Unset - not checked (the token comes straight from the upstream's token endpoint).
+                        logout:
+                          type: object
+                          description: "Logging out here also ends the user's session at the upstream. The upstream sends the browser back to <issuer>/logout/callback: register that with it as a logout return address."
+                          required: [type]
+                          properties:
+                            type:
+                              type: string
+                              enum: [EndSession, Redirect]
+                              description: "EndSession - OpenID RP-Initiated Logout at the upstream's end_session_endpoint, with its ID token as id_token_hint. Redirect - the provider's own logout URL (WorkOS), given the upstream session id."
+                            url:
+                              type: string
+                              description: "Redirect: the logout URL (https), e.g. https://api.workos.com/user_management/sessions/logout."
+                            sessionIDClaim:
+                              type: string
+                              description: "Redirect: the claim holding the upstream session id, read from the upstream's access token, else its ID token. Default sid."
+                            sessionIDParam:
+                              type: string
+                              description: "Redirect: the query parameter carrying the session id. Default session_id."
+                            returnToParam:
+                              type: string
+                              description: "Redirect: the query parameter carrying the return address. Default return_to."
                 claims:
                   type: object
                   properties:

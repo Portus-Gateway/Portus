@@ -130,6 +130,31 @@ pub struct Upstream {
     /// (it comes straight from the upstream's token endpoint).
     #[serde(default)]
     pub access_token_audience: Option<String>,
+    /// How a logout here also ends the user's session at the upstream;
+    /// None: only this issuer's session ends.
+    #[serde(default)]
+    pub logout: Option<UpstreamLogout>,
+}
+
+/// Ending the upstream's session when the user logs out here. Either way
+/// the browser comes back to `<issuer>/logout/callback`, which the upstream
+/// must accept as a return address, and goes on to the application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum UpstreamLogout {
+    /// OpenID RP-Initiated Logout at the upstream's `end_session_endpoint`,
+    /// with the upstream's ID token as `id_token_hint`.
+    EndSession,
+    /// A provider's own logout URL (WorkOS:
+    /// `https://api.workos.com/user_management/sessions/logout`), given the
+    /// upstream session id (a claim of the upstream's access token, else of
+    /// its ID token) and where to return.
+    Redirect {
+        url: String,
+        session_id_claim: String,
+        session_id_param: String,
+        return_to_param: String,
+    },
 }
 
 /// The user claims an IdentityProvider passes on (OIDC Core §5.1, and

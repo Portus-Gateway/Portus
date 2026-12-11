@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-11
+
+### Added
+- `IdentityProvider.spec.upstream.oidc.logout`: logging out at the issuer also ends the user's session at the upstream, so the next login asks for credentials again. `EndSession` uses OpenID RP-Initiated Logout at the upstream's `end_session_endpoint` with its ID token as `id_token_hint`; `Redirect` sends the session id (claim `sid` of the upstream's access token, else its ID token) to the provider's own logout URL (WorkOS). The browser comes back to the new `<issuer>/logout/callback`, which goes on to the application's `post_logout_redirect_uri` with `state`. Register that address with the upstream. Sessions without what the upstream needs end only at the issuer, as before.
+
 ## [0.7.3] - 2026-12-11
 
 ### Added

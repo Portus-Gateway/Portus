@@ -1,6 +1,6 @@
 [package]
 name = "portus-dataplane"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 rust-version.workspace = true
 description = "Portus data plane: portus-dataplane-core served on the Rama network stack"

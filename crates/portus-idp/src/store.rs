@@ -37,6 +37,10 @@ pub struct Session {
     /// The upstream's refresh token from this login, sealed.
     #[serde(default)]
     pub upstream_refresh: Option<String>,
+    /// What ending the upstream session at logout needs (its ID token or
+    /// session id), sealed.
+    #[serde(default)]
+    pub upstream_logout: Option<String>,
 }
 
 /// An authorization code's grant.
@@ -432,7 +436,7 @@ mod tests {
     #[test]
     fn sessions_belong_to_one_provider_and_pending_logins_are_read_once() {
         let s = Store::memory().unwrap();
-        let sess = Session { provider: "p".into(), sub: "u".into(), claims: serde_json::json!({}), auth_time: 1, expires: 100, upstream_refresh: None };
+        let sess = Session { provider: "p".into(), sub: "u".into(), claims: serde_json::json!({}), auth_time: 1, expires: 100, upstream_refresh: None, upstream_logout: None };
         s.put_session("sid", &sess).unwrap();
         assert_eq!(s.session("sid", "p", 10).unwrap(), Some(sess));
         assert_eq!(s.session("sid", "other", 10).unwrap(), None);
@@ -456,7 +460,7 @@ mod tests {
     }
 
     fn s_clone() -> Session {
-        Session { provider: "p".into(), sub: "u".into(), claims: serde_json::json!({}), auth_time: 1, expires: 100, upstream_refresh: None }
+        Session { provider: "p".into(), sub: "u".into(), claims: serde_json::json!({}), auth_time: 1, expires: 100, upstream_refresh: None, upstream_logout: None }
     }
 
     fn rgrant() -> RefreshGrant {

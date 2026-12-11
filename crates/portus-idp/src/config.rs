@@ -166,6 +166,7 @@ pub mod tests {
                 access_token_claims: Vec::new(),
                 userinfo_claims: Vec::new(),
                 access_token_audience: None,
+                logout: None,
             },
             groups_claim: "groups".into(),
             access_ttl_secs: 3600,

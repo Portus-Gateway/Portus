@@ -102,6 +102,33 @@ pub struct UpstreamOidcSpec {
     /// read from it; unset, not checked.
     #[serde(rename = "accessTokenAudience", default, skip_serializing_if = "Option::is_none")]
     pub access_token_audience: Option<String>,
+    /// Logging out here also ends the user's session at the upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logout: Option<UpstreamLogoutSpec>,
+}
+
+/// `upstream.oidc.logout`. The upstream sends the browser back to
+/// `<issuer>/logout/callback`: register that with it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct UpstreamLogoutSpec {
+    /// `EndSession`: OpenID RP-Initiated Logout at the upstream's
+    /// `end_session_endpoint`. `Redirect`: the provider's own logout URL
+    /// (WorkOS), given the session id.
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// Redirect: the logout URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Redirect: the claim holding the upstream session id, read from the
+    /// upstream's access token, else its ID token. Default `sid`.
+    #[serde(rename = "sessionIDClaim", default, skip_serializing_if = "Option::is_none")]
+    pub session_id_claim: Option<String>,
+    /// Redirect: the query parameter carrying it. Default `session_id`.
+    #[serde(rename = "sessionIDParam", default, skip_serializing_if = "Option::is_none")]
+    pub session_id_param: Option<String>,
+    /// Redirect: the query parameter carrying the return address. Default `return_to`.
+    #[serde(rename = "returnToParam", default, skip_serializing_if = "Option::is_none")]
+    pub return_to_param: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
