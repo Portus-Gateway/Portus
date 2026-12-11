@@ -711,10 +711,15 @@ struct Mint<'a> {
 fn mint(app: &App, p: &ProviderRt, m: &Mint, now: u64) -> Result<(Value, String), String> {
     let jti = random_token();
     let access_exp = now + p.cfg.access_ttl_secs;
-    let access_claims = json!({
+    let mut access_claims = json!({
         "iss": p.cfg.issuer, "sub": m.sub, "aud": m.audience, "client_id": m.client_id, "scope": m.scope,
         "iat": now, "exp": access_exp, "jti": jti, "auth_time": m.auth_time,
     });
+    // With the groups scope, resource servers can authorize on groups
+    // without calling userinfo.
+    if has_scope(m.scope, "groups") {
+        access_claims["groups"] = json!(groups(m.claims));
+    }
     let access = jwt::sign(p, "at+jwt", &access_claims, now)?;
     let mut response = json!({ "access_token": access, "token_type": "Bearer", "expires_in": p.cfg.access_ttl_secs, "scope": m.scope });
     if has_scope(m.scope, "openid") {
@@ -1160,6 +1165,9 @@ mod tests {
         claims: Option<Value>,
         /// The upstream refresh tokens portus-idp sent back.
         seen: Vec<String>,
+        /// Like WorkOS: the access token is a JWT for another audience
+        /// carrying these claims (and `sub`, unless they name one).
+        access_claims: Option<Value>,
     }
 
     /// An upstream OpenID provider on a real port. Its "code" is the claims
@@ -1228,7 +1236,17 @@ mod tests {
                         claims["exp"] = json!(now() + 300);
                         claims["iat"] = json!(now());
                         let id_token = jwt::sign(&signer, "JWT", &claims, now()).unwrap();
-                        (StatusCode::OK, axum::Json(json!({ "id_token": id_token, "access_token": "up-at", "token_type": "Bearer", "refresh_token": rt })))
+                        let access_token = match ctl.lock().unwrap().access_claims.clone() {
+                            Some(extra) => {
+                                let mut at = json!({ "iss": base, "sub": claims["sub"], "aud": "environment-client", "exp": now() + 300, "iat": now() });
+                                for (k, v) in extra.as_object().unwrap() {
+                                    at[k] = v.clone();
+                                }
+                                jwt::sign(&signer, "JWT", &at, now()).unwrap()
+                            }
+                            None => "up-at".to_string(),
+                        };
+                        (StatusCode::OK, axum::Json(json!({ "id_token": id_token, "access_token": access_token, "token_type": "Bearer", "refresh_token": rt })))
                     }
                 }),
             );
@@ -2118,6 +2136,42 @@ mod tests {
         assert_eq!(ask(None).await, StatusCode::UNAUTHORIZED);
         assert_eq!(ask(Some(&theirs)).await, StatusCode::UNAUTHORIZED, "another key, same SPIFFE id");
         assert_eq!(ask(Some(&mine)).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn groups_can_come_from_the_upstream_access_token_like_workos() {
+        // WorkOS: the ID token has no groups; its access token (a JWT for the
+        // environment's client id) carries what the JWT template adds.
+        let h = Harness::new(|p| p.upstream.access_token_claims = vec!["groups".into()]).await;
+        h.ctl.lock().unwrap().access_claims = Some(json!({ "groups": ["admins"] }));
+        let (back, _) = login(&h, &offline_path(), json!({ "sub": "alice", "email": "alice@example.com" })).await;
+        let (status, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        assert_eq!(status, StatusCode::OK, "{tokens}");
+        assert_eq!(claims_of(&tokens["id_token"])["groups"], json!(["admins"]));
+        assert_eq!(claims_of(&tokens["access_token"])["groups"], json!(["admins"]), "access tokens carry groups with the groups scope");
+
+        // Every refresh reads them again.
+        h.ctl.lock().unwrap().access_claims = Some(json!({ "groups": ["admins", "ops"] }));
+        h.ctl.lock().unwrap().claims = Some(json!({ "sub": "alice", "email": "alice@example.com" }));
+        let (status, refreshed) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        assert_eq!(claims_of(&refreshed["access_token"])["groups"], json!(["admins", "ops"]));
+
+        // An access token for someone else gives nothing.
+        h.ctl.lock().unwrap().access_claims = Some(json!({ "sub": "mallory", "groups": ["admins"] }));
+        let (back, _) = login(&h, &offline_path(), json!({ "sub": "bob" })).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        assert_eq!(claims_of(&tokens["access_token"])["groups"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_upstream_access_token_is_ignored_unless_asked_for() {
+        let h = Harness::new(|_| {}).await;
+        h.ctl.lock().unwrap().access_claims = Some(json!({ "groups": ["admins"] }));
+        let (back, _) = login(&h, &authorize_path(""), json!({ "sub": "alice", "groups": ["staff"] })).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        assert_eq!(claims_of(&tokens["id_token"])["groups"], json!(["staff"]));
+        assert_eq!(claims_of(&tokens["access_token"])["groups"], json!(["staff"]));
     }
 
     #[tokio::test]

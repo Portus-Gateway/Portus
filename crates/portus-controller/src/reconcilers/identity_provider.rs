@@ -79,6 +79,8 @@ pub struct ValidSpec {
     pub upstream_issuer: String,
     pub scopes: Vec<String>,
     pub groups_claim: String,
+    /// Upstream claims read from its access token instead of its ID token.
+    pub access_token_claims: Vec<String>,
     pub access_ttl: u64,
     pub id_ttl: u64,
     pub session_ttl: u64,
@@ -176,6 +178,11 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
     if groups_claim.is_empty() {
         return Err("claims.groups.from names no claim".into());
     }
+    let access_token_claims = match spec.claims.as_ref().and_then(|c| c.groups.as_ref()).and_then(|g| g.source.as_deref()).unwrap_or("IDToken") {
+        "IDToken" => Vec::new(),
+        "AccessToken" => vec![groups_claim.clone()],
+        other => return Err(format!("claims.groups.source {other:?} is not IDToken or AccessToken")),
+    };
     let tokens = spec.tokens.clone().unwrap_or_default();
     let access_ttl = duration_secs(tokens.access_ttl.as_deref(), DEFAULT_ACCESS_TTL, MAX_TOKEN_TTL, "tokens.accessTTL")?;
     let id_ttl = duration_secs(tokens.id_ttl.as_deref(), DEFAULT_ID_TTL, MAX_TOKEN_TTL, "tokens.idTTL")?;
@@ -210,6 +217,7 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
         upstream_issuer,
         scopes,
         groups_claim,
+        access_token_claims,
         access_ttl,
         id_ttl,
         session_ttl,
@@ -540,6 +548,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                             client_secret: secret.clone(),
                             scopes: valid.scopes.clone(),
                             revalidate: valid.revalidate,
+                            access_token_claims: valid.access_token_claims.clone(),
                         },
                         groups_claim: valid.groups_claim.clone(),
                         access_ttl_secs: valid.access_ttl,
@@ -704,7 +713,18 @@ mod tests {
         assert_eq!((v.access_ttl, v.id_ttl, v.session_ttl), (3600, 3600, 8 * 3600));
         assert_eq!((v.refresh_ttl, v.revalidate), (30 * 86_400, true), "refresh families last 30 days and re-ask the upstream");
         assert_eq!(v.groups_claim, "groups");
+        assert!(v.access_token_claims.is_empty(), "groups come from the ID token by default");
         assert_eq!(v.allowed_clients, AllowedClientsState::None, "no namespace may register clients until the owner says so");
+    }
+
+    #[test]
+    fn groups_can_come_from_the_upstream_access_token() {
+        use crate::idp_types::{ClaimFrom, ClaimsSpec};
+        let with = |source: &str| IdentityProviderSpec { claims: Some(ClaimsSpec { groups: Some(ClaimFrom { from: "roles".into(), source: Some(source.into()) }) }), ..spec() };
+        let v = validate(&with("AccessToken")).unwrap();
+        assert_eq!((v.groups_claim.as_str(), v.access_token_claims.as_slice()), ("roles", ["roles".to_string()].as_slice()));
+        assert!(validate(&with("IDToken")).unwrap().access_token_claims.is_empty());
+        assert!(validate(&with("Userinfo")).unwrap_err().contains("IDToken or AccessToken"));
     }
 
     #[test]

@@ -118,6 +118,11 @@ pub struct Upstream {
     /// issued only when the upstream gave one.
     #[serde(default)]
     pub revalidate: bool,
+    /// Claims taken from the upstream's access token (a JWT it signed)
+    /// rather than its ID token: some providers (WorkOS) add custom claims
+    /// only there. They replace the ID token's.
+    #[serde(default)]
+    pub access_token_claims: Vec<String>,
 }
 
 /// An RSA signing key (RS256).

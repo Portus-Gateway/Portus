@@ -116,6 +116,11 @@ pub struct ClaimsSpec {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ClaimFrom {
     pub from: String,
+    /// Which upstream token carries the claim: `IDToken` (default) or
+    /// `AccessToken`, for providers that add custom claims only to their
+    /// access tokens (WorkOS JWT templates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Lifetimes as Gateway API durations (`1h`, `30m`, `90s`).

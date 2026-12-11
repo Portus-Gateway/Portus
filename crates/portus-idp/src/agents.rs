@@ -164,6 +164,9 @@ fn issue(app: &App, p: &ProviderRt, i: Issue, now: u64) -> Response {
     {
         claims["email"] = json!(email);
     }
+    if !i.sub.starts_with("agent:") && has_scope(&i.scope, "groups") {
+        claims["groups"] = json!(groups(&i.user));
+    }
     for (k, v) in i.extra {
         claims[k] = v;
     }

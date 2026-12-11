@@ -163,6 +163,7 @@ pub mod tests {
                 client_secret: "up-secret".into(),
                 scopes: vec!["openid".into(), "email".into()],
                 revalidate: true,
+                access_token_claims: Vec::new(),
             },
             groups_claim: "groups".into(),
             access_ttl_secs: 3600,

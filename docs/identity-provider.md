@@ -73,6 +73,7 @@ spec:
   claims:
     groups:
       from: groups                # the upstream claim with the user's groups
+      source: IDToken             # or AccessToken (WorkOS); see below
   tokens:
     accessTTL: 1h                 # default 1h, at most 24h
     idTTL: 1h                     # default 1h, at most 24h
@@ -99,6 +100,22 @@ spec:
 
 Register `https://login.example.com/callback` as the redirect URI of the
 upstream application.
+
+Users' claims come from the upstream's ID token, with its userinfo filling
+in what the ID token lacks. Some providers add custom claims only to their
+access token: WorkOS, for example, puts the claims of its JWT template there
+and keeps the ID token to `sub`, `name` and `email`. For those, set
+`claims.groups.source: AccessToken`. portus-idp then reads the groups claim
+from the upstream's access token at login and at every refresh. The token
+must be a JWT the upstream signed (issuer and signature are checked, not its
+audience) and must name the same `sub` as the ID token; otherwise the user
+gets no groups. Do not add `groups` to `upstream.scopes` for a provider that
+rejects unknown scopes.
+
+With the `groups` scope, groups appear in the ID token and userinfo, and in
+the access tokens portus-idp issues (including the ones Agents get when they
+act for a user), so a resource server can authorize on them without calling
+userinfo.
 
 The controller:
 

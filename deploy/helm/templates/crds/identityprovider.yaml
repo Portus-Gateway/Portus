@@ -102,6 +102,10 @@ spec:
                         from:
                           type: string
                           description: The upstream claim the groups claim is copied from (default groups).
+                        source:
+                          type: string
+                          enum: [IDToken, AccessToken]
+                          description: Which upstream token carries it. IDToken (default; userinfo fills gaps) or AccessToken, for providers that add custom claims only to their access tokens (WorkOS JWT templates). The access token must be a JWT the upstream signed for the same subject.
                 tokens:
                   type: object
                   description: Lifetimes as Gateway API durations (1h, 30m, 90s).
