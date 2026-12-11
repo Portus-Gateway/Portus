@@ -1,5 +1,5 @@
 apiVersion: gateway.networking.k8s.io/v1
-date: "2026-12-09T20:50:50Z"
+date: "2026-12-11T17:23:05Z"
 gatewayAPIChannel: experimental
 gatewayAPIVersion: v1.7.0
 implementation:
@@ -8,74 +8,10 @@ implementation:
   organization: Portus-Gateway
   project: Portus
   url: https://portus-gateway.dev
-  version: v0.5.0
+  version: v0.7.0
 kind: ConformanceReport
 mode: default
 profiles:
-- core:
-    result: success
-    statistics:
-      Failed: 0
-      Passed: 20
-      Skipped: 0
-  extended:
-    result: success
-    statistics:
-      Failed: 0
-      Passed: 10
-      Skipped: 0
-    supportedFeatures:
-    - GatewayAddressEmpty
-    - GatewayBackendClientCertificate
-    - GatewayFrontendClientCertificateValidation
-    - GatewayFrontendClientCertificateValidationInsecureFallback
-    - GatewayHTTPListenerIsolation
-    - GatewayHTTPSListenerDetectMisdirectedRequests
-    - GatewayInfrastructure
-    - GatewayPort8080
-    - ListenerSet
-    - TCPRoute
-    unsupportedFeatures:
-    - ClusterTrustBundle
-    - GatewayAddressRoutability
-    - GatewayAddressRoutabilityCluster
-    - GatewayListenerFilters
-    - GatewayRouteHostnameIntersectionPrecedence
-    - GatewayStaticAddresses
-  name: GATEWAY-TCP
-  summary: Core tests succeeded. Extended tests succeeded.
-- core:
-    result: success
-    statistics:
-      Failed: 0
-      Passed: 21
-      Skipped: 0
-  extended:
-    result: success
-    statistics:
-      Failed: 0
-      Passed: 10
-      Skipped: 0
-    supportedFeatures:
-    - GatewayAddressEmpty
-    - GatewayBackendClientCertificate
-    - GatewayFrontendClientCertificateValidation
-    - GatewayFrontendClientCertificateValidationInsecureFallback
-    - GatewayHTTPListenerIsolation
-    - GatewayHTTPSListenerDetectMisdirectedRequests
-    - GatewayInfrastructure
-    - GatewayPort8080
-    - ListenerSet
-    - UDPRoute
-    unsupportedFeatures:
-    - ClusterTrustBundle
-    - GatewayAddressRoutability
-    - GatewayAddressRoutabilityCluster
-    - GatewayListenerFilters
-    - GatewayRouteHostnameIntersectionPrecedence
-    - GatewayStaticAddresses
-  name: GATEWAY-UDP
-  summary: Core tests succeeded. Extended tests succeeded.
 - core:
     result: success
     statistics:
@@ -202,6 +138,70 @@ profiles:
     - GatewayRouteHostnameIntersectionPrecedence
     - GatewayStaticAddresses
   name: GATEWAY-TLS
+  summary: Core tests succeeded. Extended tests succeeded.
+- core:
+    result: success
+    statistics:
+      Failed: 0
+      Passed: 20
+      Skipped: 0
+  extended:
+    result: success
+    statistics:
+      Failed: 0
+      Passed: 10
+      Skipped: 0
+    supportedFeatures:
+    - GatewayAddressEmpty
+    - GatewayBackendClientCertificate
+    - GatewayFrontendClientCertificateValidation
+    - GatewayFrontendClientCertificateValidationInsecureFallback
+    - GatewayHTTPListenerIsolation
+    - GatewayHTTPSListenerDetectMisdirectedRequests
+    - GatewayInfrastructure
+    - GatewayPort8080
+    - ListenerSet
+    - TCPRoute
+    unsupportedFeatures:
+    - ClusterTrustBundle
+    - GatewayAddressRoutability
+    - GatewayAddressRoutabilityCluster
+    - GatewayListenerFilters
+    - GatewayRouteHostnameIntersectionPrecedence
+    - GatewayStaticAddresses
+  name: GATEWAY-TCP
+  summary: Core tests succeeded. Extended tests succeeded.
+- core:
+    result: success
+    statistics:
+      Failed: 0
+      Passed: 21
+      Skipped: 0
+  extended:
+    result: success
+    statistics:
+      Failed: 0
+      Passed: 10
+      Skipped: 0
+    supportedFeatures:
+    - GatewayAddressEmpty
+    - GatewayBackendClientCertificate
+    - GatewayFrontendClientCertificateValidation
+    - GatewayFrontendClientCertificateValidationInsecureFallback
+    - GatewayHTTPListenerIsolation
+    - GatewayHTTPSListenerDetectMisdirectedRequests
+    - GatewayInfrastructure
+    - GatewayPort8080
+    - ListenerSet
+    - UDPRoute
+    unsupportedFeatures:
+    - ClusterTrustBundle
+    - GatewayAddressRoutability
+    - GatewayAddressRoutabilityCluster
+    - GatewayListenerFilters
+    - GatewayRouteHostnameIntersectionPrecedence
+    - GatewayStaticAddresses
+  name: GATEWAY-UDP
   summary: Core tests succeeded. Extended tests succeeded.
 succeededProvisionalTests:
 - BackendTLSPolicyPreserveForeignStatus
