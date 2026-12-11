@@ -38,6 +38,8 @@ pub struct ValidClient {
     pub require_pkce: bool,
     pub secret_name: String,
     pub post_logout_redirect_uris: Vec<String>,
+    /// `agent:<ns>/<name>` or `agent:<ns>/*`.
+    pub exchange_agents: Vec<String>,
 }
 
 pub fn client_id(namespace: &str, name: &str) -> String {
@@ -98,6 +100,24 @@ pub fn validate(spec: &OIDCClientSpec, namespace: &str, name: &str) -> Result<Va
     if r.name.is_empty() {
         return Err("identityProviderRef.name is empty".into());
     }
+    let mut exchange_agents = Vec::new();
+    if let Some(x) = &spec.token_exchange {
+        if public {
+            return Err("tokenExchange needs a Confidential client".into());
+        }
+        if x.agents.is_empty() {
+            return Err("tokenExchange.agents must name at least one Agent (or \"*\")".into());
+        }
+        for a in &x.agents {
+            let label = a == "*" || (!a.is_empty() && a.len() <= 253 && a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.') && !a.starts_with(['-', '.']));
+            if !label {
+                return Err(format!("tokenExchange.agents: {a:?} is not an Agent name or \"*\""));
+            }
+            exchange_agents.push(format!("agent:{namespace}/{a}"));
+        }
+        exchange_agents.sort();
+        exchange_agents.dedup();
+    }
     Ok(ValidClient {
         identity_provider: NamespacedName { namespace: r.namespace.clone().unwrap_or_else(|| namespace.to_string()), name: r.name.clone() },
         public,
@@ -106,6 +126,7 @@ pub fn validate(spec: &OIDCClientSpec, namespace: &str, name: &str) -> Result<Va
         require_pkce: spec.require_pkce.unwrap_or(true),
         secret_name: spec.secret_name.clone().unwrap_or_else(|| format!("{name}-oidc")),
         post_logout_redirect_uris: spec.post_logout_redirect_uris.clone(),
+        exchange_agents,
     })
 }
 
@@ -230,6 +251,7 @@ pub async fn reconcile_oidc_client(c: Arc<OIDCClient>, ctx: Arc<ReconcileContext
                                             allowed_groups: valid.allowed_groups.clone(),
                                             require_pkce: valid.require_pkce || valid.public,
                                             post_logout_redirect_uris: valid.post_logout_redirect_uris.clone(),
+                                            exchange_agents: valid.exchange_agents.clone(),
                                         },
                                     },
                                 );
@@ -299,6 +321,19 @@ mod tests {
         assert!(validate(&s, "n", "c").unwrap_err().contains("PKCE"));
         s.client_type = Some("Secret".into());
         assert!(validate(&s, "n", "c").unwrap_err().contains("Confidential or Public"));
+    }
+
+    #[test]
+    fn token_exchange_names_agents_of_the_client_s_own_namespace() {
+        use crate::idp_types::ClientTokenExchange;
+        assert!(validate(&spec(), "n", "c").unwrap().exchange_agents.is_empty(), "off unless set");
+        let with = |agents: &[&str]| OIDCClientSpec { token_exchange: Some(ClientTokenExchange { agents: agents.iter().map(|a| a.to_string()).collect() }), ..spec() };
+        assert_eq!(validate(&with(&["expert-a", "*", "expert-a"]), "agentkit", "hub").unwrap().exchange_agents, ["agent:agentkit/*", "agent:agentkit/expert-a"]);
+        assert!(validate(&with(&[]), "n", "c").unwrap_err().contains("at least one"));
+        assert!(validate(&with(&["other/expert"]), "n", "c").unwrap_err().contains("not an Agent name"));
+        let mut public = with(&["*"]);
+        public.client_type = Some("Public".into());
+        assert!(validate(&public, "n", "c").unwrap_err().contains("Confidential"));
     }
 
     #[test]

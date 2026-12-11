@@ -157,6 +157,13 @@ fn issue(app: &App, p: &ProviderRt, i: Issue, now: u64) -> Response {
     if !i.scope.is_empty() {
         claims["scope"] = json!(i.scope);
     }
+    // A user's token names them by address too, so data planes and the
+    // ledger show who an agent acts for in the terms people use.
+    if !i.sub.starts_with("agent:")
+        && let Some(email) = i.user.get("email").and_then(Value::as_str).filter(|e| !e.is_empty())
+    {
+        claims["email"] = json!(email);
+    }
     for (k, v) in i.extra {
         claims[k] = v;
     }
@@ -335,8 +342,9 @@ pub async fn client_credentials(app: &App, p: &ProviderRt, form: &HashMap<String
 /// RFC 8693: an Agent trades a token whose audience is that Agent for one
 /// that acts for its subject.
 pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>, caller: &Caller) -> Response {
-    let Caller::Agent { agent, workload } = caller else {
-        return token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "token exchange is for Agents");
+    let (agent, workload) = match caller {
+        Caller::Agent { agent, workload } => (agent, workload),
+        Caller::Client(c) => return handoff(app, p, form, c),
     };
     if agent.delegation.is_none() {
         return token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &format!("{} may not act for users", agent.id));
@@ -408,6 +416,65 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
         extra.insert("agent_tools".into(), json!(tools));
     }
     issue(app, p, Issue { grant: "token_exchange", sub, client_id: &agent.id, audience, scope, ttl, user: user_grant.claims, extra, typed: true, workload: Some(workload) }, now)
+}
+
+/// RFC 8693 for a Confidential client with `exchange_agents`: a user token
+/// issued to the client becomes one whose audience is an Agent, which that
+/// Agent can then exchange to act for the user. The client hands the user
+/// over; it is not an actor, so the chain reads user → Agent.
+fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client) -> Response {
+    if c.secret_sha256.is_none() || c.exchange_agents.is_empty() {
+        return token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "this client may not exchange tokens (OIDCClient tokenExchange)");
+    }
+    let bad = |why: &str| {
+        log::info!("{}: exchange by {} refused: {why}", p.cfg.key, c.client_id);
+        token_error(StatusCode::BAD_REQUEST, "invalid_grant", why)
+    };
+    let (Some(subject), Some(ACCESS_TOKEN_TYPE)) = (form.get("subject_token"), form.get("subject_token_type").map(String::as_str)) else {
+        return token_error(StatusCode::BAD_REQUEST, "invalid_request", "subject_token and subject_token_type (an access token) are required");
+    };
+    if form.contains_key("actor_token") || form.get("requested_token_type").is_some_and(|t| t != ACCESS_TOKEN_TYPE) {
+        return token_error(StatusCode::BAD_REQUEST, "invalid_request", "no actor_token; only access tokens are issued");
+    }
+    let now = now();
+    let Ok(claims) = jwt::verify(p, subject, "at+jwt") else { return bad("subject_token is not a live token from this issuer") };
+    let Some(user_grant) = claims.get("jti").and_then(Value::as_str).and_then(|j| app.store.grant(j, now).ok().flatten()) else {
+        return bad("subject_token was revoked");
+    };
+    if claims.get("client_id").and_then(Value::as_str) != Some(c.client_id.as_str()) {
+        return bad("subject_token was not issued to this client");
+    }
+    let sub = claims.get("sub").and_then(Value::as_str).unwrap_or_default();
+    let for_agent = match claims.get("aud") {
+        Some(Value::String(a)) => a.starts_with("agent:"),
+        Some(Value::Array(a)) => a.iter().any(|v| v.as_str().is_some_and(|a| a.starts_with("agent:"))),
+        _ => false,
+    };
+    if sub.starts_with("agent:") || claims.get("act").is_some() || for_agent {
+        return bad("subject_token is not a user's own token");
+    }
+    let Some(target) = form.get("resource") else {
+        return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource must name the Agent (agent:<namespace>/<name>)");
+    };
+    let named = c.exchange_agents.iter().any(|a| a == target || a.strip_suffix('*').is_some_and(|pre| target.starts_with(pre)));
+    let agent = p.cfg.agents.iter().find(|a| &a.id == target);
+    match agent {
+        Some(a) if named && a.delegation.is_some() => {}
+        _ => {
+            log::info!("{}: exchange by {} refused: {target} is not an enabled, delegating Agent in its tokenExchange.agents", p.cfg.key, c.client_id);
+            return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource is not an Agent this client may hand users to");
+        }
+    }
+    let scope = match delegated_scope(form.get("scope").map(String::as_str), Some(claims.get("scope").and_then(Value::as_str).unwrap_or_default()), &[]) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let exp = claims.get("exp").and_then(Value::as_u64).unwrap_or(now);
+    let ttl = p.cfg.access_ttl_secs.min(exp.saturating_sub(now));
+    if ttl == 0 {
+        return bad("subject_token has expired");
+    }
+    issue(app, p, Issue { grant: "token_exchange", sub, client_id: &c.client_id, audience: target, scope, ttl, user: user_grant.claims, extra: Map::new(), typed: true, workload: None }, now)
 }
 
 /// JWT bearer with an ID-JAG from the upstream: a token for the user it

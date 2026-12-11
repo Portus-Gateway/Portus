@@ -71,6 +71,19 @@ spec:
                   items:
                     type: string
                     maxLength: 2048
+                tokenExchange:
+                  type: object
+                  description: Hand a logged-in user to an Agent - exchange a user token issued to this (Confidential) client for one whose audience is the Agent, which the Agent then exchanges to act for the user. The client does not appear in the act chain.
+                  required: [agents]
+                  properties:
+                    agents:
+                      type: array
+                      description: Agents in this client's namespace, by name, or * for all of them.
+                      minItems: 1
+                      maxItems: 64
+                      items:
+                        type: string
+                        maxLength: 253
             status:
               type: object
               properties:

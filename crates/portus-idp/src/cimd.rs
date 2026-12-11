@@ -150,6 +150,7 @@ fn validate(doc: Document, client_id: &str, host: &str) -> Result<MetadataClient
             allowed_groups: Vec::new(),
             require_pkce: true,
             post_logout_redirect_uris: doc.post_logout_redirect_uris,
+            exchange_agents: Vec::new(),
         },
         name,
         host: host.to_string(),

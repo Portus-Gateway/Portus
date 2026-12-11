@@ -149,6 +149,11 @@ pub struct Client {
     /// Where RP-initiated logout may send the browser back to (exact match).
     #[serde(default)]
     pub post_logout_redirect_uris: Vec<String>,
+    /// Agents (`agent:<ns>/<name>`, or `agent:<ns>/*`) this client may
+    /// exchange a user token issued to it for, so the Agent can act for the
+    /// user. The client does not appear in the token's `act`.
+    #[serde(default)]
+    pub exchange_agents: Vec<String>,
 }
 
 impl SigningKey {

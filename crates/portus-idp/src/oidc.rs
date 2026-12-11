@@ -1255,6 +1255,7 @@ mod tests {
                 allowed_groups: Vec::new(),
                 require_pkce: true,
                 post_logout_redirect_uris: Vec::new(),
+                exchange_agents: Vec::new(),
             });
             edit(&mut p);
             let workloads = crate::workload::Workloads::Fixed(
@@ -2117,6 +2118,61 @@ mod tests {
         assert_eq!(ask(None).await, StatusCode::UNAUTHORIZED);
         assert_eq!(ask(Some(&theirs)).await, StatusCode::UNAUTHORIZED, "another key, same SPIFFE id");
         assert_eq!(ask(Some(&mine)).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_client_hands_a_user_to_an_agent_even_with_no_user_present() {
+        let h = Harness::new(|p| {
+            p.agents = vec![agent("helper", &[MCP], delegating(1)), agent("plain", &[MCP], None), agent("elsewhere", &[MCP], delegating(1))];
+            p.agents[2].id = "agent:other/elsewhere".into();
+            p.clients[0].exchange_agents = vec!["agent:apps/helper".into(), "agent:apps/plain".into()];
+        })
+        .await;
+        // The user is gone: the client holds their refresh token.
+        let alice = json!({ "sub": "alice", "email": "alice@example.com", "groups": ["staff"] });
+        let tokens = offline_tokens(&h, alice.clone()).await;
+        h.ctl.lock().unwrap().claims = Some(alice);
+        let (status, refreshed) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        let user = refreshed["access_token"].as_str().unwrap().to_string();
+        let handoff = |subject: &str, resource: &str| {
+            let body = format!("grant_type={}&subject_token={subject}&subject_token_type={}&resource={}", form_encode(TOKEN_EXCHANGE), form_encode(ACCESS_TOKEN_TYPE), form_encode(resource));
+            let h = &h;
+            async move {
+                let (status, _, body) = post_form(h, "/token", Some("notes.notes:s3cret"), &body).await;
+                (status, serde_json::from_str::<Value>(&body).unwrap())
+            }
+        };
+
+        let (status, v) = handoff(&user, "agent:apps/helper").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str(), c["client_id"].as_str()), (Some("alice"), Some("agent:apps/helper"), Some("notes.notes")));
+        assert!(c.get("act").is_none(), "the client hands the user over; it is not an actor");
+        assert!(c["exp"].as_u64().unwrap() <= claims_of(&refreshed["access_token"])["exp"].as_u64().unwrap());
+
+        // The Agent takes it from there.
+        let (status, d) = exchange_as(&h, "sa-helper", v["access_token"].as_str().unwrap(), "").await;
+        assert_eq!(status, StatusCode::OK, "{d}");
+        let c = claims_of(&d["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["email"].as_str(), c["aud"].as_str()), (Some("alice"), Some("alice@example.com"), Some(MCP)), "the ledger can name the user by address");
+        assert_eq!(c["act"], json!({ "sub": "agent:apps/helper" }), "user → agent, one level");
+
+        let refused = |r: (StatusCode, Value), want: &str, why: &str| assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::BAD_REQUEST, Some(want)), "{why}: {}", r.1);
+        refused(handoff(&user, "agent:apps/plain").await, "invalid_target", "an Agent that may not act for users");
+        refused(handoff(&user, "agent:other/elsewhere").await, "invalid_target", "not in tokenExchange.agents");
+        refused(handoff(&user, "https://mcp.example.com/mcp").await, "invalid_target", "only Agents");
+        refused(handoff(v["access_token"].as_str().unwrap(), "agent:apps/helper").await, "invalid_grant", "one hop: a token already for an Agent");
+        let p = h.app.runtime.load().providers[0].clone();
+        let now = super::now();
+        h.app.store.put_grant("other-client", &Grant { provider: p.cfg.key.clone(), scope: "openid".into(), claims: json!({ "sub": "alice" }), expires: now + 60 }, None).unwrap();
+        let theirs = jwt::sign(&p, "at+jwt", &json!({ "iss": p.cfg.issuer, "sub": "alice", "aud": "cli.public", "client_id": "cli.public", "iat": now, "exp": now + 60, "jti": "other-client" }), now).unwrap();
+        refused(handoff(&theirs, "agent:apps/helper").await, "invalid_grant", "a token issued to another client");
+        let own = d["access_token"].as_str().unwrap();
+        refused(handoff(own, "agent:apps/helper").await, "invalid_grant", "a delegated token is not a user's own");
+        let (status, _, body) = post_form(&h, "/token", None, &format!("grant_type={}&client_id=cli.public&subject_token={user}&subject_token_type={}&resource={}", form_encode(TOKEN_EXCHANGE), form_encode(ACCESS_TOKEN_TYPE), form_encode("agent:apps/helper"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("unauthorized_client"), "{body}");
     }
 
     #[tokio::test]

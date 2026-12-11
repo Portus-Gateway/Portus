@@ -277,7 +277,9 @@ spec:
 ```
 
 Its status carries `agentID` (`agent:support/triage`), `Accepted` and
-`Enabled`. An Agent its IdentityProvider does not allow (`allowedAgents`, or
+`Enabled`, and `WorkloadShared` when another Agent names one of its service
+accounts: any pod running as that account can then log in as either Agent by
+naming it, so give each Agent its own. An Agent its IdentityProvider does not allow (`allowedAgents`, or
 `allowedDelegation` when delegation is on) is `Accepted=False NotAllowed`.
 
 ### Logging in as an Agent
@@ -369,6 +371,39 @@ The result only narrows what the user's token allowed:
 - `exp`: the Agent's `tokenTTL`, never later than the user's token.
 - the user must be in `delegation.groups` when it is set, and the user's token
   must not be revoked.
+
+The result also carries the user's `email`, so data planes and the ledger
+name the user by address (`on_behalf_of`).
+
+**Handing a user over from an app.** Often the user logged in to an app,
+not to the Agent: a chat front end that starts an agent for them, or a
+scheduler that runs one later on their behalf. A Confidential `OIDCClient`
+can exchange a user token issued to it for one whose audience is an Agent of
+its own namespace, which the Agent then exchanges as above:
+
+```yaml
+kind: OIDCClient
+spec:
+  tokenExchange:
+    agents: [triage]        # Agents in this namespace, or "*"
+```
+
+```sh
+curl -s -u "$CLIENT_ID:$CLIENT_SECRET" https://login.example.com/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  -d subject_token="$USER_TOKEN" \
+  -d subject_token_type=urn:ietf:params:oauth:token-type:access_token \
+  -d resource=agent:support/triage
+```
+
+The app is not an actor: the chain reads user → Agent. The Agent must allow
+delegation, the subject must be the user's own token issued to this client
+(not one already meant for an Agent), and the result never outlives it. With
+no user present, the app keeps the user's refresh token (`offline_access`),
+refreshes, and hands the fresh access token over. A user access token lives
+`tokens.accessTTL` (default 1h) and an Agent's token at most its `tokenTTL`
+(default 5m) and never past the user's, so work that runs longer exchanges
+again.
 
 A delegated token whose audience is another Agent (one of the first Agent's
 `audiences`) can be exchanged again by that Agent: its `act` nests the

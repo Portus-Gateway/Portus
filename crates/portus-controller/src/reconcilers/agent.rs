@@ -184,16 +184,40 @@ pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str
         return deny(agent, "NotAllowed", &format!("IdentityProvider {idp_key} does not let Agents in namespace {namespace} act for users (allowedDelegation)"));
     }
     let id = agent.id.clone();
-    if spec.disabled == Some(true) {
-        return (
-            Some(AgentState { identity_provider: idp_key, agent, enabled: false }),
-            vec![cond("Accepted", true, "Accepted", &format!("Registered as {id}")), cond("Enabled", false, "Disabled", "disabled: no new tokens, and data planes refuse its live ones")],
-        );
+    let shared = shared_workloads(store, &idp_key, &agent);
+    let enabled = spec.disabled != Some(true);
+    let mut conditions = vec![
+        cond("Accepted", true, "Accepted", &format!("Registered as {id}")),
+        match enabled {
+            true => cond("Enabled", true, "Enabled", "tokens are issued"),
+            false => cond("Enabled", false, "Disabled", "disabled: no new tokens, and data planes refuse its live ones"),
+        },
+    ];
+    if !shared.is_empty() {
+        let msg = format!("{}: any of their pods can log in as this Agent by naming it (client_id); give each Agent its own service account", shared.join("; "));
+        conditions.push(cond("WorkloadShared", true, "SharedServiceAccount", &msg));
     }
-    (
-        Some(AgentState { identity_provider: idp_key, agent, enabled: true }),
-        vec![cond("Accepted", true, "Accepted", &format!("Registered as {id}")), cond("Enabled", true, "Enabled", "tokens are issued")],
-    )
+    (Some(AgentState { identity_provider: idp_key, agent, enabled }), conditions)
+}
+
+/// Other Agents of the same IdentityProvider that name one of `agent`'s
+/// service accounts, as "`<sa>` is also `<agent id>`".
+fn shared_workloads(store: &ConfigStore, idp: &NamespacedName, agent: &Agent) -> Vec<String> {
+    let mut out: Vec<String> = store
+        .agents
+        .iter()
+        .filter(|o| o.identity_provider == *idp && o.agent.id != agent.id)
+        .flat_map(|o| {
+            agent
+                .service_accounts
+                .iter()
+                .filter(|sa| o.agent.service_accounts.contains(sa))
+                .map(|sa| format!("service account {sa} is also {}", o.agent.id))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 pub async fn reconcile_agent(a: Arc<AgentResource>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
@@ -328,6 +352,21 @@ mod tests {
 
         let both = store_with(AllowedClientsState::All, AllowedClientsState::All);
         assert!(decide(&both, &delegating, "apps", "helper", &labels, 1).0.unwrap().enabled);
+    }
+
+    #[test]
+    fn agents_sharing_a_service_account_say_so() {
+        let labels = BTreeMap::new();
+        let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
+        let (state, conds) = decide(&store, &spec(), "apps", "helper", &labels, 1);
+        assert!(conds.iter().all(|c| c.type_ != "WorkloadShared"), "alone: no condition");
+        store.agents.insert(NamespacedName { namespace: "apps".into(), name: "helper".into() }, state.unwrap());
+        let (_, conds) = decide(&store, &spec(), "apps", "other", &labels, 1);
+        let shared = conds.iter().find(|c| c.type_ == "WorkloadShared").expect("condition");
+        assert_eq!((shared.status.as_str(), shared.reason.as_str()), ("True", "SharedServiceAccount"));
+        assert!(shared.message.contains("apps/helper is also agent:apps/helper"), "{}", shared.message);
+        let (_, conds) = decide(&store, &spec(), "apps", "helper", &labels, 1);
+        assert!(conds.iter().all(|c| c.type_ != "WorkloadShared"), "an Agent does not share with itself");
     }
 
     #[test]

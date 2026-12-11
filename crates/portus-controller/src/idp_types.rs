@@ -191,6 +191,16 @@ pub struct OIDCClientSpec {
     /// Where RP-initiated logout may return the browser to (exact match).
     #[serde(rename = "postLogoutRedirectURIs", default, skip_serializing_if = "Vec::is_empty")]
     pub post_logout_redirect_uris: Vec<String>,
+    /// Hand a logged-in user to an Agent: exchange a user token issued to
+    /// this client for one the Agent can exchange to act for the user.
+    #[serde(rename = "tokenExchange", default, skip_serializing_if = "Option::is_none")]
+    pub token_exchange: Option<ClientTokenExchange>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ClientTokenExchange {
+    /// Agents in this client's namespace, by name, or `*` for all of them.
+    pub agents: Vec<String>,
 }
 
 /// An Agent: a logical agent that workloads (pods, by service account) may

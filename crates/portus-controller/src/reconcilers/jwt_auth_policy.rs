@@ -101,25 +101,35 @@ pub async fn refresh_issuer_keys(store: &ConfigStore, providers: &[JwtProviderSt
         {
             continue;
         }
-        let same_source = previous.as_ref().filter(|prev| prev.jwks_uri == p.jwks_uri);
         let fetched = portus_types::jwks::fetch(client, &p.issuer, p.jwks_uri.as_deref()).await;
-        let state = match fetched {
-            Ok(json) => IssuerKeysState { jwks_uri: p.jwks_uri.clone(), jwks_json: Some(json), error: None, fetched_at: Instant::now() },
-            Err(e) => {
-                log::warn!("JWTAuthPolicy issuer {}: {e}", p.issuer);
-                IssuerKeysState {
-                    jwks_uri: p.jwks_uri.clone(),
-                    jwks_json: same_source.and_then(|prev| prev.jwks_json.clone()),
-                    error: Some(e),
-                    fetched_at: Instant::now(),
-                }
+        record_fetch(store, p, fetched);
+    }
+}
+
+/// Keep what a fetch found. An IdentityProvider that took the issuer while
+/// the fetch was in flight wins: its keys are never overwritten.
+fn record_fetch(store: &ConfigStore, p: &JwtProviderState, fetched: Result<String, String>) {
+    if store.idp_issuers.contains_key(&p.issuer) {
+        return;
+    }
+    let previous = store.issuer_keys.get(&p.issuer).map(|e| e.clone());
+    let same_source = previous.as_ref().filter(|prev| prev.jwks_uri == p.jwks_uri);
+    let state = match fetched {
+        Ok(json) => IssuerKeysState { jwks_uri: p.jwks_uri.clone(), jwks_json: Some(json), error: None, fetched_at: Instant::now() },
+        Err(e) => {
+            log::warn!("JWTAuthPolicy issuer {}: {e}", p.issuer);
+            IssuerKeysState {
+                jwks_uri: p.jwks_uri.clone(),
+                jwks_json: same_source.and_then(|prev| prev.jwks_json.clone()),
+                error: Some(e),
+                fetched_at: Instant::now(),
             }
-        };
-        let changed = previous.as_ref().map(|prev| &prev.jwks_json) != Some(&state.jwks_json);
-        store.issuer_keys.insert(p.issuer.clone(), state);
-        if changed {
-            store.notify_change();
         }
+    };
+    let changed = previous.as_ref().map(|prev| &prev.jwks_json) != Some(&state.jwks_json);
+    store.issuer_keys.insert(p.issuer.clone(), state);
+    if changed {
+        store.notify_change();
     }
 }
 
@@ -452,6 +462,20 @@ mod tests {
         refresh_issuer_keys(&store, &state(&base, None), &portus_types::jwks::client()).await;
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(store.issuer_keys.get(&base).is_none(), "the IdentityProvider supplies the keys");
+    }
+
+    #[test]
+    fn a_fetch_that_fails_after_an_identity_provider_took_the_issuer_keeps_its_keys() {
+        // The policy saw no IdentityProvider and fetched; while the fetch was in
+        // flight the IdentityProvider published its keys. The failed fetch
+        // must not replace them with nothing (every token would be refused).
+        let store = ConfigStore::new();
+        let issuer = "https://login.example.com";
+        store.idp_issuers.insert(issuer.into(), crate::store::NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        store.issuer_keys.insert(issuer.into(), IssuerKeysState { jwks_uri: None, jwks_json: Some(JWKS.into()), error: None, fetched_at: Instant::now() });
+        record_fetch(&store, &state(issuer, None)[0], Err("GET https://login.example.com/keys: error sending request".into()));
+        let keys = store.issuer_keys.get(issuer).unwrap().clone();
+        assert_eq!((keys.jwks_json.as_deref(), keys.error), (Some(JWKS), None));
     }
 
     #[tokio::test]
