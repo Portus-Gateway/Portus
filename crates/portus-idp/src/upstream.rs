@@ -133,15 +133,16 @@ impl Upstreams {
 
     /// The claims `up.access_token_claims` names, from the upstream's
     /// access token. It came straight from the upstream's token endpoint, so
-    /// its signature and issuer are checked but not its audience (WorkOS
-    /// sets the environment's client id); it must be for the same `sub`.
+    /// its signature and issuer are checked, and its audience only when
+    /// `access_token_audience` says what it is (WorkOS sets the environment's
+    /// client id); it must be for the same `sub`.
     /// Best effort: a token that is not such a JWT gives nothing, so the
     /// user gets fewer claims, never more.
     async fn access_token_claims(&self, cached: &Cached, up: &Upstream, token: &str, sub: &str, now: u64) -> serde_json::Map<String, Value> {
         if up.access_token_claims.is_empty() {
             return serde_json::Map::new();
         }
-        let want = Want { what: "upstream access token", typ: None, audience: "", nonce: None };
+        let want = Want { what: "upstream access token", typ: None, audience: up.access_token_audience.as_deref().unwrap_or_default(), nonce: None };
         let checked = match check_jwt(cached, up, token, &want, now) {
             Ok(c) => Ok(c),
             Err(_) => match self.load(&up.issuer, true).await {
@@ -206,15 +207,11 @@ impl Upstreams {
         let id_token = body.get("id_token").and_then(Value::as_str).ok_or("upstream returned no id_token")?;
         let mut claims = self.verified_id_token(&cached, up, id_token, Some(nonce), now).await?;
         let sub = claims.get("sub").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("upstream ID token has no sub")?.to_string();
-        if let Some(at) = body.get("access_token").and_then(Value::as_str) {
-            claims.extend(self.access_token_claims(&cached, up, at, &sub, now).await);
-            // userinfo fills in what the tokens left out.
-            if let Some(info) = self.userinfo(&cached, at, &sub).await {
-                for (k, v) in info {
-                    claims.entry(k).or_insert(v);
-                }
-            }
-        }
+        let (from_access, info) = match body.get("access_token").and_then(Value::as_str) {
+            Some(at) => (self.access_token_claims(&cached, up, at, &sub, now).await, self.userinfo(&cached, at, &sub).await),
+            None => (serde_json::Map::new(), None),
+        };
+        merge_sources(up, &mut claims, from_access, info);
         let auth_time = claims.get("auth_time").and_then(Value::as_u64);
         let refresh_token = body.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
         Ok(Login { sub, claims, auth_time, refresh_token })
@@ -245,16 +242,30 @@ impl Upstreams {
         if let Some(at) = body.get("access_token").and_then(Value::as_str) {
             let from_access = self.access_token_claims(&cached, up, at, sub, now).await;
             let info = self.userinfo(&cached, at, sub).await;
-            if !from_access.is_empty() || info.is_some() {
+            if claims.is_some() || !from_access.is_empty() || info.is_some() {
                 let c = claims.get_or_insert_with(|| serde_json::Map::from_iter([("sub".to_string(), Value::String(sub.to_string()))]));
-                c.extend(from_access);
-                for (k, v) in info.into_iter().flatten() {
-                    c.entry(k).or_insert(v);
-                }
+                merge_sources(up, c, from_access, info);
             }
         }
         let refresh_token = body.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
         Ok(Refreshed { claims, refresh_token })
+    }
+}
+
+/// Put each claim where its source says: one named for the access token or
+/// userinfo comes only from there (absent there, absent here); the rest come
+/// from the ID token, with userinfo filling in what it left out.
+fn merge_sources(up: &Upstream, claims: &mut serde_json::Map<String, Value>, from_access: serde_json::Map<String, Value>, info: Option<serde_json::Map<String, Value>>) {
+    for name in up.access_token_claims.iter().chain(&up.userinfo_claims) {
+        claims.remove(name);
+    }
+    claims.extend(from_access);
+    for (k, v) in info.into_iter().flatten() {
+        if up.userinfo_claims.contains(&k) {
+            claims.insert(k, v);
+        } else if !up.access_token_claims.contains(&k) {
+            claims.entry(k).or_insert(v);
+        }
     }
 }
 
@@ -352,7 +363,7 @@ mod tests {
             jwks_uri: "https://up/keys".into(),
             userinfo_endpoint: None,
         };
-        let up = Upstream { issuer: "https://up".into(), client_id: "c id".into(), client_secret: "s".into(), revalidate: true, scopes: vec!["openid".into(), "email".into()], access_token_claims: Vec::new() };
+        let up = Upstream { issuer: "https://up".into(), client_id: "c id".into(), client_secret: "s".into(), revalidate: true, scopes: vec!["openid".into(), "email".into()], access_token_claims: Vec::new(), userinfo_claims: Vec::new(), access_token_audience: None };
         let url = authorize_url(&d, &up, "https://login/callback", "st", "no", "ch", true, Some(0), Some("a@b"));
         assert!(url.starts_with("https://up/authorize?response_type=code&client_id=c+id&redirect_uri=https%3A%2F%2Flogin%2Fcallback&scope=openid+email&state=st&nonce=no&code_challenge=ch&code_challenge_method=S256"), "{url}");
         assert!(url.ends_with("&prompt=login&max_age=0&login_hint=a%40b"), "{url}");

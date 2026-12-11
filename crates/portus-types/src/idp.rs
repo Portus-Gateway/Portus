@@ -118,12 +118,26 @@ pub struct Upstream {
     /// issued only when the upstream gave one.
     #[serde(default)]
     pub revalidate: bool,
-    /// Claims taken from the upstream's access token (a JWT it signed)
-    /// rather than its ID token: some providers (WorkOS) add custom claims
-    /// only there. They replace the ID token's.
+    /// Claims taken only from the upstream's access token (a JWT it
+    /// signed) rather than its ID token: some providers (WorkOS) add custom
+    /// claims only there.
     #[serde(default)]
     pub access_token_claims: Vec<String>,
+    /// Claims taken only from the upstream's userinfo.
+    #[serde(default)]
+    pub userinfo_claims: Vec<String>,
+    /// The `aud` the upstream's access token must carry; None: not checked
+    /// (it comes straight from the upstream's token endpoint).
+    #[serde(default)]
+    pub access_token_audience: Option<String>,
 }
+
+/// The user claims an IdentityProvider passes on (OIDC Core §5.1, and
+/// `groups`); the ones a claim source can name.
+pub const USER_CLAIMS: &[&str] = &[
+    "name", "family_name", "given_name", "middle_name", "nickname", "preferred_username", "profile", "picture", "website", "gender", "birthdate", "zoneinfo", "locale",
+    "updated_at", "email", "email_verified", "address", "phone_number", "phone_number_verified",
+];
 
 /// An RSA signing key (RS256).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

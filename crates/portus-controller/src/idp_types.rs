@@ -98,6 +98,10 @@ pub struct UpstreamOidcSpec {
     /// upstream to issue refresh tokens (Okta: the `offline_access` scope).
     #[serde(rename = "revalidateOnRefresh", default, skip_serializing_if = "Option::is_none")]
     pub revalidate_on_refresh: Option<bool>,
+    /// The `aud` the upstream's access token must carry when claims are
+    /// read from it; unset, not checked.
+    #[serde(rename = "accessTokenAudience", default, skip_serializing_if = "Option::is_none")]
+    pub access_token_audience: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -111,14 +115,18 @@ pub struct ClaimsSpec {
     /// The upstream claim the issued `groups` claim is copied from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<ClaimFrom>,
+    /// Where each standard user claim comes from: `IDToken` (default;
+    /// userinfo fills gaps), `AccessToken` or `UserInfo`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ClaimFrom {
     pub from: String,
-    /// Which upstream token carries the claim: `IDToken` (default) or
-    /// `AccessToken`, for providers that add custom claims only to their
-    /// access tokens (WorkOS JWT templates).
+    /// Where the claim comes from: `IDToken` (default), `AccessToken`
+    /// (providers that add custom claims only to their access tokens, such
+    /// as WorkOS JWT templates) or `UserInfo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }

@@ -2165,6 +2165,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_claim_comes_only_from_its_source() {
+        // The mock upstream's userinfo answers for alice with a phone number.
+        let h = Harness::new(|p| {
+            p.upstream.access_token_claims = vec!["email".into(), "groups".into()];
+            p.upstream.userinfo_claims = vec!["phone_number".into()];
+        })
+        .await;
+        h.ctl.lock().unwrap().access_claims = Some(json!({ "email": "alice@access.example" }));
+        let id_claims = json!({ "sub": "alice", "email": "alice@id.example", "phone_number": "+1 000", "groups": ["from-id-token"], "name": "Alice" });
+        let (back, _) = login(&h, &authorize_path("").replace("groups&state", "groups%20phone&state"), id_claims).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        let id = claims_of(&tokens["id_token"]);
+        assert_eq!(id["email"], json!("alice@access.example"), "AccessToken wins over the ID token");
+        assert_eq!(id["phone_number"], json!("+1 555 0100"), "UserInfo wins over the ID token");
+        assert_eq!(id["name"], json!("Alice"), "unnamed claims stay with the ID token");
+        assert_eq!(id["groups"], json!([]), "a claim the access token lacks is absent, not taken from the ID token");
+    }
+
+    #[tokio::test]
+    async fn an_access_token_audience_when_given_must_match() {
+        let h = Harness::new(|p| {
+            p.upstream.access_token_claims = vec!["groups".into()];
+            p.upstream.access_token_audience = Some("another-environment".into());
+        })
+        .await;
+        h.ctl.lock().unwrap().access_claims = Some(json!({ "groups": ["admins"] }));
+        let (back, _) = login(&h, &authorize_path(""), json!({ "sub": "alice" })).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        assert_eq!(claims_of(&tokens["access_token"])["groups"], json!([]), "aud environment-client is not another-environment");
+
+        let h = Harness::new(|p| {
+            p.upstream.access_token_claims = vec!["groups".into()];
+            p.upstream.access_token_audience = Some("environment-client".into());
+        })
+        .await;
+        h.ctl.lock().unwrap().access_claims = Some(json!({ "groups": ["admins"] }));
+        let (back, _) = login(&h, &authorize_path(""), json!({ "sub": "alice" })).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        assert_eq!(claims_of(&tokens["access_token"])["groups"], json!(["admins"]));
+    }
+
+    #[tokio::test]
     async fn the_upstream_access_token_is_ignored_unless_asked_for() {
         let h = Harness::new(|_| {}).await;
         h.ctl.lock().unwrap().access_claims = Some(json!({ "groups": ["admins"] }));

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- `IdentityProvider.spec.claims.sources.<claim>` names where each standard user claim comes from (`IDToken`, `AccessToken` or `UserInfo`); `claims.groups.source` takes `UserInfo` too. A claim with a source comes only from there. `upstream.oidc.accessTokenAudience` optionally checks the upstream access token's `aud`.
+
 ### Changed
 - A token an OIDCClient hands to an Agent (`tokenExchange`) lives no longer than the Agent's `tokenTTL` (default 5m), not the user token's full life.
 

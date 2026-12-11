@@ -79,8 +79,11 @@ pub struct ValidSpec {
     pub upstream_issuer: String,
     pub scopes: Vec<String>,
     pub groups_claim: String,
-    /// Upstream claims read from its access token instead of its ID token.
+    /// Upstream claims read only from its access token, or only from its
+    /// userinfo, instead of its ID token.
     pub access_token_claims: Vec<String>,
+    pub userinfo_claims: Vec<String>,
+    pub access_token_audience: Option<String>,
     pub access_ttl: u64,
     pub id_ttl: u64,
     pub session_ttl: u64,
@@ -178,11 +181,27 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
     if groups_claim.is_empty() {
         return Err("claims.groups.from names no claim".into());
     }
-    let access_token_claims = match spec.claims.as_ref().and_then(|c| c.groups.as_ref()).and_then(|g| g.source.as_deref()).unwrap_or("IDToken") {
-        "IDToken" => Vec::new(),
-        "AccessToken" => vec![groups_claim.clone()],
-        other => return Err(format!("claims.groups.source {other:?} is not IDToken or AccessToken")),
+    let mut access_token_claims = Vec::new();
+    let mut userinfo_claims = Vec::new();
+    let mut place = |claim: &str, source: &str, field: &str| -> Result<(), String> {
+        match source {
+            "IDToken" => {}
+            "AccessToken" => access_token_claims.push(claim.to_string()),
+            "UserInfo" => userinfo_claims.push(claim.to_string()),
+            other => return Err(format!("{field} {other:?} is not IDToken, AccessToken or UserInfo")),
+        }
+        Ok(())
     };
+    if let Some(source) = spec.claims.as_ref().and_then(|c| c.groups.as_ref()).and_then(|g| g.source.as_deref()) {
+        place(&groups_claim, source, "claims.groups.source")?;
+    }
+    for (claim, source) in spec.claims.as_ref().map(|c| &c.sources).into_iter().flatten() {
+        if !portus_types::idp::USER_CLAIMS.contains(&claim.as_str()) {
+            return Err(format!("claims.sources: {claim:?} is not a standard user claim (groups has claims.groups.source)"));
+        }
+        place(claim, source, &format!("claims.sources.{claim}"))?;
+    }
+    let access_token_audience = up.access_token_audience.clone().filter(|a| !a.is_empty());
     let tokens = spec.tokens.clone().unwrap_or_default();
     let access_ttl = duration_secs(tokens.access_ttl.as_deref(), DEFAULT_ACCESS_TTL, MAX_TOKEN_TTL, "tokens.accessTTL")?;
     let id_ttl = duration_secs(tokens.id_ttl.as_deref(), DEFAULT_ID_TTL, MAX_TOKEN_TTL, "tokens.idTTL")?;
@@ -218,6 +237,8 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
         scopes,
         groups_claim,
         access_token_claims,
+        userinfo_claims,
+        access_token_audience,
         access_ttl,
         id_ttl,
         session_ttl,
@@ -549,6 +570,8 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                             scopes: valid.scopes.clone(),
                             revalidate: valid.revalidate,
                             access_token_claims: valid.access_token_claims.clone(),
+                            userinfo_claims: valid.userinfo_claims.clone(),
+                            access_token_audience: valid.access_token_audience.clone(),
                         },
                         groups_claim: valid.groups_claim.clone(),
                         access_ttl_secs: valid.access_ttl,
@@ -698,6 +721,7 @@ mod tests {
                     client_secret_ref: SecretKeyRef { name: "okta".into(), key: "secret".into() },
                     scopes: vec!["email".into(), "groups".into(), "email".into()],
                     revalidate_on_refresh: None,
+                    access_token_audience: None,
                 },
             },
             ..Default::default()
@@ -720,11 +744,29 @@ mod tests {
     #[test]
     fn groups_can_come_from_the_upstream_access_token() {
         use crate::idp_types::{ClaimFrom, ClaimsSpec};
-        let with = |source: &str| IdentityProviderSpec { claims: Some(ClaimsSpec { groups: Some(ClaimFrom { from: "roles".into(), source: Some(source.into()) }) }), ..spec() };
+        let with = |source: &str| IdentityProviderSpec { claims: Some(ClaimsSpec { groups: Some(ClaimFrom { from: "roles".into(), source: Some(source.into()) }), ..Default::default() }), ..spec() };
         let v = validate(&with("AccessToken")).unwrap();
         assert_eq!((v.groups_claim.as_str(), v.access_token_claims.as_slice()), ("roles", ["roles".to_string()].as_slice()));
         assert!(validate(&with("IDToken")).unwrap().access_token_claims.is_empty());
-        assert!(validate(&with("Userinfo")).unwrap_err().contains("IDToken or AccessToken"));
+        assert!(validate(&with("Userinfo")).unwrap_err().contains("IDToken, AccessToken or UserInfo"));
+        assert_eq!(validate(&with("UserInfo")).unwrap().userinfo_claims, ["roles"]);
+    }
+
+    #[test]
+    fn each_standard_claim_can_name_its_source() {
+        use crate::idp_types::ClaimsSpec;
+        let with = |pairs: &[(&str, &str)]| {
+            let mut s = spec();
+            s.claims = Some(ClaimsSpec { groups: None, sources: pairs.iter().map(|(c, v)| (c.to_string(), v.to_string())).collect() });
+            s
+        };
+        let v = validate(&with(&[("email", "AccessToken"), ("name", "UserInfo"), ("locale", "IDToken")])).unwrap();
+        assert_eq!((v.access_token_claims.as_slice(), v.userinfo_claims.as_slice()), (["email".to_string()].as_slice(), ["name".to_string()].as_slice()));
+        assert!(validate(&with(&[("sub", "AccessToken")])).unwrap_err().contains("not a standard user claim"), "identity claims are never re-sourced");
+        assert!(validate(&with(&[("email", "Header")])).unwrap_err().contains("claims.sources.email"));
+        let mut aud = spec();
+        aud.upstream.oidc.access_token_audience = Some("client_env".into());
+        assert_eq!(validate(&aud).unwrap().access_token_audience.as_deref(), Some("client_env"));
     }
 
     #[test]

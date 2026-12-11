@@ -164,6 +164,8 @@ pub mod tests {
                 scopes: vec!["openid".into(), "email".into()],
                 revalidate: true,
                 access_token_claims: Vec::new(),
+                userinfo_claims: Vec::new(),
+                access_token_audience: None,
             },
             groups_claim: "groups".into(),
             access_ttl_secs: 3600,

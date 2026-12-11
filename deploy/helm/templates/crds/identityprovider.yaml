@@ -92,6 +92,9 @@ spec:
                         revalidateOnRefresh:
                           type: boolean
                           description: Ask the upstream again on every refresh (default true). Needs upstream refresh tokens (Okta - the offline_access scope).
+                        accessTokenAudience:
+                          type: string
+                          description: The aud the upstream's access token must carry when claims are read from it. Unset - not checked (the token comes straight from the upstream's token endpoint).
                 claims:
                   type: object
                   properties:
@@ -104,8 +107,14 @@ spec:
                           description: The upstream claim the groups claim is copied from (default groups).
                         source:
                           type: string
-                          enum: [IDToken, AccessToken]
-                          description: Which upstream token carries it. IDToken (default; userinfo fills gaps) or AccessToken, for providers that add custom claims only to their access tokens (WorkOS JWT templates). The access token must be a JWT the upstream signed for the same subject.
+                          enum: [IDToken, AccessToken, UserInfo]
+                          description: Where it comes from. IDToken (default; userinfo fills gaps), AccessToken (providers that add custom claims only to their access tokens, such as WorkOS JWT templates; it must be a JWT the upstream signed for the same subject) or UserInfo.
+                    sources:
+                      type: object
+                      description: Where each standard user claim (email, name, phone_number, ...) comes from - IDToken (default), AccessToken or UserInfo. A claim missing from its source is left out.
+                      additionalProperties:
+                        type: string
+                        enum: [IDToken, AccessToken, UserInfo]
                 tokens:
                   type: object
                   description: Lifetimes as Gateway API durations (1h, 30m, 90s).
