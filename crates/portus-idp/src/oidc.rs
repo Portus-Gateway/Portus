@@ -2204,6 +2204,8 @@ mod tests {
         assert_eq!((c["sub"].as_str(), c["aud"].as_str(), c["client_id"].as_str()), (Some("alice"), Some("agent:apps/helper"), Some("notes.notes")));
         assert!(c.get("act").is_none(), "the client hands the user over; it is not an actor");
         assert!(c["exp"].as_u64().unwrap() <= claims_of(&refreshed["access_token"])["exp"].as_u64().unwrap());
+        let helper_ttl = h.app.runtime.load().providers[0].cfg.agents[0].token_ttl_secs;
+        assert_eq!(v["expires_in"].as_u64(), Some(helper_ttl), "a handoff lives no longer than the Agent's own tokens");
 
         // The Agent takes it from there.
         let (status, d) = exchange_as(&h, "sa-helper", v["access_token"].as_str().unwrap(), "").await;

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- A token an OIDCClient hands to an Agent (`tokenExchange`) lives no longer than the Agent's `tokenTTL` (default 5m), not the user token's full life.
+
 ## [0.7.1] - 2026-12-11
 
 ### Added

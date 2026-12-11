@@ -460,20 +460,21 @@ fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client
         return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource must name the Agent (agent:<namespace>/<name>)");
     };
     let named = c.exchange_agents.iter().any(|a| a == target || a.strip_suffix('*').is_some_and(|pre| target.starts_with(pre)));
-    let agent = p.cfg.agents.iter().find(|a| &a.id == target);
-    match agent {
-        Some(a) if named && a.delegation.is_some() => {}
+    let agent = match p.cfg.agents.iter().find(|a| &a.id == target) {
+        Some(a) if named && a.delegation.is_some() => a,
         _ => {
             log::info!("{}: exchange by {} refused: {target} is not an enabled, delegating Agent in its tokenExchange.agents", p.cfg.key, c.client_id);
             return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource is not an Agent this client may hand users to");
         }
-    }
+    };
     let scope = match delegated_scope(form.get("scope").map(String::as_str), Some(claims.get("scope").and_then(Value::as_str).unwrap_or_default()), &[]) {
         Ok(s) => s,
         Err(r) => return r,
     };
     let exp = claims.get("exp").and_then(Value::as_u64).unwrap_or(now);
-    let ttl = p.cfg.access_ttl_secs.min(exp.saturating_sub(now));
+    // Only the Agent can redeem it, and it does so at once: it lives no
+    // longer than the Agent's own tokens.
+    let ttl = agent.token_ttl_secs.min(exp.saturating_sub(now));
     if ttl == 0 {
         return bad("subject_token has expired");
     }
