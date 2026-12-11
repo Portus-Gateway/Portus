@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-11
+
 ### Added
 - `IdentityProvider.spec.claims.groups.source: AccessToken` reads the groups claim from the upstream's access token (a JWT it signed for the same subject) at login and every refresh, for providers such as WorkOS that add custom claims only there.
 - Access tokens portus-idp issues carry `groups` when their scope includes `groups`, so resource servers can authorize on groups without calling userinfo.
