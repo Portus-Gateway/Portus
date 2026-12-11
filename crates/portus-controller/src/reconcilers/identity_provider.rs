@@ -89,6 +89,8 @@ pub struct ValidSpec {
     pub allowed_delegation: AllowedClientsState,
     /// Client ID Metadata Document hosts; empty: off.
     pub client_metadata_hosts: Vec<String>,
+    /// Workload CA references, (kind, name).
+    pub workload_ca_refs: Vec<(String, String)>,
 }
 
 /// Split an http(s) URL into (host[:port], path without trailing slash).
@@ -188,7 +190,37 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
         Some(c) if c.allowed_hosts.is_empty() => return Err("clientIDMetadataDocuments.allowedHosts must name at least one host (or \"*\")".into()),
         Some(c) => c.allowed_hosts.iter().map(|h| valid_host_pattern(h)).collect::<Result<_, _>>()?,
     };
-    Ok(ValidSpec { issuer, host, path, upstream_issuer, scopes, groups_claim, access_ttl, id_ttl, session_ttl, refresh_ttl, revalidate, allowed_clients, allowed_agents, allowed_delegation, client_metadata_hosts })
+    let workload_ca_refs = match &spec.workload_certificates {
+        None => Vec::new(),
+        Some(w) if w.ca_certificate_refs.is_empty() => return Err("workloadCertificates.caCertificateRefs must name at least one CA".into()),
+        Some(w) => w
+            .ca_certificate_refs
+            .iter()
+            .map(|r| match r.kind.as_str() {
+                "ConfigMap" | "ClusterTrustBundle" if !r.name.is_empty() => Ok((r.kind.clone(), r.name.clone())),
+                "ConfigMap" | "ClusterTrustBundle" => Err("workloadCertificates.caCertificateRefs: name is empty".to_string()),
+                k => Err(format!("workloadCertificates.caCertificateRefs: kind {k:?} is not ConfigMap or ClusterTrustBundle")),
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    Ok(ValidSpec {
+        issuer,
+        host,
+        path,
+        upstream_issuer,
+        scopes,
+        groups_claim,
+        access_ttl,
+        id_ttl,
+        session_ttl,
+        refresh_ttl,
+        revalidate,
+        allowed_clients,
+        allowed_agents,
+        allowed_delegation,
+        client_metadata_hosts,
+        workload_ca_refs,
+    })
 }
 
 /// Which namespaces an `allowed*` field lets in; absent means none.
@@ -232,6 +264,44 @@ pub fn client_allowed(allowed: &AllowedClientsState, idp_ns: &str, client_ns: &s
 // ---- Signing keys ----
 
 /// A new RSA-2048 key; its kid is derived from the public key.
+/// The PEM CA certificates `refs` name: a ConfigMap in `namespace` (key
+/// `ca.crt`) or a ClusterTrustBundle (`certificates.k8s.io` v1, else
+/// v1beta1). Returns what resolved and why the rest did not.
+async fn workload_cas(client: &kube::Client, namespace: &str, refs: &[(String, String)]) -> (Vec<String>, Vec<String>) {
+    use k8s_openapi::api::core::v1::ConfigMap;
+    use kube::api::{ApiResource, DynamicObject};
+    use kube::core::GroupVersionKind;
+    let mut cas = Vec::new();
+    let mut errors = Vec::new();
+    for (kind, name) in refs {
+        let pem = if kind == "ConfigMap" {
+            let api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+            match api.get_opt(name).await {
+                Ok(Some(cm)) => cm.data.as_ref().and_then(|d| d.get("ca.crt")).cloned().ok_or_else(|| format!("ConfigMap {name} has no key ca.crt")),
+                Ok(None) => Err(format!("ConfigMap {name} not found")),
+                Err(e) => Err(format!("ConfigMap {name}: {e}")),
+            }
+        } else {
+            let mut found = Err(format!("ClusterTrustBundle {name} not found"));
+            for version in ["v1", "v1beta1"] {
+                let gvk = GroupVersionKind::gvk("certificates.k8s.io", version, "ClusterTrustBundle");
+                let api: Api<DynamicObject> = Api::all_with(client.clone(), &ApiResource::from_gvk_with_plural(&gvk, "clustertrustbundles"));
+                if let Ok(Some(o)) = api.get_opt(name).await {
+                    found = o.data["spec"]["trustBundle"].as_str().map(str::to_string).ok_or_else(|| format!("ClusterTrustBundle {name} has no spec.trustBundle"));
+                    break;
+                }
+            }
+            found
+        };
+        match pem {
+            Ok(p) if p.contains("-----BEGIN CERTIFICATE-----") => cas.push(p),
+            Ok(_) => errors.push(format!("{kind} {name} holds no PEM certificate")),
+            Err(e) => errors.push(e),
+        }
+    }
+    (cas, errors)
+}
+
 pub fn generate_key(now: u64, sign_from: u64) -> Result<SigningKey, String> {
     let pair = KeyPair::generate(KeySize::Rsa2048).map_err(|_| "RSA key generation failed".to_string())?;
     let der = aws_lc_rs::encoding::AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&pair).map_err(|_| "PKCS#8 encoding failed".to_string())?;
@@ -442,10 +512,15 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
             };
             let max_ttl = valid.access_ttl.max(valid.id_ttl);
             let keys = ensure_keys(&secrets, &idp, &name, max_ttl).await;
+            let (cas, ca_errors) = workload_cas(&ctx.client, &namespace, &valid.workload_ca_refs).await;
             let mut conditions = vec![cond("Accepted", true, "Accepted", "IdentityProvider accepted")];
             let provider = match (&upstream_secret, &keys) {
                 (Ok(secret), Ok((keys, token_key))) => {
-                    conditions.push(cond("ResolvedRefs", true, "ResolvedRefs", "Upstream secret and signing keys resolved"));
+                    // Workload CAs that do not resolve stop certificate logins only.
+                    conditions.push(match ca_errors.is_empty() {
+                        true => cond("ResolvedRefs", true, "ResolvedRefs", "Upstream secret and signing keys resolved"),
+                        false => cond("ResolvedRefs", false, "InvalidRef", &format!("workloadCertificates: {}", ca_errors.join("; "))),
+                    });
                     Some(Provider {
                         key: key.to_string(),
                         issuer: valid.issuer.clone(),
@@ -466,6 +541,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                         clients: Vec::new(),
                         client_metadata_hosts: valid.client_metadata_hosts.clone(),
                         agents: Vec::new(),
+                        workload_cas: cas,
                     })
                 }
                 (Err(why), _) | (_, Err(why)) => {
@@ -637,6 +713,19 @@ mod tests {
         assert!(bad(&|s| s.tokens = Some(TokensSpec { access_ttl: Some("2d".into()), ..Default::default() })).contains("accessTTL"));
         assert!(bad(&|s| s.tokens = Some(TokensSpec { id_ttl: Some("25h".into()), ..Default::default() })).contains("between"));
         assert!(bad(&|s| s.allowed_clients = Some(AllowedClients { namespaces: AllowedNamespaces { from: Some("Selector".into()), selector: None } })).contains("matchLabels"));
+    }
+
+    #[test]
+    fn workload_cas_are_configmaps_or_cluster_trust_bundles() {
+        use crate::idp_types::{CaCertificateRef, WorkloadCertificatesSpec};
+        assert!(validate(&spec()).unwrap().workload_ca_refs.is_empty(), "off unless set");
+        let with = |refs: Vec<CaCertificateRef>| IdentityProviderSpec { workload_certificates: Some(WorkloadCertificatesSpec { ca_certificate_refs: refs }), ..spec() };
+        let r = |kind: &str, name: &str| CaCertificateRef { kind: kind.into(), name: name.into() };
+        let v = validate(&with(vec![r("ConfigMap", "workload-ca"), r("ClusterTrustBundle", "agentkit-workload-ca")])).unwrap();
+        assert_eq!(v.workload_ca_refs, vec![("ConfigMap".into(), "workload-ca".into()), ("ClusterTrustBundle".into(), "agentkit-workload-ca".into())]);
+        assert!(validate(&with(vec![])).unwrap_err().contains("at least one"));
+        assert!(validate(&with(vec![r("Secret", "x")])).unwrap_err().contains("kind"));
+        assert!(validate(&with(vec![r("ConfigMap", "")])).unwrap_err().contains("name"));
     }
 
     #[test]

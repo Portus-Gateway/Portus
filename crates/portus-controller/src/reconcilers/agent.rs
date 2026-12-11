@@ -57,23 +57,46 @@ fn valid_audience(a: &str) -> Result<(), String> {
 }
 
 /// The spec, checked, as portus-idp will see it, with its IdentityProvider.
+/// A SPIFFE id an Agent in `namespace` may claim:
+/// `spiffe://<trust domain>/ns/<namespace>/<more>`. The namespace rule is
+/// the one service accounts follow: an Agent speaks only for workloads of
+/// its own namespace.
+fn valid_spiffe_id(id: &str, namespace: &str) -> Result<String, String> {
+    let bad = || format!("workloads: {id:?} is not a SPIFFE id under spiffe://<trust domain>/ns/{namespace}/");
+    let rest = id.strip_prefix("spiffe://").ok_or_else(bad)?;
+    let (domain, path) = rest.split_once('/').ok_or_else(bad)?;
+    let domain_ok = !domain.is_empty() && domain.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._".contains(&b));
+    let path_ok = path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b) || b == b'/');
+    let tail = path.strip_prefix(&format!("ns/{namespace}/")).filter(|t| !t.is_empty());
+    if !domain_ok || !path_ok || tail.is_none() || id.len() > 2048 {
+        return Err(bad());
+    }
+    Ok(id.to_string())
+}
+
 pub fn validate(spec: &AgentSpec, namespace: &str, name: &str) -> Result<(NamespacedName, Agent), String> {
     let r = &spec.identity_provider_ref;
     if r.name.is_empty() {
         return Err("identityProviderRef.name is empty".into());
     }
     if spec.workloads.is_empty() {
-        return Err("workloads must name at least one service account".into());
+        return Err("workloads must name at least one service account or SPIFFE id".into());
     }
-    let mut service_accounts = Vec::with_capacity(spec.workloads.len());
+    let mut service_accounts = Vec::new();
+    let mut spiffe_ids = Vec::new();
     for w in &spec.workloads {
-        if !dns_label(&w.service_account) {
-            return Err(format!("workloads: {:?} is not a service account name", w.service_account));
+        match (&w.service_account, &w.spiffe_id) {
+            (Some(sa), None) if dns_label(sa) => service_accounts.push(format!("{namespace}/{sa}")),
+            (Some(sa), None) => return Err(format!("workloads: {sa:?} is not a service account name")),
+            (None, Some(id)) => spiffe_ids.push(valid_spiffe_id(id, namespace)?),
+            _ => return Err("workloads: each entry names exactly one of serviceAccount and spiffeID".into()),
         }
-        service_accounts.push(format!("{namespace}/{}", w.service_account));
     }
     service_accounts.sort();
     service_accounts.dedup();
+    spiffe_ids.sort();
+    spiffe_ids.dedup();
     if spec.audiences.is_empty() {
         return Err("audiences must name at least one resource".into());
     }
@@ -111,7 +134,16 @@ pub fn validate(spec: &AgentSpec, namespace: &str, name: &str) -> Result<(Namesp
     audiences.dedup();
     Ok((
         NamespacedName { namespace: r.namespace.clone().unwrap_or_else(|| namespace.to_string()), name: r.name.clone() },
-        Agent { id: agent_id(namespace, name), service_accounts, audiences, tools: spec.tools.clone(), delegation, token_ttl_secs },
+        Agent {
+            id: agent_id(namespace, name),
+            service_accounts,
+            spiffe_ids,
+            audiences,
+            tools: spec.tools.clone(),
+            delegation,
+            token_ttl_secs,
+            certificate_bound: spec.certificate_bound.unwrap_or(false),
+        },
     ))
 }
 
@@ -211,7 +243,7 @@ mod tests {
     fn spec() -> AgentSpec {
         AgentSpec {
             identity_provider_ref: IdentityProviderRef { name: "corp".into(), namespace: Some("portus".into()) },
-            workloads: vec![AgentWorkload { service_account: "helper".into() }],
+            workloads: vec![AgentWorkload { service_account: Some("helper".into()), spiffe_id: None }],
             audiences: vec!["https://mcp.example.com/mcp".into()],
             ..Default::default()
         }
@@ -234,6 +266,20 @@ mod tests {
         assert_eq!(a.service_accounts, vec!["apps/helper".to_string()], "only service accounts in the Agent's own namespace");
         assert_eq!(a.token_ttl_secs, 300);
         assert!(a.delegation.is_none());
+        assert!(!a.certificate_bound, "bearer tokens unless asked");
+        let spiffe = |id: &str| AgentWorkload { service_account: None, spiffe_id: Some(id.into()) };
+        let with = AgentSpec { workloads: vec![spiffe("spiffe://example.org/ns/apps/sa/helper"), spiffe("spiffe://example.org/ns/apps/sa/helper")], ..spec() };
+        let (_, a) = validate(&with, "apps", "helper").unwrap();
+        assert_eq!((a.service_accounts.len(), a.spiffe_ids), (0, vec!["spiffe://example.org/ns/apps/sa/helper".to_string()]));
+        for wrong in ["spiffe://example.org/ns/other/sa/helper", "spiffe://example.org/ns/apps/", "spiffe://Example.org/ns/apps/sa/x", "spiffe://example.org/ns/apps/../x", "https://example.org/ns/apps/sa/x", "spiffe:///ns/apps/sa/x"] {
+            let e = validate(&AgentSpec { workloads: vec![spiffe(wrong)], ..spec() }, "apps", "helper").unwrap_err();
+            assert!(e.contains("SPIFFE"), "{wrong}: {e}");
+        }
+        let both = AgentWorkload { service_account: Some("helper".into()), spiffe_id: Some("spiffe://example.org/ns/apps/sa/helper".into()) };
+        assert!(validate(&AgentSpec { workloads: vec![both], ..spec() }, "apps", "helper").unwrap_err().contains("exactly one"));
+        assert!(validate(&AgentSpec { workloads: vec![AgentWorkload::default()], ..spec() }, "apps", "helper").unwrap_err().contains("exactly one"));
+        let bound = AgentSpec { certificate_bound: Some(true), ..spec() };
+        assert!(validate(&bound, "apps", "helper").unwrap().1.certificate_bound);
         let mut s = spec();
         s.delegation = Some(AgentDelegation { enabled: true, ..Default::default() });
         assert_eq!(validate(&s, "apps", "helper").unwrap().1.delegation.unwrap().max_depth, 1);
@@ -249,7 +295,7 @@ mod tests {
             validate(&s, "apps", "helper").unwrap_err()
         };
         assert!(bad(&|s| s.workloads.clear()).contains("workloads"));
-        assert!(bad(&|s| s.workloads[0].service_account = "Bad_Name".into()).contains("service account"));
+        assert!(bad(&|s| s.workloads[0].service_account = Some("Bad_Name".into())).contains("service account"));
         assert!(bad(&|s| s.audiences.clear()).contains("audiences"));
         assert!(bad(&|s| s.audiences = vec!["mcp".into()]).contains("absolute URI"));
         assert!(bad(&|s| s.audiences = vec!["https://x.example.com/#f".into()]).contains("fragment"));

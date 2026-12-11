@@ -30,5 +30,6 @@ arrayvec = { workspace = true }
 rand = "0.10"
 
 [dev-dependencies]
+rcgen = "0.14"
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

@@ -16,6 +16,18 @@
 //! An Agent authenticates with its workload's service-account token as a
 //! JWT client assertion (RFC 7523 §2.2): a projected token whose audience is
 //! the issuer, checked by the API server ([`crate::workload`]).
+//!
+//! An Agent with `spiffe_ids` may instead log in with its workload
+//! certificate alone (RFC 8705 `tls_client_auth`, by URI SAN): it sends
+//! `client_id=<agent id>` over a connection presenting a certificate that
+//! chains to the IdentityProvider's workload CAs and names one of its SPIFFE
+//! ids.
+//!
+//! An Agent that connects with a TLS client certificate gets tokens bound to
+//! it (RFC 8705 `cnf.x5t#S256`), which data planes accept only over a
+//! connection presenting the same certificate. A `certificateBound` Agent
+//! must connect with one. [`crate::certs`] says why the data plane's report
+//! of the certificate can be trusted for both.
 
 use std::collections::HashMap;
 
@@ -35,7 +47,6 @@ pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-
 pub const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 pub const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 pub const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
-
 /// Who called the token endpoint.
 pub enum Caller {
     Client(Client),
@@ -66,7 +77,7 @@ pub async fn authenticate_workload(app: &App, p: &ProviderRt, headers: &HeaderMa
         return Err(unauthorized("unsupported client_assertion_type"));
     }
     let Some(assertion) = form.get("client_assertion") else { return Err(unauthorized("no client_assertion")) };
-    let workload = match app.workloads.review(assertion, &p.cfg.issuer).await {
+    let mut workload = match app.workloads.review(assertion, &p.cfg.issuer).await {
         Ok(Some(w)) => w,
         Ok(None) => return Err(unauthorized("not a service-account token for this issuer")),
         Err(e) => {
@@ -74,19 +85,50 @@ pub async fn authenticate_workload(app: &App, p: &ProviderRt, headers: &HeaderMa
             return Err(token_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "workload identity could not be checked; try again"));
         }
     };
-    let mut candidates = p.cfg.agents.iter().filter(|a| a.service_accounts.contains(&workload.service_account));
+    workload.client_cert = crate::certs::presented(headers).map(|c| c.thumbprint);
+    let mut candidates = p.cfg.agents.iter().filter(|a| a.service_accounts.contains(&workload.id));
     let agent = match form.get("client_id") {
         Some(id) => candidates.find(|a| &a.id == id),
         None => match (candidates.next(), candidates.next()) {
             (Some(a), None) => Some(a),
-            (Some(_), Some(_)) => return Err(unauthorized(&format!("{} is several Agents; name one with client_id", workload.service_account))),
+            (Some(_), Some(_)) => return Err(unauthorized(&format!("{} is several Agents; name one with client_id", workload.id))),
             _ => None,
         },
     };
     match agent {
+        Some(a) if a.certificate_bound && workload.client_cert.is_none() => {
+            log::info!("{}: {} refused: its tokens are certificate-bound and the connection presented no client certificate", p.cfg.key, a.id);
+            Err(token_error(StatusCode::UNAUTHORIZED, "invalid_client", "this Agent's tokens are bound to a TLS client certificate: connect with one"))
+        }
         Some(a) => Ok(Caller::Agent { agent: a.clone(), workload }),
-        None => Err(unauthorized(&format!("service account {} is no enabled Agent{}", workload.service_account, form.get("client_id").map(|c| format!(" {c}")).unwrap_or_default()))),
+        None => Err(unauthorized(&format!("service account {} is no enabled Agent{}", workload.id, form.get("client_id").map(|c| format!(" {c}")).unwrap_or_default()))),
     }
+}
+
+/// An Agent by its workload certificate: `client_id` names it, and the
+/// certificate the connection presented must chain to the provider's
+/// workload CAs and carry one of the Agent's SPIFFE ids.
+pub fn authenticate_certificate(p: &ProviderRt, headers: &HeaderMap, form: &HashMap<String, String>) -> Result<Caller, Response> {
+    let unauthorized = |why: &str| {
+        log::info!("{}: workload certificate refused: {why}", p.cfg.key);
+        token_error(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed")
+    };
+    if headers.contains_key(header::AUTHORIZATION) || form.contains_key("client_secret") {
+        return Err(token_error(StatusCode::BAD_REQUEST, "invalid_request", "use one client authentication method"));
+    }
+    let id = form.get("client_id").map(String::as_str).unwrap_or_default();
+    let Some(agent) = p.cfg.agents.iter().find(|a| a.id == id) else { return Err(unauthorized(&format!("{id} is no enabled Agent"))) };
+    if agent.spiffe_ids.is_empty() {
+        return Err(unauthorized(&format!("{id} names no SPIFFE ids: it logs in with a service-account token")));
+    }
+    let Some(cert) = crate::certs::presented(headers) else { return Err(unauthorized(&format!("{id}: the connection presented no client certificate"))) };
+    let Some(roots) = p.workload_roots.as_deref() else { return Err(unauthorized("the IdentityProvider trusts no workload CAs")) };
+    let ids = crate::certs::spiffe_ids(roots, &cert).map_err(|e| unauthorized(&format!("{id}: {e}")))?;
+    let Some(spiffe) = ids.into_iter().find(|s| agent.spiffe_ids.contains(s)) else {
+        return Err(unauthorized(&format!("{id}: the certificate names none of its SPIFFE ids")));
+    };
+    let workload = Workload { id: spiffe, pod: None, client_cert: Some(cert.thumbprint) };
+    Ok(Caller::Agent { agent: agent.clone(), workload })
 }
 
 /// What one issued token says.
@@ -103,7 +145,8 @@ struct Issue<'a> {
     extra: Map<String, Value>,
     /// Token exchange and JWT bearer answer with `issued_token_type`.
     typed: bool,
-    /// For the audit log.
+    /// For the audit log; a token for a workload that connected with a
+    /// client certificate is bound to it.
     workload: Option<&'a Workload>,
 }
 
@@ -117,6 +160,10 @@ fn issue(app: &App, p: &ProviderRt, i: Issue, now: u64) -> Response {
     for (k, v) in i.extra {
         claims[k] = v;
     }
+    let cert = i.workload.and_then(|w| w.client_cert.as_deref());
+    if let Some(t) = cert {
+        claims["cnf"] = json!({ "x5t#S256": t });
+    }
     let token = match jwt::sign(p, "at+jwt", &claims, now) {
         Ok(t) => t,
         Err(e) => return server_error(p, &e),
@@ -127,7 +174,7 @@ fn issue(app: &App, p: &ProviderRt, i: Issue, now: u64) -> Response {
     }
     let chain = act_chain(&claims);
     log::info!(
-        "{}: issued {} token sub={} client={} aud={} scope={:?} act={:?} depth={} workload={} pod={} ttl={}s",
+        "{}: issued {} token sub={} client={} aud={} scope={:?} act={:?} depth={} workload={} pod={} cert={} ttl={}s",
         p.cfg.key,
         i.grant,
         i.sub,
@@ -136,8 +183,9 @@ fn issue(app: &App, p: &ProviderRt, i: Issue, now: u64) -> Response {
         i.scope,
         chain,
         chain.len(),
-        i.workload.map_or("-", |w| w.service_account.as_str()),
+        i.workload.map_or("-", |w| w.id.as_str()),
         i.workload.and_then(|w| w.pod.as_deref()).unwrap_or("-"),
+        cert.unwrap_or("-"),
         i.ttl,
     );
     METRICS.tokens.inc();

@@ -49,6 +49,25 @@ pub struct IdentityProviderSpec {
     /// None by default; only namespaces allowed Agents at all count.
     #[serde(rename = "allowedDelegation", default, skip_serializing_if = "Option::is_none")]
     pub allowed_delegation: Option<AllowedClients>,
+    /// CAs that issue workload (SPIFFE) certificates, such as Kubernetes pod
+    /// certificates. Agents that name `spiffeID` workloads log in with a
+    /// client certificate issued under one of them.
+    #[serde(rename = "workloadCertificates", default, skip_serializing_if = "Option::is_none")]
+    pub workload_certificates: Option<WorkloadCertificatesSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WorkloadCertificatesSpec {
+    #[serde(rename = "caCertificateRefs", default)]
+    pub ca_certificate_refs: Vec<CaCertificateRef>,
+}
+
+/// A ConfigMap in the IdentityProvider's namespace (key `ca.crt`), or a
+/// ClusterTrustBundle.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CaCertificateRef {
+    pub kind: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -190,7 +209,8 @@ pub struct OIDCClientSpec {
 pub struct AgentSpec {
     #[serde(rename = "identityProviderRef")]
     pub identity_provider_ref: IdentityProviderRef,
-    /// Who may be this agent: service accounts in the Agent's namespace.
+    /// Who may be this agent: service accounts or SPIFFE ids in the
+    /// Agent's namespace.
     pub workloads: Vec<AgentWorkload>,
     /// Audiences (resources) its tokens may be for. `agent:<ns>/<name>`
     /// lets it hand a delegated token on to that agent.
@@ -204,15 +224,31 @@ pub struct AgentSpec {
     /// Lifetime of its tokens. Default 5m, at most 1h.
     #[serde(rename = "tokenTTL", default, skip_serializing_if = "Option::is_none")]
     pub token_ttl: Option<String>,
+    /// Require a TLS client certificate. An Agent that connects with one
+    /// gets tokens bound to it (RFC 8705), so a stolen token is useless
+    /// without the certificate's key; this makes that the only way. The
+    /// Gateway listener in front of the IdentityProvider must ask for client
+    /// certificates (frontend validation), and so must the ones in front of
+    /// the resources.
+    #[serde(rename = "certificateBound", default, skip_serializing_if = "Option::is_none")]
+    pub certificate_bound: Option<bool>,
     /// Kill switch: no new tokens, and data planes refuse its live ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
 }
 
+/// One way to be the agent: exactly one of the fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AgentWorkload {
-    #[serde(rename = "serviceAccount")]
-    pub service_account: String,
+    /// A service account in the Agent's namespace; its pods log in with a
+    /// projected service-account token.
+    #[serde(rename = "serviceAccount", default, skip_serializing_if = "Option::is_none")]
+    pub service_account: Option<String>,
+    /// `spiffe://<trust domain>/ns/<the Agent's namespace>/...`: a workload
+    /// presenting a client certificate with this URI SAN, issued under the
+    /// IdentityProvider's `workloadCertificates`, logs in with it alone.
+    #[serde(rename = "spiffeID", default, skip_serializing_if = "Option::is_none")]
+    pub spiffe_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

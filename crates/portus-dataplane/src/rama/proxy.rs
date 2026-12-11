@@ -52,7 +52,8 @@ use portus_dataplane_core::ai::usage::Dialect;
 use portus_dataplane_core::ai::mcp::{split_session, tag_session};
 use portus_dataplane_core::pool::endpoint_tag;
 use portus_dataplane_core::ai::ledger::LedgerReporter;
-use super::tls::{client_auth_for, upstream_tls_for};
+use super::tls::{client_auth_for, upstream_tls_for, ClientCert};
+use portus_dataplane_core::jwt::CLIENT_CERT_HEADER;
 
 /// Set once the first compressed provider response was seen, so the warning
 /// is logged once per process.
@@ -191,6 +192,8 @@ impl ProxyService {
             .and_then(|h| h.ext_server_name())
             .map(|d| d.as_str().to_string());
         let socket_is_tls = req.extensions().contains::<SecureTransport>();
+        let client_cert: Option<Arc<str>> =
+            req.extensions().get_ref::<ClientCert>().map(|c| Arc::clone(&c.thumbprint));
 
         // The Host value is a cheap handle on the request's own bytes; only an
         // HTTP/2 request without one copies the URI's host.
@@ -228,6 +231,7 @@ impl ProxyService {
                     socket_is_tls,
                     sni: sni.as_deref(),
                     peer_ip,
+                    client_cert: client_cert.as_deref(),
                     body_fields: body_fields.as_ref(),
                 };
                 match plan_request(&snap, facts, &self.metrics).await {
@@ -329,7 +333,7 @@ impl ProxyService {
                             // key snapshot.
                             let config = self.snapshot.load();
                             let jwks = if config.jwks.has(&policy.issuer) { config.jwks.as_ref() } else { &keys.jwks };
-                            ledger.tokens.get_or_verify(token, policy, jwks, unix_now()).ok_or(Refusal::Unauthenticated)
+                            ledger.tokens.get_or_verify(token, client_cert.as_deref(), policy, jwks, unix_now()).ok_or(Refusal::Unauthenticated)
                         }
                         _ => authorize(&keys, &request_headers, Access::Other, unix_now()).cloned(),
                     }
@@ -628,6 +632,7 @@ impl ProxyService {
             headers.insert(X_FORWARDED_FOR, xff);
             headers.insert(X_REAL_IP, ip_value);
         }
+        set_client_cert_header(&mut headers, parts.extensions.get_ref::<ClientCert>().map(|c| c.header.as_ref()));
         if let Some(new_host) = &plan.rewrite_hostname
             && let Ok(v) = HeaderValue::from_str(new_host)
         {
@@ -932,6 +937,15 @@ fn ip_text(ip: IpAddr) -> arrayvec::ArrayString<45> {
     buf
 }
 
+/// The connection's client certificate chain, as the backend sees it. It
+/// comes only from the connection: a value the client sent is removed first.
+fn set_client_cert_header(headers: &mut HeaderMap, chain: Option<&str>) {
+    headers.remove(CLIENT_CERT_HEADER);
+    if let Some(v) = chain.and_then(|t| HeaderValue::from_str(t).ok()) {
+        headers.insert(CLIENT_CERT_HEADER, v);
+    }
+}
+
 fn access_log(peer_ip: Option<IpAddr>, method: &str, path: &str, host: &str, status: u16, start: Instant) {
     if access_log_enabled() {
         info!(
@@ -994,6 +1008,18 @@ pub(super) fn status_response(status: StatusCode) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_client_certificate_header_comes_only_from_the_connection() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CLIENT_CERT_HEADER, HeaderValue::from_static("forged"));
+        set_client_cert_header(&mut headers, None);
+        assert!(headers.get(CLIENT_CERT_HEADER).is_none(), "a client's own value is dropped");
+        headers.append(CLIENT_CERT_HEADER, HeaderValue::from_static("forged"));
+        headers.append(CLIENT_CERT_HEADER, HeaderValue::from_static("forged-too"));
+        set_client_cert_header(&mut headers, Some("real"));
+        assert_eq!(headers.get_all(CLIENT_CERT_HEADER).iter().collect::<Vec<_>>(), [HeaderValue::from_static("real")]);
+    }
 
     #[tokio::test]
     async fn a_body_over_the_route_limit_is_classified_as_too_large_wherever_it_sits_in_the_chain() {

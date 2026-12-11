@@ -49,6 +49,11 @@ pub struct Provider {
     /// Accepted, enabled Agents.
     #[serde(default)]
     pub agents: Vec<Agent>,
+    /// PEM CA certificates that issue workload (SPIFFE) certificates. An
+    /// Agent with `spiffe_ids` logs in with a client certificate that chains
+    /// to one of them.
+    #[serde(default)]
+    pub workload_cas: Vec<String>,
 }
 
 /// An Agent: a logical agent that workloads may be, what it may reach, and
@@ -60,7 +65,13 @@ pub struct Agent {
     /// token must carry to be exchanged by this agent.
     pub id: String,
     /// Kubernetes service accounts that are this agent, `namespace/name`.
+    #[serde(default)]
     pub service_accounts: Vec<String>,
+    /// SPIFFE ids that are this agent: a workload presenting a client
+    /// certificate with one of them (URI SAN), issued under the provider's
+    /// `workload_cas`, logs in with no other credential.
+    #[serde(default)]
+    pub spiffe_ids: Vec<String>,
     /// Audiences (resources) its tokens may be for. Another agent's id here
     /// lets it hand a delegated token on to that agent.
     pub audiences: Vec<String>,
@@ -71,6 +82,11 @@ pub struct Agent {
     #[serde(default)]
     pub delegation: Option<Delegation>,
     pub token_ttl_secs: u64,
+    /// Tokens are issued only over a connection that presented a TLS client
+    /// certificate (and, as for every Agent that presents one, are bound to
+    /// it: RFC 8705 `cnf.x5t#S256`).
+    #[serde(default)]
+    pub certificate_bound: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -42,6 +42,8 @@ pub struct FilterContext<'a> {
     pub host: &'a str,
     pub path_and_query: &'a str,
     pub client_ip: Option<IpAddr>,
+    /// Thumbprint of the TLS client certificate, if one was presented.
+    pub client_cert: Option<&'a str>,
 }
 
 /// The header changes a filter chain made: names removed, then values set
@@ -133,7 +135,7 @@ pub async fn run<H: RequestHeaders + ?Sized>(
             ListenerFilter::SetHeader(name, value) => changes.set(name.clone(), value.clone()),
             ListenerFilter::Jwt(jwt) => {
                 let view = Mutated { base: headers, changes: &changes };
-                match jwt.authenticate(view.get("authorization"), &snap.jwks, now_unix_secs) {
+                match jwt.authenticate(view.get("authorization"), request.client_cert, &snap.jwks, now_unix_secs) {
                     Ok(claims) => {
                         for name in jwt.owned_headers.iter() {
                             changes.remove(name.clone());
@@ -190,7 +192,7 @@ mod tests {
     use http::HeaderMap;
 
     fn ctx() -> FilterContext<'static> {
-        FilterContext { method: "GET", scheme: "http", host: "app.example.com", path_and_query: "/", client_ip: None }
+        FilterContext { method: "GET", scheme: "http", host: "app.example.com", path_and_query: "/", client_ip: None, client_cert: None }
     }
 
     fn set(name: &'static str, value: &'static str) -> ListenerFilter {

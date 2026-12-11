@@ -25,6 +25,9 @@ pub struct ProviderRt {
     /// Encrypts the upstream's refresh tokens at rest; None without a key,
     /// and then none are kept.
     token_key: Option<aws_lc_rs::aead::LessSafeKey>,
+    /// Verifies workload (SPIFFE) certificates; None without workload CAs,
+    /// and then no workload logs in by certificate.
+    pub workload_roots: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 }
 
 pub struct Runtime {
@@ -97,7 +100,11 @@ impl ProviderRt {
                 Some(aws_lc_rs::aead::LessSafeKey::new(key))
             }
         };
-        Ok(Self { cfg: cfg.clone(), host, path, keys, verify, jwks_json: portus_types::idp::public_jwks(&cfg.keys)?, cookie_tag, token_key })
+        let (workload_roots, warnings) = crate::certs::workload_roots(&cfg.workload_cas);
+        for w in warnings {
+            log::warn!("{}: {w}", cfg.key);
+        }
+        Ok(Self { cfg: cfg.clone(), host, path, keys, verify, jwks_json: portus_types::idp::public_jwks(&cfg.keys)?, cookie_tag, token_key, workload_roots })
     }
 
     /// Encrypt an upstream secret for the store: base64url(nonce || ciphertext),
@@ -174,6 +181,7 @@ pub mod tests {
             }],
             client_metadata_hosts: Vec::new(),
             agents: Vec::new(),
+            workload_cas: Vec::new(),
         }
     }
 

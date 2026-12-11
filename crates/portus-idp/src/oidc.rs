@@ -338,9 +338,10 @@ pub fn discovery(p: &ProviderRt) -> Response {
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", crate::agents::TOKEN_EXCHANGE, crate::agents::JWT_BEARER],
+        "tls_client_certificate_bound_access_tokens": true,
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none", "tls_client_auth"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": ["openid", "profile", "email", "address", "phone", "groups", "offline_access"],
         "claims_supported": ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "at_hash", "azp", "name", "family_name", "given_name", "middle_name", "nickname",
@@ -761,6 +762,8 @@ async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Re
     };
     let caller = if form.contains_key("client_assertion_type") || form.contains_key("client_assertion") {
         crate::agents::authenticate_workload(app, p, headers, &form).await
+    } else if form.get("client_id").is_some_and(|c| c.starts_with("agent:")) {
+        crate::agents::authenticate_certificate(p, headers, &form)
     } else {
         authenticate(app, p, headers, &form).await.map(Caller::Client)
     };
@@ -1090,6 +1093,12 @@ fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Method, bod
     if grant.provider != p.cfg.key {
         return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token");
     }
+    if let Some(cnf) = claims.get("cnf") {
+        let bound = cnf.get("x5t#S256").and_then(Value::as_str);
+        if bound.is_none() || bound.map(str::to_string) != crate::certs::presented(headers).map(|c| c.thumbprint) {
+            return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token");
+        }
+    }
     if !grant.scope.split(' ').any(|s| s == "openid") {
         return bearer_error(StatusCode::FORBIDDEN, "insufficient_scope");
     }
@@ -1251,7 +1260,7 @@ mod tests {
             let workloads = crate::workload::Workloads::Fixed(
                 [("sa-helper", "apps/helper"), ("sa-second", "apps/second"), ("sa-stranger", "apps/stranger"), ("sa-shared", "apps/shared")]
                     .into_iter()
-                    .map(|(t, sa)| (t.to_string(), crate::workload::Workload { service_account: sa.into(), pod: Some(format!("{t}-pod")) }))
+                    .map(|(t, sa)| (t.to_string(), crate::workload::Workload { id: sa.into(), pod: Some(format!("{t}-pod")), client_cert: None }))
                     .collect(),
             );
             let mut app = App::new(Store::memory().unwrap(), Upstreams::new(portus_types::jwks::client()), workloads);
@@ -1529,6 +1538,8 @@ mod tests {
         assert_eq!(d["code_challenge_methods_supported"], json!(["S256"]));
         assert_eq!(d["response_types_supported"], json!(["code"]));
         assert_eq!(d["grant_types_supported"], json!(["authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange", "urn:ietf:params:oauth:grant-type:jwt-bearer"]));
+        assert_eq!(d["tls_client_certificate_bound_access_tokens"], true);
+        assert_eq!(d["token_endpoint_auth_methods_supported"], json!(["client_secret_basic", "client_secret_post", "none", "tls_client_auth"]));
         assert_eq!((d["revocation_endpoint"].as_str(), d["end_session_endpoint"].as_str()), (Some("https://login.example.com/revoke"), Some("https://login.example.com/logout")));
         assert!(d["scopes_supported"].as_array().unwrap().contains(&json!("offline_access")));
         let (_, _, keys) = h.get("/keys", "").await;
@@ -1903,6 +1914,8 @@ mod tests {
             tools: Vec::new(),
             delegation,
             token_ttl_secs: 300,
+            certificate_bound: false,
+            spiffe_ids: Vec::new(),
         }
     }
 
@@ -1988,6 +2001,122 @@ mod tests {
             .send(Method::POST, "/token", &[("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("notes.notes:s3cret"))), ("content-type", "application/x-www-form-urlencoded".into())], &format!("grant_type=client_credentials&client_assertion_type={}&client_assertion=sa-helper", form_encode(CLIENT_ASSERTION_TYPE)))
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "one authentication method");
+    }
+
+    /// POST /token through a data plane that saw the client certificate
+    /// chain `cert` (a [`crate::certs::CLIENT_CERT_HEADER`] value).
+    async fn token_with_cert(h: &Harness, cert: &str, body: &str) -> (StatusCode, Value) {
+        let headers = [("content-type", "application/x-www-form-urlencoded".to_string()), (crate::certs::CLIENT_CERT_HEADER, cert.to_string())];
+        let (status, _, body) = h.send(Method::POST, "/token", &headers, body).await;
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    /// [`as_workload`] through a data plane that saw `cert`.
+    async fn as_workload_with_cert(h: &Harness, sa_token: &str, cert: &str, body: &str) -> (StatusCode, Value) {
+        token_with_cert(h, cert, &format!("{body}&client_assertion_type={}&client_assertion={sa_token}", form_encode(CLIENT_ASSERTION_TYPE))).await
+    }
+
+    fn thumbprint(cert: &str) -> String {
+        let mut h = HeaderMap::new();
+        h.insert(crate::certs::CLIENT_CERT_HEADER, cert.parse().unwrap());
+        crate::certs::presented(&h).unwrap().thumbprint
+    }
+
+    #[tokio::test]
+    async fn agent_tokens_are_bound_to_the_certificate_the_agent_connected_with() {
+        let mut helper = agent("helper", &[MCP], delegating(1));
+        helper.certificate_bound = true;
+        let h = agent_harness(vec![helper, agent("second", &[MCP], None)]).await;
+        let cert = crate::certs::tests::Ca::new().header_for("spiffe://example.org/ns/apps/sa/helper");
+        let cert_t = thumbprint(&cert);
+
+        let (status, v) = as_workload(&h, "sa-helper", "grant_type=client_credentials").await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_client")), "no certificate: {v}");
+        let (status, v) = as_workload_with_cert(&h, "sa-helper", "not a certificate!", "grant_type=client_credentials").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a malformed chain is no certificate: {v}");
+
+        let (status, v) = as_workload_with_cert(&h, "sa-helper", &cert, "grant_type=client_credentials").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(claims_of(&v["access_token"])["cnf"], json!({ "x5t#S256": cert_t }));
+
+        let user = user_token(&h, "agent:apps/helper", "openid github.read", &[]).await;
+        let (status, v) = as_workload_with_cert(&h, "sa-helper", &cert, &format!("grant_type={}&subject_token={user}&subject_token_type={}", form_encode(TOKEN_EXCHANGE), form_encode(ACCESS_TOKEN_TYPE))).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["cnf"]["x5t#S256"].as_str()), (Some("alice"), Some(cert_t.as_str())), "a delegated token is bound to the agent's certificate");
+
+        let (status, v) = as_workload_with_cert(&h, "sa-second", &cert, "grant_type=client_credentials").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(claims_of(&v["access_token"])["cnf"]["x5t#S256"], cert_t, "any Agent that connects with a certificate is bound to it");
+        let (status, v) = as_workload(&h, "sa-second", "grant_type=client_credentials").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(claims_of(&v["access_token"]).get("cnf").is_none(), "without one, an Agent that is not certificateBound gets a bearer token");
+    }
+
+    #[tokio::test]
+    async fn an_agent_logs_in_with_its_workload_certificate_alone() {
+        let ca = crate::certs::tests::Ca::new();
+        let mut helper = agent("helper", &[MCP], delegating(1));
+        helper.service_accounts.clear();
+        helper.spiffe_ids = vec!["spiffe://example.org/ns/apps/sa/helper".into()];
+        let pem = ca.pem.clone();
+        let h = Harness::new(move |p| {
+            p.agents = vec![helper, agent("second", &[MCP], None)];
+            p.workload_cas = vec![pem];
+        })
+        .await;
+        let login = |id: &str| format!("grant_type=client_credentials&client_id={}", form_encode(id));
+        let mine = ca.header_for("spiffe://example.org/ns/apps/sa/helper");
+
+        let (status, v) = token_with_cert(&h, &mine, &login("agent:apps/helper")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str()), (Some("agent:apps/helper"), Some(MCP)));
+        assert_eq!(c["cnf"]["x5t#S256"], thumbprint(&mine), "always bound to the certificate it logged in with");
+
+        let refused = |status: StatusCode, v: &Value, why: &str| assert_eq!((status, v["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_client")), "{why}: {v}");
+        let (status, v) = token_with_cert(&h, &ca.header_for("spiffe://example.org/ns/apps/sa/other"), &login("agent:apps/helper")).await;
+        refused(status, &v, "another workload's SPIFFE id");
+        let (status, v) = token_with_cert(&h, &crate::certs::tests::Ca::new().header_for("spiffe://example.org/ns/apps/sa/helper"), &login("agent:apps/helper")).await;
+        refused(status, &v, "a CA the IdentityProvider does not trust");
+        let (status, _, body) = post_form(&h, "/token", None, &login("agent:apps/helper")).await;
+        refused(status, &serde_json::from_str(&body).unwrap(), "no certificate");
+        let (status, v) = token_with_cert(&h, &mine, &login("agent:apps/second")).await;
+        refused(status, &v, "an Agent without SPIFFE ids");
+        let (status, v) = token_with_cert(&h, &mine, &login("agent:apps/nobody")).await;
+        refused(status, &v, "no such Agent");
+
+        let user = user_token(&h, "agent:apps/helper", "openid github.read", &[]).await;
+        let body = format!("client_id={}&grant_type={}&subject_token={user}&subject_token_type={}", form_encode("agent:apps/helper"), form_encode(TOKEN_EXCHANGE), form_encode(ACCESS_TOKEN_TYPE));
+        let (status, v) = token_with_cert(&h, &mine, &body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(claims_of(&v["access_token"])["act"], json!({ "sub": "agent:apps/helper" }), "it acts for users like any Agent");
+    }
+
+    #[tokio::test]
+    async fn userinfo_honours_a_token_s_certificate_binding() {
+        let h = Harness::new(|_| {}).await;
+        let p = h.app.runtime.load().providers[0].clone();
+        let now = super::now();
+        let jti = "bound-jti";
+        let grant = Grant { provider: p.cfg.key.clone(), scope: "openid".into(), claims: json!({ "sub": "alice" }), expires: now + 60 };
+        h.app.store.put_grant(jti, &grant, None).unwrap();
+        let ca = crate::certs::tests::Ca::new();
+        let mine = ca.header_for("spiffe://example.org/ns/apps/sa/helper");
+        let theirs = ca.header_for("spiffe://example.org/ns/apps/sa/helper");
+        let claims = json!({ "iss": p.cfg.issuer, "sub": "alice", "aud": "x", "iat": now, "exp": now + 60, "jti": jti, "scope": "openid", "cnf": { "x5t#S256": thumbprint(&mine) } });
+        let token = jwt::sign(&p, "at+jwt", &claims, now).unwrap();
+        let ask = |cert: Option<&str>| {
+            let mut headers = vec![("authorization", format!("Bearer {token}"))];
+            if let Some(c) = cert {
+                headers.push((crate::certs::CLIENT_CERT_HEADER, c.to_string()));
+            }
+            let h = &h;
+            async move { h.send(Method::GET, "/userinfo", &headers, "").await.0 }
+        };
+        assert_eq!(ask(None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(ask(Some(&theirs)).await, StatusCode::UNAUTHORIZED, "another key, same SPIFFE id");
+        assert_eq!(ask(Some(&mine)).await, StatusCode::OK);
     }
 
     #[tokio::test]

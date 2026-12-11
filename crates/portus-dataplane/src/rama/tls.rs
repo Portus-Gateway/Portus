@@ -11,7 +11,7 @@ use rama::extensions::ExtensionsRef;
 use rama::net::stream::SocketInfo;
 use rama::tcp::TcpStream;
 use rama::tls::client::{ClientAuth, ClientAuthData, TlsServerTrust, TlsServerTrustAnchors};
-use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService, TlsStream};
+use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt, RustlsTlsStream, TlsAcceptorService, TlsStream};
 use rama::tls::server::TlsServerConfig;
 use rama::Service;
 use rustls::client::danger::ServerCertVerifier;
@@ -51,7 +51,45 @@ where
             .and_then(|p| self.tls.port_configs.config_for_port(p))
             .unwrap_or_else(|| self.tls.server_config.clone());
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(config)));
-        TlsAcceptorService::new(tls_config, self.inner.clone(), true).serve(stream).await
+        TlsAcceptorService::new(tls_config, RecordClientCert(self.inner.clone()), true).serve(stream).await
+    }
+}
+
+/// The client certificate a TLS connection presented, on the connection's
+/// extensions for every request it carries. Rama's acceptor does not keep
+/// the peer chain, so this reads it from rustls after the handshake.
+#[derive(Debug, Clone)]
+pub struct ClientCert {
+    /// SHA-256 of the leaf, as a token's `cnf.x5t#S256` names it.
+    pub thumbprint: Arc<str>,
+    /// The chain as the backend is told it (`x-portus-client-cert`).
+    pub header: Arc<str>,
+}
+
+impl rama::extensions::Extension for ClientCert {}
+impl rama::extensions::TlsExtension for ClientCert {}
+
+#[derive(Clone)]
+struct RecordClientCert<S>(S);
+
+impl<S> Service<TlsStream<TcpStream>> for RecordClientCert<S>
+where
+    S: Service<TlsStream<TcpStream>>,
+{
+    type Output = S::Output;
+    type Error = S::Error;
+
+    async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
+        let raw: RustlsTlsStream<TcpStream> = stream.into();
+        let (io, connection) = raw.get_ref();
+        if let Some(chain) = connection.peer_certificates().filter(|chain| !chain.is_empty()) {
+            use portus_dataplane_core::jwt::{cert_thumbprint, client_cert_header};
+            io.extensions().insert(ClientCert {
+                thumbprint: Arc::from(cert_thumbprint(chain[0].as_ref())),
+                header: Arc::from(client_cert_header(chain.iter().map(|c| c.as_ref()))),
+            });
+        }
+        self.0.serve(TlsStream::new(raw)).await
     }
 }
 
@@ -169,5 +207,85 @@ mod tests {
         let auth = client_auth_for(&id);
         assert!(auth.is_some());
         assert!(Arc::ptr_eq(&auth, &client_auth_for(&id)));
+    }
+
+    /// A certificate and its key, as DER.
+    type Leaf = (Vec<u8>, Vec<u8>);
+
+    /// A CA (DER), a server leaf for `localhost` and a client leaf it signed.
+    type Pki = (Vec<u8>, Leaf, Leaf);
+
+    fn pki() -> Pki {
+        use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_der = ca.self_signed(&ca_key).unwrap().der().to_vec();
+        let issuer = Issuer::new(ca, ca_key);
+        let leaf = |name: &str, usage: ExtendedKeyUsagePurpose| {
+            let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+            params.extended_key_usages = vec![usage];
+            let key = KeyPair::generate().unwrap();
+            (params.signed_by(&key, &issuer).unwrap().der().to_vec(), key.serialize_der())
+        };
+        (ca_der, leaf("localhost", ExtendedKeyUsagePurpose::ServerAuth), leaf("agent", ExtendedKeyUsagePurpose::ClientAuth))
+    }
+
+    /// One handshake through Rama's acceptor and [`RecordClientCert`]: the
+    /// client certificate the connection's extensions carry afterwards.
+    async fn recorded_cert(client_cert: Option<&Leaf>, pki: &Pki) -> Option<ClientCert> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (ca, (server_cert, server_key), _) = pki;
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca.clone())).unwrap();
+        let roots = Arc::new(roots);
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::clone(&roots)).allow_unauthenticated().build().unwrap();
+        let server = ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![CertificateDer::from(server_cert.clone())], PrivateKeyDer::try_from(server_key.clone()).unwrap())
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let inner = rama::service::service_fn(move |stream: TlsStream<TcpStream>| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(stream.extensions().get_ref::<ClientCert>().cloned());
+                Ok::<_, std::convert::Infallible>(())
+            }
+        });
+        let acceptor = TlsAcceptorService::new(
+            TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(Arc::new(server)))),
+            RecordClientCert(inner),
+            true,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            acceptor.serve(TcpStream::new(socket)).await
+        });
+        let builder = rustls::ClientConfig::builder().with_root_certificates(Arc::clone(&roots));
+        let client = match client_cert {
+            Some((cert, key)) => builder.with_client_auth_cert(vec![CertificateDer::from(cert.clone())], PrivateKeyDer::try_from(key.clone()).unwrap()).unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, socket).await.unwrap();
+        // TLS 1.3: the server checks the client's certificate after the
+        // client's side completes; writing drives it there.
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, b"x").await;
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        serving.await.unwrap().unwrap();
+        seen
+    }
+
+    #[tokio::test]
+    async fn the_client_certificate_reaches_the_connection_extensions() {
+        let pki = pki();
+        let client = pki.2.clone();
+        let seen = recorded_cert(Some(&client), &pki).await.expect("recorded");
+        assert_eq!(seen.thumbprint.as_ref(), portus_dataplane_core::jwt::cert_thumbprint(&client.0));
+        assert_eq!(seen.header.as_ref(), portus_dataplane_core::jwt::client_cert_header([client.0.as_slice()]), "the chain the client sent: here its leaf alone");
+        assert!(recorded_cert(None, &pki).await.is_none(), "no certificate, nothing recorded");
     }
 }

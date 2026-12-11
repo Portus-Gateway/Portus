@@ -55,6 +55,9 @@ pub struct RequestFacts<'a, H: RequestHeaders + ?Sized> {
     pub sni: Option<&'a str>,
     /// Peer address of the connection.
     pub peer_ip: Option<IpAddr>,
+    /// Thumbprint ([`crate::jwt::cert_thumbprint`]) of the client certificate
+    /// the TLS connection presented, if any.
+    pub client_cert: Option<&'a str>,
     /// Fields the body scanner extracted, on the second pass after a
     /// [`Plan::NeedsBody`]. `None` on the first pass.
     pub body_fields: Option<&'a BodyFields>,
@@ -415,6 +418,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
                 host,
                 path_and_query: facts.path_and_query,
                 client_ip: facts.peer_ip,
+                client_cert: facts.client_cert,
             };
             match crate::listener_filter::run(&b.filters, snap, &request, facts.headers, unix_now()).await {
                 Ok(changes) => Some(changes),
@@ -438,6 +442,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
                 socket_is_tls: facts.socket_is_tls,
                 sni: facts.sni,
                 peer_ip: facts.peer_ip,
+                client_cert: facts.client_cert,
                 body_fields: facts.body_fields,
             };
             let mutations = changes.clone().into_mutations();
@@ -568,7 +573,7 @@ async fn plan_matched<H: RequestHeaders + ?Sized>(
                     return Plan::Respond(Reply::empty(status));
                 }
             }
-            AuthConfig::Jwt(jwt) => match jwt.authenticate(facts.headers.get("authorization"), &snap.jwks, unix_now()) {
+            AuthConfig::Jwt(jwt) => match jwt.authenticate(facts.headers.get("authorization"), facts.client_cert, &snap.jwks, unix_now()) {
                 Ok(set) => {
                     auth_headers = Some(HeaderMutations { add: Arc::clone(&NO_HEADERS), set, remove: Arc::clone(&jwt.owned_headers) });
                 }
@@ -959,6 +964,7 @@ mod tests {
             socket_is_tls: false,
             sni: None,
             peer_ip: None,
+            client_cert: None,
             body_fields,
         }
     }
@@ -1170,6 +1176,7 @@ mod tests {
             socket_is_tls: tls,
             sni: None,
             peer_ip: None,
+            client_cert: None,
             body_fields: None,
         }
     }
@@ -1254,7 +1261,7 @@ mod tests {
             audiences: vec![],
             claim_headers: vec![("email".into(), HeaderName::from_static("x-user"))],
         }]);
-        let set = auth_no_sub_header.authenticate(Some(format!("Bearer {t}").as_bytes()), &snap.jwks, now()).unwrap();
+        let set = auth_no_sub_header.authenticate(Some(format!("Bearer {t}").as_bytes()), None, &snap.jwks, now()).unwrap();
         let mut upstream = headers.clone();
         HeaderMutations { add: Arc::clone(&NO_HEADERS), set, remove: Arc::clone(&auth_no_sub_header.owned_headers) }.apply(&mut upstream);
         assert!(!upstream.contains_key("x-user"));

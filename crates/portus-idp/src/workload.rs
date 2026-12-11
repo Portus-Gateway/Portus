@@ -9,10 +9,14 @@ use kube::api::{Api, PostParams};
 /// A reviewed workload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Workload {
-    /// `namespace/name` of its service account.
-    pub service_account: String,
+    /// Who it is: `namespace/name` of its service account, or its SPIFFE id
+    /// when it logged in with a workload certificate.
+    pub id: String,
     /// The pod the token is bound to, when it is.
     pub pod: Option<String>,
+    /// SHA-256 thumbprint of the TLS client certificate it connected with,
+    /// as the data plane in front reported it.
+    pub client_cert: Option<String>,
 }
 
 pub enum Workloads {
@@ -55,7 +59,7 @@ impl Workloads {
                 let Some(user) = status.user else { return Ok(None) };
                 let Some(sa) = user.username.as_deref().and_then(service_account) else { return Ok(None) };
                 let pod = user.extra.as_ref().and_then(|e| e.get("authentication.kubernetes.io/pod-name")).and_then(|v| v.first().cloned());
-                Ok(Some(Workload { service_account: sa, pod }))
+                Ok(Some(Workload { id: sa, pod, client_cert: None }))
             }
         }
     }

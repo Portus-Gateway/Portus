@@ -147,6 +147,62 @@ pub fn acting_chain(claims: &Claims) -> Vec<Arc<str>> {
     chain
 }
 
+/// The header the data plane sets on every proxied request to the client
+/// certificate chain the TLS connection presented ([`client_cert_header`]),
+/// after removing any value the client sent. The Portus IdentityProvider
+/// binds agent tokens to it and checks SPIFFE workloads against it.
+pub const CLIENT_CERT_HEADER: &str = "x-portus-client-cert";
+
+/// The [`CLIENT_CERT_HEADER`] value for a chain (leaf first): each
+/// certificate's DER in standard base64, comma-separated.
+pub fn client_cert_header<'a>(chain: impl IntoIterator<Item = &'a [u8]>) -> String {
+    use base64::Engine as _;
+    chain.into_iter().map(|der| base64::engine::general_purpose::STANDARD.encode(der)).collect::<Vec<_>>().join(",")
+}
+
+/// RFC 8705's `x5t#S256` of a DER certificate: its SHA-256, base64url
+/// without padding.
+pub fn cert_thumbprint(der: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(der))
+}
+
+/// What a token must be presented with (RFC 7800 `cnf`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Binding {
+    /// No `cnf`: a bearer token.
+    #[default]
+    Bearer,
+    /// RFC 8705: the connection must present the certificate with this
+    /// thumbprint.
+    Certificate(Arc<str>),
+    /// A confirmation this data plane cannot check (DPoP's `jkt`, say):
+    /// accepting it as a bearer token would defeat it, so it is refused.
+    Unsupported,
+}
+
+impl Binding {
+    pub fn of(claims: &Claims) -> Self {
+        match claims.get("cnf") {
+            None => Self::Bearer,
+            Some(cnf) => match cnf.get("x5t#S256").and_then(|t| t.as_str()) {
+                Some(t) if !t.is_empty() => Self::Certificate(Arc::from(t)),
+                _ => Self::Unsupported,
+            },
+        }
+    }
+
+    /// Whether a request on a connection that presented `client_cert` (its
+    /// thumbprint) may use the token.
+    pub fn holds(&self, client_cert: Option<&str>) -> bool {
+        match self {
+            Self::Bearer => true,
+            Self::Certificate(t) => client_cert == Some(t.as_ref()),
+            Self::Unsupported => false,
+        }
+    }
+}
+
 /// The bearer token of an `Authorization` value (`Bearer` in any case).
 pub fn bearer_token(authorization: &[u8]) -> Option<&str> {
     let value = std::str::from_utf8(authorization).ok()?;
@@ -187,8 +243,19 @@ pub struct JwtAuth {
     /// client's request before the verified values are set, so a client can
     /// never supply them itself.
     pub owned_headers: Arc<Vec<HeaderName>>,
-    /// Verified tokens by hash: the headers they set and their expiry.
-    cache: DashMap<[u8; 32], (ClaimHeaders, u64)>,
+    /// Verified tokens by hash.
+    cache: DashMap<[u8; 32], CachedToken>,
+}
+
+/// A verified token: the headers it sets, its expiry, its issuer and who it
+/// speaks for (so a subject denied since is refused on a hit too), and what
+/// it must be presented with.
+struct CachedToken {
+    headers: ClaimHeaders,
+    exp: u64,
+    issuer: Arc<str>,
+    chain: Vec<Arc<str>>,
+    binding: Binding,
 }
 
 impl std::fmt::Debug for JwtAuth {
@@ -208,15 +275,23 @@ impl JwtAuth {
         Self { providers, owned_headers: Arc::new(owned), cache: DashMap::new() }
     }
 
-    /// The headers to set for a request carrying `authorization`, or why it
-    /// is refused. A token is verified once and then answered from the cache
-    /// until it expires.
-    pub fn authenticate(&self, authorization: Option<&[u8]>, jwks: &Jwks, now_unix_secs: u64) -> Result<ClaimHeaders, JwtRefusal> {
+    /// The headers to set for a request carrying `authorization` on a
+    /// connection that presented `client_cert` (its thumbprint), or why it is
+    /// refused. A token is verified once and then answered from the cache
+    /// until it expires; its subjects and binding are checked every time.
+    pub fn authenticate(
+        &self,
+        authorization: Option<&[u8]>,
+        client_cert: Option<&str>,
+        jwks: &Jwks,
+        now_unix_secs: u64,
+    ) -> Result<ClaimHeaders, JwtRefusal> {
         let token = authorization.and_then(bearer_token).ok_or(JwtRefusal::Missing)?;
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some(hit) = self.cache.get(&hash) {
-            if hit.1 > now_unix_secs {
-                return Ok(Arc::clone(&hit.0));
+            if hit.exp > now_unix_secs {
+                let usable = !jwks.denies(&hit.issuer, &hit.chain) && hit.binding.holds(client_cert);
+                return if usable { Ok(Arc::clone(&hit.headers)) } else { Err(JwtRefusal::Invalid) };
             }
             drop(hit);
             self.cache.remove(&hash);
@@ -233,12 +308,21 @@ impl JwtAuth {
                 .filter_map(|(claim, header)| Some((header.clone(), claim_value(claims.get(claim)?)?)))
                 .collect(),
         );
+        let binding = Binding::of(&claims);
+        let usable = binding.holds(client_cert);
         if self.cache.len() >= TOKEN_CACHE_CAPACITY {
             // Simple and rare: forget everything rather than track recency.
             self.cache.clear();
         }
-        self.cache.insert(hash, (Arc::clone(&headers), exp));
-        Ok(headers)
+        let cached = CachedToken {
+            headers: Arc::clone(&headers),
+            exp,
+            issuer: Arc::clone(&provider.issuer),
+            chain: acting_chain(&claims),
+            binding,
+        };
+        self.cache.insert(hash, cached);
+        if usable { Ok(headers) } else { Err(JwtRefusal::Invalid) }
     }
 }
 
@@ -280,6 +364,66 @@ mod deny_tests {
         assert!(verify_claims(&nested, iss, none, &set, now()).is_none());
         assert!(set.denies(iss, &[Arc::from("agent:apps/rogue")]));
         assert!(!set.denies("https://other", &[Arc::from("agent:apps/rogue")]));
+    }
+
+    fn auth_for(iss: &str) -> JwtAuth {
+        JwtAuth::new(vec![Provider { issuer: Arc::from(iss), audiences: Vec::new(), claim_headers: Vec::new() }])
+    }
+
+    fn bearer(t: &str) -> Vec<u8> {
+        format!("Bearer {t}").into_bytes()
+    }
+
+    #[test]
+    fn a_route_policy_refuses_a_cached_token_once_its_agent_is_denied() {
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://login.example.com";
+        let none: &[String] = &[];
+        let denied = vec!["agent:apps/rogue".to_string()];
+        let open = Jwks::from_issuers([(iss, jwks.as_str(), none)]);
+        let closed = Jwks::from_issuers([(iss, jwks.as_str(), denied.as_slice())]);
+        let auth = auth_for(iss);
+        let t = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/rogue", "exp": now() + 60 }));
+        assert!(auth.authenticate(Some(&bearer(&t)), None, &open, now()).is_ok());
+        assert_eq!(auth.authenticate(Some(&bearer(&t)), None, &closed, now()).unwrap_err(), JwtRefusal::Invalid, "the cache hit is refused");
+        assert!(auth.authenticate(Some(&bearer(&t)), None, &open, now()).is_ok(), "re-enabled");
+    }
+
+    #[test]
+    fn a_certificate_bound_token_needs_the_certificate_it_names() {
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://login.example.com";
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let mine = cert_thumbprint(b"agent certificate");
+        let theirs = cert_thumbprint(b"another certificate");
+        let t = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/helper", "exp": now() + 60, "cnf": { "x5t#S256": mine } }));
+        let auth = auth_for(iss);
+        assert_eq!(auth.authenticate(Some(&bearer(&t)), None, &set, now()).unwrap_err(), JwtRefusal::Invalid, "no certificate");
+        assert_eq!(auth.authenticate(Some(&bearer(&t)), Some(&theirs), &set, now()).unwrap_err(), JwtRefusal::Invalid, "the wrong certificate");
+        assert!(auth.authenticate(Some(&bearer(&t)), Some(&mine), &set, now()).is_ok());
+        assert_eq!(auth.authenticate(Some(&bearer(&t)), Some(&theirs), &set, now()).unwrap_err(), JwtRefusal::Invalid, "a cache hit checks it too");
+        let fresh = auth_for(iss);
+        assert!(fresh.authenticate(Some(&bearer(&t)), Some(&theirs), &set, now()).is_err());
+        assert!(fresh.authenticate(Some(&bearer(&t)), Some(&mine), &set, now()).is_ok(), "a refused first use does not poison the cache");
+        let plain = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60 }));
+        assert!(auth.authenticate(Some(&bearer(&plain)), Some(&mine), &set, now()).is_ok(), "a bearer token ignores the certificate");
+        let dpop = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60, "cnf": { "jkt": "abc" } }));
+        assert_eq!(auth.authenticate(Some(&bearer(&dpop)), Some(&mine), &set, now()).unwrap_err(), JwtRefusal::Invalid, "a confirmation we cannot check");
+    }
+
+    #[test]
+    fn the_client_certificate_header_is_the_chain_leaf_first() {
+        assert_eq!(client_cert_header([b"leaf".as_slice(), b"ca".as_slice()]), "bGVhZg==,Y2E=");
+    }
+
+    #[test]
+    fn thumbprints_are_unpadded_base64url_sha256() {
+        // RFC 4648 test vector: SHA-256("abc").
+        assert_eq!(cert_thumbprint(b"abc"), "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0");
+        assert_eq!(Binding::of(&serde_json::Map::new()), Binding::Bearer);
+        let claims = |v: serde_json::Value| v.as_object().cloned().unwrap_or_default();
+        assert_eq!(Binding::of(&claims(serde_json::json!({ "cnf": { "x5t#S256": "" } }))), Binding::Unsupported);
+        assert_eq!(Binding::of(&claims(serde_json::json!({ "cnf": { "x5t#S256": "t" } }))), Binding::Certificate(Arc::from("t")));
     }
 }
 
@@ -355,7 +499,7 @@ pub(crate) mod tests {
         let set = Jwks::from_entries([(DEX, jwks.as_str())]);
         let auth = JwtAuth::new(vec![provider(DEX, &["api"], &[("sub", "x-user"), ("groups", "x-groups"), ("tier", "x-tier"), ("missing", "x-missing"), ("org", "x-org")])]);
         let t = token(&key, "k1", serde_json::json!({"iss":DEX,"sub":"alice","aud":"api","exp":now()+600,"groups":["eng","ops"],"tier":3,"org":{"id":1}}));
-        let headers = auth.authenticate(Some(&bearer(&t)), &set, now()).expect("valid");
+        let headers = auth.authenticate(Some(&bearer(&t)), None, &set, now()).expect("valid");
         let got: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.to_str().unwrap())).collect();
         assert_eq!(got, vec![("x-user", "alice"), ("x-groups", "eng,ops"), ("x-tier", "3")], "objects and absent claims set nothing");
         assert_eq!(auth.owned_headers.len(), 5, "every configured header is stripped from the client request");
@@ -368,9 +512,9 @@ pub(crate) mod tests {
         let set = Jwks::from_entries([(DEX, jwks.as_str())]);
         let auth = JwtAuth::new(vec![provider(DEX, &["api"], &[])]);
         let claims = |aud: &str, iss: &str, exp: u64| serde_json::json!({"iss":iss,"sub":"bob","aud":aud,"exp":exp});
-        let check = |t: &str| auth.authenticate(Some(&bearer(t)), &set, now());
-        assert_eq!(auth.authenticate(None, &set, now()).unwrap_err(), JwtRefusal::Missing);
-        assert_eq!(auth.authenticate(Some(b"Basic dXNlcjpwdw=="), &set, now()).unwrap_err(), JwtRefusal::Missing);
+        let check = |t: &str| auth.authenticate(Some(&bearer(t)), None, &set, now());
+        assert_eq!(auth.authenticate(None, None, &set, now()).unwrap_err(), JwtRefusal::Missing);
+        assert_eq!(auth.authenticate(Some(b"Basic dXNlcjpwdw=="), None, &set, now()).unwrap_err(), JwtRefusal::Missing);
         assert_eq!(check("not.a.jwt").unwrap_err(), JwtRefusal::Invalid);
         assert_eq!(check(&token(&key, "k1", claims("other", DEX, now() + 60))).unwrap_err(), JwtRefusal::Invalid, "audience");
         assert_eq!(check(&token(&key, "k1", claims("api", "https://evil.example.com", now() + 60))).unwrap_err(), JwtRefusal::Invalid, "issuer");
@@ -387,7 +531,7 @@ pub(crate) mod tests {
         assert_eq!(check(&with_crit).unwrap_err(), JwtRefusal::Invalid, "an unknown critical header extension");
         assert!(check(&token(&key, "k1", claims("api", DEX, now() + 60))).is_ok());
         // No keys for the issuer (the controller could not fetch them): closed.
-        assert_eq!(auth.authenticate(Some(&bearer(&token(&key, "k1", claims("api", DEX, now() + 60)))), &Jwks::default(), now()).unwrap_err(), JwtRefusal::Invalid);
+        assert_eq!(auth.authenticate(Some(&bearer(&token(&key, "k1", claims("api", DEX, now() + 60)))), None, &Jwks::default(), now()).unwrap_err(), JwtRefusal::Invalid);
     }
 
     #[test]
@@ -397,13 +541,13 @@ pub(crate) mod tests {
         let set = Jwks::from_entries([(DEX, dex_jwks.as_str()), (GOOGLE, org_jwks.as_str())]);
         let auth = JwtAuth::new(vec![provider(DEX, &[], &[("email", "x-email")]), provider(GOOGLE, &["portus"], &[("sub", "x-user")])]);
         let from_org = token(&org_key, "g1", serde_json::json!({"iss":GOOGLE,"sub":"carol","aud":"portus","exp":now()+600,"email":"c@example.org"}));
-        let headers = auth.authenticate(Some(&bearer(&from_org)), &set, now()).expect("second provider");
+        let headers = auth.authenticate(Some(&bearer(&from_org)), None, &set, now()).expect("second provider");
         assert_eq!(headers.as_slice(), &[(HeaderName::from_static("x-user"), HeaderValue::from_static("carol"))], "the matching provider's headers only");
         let from_dex = token(&dex_key, "d1", serde_json::json!({"iss":DEX,"sub":"dave","exp":now()+600,"email":"d@example.com"}));
-        assert!(auth.authenticate(Some(&bearer(&from_dex)), &set, now()).is_ok(), "no audience required by the first provider");
+        assert!(auth.authenticate(Some(&bearer(&from_dex)), None, &set, now()).is_ok(), "no audience required by the first provider");
         // A token signed by dex's key but claiming the other issuer fails both.
         let forged = token(&dex_key, "g1", serde_json::json!({"iss":GOOGLE,"sub":"eve","aud":"portus","exp":now()+600}));
-        assert_eq!(auth.authenticate(Some(&bearer(&forged)), &set, now()).unwrap_err(), JwtRefusal::Invalid);
+        assert_eq!(auth.authenticate(Some(&bearer(&forged)), None, &set, now()).unwrap_err(), JwtRefusal::Invalid);
     }
 
     #[test]
@@ -412,9 +556,9 @@ pub(crate) mod tests {
         let set = Jwks::from_entries([(DEX, jwks.as_str())]);
         let auth = JwtAuth::new(vec![provider(DEX, &[], &[("sub", "x-user")])]);
         let t = token(&key, "k1", serde_json::json!({"iss":DEX,"sub":"frank","exp":now()+3}));
-        assert!(auth.authenticate(Some(&bearer(&t)), &set, now()).is_ok());
-        assert!(auth.authenticate(Some(&bearer(&t)), &Jwks::default(), now()).is_ok(), "a hit needs no keys");
-        assert_eq!(auth.authenticate(Some(&bearer(&t)), &set, now() + 4).unwrap_err(), JwtRefusal::Invalid, "past exp it is verified again and fails");
+        assert!(auth.authenticate(Some(&bearer(&t)), None, &set, now()).is_ok());
+        assert!(auth.authenticate(Some(&bearer(&t)), None, &Jwks::default(), now()).is_ok(), "a hit needs no keys");
+        assert_eq!(auth.authenticate(Some(&bearer(&t)), None, &set, now() + 4).unwrap_err(), JwtRefusal::Invalid, "past exp it is verified again and fails");
         assert_eq!(auth.cache.len(), 0);
     }
 }

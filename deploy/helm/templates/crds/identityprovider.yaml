@@ -173,6 +173,26 @@ spec:
                               type: object
                               additionalProperties:
                                 type: string
+                workloadCertificates:
+                  type: object
+                  description: CAs that issue workload (SPIFFE) certificates, such as Kubernetes pod certificates. Agents with spiffeID workloads log in with a client certificate issued under one of them. Re-read every 10 minutes.
+                  required: [caCertificateRefs]
+                  properties:
+                    caCertificateRefs:
+                      type: array
+                      minItems: 1
+                      maxItems: 8
+                      items:
+                        type: object
+                        required: [kind, name]
+                        properties:
+                          kind:
+                            type: string
+                            enum: [ConfigMap, ClusterTrustBundle]
+                            description: A ConfigMap in this namespace (key ca.crt), or a ClusterTrustBundle.
+                          name:
+                            type: string
+                            maxLength: 253
                 clientIDMetadataDocuments:
                   type: object
                   description: Clients that identify themselves by an https URL serving their metadata (Client ID Metadata Documents, used by MCP clients). Off when unset.

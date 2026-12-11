@@ -47,16 +47,18 @@ spec:
                       type: string
                 workloads:
                   type: array
-                  description: Service accounts in this namespace that are this agent.
+                  description: Who may be this agent - service accounts in this namespace (projected service-account token login), or SPIFFE ids under spiffe://<trust domain>/ns/<this namespace>/ (workload certificate login). One field per entry.
                   minItems: 1
                   maxItems: 32
                   items:
                     type: object
-                    required: [serviceAccount]
                     properties:
                       serviceAccount:
                         type: string
                         maxLength: 253
+                      spiffeID:
+                        type: string
+                        maxLength: 2048
                 audiences:
                   type: array
                   description: Resources (absolute URIs) its tokens may be for; agent:<namespace>/<name> lets it hand a delegated token on to that agent.
@@ -97,6 +99,9 @@ spec:
                 tokenTTL:
                   type: string
                   description: Lifetime of its tokens. Default 5m, at most 1h.
+                certificateBound:
+                  type: boolean
+                  description: Require a TLS client certificate. An Agent that connects with one gets tokens bound to it (RFC 8705), which data planes accept only over a connection presenting the same certificate; this makes that the only way it gets tokens.
                 disabled:
                   type: boolean
                   description: Kill switch. No new tokens, and data planes refuse its live ones.

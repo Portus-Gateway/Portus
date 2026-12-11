@@ -32,8 +32,10 @@ rand = "0.10"
 subtle = "2"
 serde_urlencoded = "0.7"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+x509-parser = { workspace = true }
 
 [dev-dependencies]
+rcgen = "0.14"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 portus-dataplane-core = { path = "../portus-dataplane-core" }

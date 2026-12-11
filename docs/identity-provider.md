@@ -29,7 +29,8 @@ codes and issued tokens) in the release namespace.
 | | |
 |---|---|
 | Flows | Authorization code, refresh token. PKCE S256 (required for public clients; on by default for confidential ones). Without a browser: client credentials, token exchange (RFC 8693) and JWT bearer with an ID-JAG (see [Agents and services](#agents-and-services)) |
-| Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients and Client ID Metadata Document clients); Agents: a Kubernetes service-account token as a JWT client assertion (RFC 7523) |
+| Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients and Client ID Metadata Document clients); Agents: a Kubernetes service-account token as a JWT client assertion (RFC 7523), or a workload certificate with a SPIFFE id (`tls_client_auth`, RFC 8705) |
+| Sender-constrained tokens | Certificate-bound access tokens (RFC 8705, `cnf.x5t#S256`) for Agents that connect with a TLS client certificate; the data planes check the binding on every request |
 | Clients | `OIDCClient`s, and (opt-in) clients identified by a metadata-document URL, as MCP clients are |
 | Tokens | RS256. Access token is a JWT (`typ: at+jwt`, RFC 9068), `aud` = `resource` if given, else the client id. ID token with `nonce`, `auth_time`, `at_hash`, `azp` |
 | Endpoints | discovery (`/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`), `/keys`, `/authorize` (GET, POST), `/token`, `/userinfo` (GET, POST), `/revoke` (RFC 7009), `/logout` (RP-Initiated Logout, GET, POST), `/consent` |
@@ -261,6 +262,7 @@ spec:
   identityProviderRef: {name: login, namespace: portus}
   workloads:
     - serviceAccount: triage-bot        # in this namespace
+    - spiffeID: spiffe://example.org/ns/support/sa/triage   # a workload certificate; see below
   audiences:                            # what its tokens may be for
     - https://mcp.example.com/mcp
     - agent:support/escalation          # may hand a delegated token on to this Agent
@@ -307,6 +309,39 @@ curl -s https://login.example.com/token \
 `resource` must be one of the Agent's `audiences`; it may be left out when
 there is only one. When a service account is named by several Agents, send
 `client_id=agent:<namespace>/<name>` to pick one.
+
+### Logging in with a workload certificate
+
+Pods that already hold an X.509 certificate naming their SPIFFE id
+(Kubernetes pod certificates from a signer you run, or SPIRE) can log in
+with it and nothing else. The IdentityProvider names the CAs that issue
+them:
+
+```yaml
+kind: IdentityProvider
+spec:
+  workloadCertificates:
+    caCertificateRefs:
+      - {kind: ClusterTrustBundle, name: agentkit-workload-ca}
+      - {kind: ConfigMap, name: workload-ca}   # key ca.crt, in the IdentityProvider's namespace
+```
+
+The Agent lists the SPIFFE ids that are it
+(`spiffe://<trust domain>/ns/<the Agent's namespace>/...`), and the pod asks
+for a token over a connection that presents its certificate:
+
+```sh
+curl -s https://login.example.com/token --cert tls.crt --key tls.key \
+  -d grant_type=client_credentials \
+  -d client_id=agent:support/triage
+```
+
+portus-idp verifies the chain against those CAs itself and reads the SPIFFE
+id from the verified certificate. The token is always bound to that
+certificate (see below). The CA references are re-read every 10 minutes; one
+that does not resolve sets `ResolvedRefs=False` and stops certificate logins
+until it does, without affecting anything else. The Gateway listener must ask
+for client certificates (see below).
 
 ### Acting for a user
 
@@ -356,6 +391,59 @@ The assertion is verified with the upstream's keys and used once. Its `scope`
 is a ceiling, its `resource` the default audience. An Agent's token acts for
 the user, under the same delegation rules as an exchange.
 
+### Certificate-bound tokens
+
+A token in a log, a crash dump or a compromised MCP server is as good as the
+credential that minted it, until it expires. An Agent that connects with a
+TLS client certificate gets tokens tied to it (RFC 8705): the token carries
+`cnf.x5t#S256`, the SHA-256 of that certificate, and a data plane accepts it
+only over a connection that presents the same certificate. Without the
+certificate's private key, a stolen token is useless. `certificateBound:
+true` makes it the only way: the Agent gets no token without a certificate.
+
+```yaml
+spec:
+  certificateBound: true
+```
+
+The agent needs a client certificate and must present it to the gateway
+both when it asks for a token and when it uses one. Kubernetes pod
+certificates (`PodCertificateRequest`, an X.509 certificate per pod from a
+signer you run) are one source; any certificate the listener trusts works.
+The Gateway listeners in front of the IdentityProvider and the resources
+must ask for client certificates. `AllowInsecureFallback` keeps them
+optional, so browsers and other clients carry on as before:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+spec:
+  tls:
+    frontend:
+      default:
+        validation:
+          mode: AllowInsecureFallback
+          caCertificateRefs:
+            - {kind: ConfigMap, name: workload-ca}   # ca.crt: the signer's CA
+```
+
+- portus-idp refuses a `certificateBound` Agent (`invalid_client`) when the
+  connection presented no certificate. An exchanged or ID-JAG token is bound
+  to the acting Agent's certificate.
+- The data plane reports the certificate chain to portus-idp in
+  `x-portus-client-cert` (each certificate's DER in base64, comma-separated,
+  leaf first). It sets that header on every request it forwards, from the
+  connection only, and removes any value a client sent. A pod that reaches
+  portus-idp's Service directly can write the header itself, which gains it
+  nothing: certificates are public, but a token is bound to the certificate
+  named and is usable only by whoever holds its private key, and a
+  certificate login is checked against the workload CAs by portus-idp
+  itself. A NetworkPolicy that admits only the data planes to portus-idp
+  closes the path anyway.
+- A token with a `cnf` the data plane cannot check (DPoP's `jkt`, say) is
+  refused rather than treated as a bearer token.
+- Discovery advertises `tls_client_certificate_bound_access_tokens: true`.
+
 ### On the data planes
 
 - A delegated token charges the Agent and names the user: on an AIRoute the
@@ -367,8 +455,12 @@ the user, under the same delegation rules as an exchange.
   at once: the controller sends the data planes its id, and a token whose
   `sub` or any `act` is that Agent is rejected, cached or not. Deleting an
   Agent stops new tokens; the ones it holds run out within `tokenTTL`.
+- A certificate-bound token (`cnf.x5t#S256`, from any issuer) is accepted
+  only over a TLS connection presenting that certificate: on AIRoutes,
+  JWTAuthPolicy routes and listener JWT filters.
 - portus-idp logs every token it issues without a browser with the
-  workload's service account and pod, the `act` chain and its depth.
+  workload's service account and pod, the `act` chain and its depth, and the
+  certificate thumbprint a bound token names.
 
 ## Protecting a route with the issuer's tokens
 

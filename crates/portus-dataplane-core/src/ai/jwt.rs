@@ -10,7 +10,7 @@ use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 
 use super::keys::KeyInfo;
-use crate::jwt::{verify_claims, Jwks};
+use crate::jwt::{verify_claims, Binding, Jwks};
 
 /// What an AIRoute accepts: tokens from `issuer`, for `audience` when set,
 /// with the tenant and the tool list read from the named claims.
@@ -98,9 +98,11 @@ pub fn looks_like_jwt(token: &str) -> bool {
 }
 
 /// The subject's key info when `token` is a valid token from the policy's
-/// issuer; `None` refuses it.
-pub fn verify(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) -> Option<(KeyInfo, u64)> {
-    verify_chain(token, policy, jwks, now_unix_secs).map(|(info, exp, _)| (info, exp))
+/// issuer; `None` refuses it. Requests go through [`TokenCache`], which also
+/// checks the token's certificate binding.
+#[cfg(test)]
+fn verify(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) -> Option<(KeyInfo, u64)> {
+    verify_chain(token, policy, jwks, now_unix_secs).map(|v| (v.info, v.exp))
 }
 
 /// [`verify`], with who the token speaks for (`sub` and `act` chain).
@@ -169,7 +171,7 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
             _ => Arc::from(Vec::new()),
         },
     };
-    Some((info, exp, crate::jwt::acting_chain(&claims)))
+    Some(Verified { info, exp, chain: crate::jwt::acting_chain(&claims), binding: Binding::of(&claims) })
 }
 
 /// A stable id for (issuer, subject) that fits the ledger's signed 64-bit
@@ -183,9 +185,15 @@ pub fn subject_id(issuer: &str, sub: &str) -> u64 {
     u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]) >> 1
 }
 
-/// A verified token: its subject, expiry, and who it speaks for (so a
-/// subject denied since is refused on a cache hit too).
-type Verified = (KeyInfo, u64, Vec<Arc<str>>);
+/// A verified token: its subject, expiry, who it speaks for (so a subject
+/// denied since is refused on a cache hit too) and what it must be presented
+/// with.
+struct Verified {
+    info: KeyInfo,
+    exp: u64,
+    chain: Vec<Arc<str>>,
+    binding: Binding,
+}
 
 /// Verified tokens by hash, until they expire.
 pub struct TokenCache {
@@ -198,23 +206,28 @@ impl TokenCache {
         Self { entries: DashMap::new(), cap }
     }
 
-    /// The cached subject for `token`, or verify it now and remember it.
-    pub fn get_or_verify(&self, token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) -> Option<KeyInfo> {
+    /// The subject for `token` presented on a connection that showed
+    /// `client_cert` (its thumbprint): from the cache, or verified now and
+    /// remembered. Denied subjects and the certificate binding are checked on
+    /// every call.
+    pub fn get_or_verify(&self, token: &str, client_cert: Option<&str>, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) -> Option<KeyInfo> {
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some(hit) = self.entries.get(&hash) {
-            if hit.1 > now_unix_secs {
-                return (!jwks.denies(&policy.issuer, &hit.2)).then(|| hit.0.clone());
+            if hit.exp > now_unix_secs {
+                let usable = !jwks.denies(&policy.issuer, &hit.chain) && hit.binding.holds(client_cert);
+                return usable.then(|| hit.info.clone());
             }
             drop(hit);
             self.entries.remove(&hash);
         }
-        let (info, exp, chain) = verify_chain(token, policy, jwks, now_unix_secs)?;
+        let verified = verify_chain(token, policy, jwks, now_unix_secs)?;
+        let info = verified.binding.holds(client_cert).then(|| verified.info.clone());
         if self.entries.len() >= self.cap {
             // Simple and rare: forget everything rather than track recency.
             self.entries.clear();
         }
-        self.entries.insert(hash, (info.clone(), exp, chain));
-        Some(info)
+        self.entries.insert(hash, verified);
+        info
     }
 
     pub fn len(&self) -> usize {
@@ -335,10 +348,25 @@ mod tests {
         assert_eq!((info.name.as_ref(), info.acting_for.as_deref()), ("agent:apps/helper", Some("alice@example.com")));
         assert_eq!(info.id, subject_id(iss, "agent:apps/helper"), "budgets per agent");
         let cache = TokenCache::new(16);
-        assert!(cache.get_or_verify(&t, &policy(Some("portus")), &set, now()).is_some());
+        assert!(cache.get_or_verify(&t, None, &policy(Some("portus")), &set, now()).is_some());
         let denied = vec!["agent:apps/helper".to_string()];
         let disabled = Jwks::from_issuers([(iss, jwks.as_str(), denied.as_slice())]);
-        assert!(cache.get_or_verify(&t, &policy(Some("portus")), &disabled, now()).is_none(), "disabled after it was cached");
+        assert!(cache.get_or_verify(&t, None, &policy(Some("portus")), &disabled, now()).is_none(), "disabled after it was cached");
+    }
+
+    #[test]
+    fn a_certificate_bound_token_is_usable_only_with_its_certificate() {
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://dex.example.com";
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let mine = crate::jwt::cert_thumbprint(b"helper pod certificate");
+        let theirs = crate::jwt::cert_thumbprint(b"stolen elsewhere");
+        let t = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"agent:apps/helper","aud":"portus","exp":now()+60,"cnf":{"x5t#S256":mine}}));
+        let cache = TokenCache::new(16);
+        assert!(cache.get_or_verify(&t, Some(&theirs), &policy(Some("portus")), &set, now()).is_none(), "another certificate");
+        assert!(cache.get_or_verify(&t, None, &policy(Some("portus")), &set, now()).is_none(), "no certificate, from the cache");
+        assert_eq!(cache.get_or_verify(&t, Some(&mine), &policy(Some("portus")), &set, now()).unwrap().name.as_ref(), "agent:apps/helper");
+        assert!(cache.get_or_verify(&t, Some(&theirs), &policy(Some("portus")), &set, now()).is_none(), "a hit checks it again");
     }
 
     #[test]
@@ -381,17 +409,17 @@ mod tests {
         let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
         let cache = TokenCache::new(2);
         let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":"carol","exp":now()+3}));
-        assert_eq!(cache.get_or_verify(&t, &policy(None), &set, now()).unwrap().name.as_ref(), "carol");
+        assert_eq!(cache.get_or_verify(&t, None, &policy(None), &set, now()).unwrap().name.as_ref(), "carol");
         assert_eq!(cache.len(), 1);
         // A hit needs no keys at all.
-        assert!(cache.get_or_verify(&t, &policy(None), &Jwks::default(), now()).is_some());
+        assert!(cache.get_or_verify(&t, None, &policy(None), &Jwks::default(), now()).is_some());
         // Past exp the entry is dropped and re-verification fails on exp.
-        assert!(cache.get_or_verify(&t, &policy(None), &set, now() + 4).is_none());
+        assert!(cache.get_or_verify(&t, None, &policy(None), &set, now() + 4).is_none());
         assert!(cache.is_empty());
         // The cap bounds memory.
         for i in 0..5 {
             let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":format!("u{i}"),"exp":now()+3}));
-            cache.get_or_verify(&t, &policy(None), &set, now());
+            cache.get_or_verify(&t, None, &policy(None), &set, now());
         }
         assert!(cache.len() <= 2);
     }

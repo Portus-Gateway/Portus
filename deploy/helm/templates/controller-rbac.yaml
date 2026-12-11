@@ -127,6 +127,11 @@ rules:
     resources:
       - configmaps
     verbs: ["get", "list", "watch"]
+  # ClusterTrustBundles (an IdentityProvider's workload CAs)
+  - apiGroups: ["certificates.k8s.io"]
+    resources:
+      - clustertrustbundles
+    verbs: ["get"]
   # Namespaces (for ListenerSet allowedListeners selector label matching)
   - apiGroups: [""]
     resources:

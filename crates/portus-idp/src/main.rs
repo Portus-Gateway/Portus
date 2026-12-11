@@ -12,6 +12,7 @@
 //!   with the same JSON, re-read every few seconds (local runs and tests).
 
 mod agents;
+mod certs;
 mod cimd;
 mod config;
 mod jwt;

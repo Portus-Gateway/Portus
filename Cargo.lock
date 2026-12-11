@@ -2990,6 +2990,7 @@ dependencies = [
  "prometheus",
  "rama",
  "rand",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde_json",
@@ -3006,6 +3007,7 @@ version = "0.6.1"
 dependencies = [
  "arc-swap",
  "arrayvec",
+ "base64 0.22.1",
  "bcrypt",
  "bytes",
  "crossbeam-queue",
@@ -3060,6 +3062,7 @@ dependencies = [
  "portus-types",
  "prometheus",
  "rand",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "rustls",
@@ -3070,6 +3073,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tower",
+ "x509-parser",
 ]
 
 [[package]]
