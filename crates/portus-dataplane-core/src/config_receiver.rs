@@ -609,6 +609,8 @@ pub fn build_listener_buckets_from_proto(
                             tools_by_group: Arc::from(j.tools_by_group.iter().map(|g| (g.group.clone(), g.tools.clone())).collect::<Vec<_>>()),
                         }),
                         federation: Some(spec.ai_federation.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
+                        upstream_unavailable: Some(spec.ai_upstream_unavailable.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
+                        upstream_client: Some(spec.ai_upstream_client.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
                         on_behalf_of: spec.ai_on_behalf_of.as_ref().map(|o| crate::ai::keys::OnBehalfOf {
                             header: Arc::from(if o.header.is_empty() { crate::ai::keys::ON_BEHALF_OF_HEADER } else { o.header.as_str() }.to_ascii_lowercase().as_str()),
                             trusted_keys: Arc::from(o.trusted_keys.clone()),
@@ -918,6 +920,7 @@ pub fn build_federations_from_proto(federations: &[portus_types::McpFederation])
                         sni: Arc::from(m.sni.as_str()),
                         headers,
                         path: Arc::from(if m.path.is_empty() { "/mcp" } else { m.path.as_str() }),
+                        unavailable: Some(m.unavailable.as_str()).filter(|u| !u.is_empty()).map(Arc::from),
                     }
                 })
                 .collect();
@@ -2259,6 +2262,34 @@ mod tests {
         // Should match /v1/users with prefix rule
         assert!(host_routes.match_path("/v1/users").is_some());
         assert!(wildcard.is_none());
+    }
+
+    #[test]
+    fn a_minted_credential_s_state_reaches_the_route_and_the_federation_member() {
+        let route = |unavailable: &str, client: &str| RouteConfig {
+            host: "tools.example.com".to_string(),
+            paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+            service_name: "aiprovider/apps/tools".to_string(),
+            port: 443,
+            ai_dialect: "mcp".to_string(),
+            ai_provider: "tools".to_string(),
+            ai_upstream_unavailable: unavailable.to_string(),
+            ai_upstream_client: client.to_string(),
+            ..Default::default()
+        };
+        let ai = |r: RouteConfig| {
+            let (map, _, _) = build_route_map_from_proto(&[r], HashMap::new(), &HashMap::new(), &HashMap::new());
+            map.get("tools.example.com").unwrap().match_path("/mcp/").unwrap().ai.clone().unwrap()
+        };
+        let down = ai(route("no valid upstream credential", ""));
+        assert_eq!((down.upstream_unavailable.as_deref(), down.upstream_client.as_deref()), (Some("no valid upstream credential"), None));
+        let up = ai(route("", "svc-tools"));
+        assert_eq!((up.upstream_unavailable.as_deref(), up.upstream_client.as_deref()), (None, Some("svc-tools")));
+
+        let member = |unavailable: &str| portus_types::McpMember { name: "q".into(), service_name: "aiprovider/apps/tools".into(), port: 443, unavailable: unavailable.into(), ..Default::default() };
+        let feds = super::build_federations_from_proto(&[portus_types::McpFederation { name: "apps/fed".into(), members: vec![member("no token"), member("")] }]);
+        let fed = feds.get("apps/fed").unwrap();
+        assert_eq!(fed.members.iter().map(|m| m.unavailable.as_deref()).collect::<Vec<_>>(), vec![Some("no token"), None]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "portus-idp"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2024"
 rust-version.workspace = true
 description = "Portus OpenID Connect provider: issues tokens for IdentityProviders, logins handed to an upstream OpenID provider"

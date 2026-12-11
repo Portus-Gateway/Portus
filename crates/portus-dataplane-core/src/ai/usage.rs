@@ -329,6 +329,9 @@ pub struct UsageRecord {
     pub first_byte_micros: u64,
     /// The user a trusted caller acted for (`auth.onBehalfOf`).
     pub on_behalf_of: ArrayString<NAME_LEN>,
+    /// The OAuth client of the credential Portus minted for the provider;
+    /// empty for a static key.
+    pub upstream_client: ArrayString<NAME_LEN>,
 }
 
 /// Why the gateway refused a request itself.
@@ -339,6 +342,8 @@ pub enum RefusalKind {
     /// MCP: a known key that may not call this tool.
     ToolNotAllowed,
     BudgetExhausted,
+    /// The provider's minted credential is not held: nothing was sent.
+    UpstreamCredentialUnavailable,
 }
 
 impl RefusalKind {
@@ -348,6 +353,7 @@ impl RefusalKind {
             Self::ModelNotAllowed => "model_not_allowed",
             Self::ToolNotAllowed => "tool_not_allowed",
             Self::BudgetExhausted => "budget_exhausted",
+            Self::UpstreamCredentialUnavailable => "upstream_credential_unavailable",
         }
     }
 }
@@ -544,6 +550,7 @@ mod tests {
             client_request_id: ArrayString::new(),
             first_byte_micros: 0,
             on_behalf_of: ArrayString::new(),
+            upstream_client: ArrayString::new(),
         }
     }
 

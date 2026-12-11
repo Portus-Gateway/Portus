@@ -850,6 +850,8 @@ pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<C
                     ai_jwt: None,
                     ai_on_behalf_of: None,
                     ai_federation: String::new(),
+                    ai_upstream_unavailable: String::new(),
+                    ai_upstream_client: String::new(),
                 });
             }
         }

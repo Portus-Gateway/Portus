@@ -55,6 +55,8 @@ pub fn split_session(value: &str) -> (Option<&str>, &str) {
 pub const CODE_UNAUTHENTICATED: i32 = -32001;
 pub const CODE_NOT_ALLOWED: i32 = -32002;
 pub const CODE_BUDGET_EXHAUSTED: i32 = -32003;
+/// The server's credential (minted by the controller) is not available.
+pub const CODE_UPSTREAM_UNAVAILABLE: i32 = -32005;
 
 #[cfg(test)]
 mod tests {

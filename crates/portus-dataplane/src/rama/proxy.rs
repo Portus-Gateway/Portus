@@ -45,7 +45,7 @@ use super::client::{Upstream, UpstreamTarget};
 use super::usage::{observe, record_refusal, RequestSide};
 use portus_dataplane_core::ai::usage::RefusalKind;
 use portus_dataplane_core::ai::budget::{cost, exhausted_reply, now_micros, remaining_header, rewrite_model, BudgetPolicy, Scope, Verdict, FALLBACK_HEADER};
-use portus_dataplane_core::ai::keys::{authorize, check_access, presented_key, Access, KeyInfo, Refusal};
+use portus_dataplane_core::ai::keys::{authorize, check_access, presented_key, upstream_unavailable_reply, Access, KeyInfo, Refusal};
 use portus_dataplane_core::ai::jwt::{challenge_header, looks_like_jwt, step_up_header};
 use portus_dataplane_core::readiness::unix_now;
 use portus_dataplane_core::ai::usage::Dialect;
@@ -436,6 +436,38 @@ impl ProxyService {
         }
         // Who the row names: the vouched-for user, else the key or OAuth subject.
         let acting: Option<Arc<str>> = on_behalf_of.as_deref().map(Arc::from).or_else(|| who_name.clone());
+        // The provider's credential is minted by the controller and none is
+        // held: refuse here rather than send the request without it.
+        if let Some(ai) = plan.ai.as_ref()
+            && let Some(why) = ai.upstream_unavailable.as_ref()
+        {
+            let reply = upstream_unavailable_reply(ai.dialect, why, request_id)
+                .with_header(http::header::HeaderName::from_static(REQUEST_ID_HEADER), request_id_value(gateway_request_id));
+            let status = reply.status;
+            plan.finish(status);
+            if let Some(ledger) = self.ledger.as_ref() {
+                let side = RequestSide {
+                    ai,
+                    host,
+                    body_fields: body_fields.as_ref(),
+                    request_bytes,
+                    start,
+                    key_id,
+                    tenant: tenant.as_deref(),
+                    subject: acting.as_deref(),
+                    on_behalf_of: on_behalf_of.as_deref(),
+                    request_id: gateway_request_id,
+                    client_request_id: client_request_id.as_deref(),
+                    rule: None,
+                    reservation: None,
+                };
+                record_refusal(status, RefusalKind::UpstreamCredentialUnavailable, side, &ledger.ring);
+            }
+            if let Some((method, path)) = &logged {
+                access_log(peer_ip, method, path, plan.service_name.as_ref(), status, start);
+            }
+            return reply_response(reply);
+        }
         // Token budget: reserve an estimate against the subject's counter
         // (one atomic), settle to the real count when the response ends. The
         // counter syncs with the ledger in the background.

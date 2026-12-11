@@ -128,7 +128,8 @@ aiGateway:
       # Percent of a subject's limit; each fires once per subject and window.
       thresholds: [80, 100]
       # Refusal kinds that become events: unauthenticated, model_not_allowed,
-      # tool_not_allowed, budget_exhausted. [none] for no refusal events.
+      # tool_not_allowed, budget_exhausted, upstream_credential_unavailable.
+      # [none] for no refusal events.
       refusals: [model_not_allowed, tool_not_allowed, budget_exhausted]
     # Persistent volume for the SQLite ledger. Empty storageClassName uses
     # the cluster default.

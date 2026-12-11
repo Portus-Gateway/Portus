@@ -31,7 +31,7 @@ pub struct EventConfig {
     /// Percent of a subject's limit, ascending; each fires once per window.
     pub thresholds: Vec<u32>,
     /// Refusal kinds that become events (`unauthenticated`, `model_not_allowed`,
-    /// `tool_not_allowed`, `budget_exhausted`).
+    /// `tool_not_allowed`, `budget_exhausted`, `upstream_credential_unavailable`).
     pub refusals: Vec<String>,
 }
 
@@ -49,7 +49,7 @@ impl EventConfig {
         }
         t.sort_unstable();
         t.dedup();
-        let known = ["unauthenticated", "model_not_allowed", "tool_not_allowed", "budget_exhausted"];
+        let known = ["unauthenticated", "model_not_allowed", "tool_not_allowed", "budget_exhausted", "upstream_credential_unavailable"];
         let mut r: Vec<String> = Vec::new();
         for part in refusals.split(',').map(str::trim).filter(|p| !p.is_empty() && *p != "none") {
             if !known.contains(&part) {
@@ -193,6 +193,7 @@ pub fn refusal_event(r: &UsageRecord, labels: Option<&crate::keys::Labels>) -> V
         "tenant": r.tenant,
         "subject": r.subject,
         "on_behalf_of": r.on_behalf_of,
+        "upstream_client": r.upstream_client,
         "route_host": r.route_host,
         "provider": r.provider,
         "dialect": r.dialect,
@@ -290,6 +291,7 @@ mod tests {
         assert!(EventConfig::parse("eighty", "").is_err());
         assert!(EventConfig::parse("0", "").is_err());
         assert!(EventConfig::parse("80", "teapot").is_err());
+        assert_eq!(EventConfig::parse("", "upstream_credential_unavailable").unwrap().refusals, vec!["upstream_credential_unavailable".to_string()]);
     }
 
     #[test]

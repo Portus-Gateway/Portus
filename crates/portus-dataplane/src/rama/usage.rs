@@ -83,6 +83,7 @@ fn base_record(status: u16, req: &RequestSide<'_>) -> UsageRecord {
         client_request_id: UsageRecord::name(req.client_request_id.unwrap_or("")),
         first_byte_micros: 0,
         on_behalf_of: UsageRecord::name(req.on_behalf_of.unwrap_or("")),
+        upstream_client: UsageRecord::name(req.ai.upstream_client.as_deref().unwrap_or("")),
     }
 }
 
@@ -183,10 +184,24 @@ mod tests {
         RequestSide { ai, host: "llm.bench", body_fields: Some(fields), request_bytes: 321, start: Instant::now(), key_id: 9, tenant: Some("team-a"), subject: Some("ci"), on_behalf_of: None, request_id: 77, client_request_id: Some("turn-3"), rule: None, reservation: None }
     }
 
+    #[test]
+    fn rows_name_the_minted_credential_s_client_and_why_nothing_was_sent() {
+        let ring = UsageRing::new(8);
+        let mut ai = AiBackend { dialect: Dialect::Mcp, provider: Arc::from("tools"), key_required: false, budget: None, session_affinity: true, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: Some(Arc::from("svc-tools")) };
+        let fields: BodyFields = vec![("method", "tools/call".into())];
+        record_refusal(503, RefusalKind::UpstreamCredentialUnavailable, side(&ai, &fields), &ring);
+        ai.upstream_client = None;
+        record_refusal(503, RefusalKind::UpstreamCredentialUnavailable, side(&ai, &fields), &ring);
+        let mut out = Vec::new();
+        assert_eq!(ring.drain_into(&mut out, 10), 2);
+        assert_eq!((out[0].upstream_client.as_str(), out[0].refusal.map(|r| r.as_str())), ("svc-tools", Some("upstream_credential_unavailable")));
+        assert_eq!(out[1].upstream_client.as_str(), "", "a static key names no client");
+    }
+
     #[tokio::test]
     async fn the_record_carries_the_request_ids_the_first_byte_time_and_the_vouched_user() {
         let ring = Arc::new(UsageRing::new(8));
-        let ai = AiBackend { dialect: Dialect::Anthropic, provider: Arc::from("anthropic"), key_required: true, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None };
+        let ai = AiBackend { dialect: Dialect::Anthropic, provider: Arc::from("anthropic"), key_required: true, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: None };
         let fields: BodyFields = vec![("model", "claude-opus-5".into())];
         let mut side = side(&ai, &fields);
         side.on_behalf_of = Some("alice@example.com");
@@ -204,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn an_mcp_record_carries_the_method_and_tool_and_no_tokens() {
         let ring = Arc::new(UsageRing::new(8));
-        let ai = AiBackend { dialect: Dialect::Mcp, provider: Arc::from("github-mcp"), key_required: false, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None };
+        let ai = AiBackend { dialect: Dialect::Mcp, provider: Arc::from("github-mcp"), key_required: false, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: None };
         let fields: BodyFields = vec![("method", "tools/call".into()), ("id", "3".into()), ("tool", "github.search".into())];
         let side = RequestSide { ai: &ai, host: "mcp.example.com", body_fields: Some(&fields), request_bytes: 120, start: Instant::now(), key_id: 42, tenant: Some("team-mcp"), subject: Some("agent"), on_behalf_of: None, request_id: 1, client_request_id: None, rule: None, reservation: None };
         let body = observe(Body::from(r#"{"jsonrpc":"2.0","id":3,"result":{"content":[]}}"#), 200, side, Arc::clone(&ring), true);
@@ -222,7 +237,7 @@ mod tests {
     #[tokio::test]
     async fn a_compressed_response_is_recorded_without_tokens_instead_of_being_misread() {
         let ring = Arc::new(UsageRing::new(8));
-        let ai = AiBackend { dialect: Dialect::Anthropic, provider: Arc::from("anthropic"), key_required: true, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None };
+        let ai = AiBackend { dialect: Dialect::Anthropic, provider: Arc::from("anthropic"), key_required: true, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: None };
         let fields: BodyFields = vec![("model", "claude-opus-5".into()), ("stream", "true".into())];
         // What a gzip body looks like to a parser: not SSE, not JSON.
         let body = Body::new(Full::new(Bytes::from_static(b"\x1f\x8b\x08\x00garbage-that-is-not-sse")));
@@ -237,7 +252,7 @@ mod tests {
     #[tokio::test]
     async fn a_consumed_anthropic_response_produces_one_record_with_tokens() {
         let ring = Arc::new(UsageRing::new(8));
-        let ai = AiBackend { dialect: Dialect::Anthropic, provider: Arc::from("anthropic"), key_required: true, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None };
+        let ai = AiBackend { dialect: Dialect::Anthropic, provider: Arc::from("anthropic"), key_required: true, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: None };
         let fields: BodyFields = vec![("model", "claude-opus-5".into())];
         let body = Body::new(Full::new(Bytes::from_static(
             br#"{"id":"m","model":"claude-opus-5-served","usage":{"input_tokens":10,"output_tokens":4}}"#,
@@ -258,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn an_abandoned_stream_is_still_recorded_once() {
         let ring = Arc::new(UsageRing::new(8));
-        let ai = AiBackend { dialect: Dialect::OpenAi, provider: Arc::from("echo"), key_required: false, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None };
+        let ai = AiBackend { dialect: Dialect::OpenAi, provider: Arc::from("echo"), key_required: false, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: None };
         let fields: BodyFields = vec![("model", "gpt-5".into()), ("stream", "true".into())];
         let body = Body::new(Full::new(Bytes::from_static(b"data: {\"model\":\"gpt-5\",\"usage\":null}\n\n")));
         let mut observed = observe(body, 200, side(&ai, &fields), Arc::clone(&ring), true);
@@ -274,7 +289,7 @@ mod tests {
     #[test]
     fn a_refusal_is_recorded_with_its_reason_and_no_tokens() {
         let ring = UsageRing::new(8);
-        let ai = AiBackend { dialect: Dialect::Anthropic, provider: Arc::from("anthropic"), key_required: true, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None };
+        let ai = AiBackend { dialect: Dialect::Anthropic, provider: Arc::from("anthropic"), key_required: true, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: None };
         let fields: BodyFields = vec![("model", "claude-opus-5".into())];
         let mut refused = side(&ai, &fields);
         refused.rule = Some("llm/daily");

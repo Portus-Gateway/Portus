@@ -11,7 +11,7 @@ the request path.
 ## Install
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.7.2 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.7.3 \
   --namespace portus --create-namespace --set aiGateway.enabled=true
 ```
 
@@ -39,6 +39,7 @@ into the provider's endpoints.
 | `kind` | `anthropic`, `openai`, `openai-compatible`, `mcp` | Decides how usage is read from responses, the default credential header and the refusal shape |
 | `url` | `https://host[:port]` | Scheme and host only; the request path passes through unchanged. A host that names a Service in the cluster (`name`, `name.ns.svc`, `name.ns.svc.cluster.local`) resolves to the Service's ready pods, not its ClusterIP, so affinity, health checks and outlier ejection work per pod; any other host is resolved by DNS every 30 s |
 | `credential.secretRef.name` / `.key` | Secret in the provider's namespace; key defaults to `api-key` | Injected on every forwarded request; the client's own credential is stripped |
+| `credential.oauth2` | instead of `secretRef` | A token the controller mints and refreshes; see [Minted credentials](#minted-credentials) |
 | `credential.header` | default `x-api-key` for anthropic, `authorization` otherwise | |
 | `credential.prefix` | default empty for anthropic, `Bearer ` otherwise | |
 | `sessionAffinity` | `header`, `none`; default `header` for `mcp`, `none` otherwise | `header` pins requests carrying `Mcp-Session-Id` to the endpoint the session hashes to |
@@ -46,6 +47,68 @@ into the provider's endpoints.
 Without a `credential`, the client's `Authorization` header passes through when
 `requireApiKey` is false (OAuth end to end); with `requireApiKey` true the Portus key is
 stripped and nothing is injected.
+
+### Minted credentials
+
+A provider that takes short-lived OAuth tokens rather than a long-lived key (a service
+client of an OpenID provider, for example) gets `credential.oauth2`. The controller runs
+the client credentials grant, keeps the token and sends it the way it sends a static key:
+
+```yaml
+apiVersion: portus-gateway.dev/v1beta1
+kind: AIProvider
+metadata:
+  name: tools
+  namespace: apps
+spec:
+  kind: mcp
+  url: https://tools.example.com
+  credential:
+    oauth2:
+      tokenURL: https://dex.example.com/token     # or issuer: https://dex.example.com
+      clientSecretRef:
+        name: tools-client              # keys client_id and client_secret
+      # authMethod: ClientSecretPost              # default ClientSecretBasic
+      # scopes: [mcp]
+      # audience: tools                           # extra form parameters, when the server wants them
+      # resource: https://tools.example.com/mcp # RFC 8707
+```
+
+| Field | Notes |
+|---|---|
+| `tokenURL` / `issuer` | Exactly one. `issuer` reads `token_endpoint` from `/.well-known/openid-configuration`. https, or http to a Service in the cluster |
+| `clientSecretRef` | `name`, `idKey` (default `client_id`), `secretKey` (default `client_secret`), in the provider's namespace |
+| `authMethod` | `ClientSecretBasic` (default) or `ClientSecretPost` |
+| `scopes`, `audience`, `resource` | Sent with the token request when set |
+
+How it behaves:
+
+- **Where the secret lives.** Only the controller reads the client secret. Data planes get
+  the token in their config, as they get a static key, and one fetch serves every replica.
+- **Refresh.** A token is replaced once 80 % of its lifetime has passed. The lifetime is the
+  shorter of `expires_in` and the JWT's own `exp`, or an hour when neither is given. A
+  `refresh_token`, if the server issued one, is tried first, then client credentials.
+- **Failures.** A failed fetch is retried after 5 s, doubling to 5 min, and the token held
+  meanwhile stays in use while it is valid. Once it has expired it is dropped, and the
+  provider's routes answer 503 with the reason (MCP: JSON-RPC error `-32005`). Requests
+  never go out without the credential. A federation member with no token fails the
+  calls that go to it, and the other members keep working.
+- **Rotation.** A change to the client Secret or to `oauth2` drops the token and mints a
+  new one within 5 s.
+- **Status.** Condition `CredentialReady`: `Minted`, `RefreshFailing` (the old token
+  still serves), `FetchFailed` or `Pending`. `status.credential` shows `clientID`,
+  `lastFetchTime`, `expiresAt`, `lastError` (the OAuth `error` code, an HTTP status or a
+  transport error) and `consecutiveFailures`. The token and the secret are never logged
+  or shown.
+- **Metrics.** The controller's `/metrics` has
+  `portus_controller_ai_credential_fetches_total` and
+  `portus_controller_ai_credential_fetch_failures_total`, per provider.
+- **Ledger.** Rows for the provider carry `upstream_client`, the client id the token
+  belongs to. A request refused for lack of a token is recorded as
+  `upstream_credential_unavailable`.
+- **Upstream 401s.** A 401 from the provider is passed through, and the ledger row has
+  the status. The request is not retried with a new token: expiry is covered by the
+  early refresh, and a revoked client needs fixing at the authorization server.
 
 ## AIRoute
 
@@ -173,7 +236,7 @@ tenants and subjects. `aiGateway.ledger.openReads: true` serves `/export.jsonl` 
 | `PATCH /v1/keys/{id}` | Change `tenant`, `name`, `allowed_models`, `allowed_tools`, `expires_in_secs`, `token_limit`, `call_limit` (0 clears each) or `labels` (replaces the map; `{}` clears) in place; the plaintext keeps working and the data planes get the change within a second, so a policy change needs no new key and no restart. Rotation grace: issue the new key, give the old one `expires_in_secs` |
 | `GET /v1/keys` | Every key, revoked ones included, without plaintext or hash; `expires_unix_secs` when set. Expired keys are revoked by the ledger within a minute and refused by the data planes at the second |
 | `DELETE /v1/keys/{id}` | Revoke; data planes drop the key within a second |
-| `GET /v1/summary?hours=N&by=` | Totals per group: `by=key` (default: a key's tenant and name, or an OAuth token's tenant claim and `sub`), `subject` (the user behind each key), `model` (per key and model; MCP: method), `tool` (per key, method and tool), `tenant`, `route` (host and provider). Each row: requests, refusals broken down by reason (`refused_unauthenticated`, `refused_model_not_allowed`, `refused_tool_not_allowed`, `refused_budget_exhausted`), `upstream_errors` (5xx from the provider), tokens, `duration_micros_total` and `first_byte_micros_total`/`first_byte_samples` for averages, `last_seen_unix_micros` |
+| `GET /v1/summary?hours=N&by=` | Totals per group: `by=key` (default: a key's tenant and name, or an OAuth token's tenant claim and `sub`), `subject` (the user behind each key), `model` (per key and model; MCP: method), `tool` (per key, method and tool), `tenant`, `route` (host and provider). Each row: requests, refusals broken down by reason (`refused_unauthenticated`, `refused_model_not_allowed`, `refused_tool_not_allowed`, `refused_budget_exhausted`, `refused_upstream_credential_unavailable`), `upstream_errors` (5xx from the provider), tokens, `duration_micros_total` and `first_byte_micros_total`/`first_byte_samples` for averages, `last_seen_unix_micros` |
 | `GET /v1/series?hours=N&bucket_secs=S&by=` | The same rows per time bucket (`bucket_start_unix_micros`; default 3600 s, 60 s to 7 d, epoch-aligned) for charts and spike detection |
 | `GET /v1/limits` | The effective limits: every AIUsagePolicy the data planes hold (`limit`, `unit`, `window`, `per`, `fail_open`, `window_end_unix_micros`), listed from the moment it is configured (data planes declare their policies within seconds of a config change and every minute; one no data plane holds for ten minutes drops out), with the current window's `spent`, `limit` and `remaining` per subject (a key override shows as that subject's limit), plus `key_budgets`: the live keys with a `token_limit` or `call_limit`, and their labels |
 | `GET /export.jsonl?after_id=&limit=` (or `?since_us=`) | Page with `after_id`: the rows stored after that row id, in id order, never repeated or skipped; `x-portus-next-after-id` on the response is the cursor for the next page (start at `0`). One JSON row per request: status, dialect, provider, model or method, tool, tokens, bytes, key id, tenant, subject, `on_behalf_of`, refusal and `rule` (the AIUsagePolicy that refused, or `key`/`jwt` for an allow list), `request_id`, `client_request_id`, `duration_micros`, `first_byte_micros`, and `key_labels` when the key has labels |
@@ -227,10 +290,12 @@ cases.
 | Model not in `allowed_models` | 403 `permission_error` | n/a |
 | Tool not in `allowed_tools` | n/a | 200, JSON-RPC error `-32002` with the request's `id` |
 | Budget spent or too small for the request | 429 `rate_limit_error` / `insufficient_quota`, `Retry-After` | 200, JSON-RPC error `-32003` with the request's `id`, `Retry-After` |
+| Provider's minted credential not held (`credential.oauth2`) | 503 `api_error` / `upstream_credential_unavailable` | 503, JSON-RPC error `-32005` |
 
 MCP policy refusals are 200s on purpose: a non-2xx inside a session makes clients tear
 the session down. Every refusal is recorded in the ledger with its reason
-(`unauthenticated`, `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`) and the
+(`unauthenticated`, `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`,
+`upstream_credential_unavailable`) and the
 rule behind it (`rule`: the AIUsagePolicy's `namespace/name`, or `key`/`jwt` for an
 allow list); `/v1/summary` counts them per reason. Refusals carry `x-portus-request-id`
 too.
@@ -242,7 +307,7 @@ With `aiGateway.ledger.webhook.url` set, the ledger POSTs one JSON event per req
 | `type` | When | Fields |
 |---|---|---|
 | `budget.threshold` | A subject's spend crosses a threshold (`webhook.thresholds`, default `[80, 100]` percent of its limit); each fires once per subject and window, whichever pod's sync crossed it | `policy`, `subject`, `window`, `window_end_unix_micros`, `unit`, `threshold_pct`, `spent`, `limit`, and for key subjects `key_id`, `tenant`, `key_name`, `key_labels`, `user` (the on-behalf-of user under `per: Subject`) |
-| `refusal` | The gateway refused a request of a kind in `webhook.refusals` (default `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`) | `refusal`, `rule`, `status`, `key_id`, `tenant`, `subject`, `on_behalf_of`, `route_host`, `provider`, `model` or `method` and `tool`, `request_id`, `client_request_id`, `key_labels` |
+| `refusal` | The gateway refused a request of a kind in `webhook.refusals` (default `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`) | `refusal`, `rule`, `status`, `key_id`, `tenant`, `subject`, `on_behalf_of`, `upstream_client`, `route_host`, `provider`, `model` or `method` and `tool`, `request_id`, `client_request_id`, `key_labels` |
 
 Every event carries `id` and `ts_unix_micros`; `x-portus-event-id` repeats the id. Delivery
 is at least once: events are written to an outbox in the same transaction as the spend or

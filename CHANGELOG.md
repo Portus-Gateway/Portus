@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-11
+
+### Added
+- `AIProvider.spec.credential.oauth2`: the controller mints the provider's credential with the OAuth 2.0 client credentials grant, from a client id and secret in a Secret (`tokenURL` or `issuer` discovery; `ClientSecretBasic` or `ClientSecretPost`; optional `scopes`, `audience` and `resource`). The token is replaced at 80 % of its lifetime: with the refresh_token when one was issued, otherwise by client credentials. One fetch serves every data plane replica. The client secret stays in the controller. Failures back off from 5 s to 5 min, and a token that is still valid stays in use meanwhile. Once it has expired, the provider's routes answer 503 (MCP: JSON-RPC `-32005`) and never forward without the credential. A changed client Secret mints a new token within 5 s. AIProvider status gains `CredentialReady` and `status.credential` (client id, last fetch, expiry, last error code, failures), the controller's `/metrics` count fetches and failures per provider, and ledger rows carry `upstream_client`. A request refused for want of a token is recorded as `upstream_credential_unavailable`.
+
 ## [0.7.2] - 2026-12-11
 
 ### Added

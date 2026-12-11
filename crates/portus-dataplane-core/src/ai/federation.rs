@@ -32,6 +32,9 @@ pub struct Member {
     pub headers: Vec<(http::HeaderName, http::HeaderValue)>,
     /// Where the member serves MCP.
     pub path: Arc<str>,
+    /// The member's minted credential is not held: why. Calls to it fail
+    /// rather than go out without the credential.
+    pub unavailable: Option<Arc<str>>,
 }
 
 impl Federation {
@@ -204,7 +207,7 @@ mod tests {
     use super::*;
 
     fn member(name: &str) -> Member {
-        Member { name: Arc::from(name), service_name: Arc::from(format!("aiprovider/ns/{name}")), port: 3001, tls: false, sni: Arc::from(""), headers: Vec::new(), path: Arc::from("/mcp") }
+        Member { name: Arc::from(name), service_name: Arc::from(format!("aiprovider/ns/{name}")), port: 3001, tls: false, sni: Arc::from(""), headers: Vec::new(), path: Arc::from("/mcp"), unavailable: None }
     }
 
     #[test]

@@ -212,6 +212,10 @@ impl ProxyService {
         body: Bytes,
         deadline: Option<Duration>,
     ) -> Result<(Response, SocketAddr), String> {
+        // Never call a member without its credential.
+        if let Some(why) = &member.unavailable {
+            return Err(why.to_string());
+        }
         let pool = lbs.get(&(Arc::clone(&member.service_name), member.port)).ok_or_else(|| format!("no pool for {}:{}", member.service_name, member.port))?;
         // A session pins its member endpoint by the tag in front of the id.
         let (tag, server_id) = match session {

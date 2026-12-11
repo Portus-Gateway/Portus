@@ -219,6 +219,17 @@ impl Refusal {
     }
 }
 
+/// The provider's credential is minted by the controller and none is held:
+/// 503 in the client's dialect, with `why`, and nothing sent upstream.
+pub fn upstream_unavailable_reply(dialect: Dialect, why: &str, request_id: Option<&str>) -> Reply {
+    let body = match dialect {
+        Dialect::Anthropic => serde_json::json!({"type": "error", "error": {"type": "api_error", "message": why}}).to_string(),
+        Dialect::OpenAi => serde_json::json!({"error": {"message": why, "type": "upstream_credential_unavailable", "code": null}}).to_string(),
+        Dialect::Mcp => super::mcp::error_body(request_id, super::mcp::CODE_UPSTREAM_UNAVAILABLE, why),
+    };
+    Reply::json(503, body)
+}
+
 /// `allowed` names `tool` exactly or by `prefix.*`.
 fn tool_allowed(allowed: &[String], tool: &str) -> bool {
     allowed.iter().any(|a| a == tool || a.strip_suffix('*').is_some_and(|p| tool.len() > p.len() && tool.starts_with(p)))
@@ -262,6 +273,19 @@ pub fn check_access(info: &KeyInfo, access: Access<'_>) -> Result<(), Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unavailable_upstream_credential_is_a_503_in_the_client_s_dialect() {
+        let why = r#"AIProvider a/b has no valid upstream credential: "x" failed"#;
+        for (dialect, path) in [(Dialect::Anthropic, "/error/message"), (Dialect::OpenAi, "/error/message"), (Dialect::Mcp, "/error/message")] {
+            let reply = upstream_unavailable_reply(dialect, why, Some("7"));
+            assert_eq!(reply.status, 503, "{dialect:?}");
+            let body: serde_json::Value = serde_json::from_slice(&reply.body).expect("valid JSON with the reason escaped");
+            assert_eq!(body.pointer(path).and_then(|v| v.as_str()), Some(why), "{dialect:?}");
+        }
+        let mcp: serde_json::Value = serde_json::from_slice(&upstream_unavailable_reply(Dialect::Mcp, why, Some("7")).body).unwrap();
+        assert_eq!((mcp["id"].as_i64(), mcp["error"]["code"].as_i64()), (Some(7), Some(i64::from(super::super::mcp::CODE_UPSTREAM_UNAVAILABLE))));
+    }
     use portus_types::proto::portus::ledger::v1::KeyEntry;
 
     fn snapshot() -> KeySnapshot {

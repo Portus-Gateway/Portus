@@ -207,6 +207,13 @@ message RouteConfig {
   string ai_federation = 43;
   // ExtAuthPolicy: ask an authorization service before forwarding.
   optional ExtAuthConfig ext_auth = 44;
+  // The provider's credential is minted by the controller (credential.oauth2)
+  // and no valid token is held: why. The route answers 503 instead of
+  // forwarding without a credential.
+  string ai_upstream_unavailable = 45;
+  // The OAuth client_id the provider's minted credential belongs to, for the
+  // ledger; empty for a static key.
+  string ai_upstream_client = 46;
 
   // Listener's hostname restriction used by this route (for GatewayHTTPListenerIsolation).
   // "" = empty-hostname listener (catch-all). "*.example.com" = wildcard listener.
@@ -307,6 +314,9 @@ message McpMember {
   string host = 6;                // Host header the member expects
   map<string, string> headers = 7; // credential and other fixed headers
   string path = 8;                // where the member serves MCP (default /mcp)
+  // Set when the member's minted credential is not available: calls to the
+  // member fail with this reason instead of going out without a credential.
+  string unavailable = 9;
 }
 message AiOnBehalfOf {
   string header = 1;

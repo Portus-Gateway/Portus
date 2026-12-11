@@ -18,7 +18,7 @@ use crate::policy_types::{PolicyStatus, PolicyTargetRef};
     kind = "AIProvider",
     plural = "aiproviders",
     namespaced,
-    status = "PolicyStatus",
+    status = "AIProviderStatus",
     derive = "Default"
 )]
 pub struct AIProviderSpec {
@@ -60,9 +60,14 @@ pub struct AIFederationMemberSpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AICredentialSpec {
-    /// Secret in the provider's namespace holding the key.
-    #[serde(rename = "secretRef")]
-    pub secret_ref: AISecretKeyRef,
+    /// A static key in a Secret in the provider's namespace. Exactly one of
+    /// `secretRef` and `oauth2`.
+    #[serde(rename = "secretRef", default, skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<AISecretKeyRef>,
+    /// A token the controller mints with the OAuth 2.0 client credentials
+    /// grant and refreshes before it expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth2: Option<AIOAuth2Spec>,
     /// Header the key is sent in. Defaults per kind: `x-api-key` for
     /// anthropic, `authorization` for openai and openai-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +76,77 @@ pub struct AICredentialSpec {
     /// empty for anthropic, `Bearer ` for openai and openai-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+}
+
+/// `credential.oauth2`: where the token comes from and how the controller
+/// authenticates to get it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AIOAuth2Spec {
+    /// The authorization server's token endpoint. One of `tokenURL` and `issuer`.
+    #[serde(rename = "tokenURL", default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    /// An OpenID issuer whose discovery document names the token endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Secret in the provider's namespace holding the client id and secret.
+    #[serde(rename = "clientSecretRef")]
+    pub client_secret_ref: AIClientSecretRef,
+    /// `ClientSecretBasic` (default) or `ClientSecretPost`.
+    #[serde(rename = "authMethod", default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    /// Scopes to ask for; none by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Sent as the `audience` form parameter when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    /// Sent as the `resource` form parameter (RFC 8707) when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AIClientSecretRef {
+    pub name: String,
+    /// Key holding the client id. Default `client_id`.
+    #[serde(rename = "idKey", default, skip_serializing_if = "Option::is_none")]
+    pub id_key: Option<String>,
+    /// Key holding the client secret. Default `client_secret`.
+    #[serde(rename = "secretKey", default, skip_serializing_if = "Option::is_none")]
+    pub secret_key: Option<String>,
+}
+
+/// `AIProvider.status`: conditions, and for a minted credential its state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AIProviderStatus {
+    #[serde(default)]
+    pub conditions: Vec<k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<AICredentialStatus>,
+}
+
+/// The minted credential as the controller last saw it. Never the token.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AICredentialStatus {
+    #[serde(rename = "clientID", default, skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    /// When the last token was fetched (RFC 3339).
+    #[serde(rename = "lastFetchTime", default, skip_serializing_if = "Option::is_none")]
+    pub last_fetch_time: Option<String>,
+    /// When the token held now expires (RFC 3339).
+    #[serde(rename = "expiresAt", default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// The last failure: the OAuth `error` code, an HTTP status or a
+    /// transport error. Cleared by the next success.
+    #[serde(rename = "lastError", default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Failed fetches since the last success.
+    #[serde(rename = "consecutiveFailures", default, skip_serializing_if = "is_zero")]
+    pub consecutive_failures: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

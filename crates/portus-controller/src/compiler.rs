@@ -981,6 +981,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             };
             route.ai_provider = provider.name.clone();
             route.ai_session_affinity = provider.session_affinity;
+            (route.ai_upstream_unavailable, route.ai_upstream_client) = provider_minted_credential(store, &provider);
             if provider.kind == "mcp-federation" {
                 route.ai_federation = format!("{}/{}", provider.namespace, provider.name);
             }
@@ -1895,20 +1896,54 @@ fn apply_policies(
 const AI_ROUTE_KEY_PREFIX: &str = "airoute/";
 
 /// The fixed headers a request to `provider` carries: its Host and, when it
-/// has a credential, the credential header from the Secret.
+/// has a credential, the credential header (from the Secret, or the token the
+/// controller minted).
 fn provider_request_headers(store: &ConfigStore, provider: &crate::store::AIProviderState) -> Vec<(String, String)> {
     let mut set: Vec<(String, String)> = vec![("host".to_string(), provider.host.clone())];
-    if let Some(cred) = &provider.credential {
-        let secret_key = NamespacedName { namespace: provider.namespace.clone(), name: cred.secret_name.clone() };
-        match store.secrets.get(&secret_key).and_then(|s| s.data.get(&cred.secret_key).cloned()) {
-            Some(value) => set.push((cred.header.clone(), format!("{}{}", cred.prefix, value.trim()))),
-            None => log::warn!(
-                "AIProvider {}/{}: Secret {} has no key {:?}; requests go out without a credential",
-                provider.namespace, provider.name, cred.secret_name, cred.secret_key
-            ),
+    let Some(cred) = &provider.credential else { return set };
+    match &cred.source {
+        crate::store::AICredentialSource::Secret { name, key } => {
+            let secret_key = NamespacedName { namespace: provider.namespace.clone(), name: name.clone() };
+            match store.secrets.get(&secret_key).and_then(|s| s.data.get(key).cloned()) {
+                Some(value) => set.push((cred.header.clone(), format!("{}{}", cred.prefix, value.trim()))),
+                None => log::warn!(
+                    "AIProvider {}/{}: Secret {name} has no key {key:?}; requests go out without a credential",
+                    provider.namespace, provider.name
+                ),
+            }
+        }
+        // No token: the route answers 503 (`provider_unavailable`), so no header.
+        crate::store::AICredentialSource::OAuth2(_) => {
+            if let Some(token) = store.ai_provider_tokens.get(&provider_key(provider)) {
+                set.push((cred.header.clone(), format!("{}{}", cred.prefix, token.value)));
+            }
         }
     }
     set
+}
+
+fn provider_key(provider: &crate::store::AIProviderState) -> NamespacedName {
+    NamespacedName { namespace: provider.namespace.clone(), name: provider.name.clone() }
+}
+
+/// For a provider whose credential is minted: why requests cannot go out
+/// (no valid token held), and the OAuth client the token belongs to.
+/// Both empty for any other provider.
+fn provider_minted_credential(store: &ConfigStore, provider: &crate::store::AIProviderState) -> (String, String) {
+    match provider.credential.as_ref().map(|c| &c.source) {
+        Some(crate::store::AICredentialSource::OAuth2(_)) => match store.ai_provider_tokens.get(&provider_key(provider)) {
+            Some(token) => (String::new(), token.client_id.clone()),
+            None => {
+                let why = store
+                    .ai_credential_status
+                    .get(&provider_key(provider))
+                    .and_then(|s| s.last_error.clone())
+                    .unwrap_or_else(|| "not minted yet".to_string());
+                (format!("AIProvider {}/{} has no valid upstream credential: {why}", provider.namespace, provider.name), String::new())
+            }
+        },
+        _ => (String::new(), String::new()),
+    }
 }
 
 /// Every `mcp-federation` provider with its members resolved to the pool
@@ -1937,6 +1972,7 @@ fn compile_mcp_federations(store: &ConfigStore, backend_keys: &mut std::collecti
                         host: p.host.clone(),
                         headers: provider_request_headers(store, &p).into_iter().collect(),
                         path: m.path.clone(),
+                        unavailable: provider_minted_credential(store, &p).0,
                     })
                 })
                 .collect();
@@ -2681,8 +2717,7 @@ mod tests {
             host: "api.anthropic.com".into(),
             port: 443,
             credential: Some(AICredentialState {
-                secret_name: "anthropic-key".into(),
-                secret_key: "api-key".into(),
+                source: crate::store::AICredentialSource::Secret { name: "anthropic-key".into(), key: "api-key".into() },
                 header: "x-api-key".into(),
                 prefix: String::new(),
             }),
@@ -2872,6 +2907,99 @@ mod tests {
         assert_eq!(group.endpoints.len(), 1);
         assert_eq!(group.endpoints[0].address, "160.79.104.10");
         let _ = ServiceKey { namespace: String::new(), name: String::new(), port: 0 };
+    }
+
+    #[test]
+    fn a_minted_credential_sets_the_header_when_held_and_fails_closed_when_not() {
+        use crate::store::{AICredentialSource, AICredentialState, AIFederationMember, AIProviderState, AIRouteRuleState, AIRouteState, MintedToken, OAuth2Settings};
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        let settings = OAuth2Settings {
+            token_url: Some("https://dex.example.com/token".into()),
+            issuer: None,
+            secret_name: "tools-client".into(),
+            id_key: "client_id".into(),
+            secret_key: "client_secret".into(),
+            post: false,
+            scopes: Vec::new(),
+            audience: None,
+            resource: None,
+        };
+        let tools = AIProviderState {
+            namespace: "default".into(),
+            name: "tools".into(),
+            kind: "mcp".into(),
+            tls: true,
+            host: "tools.example.com".into(),
+            port: 443,
+            credential: Some(AICredentialState { source: AICredentialSource::OAuth2(settings), header: "authorization".into(), prefix: "Bearer ".into() }),
+            session_affinity: true,
+            members: Vec::new(),
+            generation: 1,
+        };
+        store.endpoints.insert(tools.service_key(), vec![BackendEndpoint { address: "10.0.0.9".into(), port: 443 }]);
+        let key = NamespacedName { namespace: "default".into(), name: "tools".into() };
+        store.ai_providers.insert(key.clone(), tools.clone());
+        store.ai_providers.insert(
+            NamespacedName { namespace: "default".into(), name: "fed".into() },
+            AIProviderState {
+                name: "fed".into(),
+                kind: "mcp-federation".into(),
+                host: String::new(),
+                port: 0,
+                credential: None,
+                members: vec![AIFederationMember { name: "q".into(), provider: "tools".into(), path: "/mcp/".into() }],
+                ..tools.clone()
+            },
+        );
+        for (name, host, provider) in [("direct", "tools.mcp.example.com", "tools"), ("tools", "tools.example.com", "fed")] {
+            store.ai_routes.insert(
+                NamespacedName { namespace: "default".into(), name: name.into() },
+                AIRouteState {
+                    namespace: "default".into(),
+                    hostnames: vec![host.into()],
+                    parent_refs: vec![parent.clone()],
+                    rules: vec![AIRouteRuleState {
+                        matches: vec![HTTPRouteMatchState { path: Some(("/".into(), "PathPrefix".into())), headers: vec![], method: None, query_params: vec![] }],
+                        backend_refs: vec![],
+                        provider: NamespacedName { namespace: "default".into(), name: provider.into() },
+                        filters: vec![],
+                    }],
+                    require_api_key: false,
+                    jwt: None,
+                    on_behalf_of: None,
+                    generation: 1,
+                },
+            );
+        }
+
+        // No token yet: no credential header, and the route and member say why.
+        store.ai_credential_status.insert(key.clone(), crate::ai_types::AICredentialStatus { last_error: Some("invalid_client (HTTP 401)".into()), ..Default::default() });
+        let config = compile_config(&store);
+        let route = config.routes.iter().find(|r| r.host == "tools.mcp.example.com").expect("direct route");
+        let set = &route.request_headers.as_ref().unwrap().set;
+        assert_eq!(set.get("authorization"), None, "never a stale or empty credential");
+        assert_eq!(set.get("host").map(String::as_str), Some("tools.example.com"));
+        assert_eq!(route.ai_upstream_unavailable, "AIProvider default/tools has no valid upstream credential: invalid_client (HTTP 401)");
+        assert_eq!(route.ai_upstream_client, "");
+        let member = &config.mcp_federations[0].members[0];
+        assert_eq!((member.headers.get("authorization"), member.unavailable.as_str()), (None, route.ai_upstream_unavailable.as_str()));
+        let fed_route = config.routes.iter().find(|r| r.host == "tools.example.com").expect("federation route");
+        assert_eq!(fed_route.ai_upstream_unavailable, "", "the federation itself stays up; its member fails");
+
+        // Minted: the header carries the token, the route names the client.
+        store.ai_provider_tokens.insert(key.clone(), MintedToken { value: "eyJ.tok.sig".into(), client_id: "svc-tools".into(), expires_at: u64::MAX });
+        let config = compile_config(&store);
+        let route = config.routes.iter().find(|r| r.host == "tools.mcp.example.com").unwrap();
+        assert_eq!(route.request_headers.as_ref().unwrap().set.get("authorization").map(String::as_str), Some("Bearer eyJ.tok.sig"));
+        assert_eq!((route.ai_upstream_unavailable.as_str(), route.ai_upstream_client.as_str()), ("", "svc-tools"));
+        let member = &config.mcp_federations[0].members[0];
+        assert_eq!((member.headers.get("authorization").map(String::as_str), member.unavailable.as_str()), (Some("Bearer eyJ.tok.sig"), ""));
+
+        // A new token is a new config.
+        store.ai_provider_tokens.insert(key, MintedToken { value: "eyJ.tok2.sig".into(), client_id: "svc-tools".into(), expires_at: u64::MAX });
+        let again = compile_config(&store);
+        assert_ne!(config_fingerprint(&config), config_fingerprint(&again), "a refreshed token changes the fingerprint, so it is pushed");
     }
 
     #[test]

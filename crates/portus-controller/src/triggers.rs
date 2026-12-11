@@ -212,7 +212,7 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
                 route.backend_services().iter().any(|s| s.namespace != ns && s.namespace == *namespace)
             }
             Event::Namespace(name) => ns == *name,
-            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) | Event::IdentityProvider(_) => false,
+            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) | Event::IdentityProvider(_) | Event::AIProviderCredential(_) => false,
         }
     };
     routes.iter().filter(|r| affected(r)).map(|r| ObjectRef::from_obj(r.as_ref())).collect()
@@ -335,7 +335,7 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
             .filter(|gw| gateway_filters_use_request_filter(gw, key))
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
-        Event::Gateway(_) | Event::Policy { .. } | Event::IdentityProvider(_) => Vec::new(),
+        Event::Gateway(_) | Event::Policy { .. } | Event::IdentityProvider(_) | Event::AIProviderCredential(_) => Vec::new(),
     }
 }
 
@@ -365,7 +365,7 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
                 parents.iter().any(|(k, p)| *k == ParentKind::ListenerSet && *p == me)
             }
             Event::Namespace(_) => true,
-            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } | Event::RequestFilter(_) | Event::IdentityProvider(_) => false,
+            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } | Event::RequestFilter(_) | Event::IdentityProvider(_) | Event::AIProviderCredential(_) => false,
         }
     };
     sets.iter().filter(|ls| affected(ls)).map(|ls| ObjectRef::from_obj(ls.as_ref())).collect()

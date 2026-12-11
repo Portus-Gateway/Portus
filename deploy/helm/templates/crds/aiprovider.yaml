@@ -60,7 +60,7 @@ spec:
                   description: "header pins Mcp-Session-Id sessions to one endpoint (default for mcp); none load-balances every request"
                 credential:
                   type: object
-                  required: [secretRef]
+                  description: "How the gateway authenticates to the provider: a static key (secretRef) or a token the controller mints and refreshes (oauth2). Exactly one of the two"
                   properties:
                     secretRef:
                       type: object
@@ -71,6 +71,44 @@ spec:
                         key:
                           type: string
                           description: "Key in the Secret's data; default api-key"
+                    oauth2:
+                      type: object
+                      description: "OAuth 2.0 client credentials: the controller fetches a token, refreshes it at 80% of its lifetime, and sends it as the credential. The client secret never leaves the controller. With no valid token the provider's routes answer 503"
+                      required: [clientSecretRef]
+                      properties:
+                        tokenURL:
+                          type: string
+                          description: "Token endpoint (https; http only to a Service in this cluster). One of tokenURL and issuer"
+                        issuer:
+                          type: string
+                          description: "OpenID issuer whose discovery document names the token endpoint. One of tokenURL and issuer"
+                        clientSecretRef:
+                          type: object
+                          required: [name]
+                          properties:
+                            name:
+                              type: string
+                              description: "Secret in the provider's namespace"
+                            idKey:
+                              type: string
+                              description: "Key holding the client id; default client_id"
+                            secretKey:
+                              type: string
+                              description: "Key holding the client secret; default client_secret"
+                        authMethod:
+                          type: string
+                          enum: [ClientSecretBasic, ClientSecretPost]
+                          description: "How the client authenticates to the token endpoint; default ClientSecretBasic"
+                        scopes:
+                          type: array
+                          items:
+                            type: string
+                        audience:
+                          type: string
+                          description: "Sent as the audience form parameter"
+                        resource:
+                          type: string
+                          description: "Sent as the resource form parameter (RFC 8707)"
                     header:
                       type: string
                       description: "Header carrying the key; default x-api-key (anthropic) or authorization"
@@ -80,6 +118,23 @@ spec:
             status:
               type: object
               properties:
+                credential:
+                  type: object
+                  description: "credential.oauth2: the token the controller holds (never the token itself)"
+                  properties:
+                    clientID:
+                      type: string
+                    lastFetchTime:
+                      type: string
+                      format: date-time
+                    expiresAt:
+                      type: string
+                      format: date-time
+                    lastError:
+                      type: string
+                      description: "The last failure: OAuth error code, HTTP status or transport error"
+                    consecutiveFailures:
+                      type: integer
                 conditions:
                   type: array
                   items:
@@ -151,7 +206,7 @@ spec:
                   description: "header pins Mcp-Session-Id sessions to one endpoint (default for mcp); none load-balances every request"
                 credential:
                   type: object
-                  required: [secretRef]
+                  description: "How the gateway authenticates to the provider: a static key (secretRef) or a token the controller mints and refreshes (oauth2). Exactly one of the two"
                   properties:
                     secretRef:
                       type: object
@@ -162,6 +217,44 @@ spec:
                         key:
                           type: string
                           description: "Key in the Secret's data; default api-key"
+                    oauth2:
+                      type: object
+                      description: "OAuth 2.0 client credentials: the controller fetches a token, refreshes it at 80% of its lifetime, and sends it as the credential. The client secret never leaves the controller. With no valid token the provider's routes answer 503"
+                      required: [clientSecretRef]
+                      properties:
+                        tokenURL:
+                          type: string
+                          description: "Token endpoint (https; http only to a Service in this cluster). One of tokenURL and issuer"
+                        issuer:
+                          type: string
+                          description: "OpenID issuer whose discovery document names the token endpoint. One of tokenURL and issuer"
+                        clientSecretRef:
+                          type: object
+                          required: [name]
+                          properties:
+                            name:
+                              type: string
+                              description: "Secret in the provider's namespace"
+                            idKey:
+                              type: string
+                              description: "Key holding the client id; default client_id"
+                            secretKey:
+                              type: string
+                              description: "Key holding the client secret; default client_secret"
+                        authMethod:
+                          type: string
+                          enum: [ClientSecretBasic, ClientSecretPost]
+                          description: "How the client authenticates to the token endpoint; default ClientSecretBasic"
+                        scopes:
+                          type: array
+                          items:
+                            type: string
+                        audience:
+                          type: string
+                          description: "Sent as the audience form parameter"
+                        resource:
+                          type: string
+                          description: "Sent as the resource form parameter (RFC 8707)"
                     header:
                       type: string
                       description: "Header carrying the key; default x-api-key (anthropic) or authorization"
@@ -171,6 +264,23 @@ spec:
             status:
               type: object
               properties:
+                credential:
+                  type: object
+                  description: "credential.oauth2: the token the controller holds (never the token itself)"
+                  properties:
+                    clientID:
+                      type: string
+                    lastFetchTime:
+                      type: string
+                      format: date-time
+                    expiresAt:
+                      type: string
+                      format: date-time
+                    lastError:
+                      type: string
+                      description: "The last failure: OAuth error code, HTTP status or transport error"
+                    consecutiveFailures:
+                      type: integer
                 conditions:
                   type: array
                   items:

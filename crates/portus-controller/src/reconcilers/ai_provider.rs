@@ -15,9 +15,9 @@ use kube::runtime::controller::Action;
 use serde_json::json;
 
 use super::{ReconcileContext, ReconcileError};
-use crate::ai_types::{AIProvider, AIProviderSpec};
+use crate::ai_types::{AIOAuth2Spec, AIProvider, AIProviderSpec};
 use crate::status;
-use crate::store::{AICredentialState, AIFederationMember, AIProviderState, ConfigStore, NamespacedName, ServiceKey};
+use crate::store::{AICredentialSource, AICredentialState, AIFederationMember, OAuth2Settings, AIProviderState, ConfigStore, NamespacedName, ServiceKey};
 use portus_types::BackendEndpoint;
 
 /// How often provider hostnames are re-resolved.
@@ -111,6 +111,110 @@ fn session_affinity(spec: &AIProviderSpec) -> bool {
     }
 }
 
+/// `spec.credential`, validated: exactly one of `secretRef` and `oauth2`,
+/// and the Secret it names holding the keys it needs.
+pub fn credential_state(spec: &AIProviderSpec, namespace: &str, store: &ConfigStore) -> Result<Option<AICredentialState>, String> {
+    let Some(c) = spec.credential.as_ref() else { return Ok(None) };
+    let (header, prefix) = default_credential_header(&spec.kind);
+    let secret_has = |name: &str, key: &str| {
+        store.secrets.get(&NamespacedName { namespace: namespace.to_string(), name: name.to_string() }).is_some_and(|s| s.data.contains_key(key))
+    };
+    let source = match (&c.secret_ref, &c.oauth2) {
+        (Some(r), None) => {
+            let key = r.key.clone().unwrap_or_else(|| "api-key".to_string());
+            if !secret_has(&r.name, &key) {
+                return Err(format!("Secret {namespace}/{} has no key {key:?}", r.name));
+            }
+            AICredentialSource::Secret { name: r.name.clone(), key }
+        }
+        (None, Some(o)) => {
+            let settings = oauth2_settings(o)?;
+            for key in [&settings.id_key, &settings.secret_key] {
+                if !secret_has(&settings.secret_name, key) {
+                    return Err(format!("Secret {namespace}/{} has no key {key:?}", settings.secret_name));
+                }
+            }
+            AICredentialSource::OAuth2(settings)
+        }
+        _ => return Err("credential needs exactly one of secretRef and oauth2".to_string()),
+    };
+    Ok(Some(AICredentialState {
+        source,
+        header: c.header.clone().unwrap_or_else(|| header.to_string()).to_ascii_lowercase(),
+        prefix: c.prefix.clone().unwrap_or_else(|| prefix.to_string()),
+    }))
+}
+
+/// A URL the client credentials may be sent to: https, or http to a
+/// Service in this cluster.
+fn credential_url(field: &str, url: &str) -> Result<String, String> {
+    let url = url.trim();
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        let host = r.split(['/', ':', '?']).next().unwrap_or_default();
+        if cluster_local_service(host, "").is_none() {
+            return Err(format!("oauth2.{field} must be https (http only to a Service in this cluster)"));
+        }
+        r
+    } else {
+        return Err(format!("oauth2.{field} must start with https://"));
+    };
+    if rest.is_empty() || rest.starts_with('/') || rest.contains(['#', '@']) {
+        return Err(format!("oauth2.{field} {url:?} is not a valid URL"));
+    }
+    Ok(url.to_string())
+}
+
+/// `credential.oauth2`, validated.
+pub fn oauth2_settings(o: &AIOAuth2Spec) -> Result<OAuth2Settings, String> {
+    let nonempty = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let (token_url, issuer) = match (nonempty(&o.token_url), nonempty(&o.issuer)) {
+        (Some(t), None) => (Some(credential_url("tokenURL", &t)?), None),
+        (None, Some(i)) => (None, Some(credential_url("issuer", &i)?)),
+        _ => return Err("oauth2 needs exactly one of tokenURL and issuer".to_string()),
+    };
+    let post = match o.auth_method.as_deref() {
+        None | Some("ClientSecretBasic") => false,
+        Some("ClientSecretPost") => true,
+        Some(other) => return Err(format!("oauth2.authMethod must be ClientSecretBasic or ClientSecretPost, not {other:?}")),
+    };
+    let secret_name = o.client_secret_ref.name.trim().to_string();
+    if secret_name.is_empty() {
+        return Err("oauth2.clientSecretRef.name is empty".to_string());
+    }
+    let key = |v: &Option<String>, default: &str| nonempty(v).unwrap_or_else(|| default.to_string());
+    Ok(OAuth2Settings {
+        token_url,
+        issuer,
+        secret_name,
+        id_key: key(&o.client_secret_ref.id_key, "client_id"),
+        secret_key: key(&o.client_secret_ref.secret_key, "client_secret"),
+        post,
+        scopes: o.scopes.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        audience: nonempty(&o.audience),
+        resource: nonempty(&o.resource),
+    })
+}
+
+/// The `CredentialReady` condition of a provider whose credential is minted.
+fn credential_condition(store: &ConfigStore, key: &NamespacedName, generation: i64) -> Condition {
+    let token = store.ai_provider_tokens.get(key).map(|t| t.client_id.clone());
+    let status = store.ai_credential_status.get(key).map(|s| s.clone()).unwrap_or_default();
+    match (token, status.last_error) {
+        (Some(client), None) => status::build_condition("CredentialReady", true, "Minted", &format!("token for client {client} held"), generation),
+        (Some(client), Some(e)) => status::build_condition(
+            "CredentialReady",
+            true,
+            "RefreshFailing",
+            &format!("token for client {client} held; refreshing it failed: {e}"),
+            generation,
+        ),
+        (None, Some(e)) => status::build_condition("CredentialReady", false, "FetchFailed", &format!("no token: {e}; requests answer 503"), generation),
+        (None, None) => status::build_condition("CredentialReady", false, "Pending", "no token yet; requests answer 503", generation),
+    }
+}
+
 /// Header and prefix a provider kind authenticates with unless overridden.
 fn default_credential_header(kind: &str) -> (&'static str, &'static str) {
     match kind {
@@ -159,21 +263,13 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
         }
         Vec::new()
     };
-    let credential = spec.credential.as_ref().map(|c| {
-        let (header, prefix) = default_credential_header(&spec.kind);
-        AICredentialState {
-            secret_name: c.secret_ref.name.clone(),
-            secret_key: c.secret_ref.key.clone().unwrap_or_else(|| "api-key".to_string()),
-            header: c.header.clone().unwrap_or_else(|| header.to_string()).to_ascii_lowercase(),
-            prefix: c.prefix.clone().unwrap_or_else(|| prefix.to_string()),
+    let credential = match credential_state(spec, namespace, store) {
+        Ok(c) => c,
+        Err(e) => {
+            problems.push(e);
+            None
         }
-    });
-    if let Some(c) = &credential
-        && !store.secrets.get(&NamespacedName { namespace: namespace.to_string(), name: c.secret_name.clone() })
-            .is_some_and(|s| s.data.contains_key(&c.secret_key))
-    {
-        problems.push(format!("Secret {}/{} has no key {:?}", namespace, c.secret_name, c.secret_key));
-    }
+    };
 
     let accepted = problems.is_empty();
     if let (true, Ok((tls, host, port))) = (accepted, parsed) {
@@ -189,7 +285,7 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
             members,
             generation,
         };
-        store.insert_and_notify(&store.ai_providers, key, state);
+        store.insert_and_notify(&store.ai_providers, key.clone(), state);
     } else if let Some((_, gone)) = store.remove_and_notify(&store.ai_providers, &key) {
         store.endpoints.remove(&gone.service_key());
     }
@@ -210,12 +306,16 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
         if programmed { "Configuration programmed in data plane" } else { "Waiting for data plane to apply configuration" },
         generation,
     ));
+    if accepted && store.ai_providers.get(&key).is_some_and(|p| matches!(p.credential.as_ref().map(|c| &c.source), Some(AICredentialSource::OAuth2(_)))) {
+        conditions.push(credential_condition(store, &key, generation));
+    }
     Ok(conditions)
 }
 
 /// Drop a provider that left the cluster, with its endpoints.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
+    super::ai_credential::forget(store, &key);
     match store.remove_and_notify(&store.ai_providers, &key) {
         Some((_, gone)) => {
             store.endpoints.remove(&gone.service_key());
@@ -232,13 +332,25 @@ pub async fn reconcile_ai_provider(provider: Arc<AIProvider>, ctx: Arc<Reconcile
         forget(&ctx.store, namespace, name);
         return Ok(Action::await_change());
     }
+    // A minted credential is fetched before the provider lands in the store,
+    // so the first config that routes to it already carries the token.
+    let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
+    match credential_state(&provider.spec, namespace, &ctx.store) {
+        Ok(Some(AICredentialState { source: AICredentialSource::OAuth2(settings), .. })) => {
+            super::ai_credential::ensure(&ctx.store, &key, &settings).await;
+        }
+        _ => super::ai_credential::forget(&ctx.store, &key),
+    }
     let desired_conditions = reconcile_inner(&provider, &ctx.store)?;
     // Endpoints for a new provider should not wait for the next tick.
     resolve_all(&ctx.store).await;
 
+    let minted = desired_conditions.iter().any(|c| c.type_ == "CredentialReady");
+    let desired_credential = if minted { ctx.store.ai_credential_status.get(&key).map(|s| s.clone()) } else { None };
     let current_conditions: Vec<Condition> =
         provider.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
-    let desired_status = json!({
+    let current_credential = provider.status.as_ref().and_then(|s| s.credential.clone());
+    let mut desired_status = json!({
         "apiVersion": "portus-gateway.dev/v1beta1",
         "kind": "AIProvider",
         "metadata": { "name": name, "namespace": namespace },
@@ -251,16 +363,24 @@ pub async fn reconcile_ai_provider(provider: Arc<AIProvider>, ctx: Arc<Reconcile
             "lastTransitionTime": c.last_transition_time.0.to_string(),
         })).collect::<Vec<_>>() }
     });
+    if let Some(c) = &desired_credential {
+        desired_status["status"]["credential"] = json!(c);
+    }
     let accepted = desired_conditions.iter().any(|c| c.type_ == "Accepted" && c.status == "True");
-    let api: Api<AIProvider> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_status_if_changed(&api, name, desired_status, &current_conditions, &desired_conditions).await {
-        log::warn!("failed to write AIProvider status for {namespace}/{name}: {e}; retrying");
-        return Err(e.into());
+    let credential_ready = desired_conditions.iter().all(|c| c.type_ != "CredentialReady" || c.status == "True");
+    if !(status::conditions_equal(&current_conditions, &desired_conditions) && current_credential == desired_credential) {
+        let api: Api<AIProvider> = Api::namespaced(ctx.client.clone(), namespace);
+        let pp = kube::api::PatchParams::apply("portus-gateway").force();
+        if let Err(e) = status::with_write_timeout("status patch", api.patch_status(name, &pp, &kube::api::Patch::Apply(desired_status))).await {
+            log::warn!("failed to write AIProvider status for {namespace}/{name}: {e}; retrying");
+            return Err(e.into());
+        }
     }
     // A provider rejected for a Secret that has not been seen yet (the
     // Secret cache may fill after the provider on a cold start) is looked
-    // at again shortly; nothing else re-triggers it.
-    Ok(if accepted { Action::await_change() } else { Action::requeue(std::time::Duration::from_secs(10)) })
+    // at again shortly; nothing else re-triggers it. A credential not yet
+    // minted is retried by the refresh loop, whose events bring us back.
+    Ok(if accepted && credential_ready { Action::await_change() } else { Action::requeue(std::time::Duration::from_secs(10)) })
 }
 
 /// A host that names a Kubernetes Service in this cluster: `name`,
@@ -402,7 +522,7 @@ mod tests {
         let p = provider(
             "anthropic",
             "https://api.anthropic.com",
-            Some(AICredentialSpec { secret_ref: AISecretKeyRef { name: "anthropic-key".into(), key: None }, header: None, prefix: None }),
+            Some(AICredentialSpec { secret_ref: Some(AISecretKeyRef { name: "anthropic-key".into(), key: None }), oauth2: None, header: None, prefix: None }),
         );
         let conditions = reconcile_inner(&p, &store).unwrap();
         assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
@@ -412,12 +532,13 @@ mod tests {
         assert_eq!(state.service_name(), "aiprovider/llm/anthropic");
         assert_eq!((state.tls, state.host.as_str(), state.port), (true, "api.anthropic.com", 443));
         let cred = state.credential.clone().unwrap();
-        assert_eq!((cred.header.as_str(), cred.prefix.as_str(), cred.secret_key.as_str()), ("x-api-key", "", "api-key"));
+        assert_eq!((cred.header.as_str(), cred.prefix.as_str()), ("x-api-key", ""));
+        assert_eq!(cred.source, AICredentialSource::Secret { name: "anthropic-key".into(), key: "api-key".into() });
 
         let openai = provider(
             "openai",
             "https://api.openai.com",
-            Some(AICredentialSpec { secret_ref: AISecretKeyRef { name: "anthropic-key".into(), key: None }, header: None, prefix: None }),
+            Some(AICredentialSpec { secret_ref: Some(AISecretKeyRef { name: "anthropic-key".into(), key: None }), oauth2: None, header: None, prefix: None }),
         );
         reconcile_inner(&openai, &store).unwrap();
         let cred = store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().credential.clone().unwrap();
@@ -427,7 +548,7 @@ mod tests {
         let mcp = provider(
             "mcp",
             "http://github-mcp.tools:8080",
-            Some(AICredentialSpec { secret_ref: AISecretKeyRef { name: "anthropic-key".into(), key: None }, header: None, prefix: None }),
+            Some(AICredentialSpec { secret_ref: Some(AISecretKeyRef { name: "anthropic-key".into(), key: None }), oauth2: None, header: None, prefix: None }),
         );
         let conditions = reconcile_inner(&mcp, &store).unwrap();
         assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
@@ -545,13 +666,127 @@ mod tests {
         for (kind, url, cred) in [
             ("cohere", "https://api.anthropic.com", None),
             ("anthropic", "api.anthropic.com", None),
-            ("anthropic", "https://api.anthropic.com", Some(AICredentialSpec { secret_ref: AISecretKeyRef { name: "missing".into(), key: None }, header: None, prefix: None })),
-            ("anthropic", "https://api.anthropic.com", Some(AICredentialSpec { secret_ref: AISecretKeyRef { name: "k".into(), key: Some("other".into()) }, header: None, prefix: None })),
+            ("anthropic", "https://api.anthropic.com", Some(AICredentialSpec { secret_ref: Some(AISecretKeyRef { name: "missing".into(), key: None }), oauth2: None, header: None, prefix: None })),
+            ("anthropic", "https://api.anthropic.com", Some(AICredentialSpec { secret_ref: Some(AISecretKeyRef { name: "k".into(), key: Some("other".into()) }), oauth2: None, header: None, prefix: None })),
         ] {
             let conditions = reconcile_inner(&provider(kind, url, cred), &store).unwrap();
             assert_eq!(conditions[0].status, "False", "{kind} {url}");
             assert_eq!(conditions[0].reason, "Invalid");
             assert!(store.ai_providers.is_empty(), "{kind} {url}: an invalid provider must not stay routable");
         }
+    }
+
+    fn oauth2(o: AIOAuth2Spec) -> Option<AICredentialSpec> {
+        Some(AICredentialSpec { secret_ref: None, oauth2: Some(o), header: None, prefix: None })
+    }
+
+    fn client_secret(store: &ConfigStore) {
+        store.secrets.insert(
+            NamespacedName { namespace: "llm".into(), name: "tools-client".into() },
+            SecretState { data: [("client_id".to_string(), "svc".to_string()), ("client_secret".to_string(), "s".to_string())].into_iter().collect() },
+        );
+    }
+
+    fn dex() -> AIOAuth2Spec {
+        AIOAuth2Spec {
+            token_url: Some("https://dex.example.com/token".into()),
+            client_secret_ref: crate::ai_types::AIClientSecretRef { name: "tools-client".into(), id_key: None, secret_key: None },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_oauth2_credential_is_accepted_with_its_defaults_and_reports_credential_ready() {
+        let store = ConfigStore::new();
+        client_secret(&store);
+        let p = provider("mcp", "https://tools.example.com", oauth2(AIOAuth2Spec { scopes: vec![" mcp ".into(), "".into()], audience: Some("tools".into()), ..dex() }));
+        let conditions = reconcile_inner(&p, &store).unwrap();
+        assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
+        let state = store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
+        let cred = state.credential.unwrap();
+        assert_eq!((cred.header.as_str(), cred.prefix.as_str()), ("authorization", "Bearer "));
+        assert_eq!(
+            cred.source,
+            AICredentialSource::OAuth2(OAuth2Settings {
+                token_url: Some("https://dex.example.com/token".into()),
+                issuer: None,
+                secret_name: "tools-client".into(),
+                id_key: "client_id".into(),
+                secret_key: "client_secret".into(),
+                post: false,
+                scopes: vec!["mcp".into()],
+                audience: Some("tools".into()),
+                resource: None,
+            })
+        );
+        let ready = conditions.iter().find(|c| c.type_ == "CredentialReady").expect("a minted credential reports CredentialReady");
+        assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("False", "Pending"));
+        let key = NamespacedName { namespace: "llm".into(), name: "anthropic".into() };
+        store.ai_credential_status.insert(key.clone(), crate::ai_types::AICredentialStatus { last_error: Some("invalid_client (HTTP 401)".into()), ..Default::default() });
+        let ready = reconcile_inner(&p, &store).unwrap().into_iter().find(|c| c.type_ == "CredentialReady").unwrap();
+        assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("False", "FetchFailed"));
+        assert!(ready.message.contains("invalid_client (HTTP 401)"), "{}", ready.message);
+        store.ai_provider_tokens.insert(key.clone(), crate::store::MintedToken { value: "t".into(), client_id: "svc".into(), expires_at: u64::MAX });
+        let ready = reconcile_inner(&p, &store).unwrap().into_iter().find(|c| c.type_ == "CredentialReady").unwrap();
+        assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("True", "RefreshFailing"), "a held token still serves while refreshing fails");
+        store.ai_credential_status.insert(key, crate::ai_types::AICredentialStatus::default());
+        let ready = reconcile_inner(&p, &store).unwrap().into_iter().find(|c| c.type_ == "CredentialReady").unwrap();
+        assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("True", "Minted"));
+        // A static key reports no CredentialReady.
+        secret(&store, "k", "api-key", "x");
+        let p = provider("mcp", "https://tools.example.com", Some(AICredentialSpec { secret_ref: Some(AISecretKeyRef { name: "k".into(), key: None }), oauth2: None, header: None, prefix: None }));
+        assert!(reconcile_inner(&p, &store).unwrap().iter().all(|c| c.type_ != "CredentialReady"));
+    }
+
+    #[test]
+    fn oauth2_settings_are_validated() {
+        let ok = |o: AIOAuth2Spec| oauth2_settings(&o);
+        assert!(ok(dex()).is_ok());
+        assert_eq!(ok(AIOAuth2Spec { token_url: None, issuer: Some("https://dex.example.com".into()), ..dex() }).unwrap().issuer.as_deref(), Some("https://dex.example.com"));
+        assert!(ok(AIOAuth2Spec { token_url: Some("http://dex.dex.svc:5556/token".into()), ..dex() }).is_ok(), "http to a Service in the cluster");
+        assert!(ok(AIOAuth2Spec { token_url: Some("http://dex:5556/token".into()), ..dex() }).is_ok());
+        assert!(ok(AIOAuth2Spec { auth_method: Some("ClientSecretPost".into()), ..dex() }).unwrap().post);
+        for (bad, why) in [
+            (AIOAuth2Spec { token_url: None, ..dex() }, "exactly one of tokenURL and issuer"),
+            (AIOAuth2Spec { issuer: Some("https://dex.example.com".into()), ..dex() }, "exactly one of tokenURL and issuer"),
+            (AIOAuth2Spec { token_url: Some("http://dex.example.com/token".into()), ..dex() }, "must be https"),
+            (AIOAuth2Spec { token_url: Some("dex.example.com/token".into()), ..dex() }, "must start with https://"),
+            (AIOAuth2Spec { token_url: Some("https://user@dex.example.com/token".into()), ..dex() }, "not a valid URL"),
+            (AIOAuth2Spec { auth_method: Some("PrivateKeyJWT".into()), ..dex() }, "authMethod"),
+            (AIOAuth2Spec { client_secret_ref: Default::default(), ..dex() }, "clientSecretRef.name"),
+        ] {
+            let err = ok(bad).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_oauth2_credential_needs_its_secret_keys_and_excludes_secret_ref() {
+        let store = ConfigStore::new();
+        let rejected = |cred: Option<AICredentialSpec>| {
+            let conditions = reconcile_inner(&provider("mcp", "https://tools.example.com", cred), &store).unwrap();
+            assert_eq!(conditions[0].status, "False");
+            conditions[0].message.clone()
+        };
+        assert!(rejected(oauth2(dex())).contains("Secret llm/tools-client has no key \"client_id\""));
+        client_secret(&store);
+        let custom = AIOAuth2Spec { client_secret_ref: crate::ai_types::AIClientSecretRef { name: "tools-client".into(), id_key: Some("id".into()), secret_key: None }, ..dex() };
+        assert!(rejected(oauth2(custom)).contains("no key \"id\""));
+        let both = Some(AICredentialSpec { secret_ref: Some(AISecretKeyRef { name: "tools-client".into(), key: Some("client_id".into()) }), oauth2: Some(dex()), header: None, prefix: None });
+        assert!(rejected(both).contains("exactly one of secretRef and oauth2"));
+        let neither = Some(AICredentialSpec { secret_ref: None, oauth2: None, header: None, prefix: None });
+        assert!(rejected(neither).contains("exactly one of secretRef and oauth2"));
+    }
+
+    #[test]
+    fn forgetting_a_provider_forgets_its_minted_credential() {
+        let store = ConfigStore::new();
+        client_secret(&store);
+        reconcile_inner(&provider("mcp", "https://tools.example.com", oauth2(dex())), &store).unwrap();
+        let key = NamespacedName { namespace: "llm".into(), name: "anthropic".into() };
+        store.ai_provider_tokens.insert(key.clone(), crate::store::MintedToken { value: "t".into(), client_id: "svc".into(), expires_at: u64::MAX });
+        store.ai_credential_status.insert(key.clone(), Default::default());
+        assert!(forget(&store, "llm", "anthropic"));
+        assert!(!store.ai_provider_tokens.contains_key(&key) && !store.ai_credential_status.contains_key(&key));
     }
 }

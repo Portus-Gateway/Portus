@@ -53,6 +53,9 @@ message UsageRecord {
   uint64 first_byte_micros = 24;
   // The user the trusted caller acted for (auth.onBehalfOf); empty otherwise.
   string on_behalf_of = 25;
+  // The OAuth client_id of the credential Portus minted for the provider
+  // (AIProvider credential.oauth2); empty for a static key.
+  string upstream_client = 26;
 }
 
 message ReportAck {

@@ -1,4 +1,5 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+pub mod ai_credential;
 pub mod ai_provider;
 pub mod ai_route;
 pub mod ai_usage_policy;

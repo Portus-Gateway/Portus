@@ -264,6 +264,11 @@ pub struct AiBackend {
     /// MCP: the federation (`ProxySnapshot::federations` key) this route
     /// fans out to instead of forwarding to one server.
     pub federation: Option<Arc<str>>,
+    /// The provider's credential is minted by the controller and none is
+    /// held: why. Requests answer 503 instead of going out without it.
+    pub upstream_unavailable: Option<Arc<str>>,
+    /// The OAuth client the minted credential belongs to, for the ledger.
+    pub upstream_client: Option<Arc<str>>,
 }
 
 impl PathRoute {
@@ -1508,6 +1513,8 @@ mod tests {
             jwt: None,
             on_behalf_of: None,
             federation: None,
+            upstream_unavailable: None,
+            upstream_client: None,
         });
         assert!(route_needs_body(&mcp));
         assert!(make_host_routes(vec![mcp], None).needs_body);

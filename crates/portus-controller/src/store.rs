@@ -55,6 +55,14 @@ pub struct ConfigStore {
     pub ai_providers: DashMap<NamespacedName, AIProviderState>,
     pub ai_routes: DashMap<NamespacedName, AIRouteState>,
     pub ai_usage_policies: DashMap<NamespacedName, AIUsagePolicyState>,
+    /// Tokens minted for providers with `credential.oauth2`; the compiler
+    /// sets them as the provider's credential header. A provider with no
+    /// entry here has no valid token and its routes answer 503.
+    pub ai_provider_tokens: DashMap<NamespacedName, MintedToken>,
+    /// What AIProvider status reports about each minted credential.
+    pub ai_credential_status: DashMap<NamespacedName, crate::ai_types::AICredentialStatus>,
+    /// The minting state behind `ai_provider_tokens` (refresh tokens, backoff).
+    pub ai_minters: crate::reconcilers::ai_credential::Minters,
     pub secrets: DashMap<NamespacedName, SecretState>,
     /// ConfigMap data, keyed by namespace/name. Used by BackendTLSPolicy and
     /// Gateway frontend validation to resolve CA certificate references.
@@ -145,6 +153,9 @@ pub enum Event {
     /// A policy's state changed or it was removed; siblings on the same target
     /// re-evaluate their conflict status. `kind` is the policy kind name.
     Policy { kind: &'static str, key: NamespacedName, target: PolicyTargetKey },
+    /// An AIProvider's minted credential changed (fetched, failed, expired):
+    /// its status is written again.
+    AIProviderCredential(NamespacedName),
     /// Whether `gateway` runs its current config slice may have changed: a
     /// data plane acked or disconnected, or the slice was recompiled.
     Programmed(NamespacedName),
@@ -219,6 +230,9 @@ impl ConfigStore {
             ai_providers: DashMap::new(),
             ai_routes: DashMap::new(),
             ai_usage_policies: DashMap::new(),
+            ai_provider_tokens: DashMap::new(),
+            ai_credential_status: DashMap::new(),
+            ai_minters: Default::default(),
             secrets: DashMap::new(),
             config_maps: DashMap::new(),
             gateway_tls: DashMap::new(),
@@ -587,10 +601,50 @@ pub const AI_PROVIDER_SERVICE_PREFIX: &str = "aiprovider/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AICredentialState {
-    pub secret_name: String,
-    pub secret_key: String,
+    pub source: AICredentialSource,
     pub header: String,
     pub prefix: String,
+}
+
+/// Where a provider's credential comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AICredentialSource {
+    /// A static key: `key` in Secret `name` of the provider's namespace.
+    Secret { name: String, key: String },
+    /// A token the controller mints (client credentials grant) and refreshes.
+    OAuth2(OAuth2Settings),
+}
+
+/// `credential.oauth2`, validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuth2Settings {
+    /// Exactly one of `token_url` and `issuer` is set.
+    pub token_url: Option<String>,
+    pub issuer: Option<String>,
+    pub secret_name: String,
+    pub id_key: String,
+    pub secret_key: String,
+    /// `client_secret_post` instead of HTTP Basic.
+    pub post: bool,
+    pub scopes: Vec<String>,
+    pub audience: Option<String>,
+    pub resource: Option<String>,
+}
+
+/// A token the controller minted for a provider. The token itself never
+/// appears in Debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MintedToken {
+    pub value: String,
+    pub client_id: String,
+    /// Unix seconds.
+    pub expires_at: u64,
+}
+
+impl std::fmt::Debug for MintedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedToken").field("value", &"[REDACTED]").field("client_id", &self.client_id).field("expires_at", &self.expires_at).finish()
+    }
 }
 
 /// An `AIRoute`, already shaped like an HTTPRoute: body-field matches are

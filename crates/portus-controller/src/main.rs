@@ -228,15 +228,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let hr_reader = spawn("HTTPRoute", route_controller::<HTTPRoute>(&client, &ctx.store), reconcile_http_route, ctx.clone(), Some(gone_route(|s| &s.http_routes, RouteKind::Http)));
     // AI gateway: providers (with a resolver keeping their endpoints fresh) and routes.
+    // A minted credential that was fetched, failed or expired rewrites its
+    // provider's status.
+    let aip_ctrl = spec_controller::<AIProvider>(&client);
+    let aip_event_reader = aip_ctrl.store();
+    let aip_ctrl = aip_ctrl.reconcile_on(on_events(&ctx.store, aip_event_reader, |event, _reader| match event {
+        Event::AIProviderCredential(key) => vec![kube::runtime::reflector::ObjectRef::new(&key.name).within(&key.namespace)],
+        _ => Vec::new(),
+    }));
     let aip_reader = spawn(
         "AIProvider",
-        spec_controller::<AIProvider>(&client),
+        aip_ctrl,
         reconcile_ai_provider,
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::ai_provider::forget(store, ns.unwrap_or_default(), name))),
     );
     let air_reader = spawn("AIRoute", route_controller::<AIRoute>(&client, &ctx.store), reconcile_ai_route, ctx.clone(), Some(gone_route(|s| &s.ai_routes, RouteKind::Ai)));
     tokio::spawn(reconcilers::ai_provider::resolve_loop(ctx.store.clone()));
+    tokio::spawn(reconcilers::ai_credential::refresh_loop(ctx.store.clone()));
     let aiup_reader = spawn("AIUsagePolicy", policy_controller::<AIUsagePolicy>(&client, &ctx.store), reconcile_ai_usage_policy, ctx.clone(), Some(gone_policy("AIUsagePolicy", |s| &s.ai_usage_policies)));
     let grpc_reader = spawn("GRPCRoute", route_controller::<GRPCRoute>(&client, &ctx.store), reconcile_grpc_route, ctx.clone(), Some(gone_route(|s| &s.grpc_routes, RouteKind::Grpc)));
     let tls_reader = spawn("TLSRoute", route_controller::<TLSRoute>(&client, &ctx.store), reconcile_tls_route, ctx.clone(), Some(gone_route(|s| &s.tls_routes, RouteKind::Tls)));
@@ -558,7 +567,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let response = if req.starts_with("GET /healthz") || req.starts_with("GET /readyz") {
                         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
                     } else if req.starts_with("GET /metrics") {
-                        let body = crate::registry::STATS.render();
+                        let body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics();
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),

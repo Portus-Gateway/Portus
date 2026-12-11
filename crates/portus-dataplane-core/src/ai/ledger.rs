@@ -215,6 +215,7 @@ pub fn to_wire(r: &UsageRecord) -> WireRecord {
         client_request_id: r.client_request_id.to_string(),
         first_byte_micros: r.first_byte_micros,
         on_behalf_of: r.on_behalf_of.to_string(),
+        upstream_client: r.upstream_client.to_string(),
     }
 }
 
@@ -389,6 +390,7 @@ mod tests {
             client_request_id: ArrayString::new(),
             first_byte_micros: 0,
             on_behalf_of: ArrayString::new(),
+            upstream_client: ArrayString::new(),
         });
         let (drain, keys) = (
             tokio::spawn(drain_loop(dead_ledger(), "n".into(), Arc::clone(&ring), plain_text)),
@@ -439,6 +441,7 @@ mod tests {
             client_request_id: UsageRecord::name("turn-7"),
             first_byte_micros: 1,
             on_behalf_of: UsageRecord::name("bob@example.com"),
+            upstream_client: UsageRecord::name("tools-client"),
         };
         let w = to_wire(&r);
         assert_eq!(w.refusal, "");
@@ -448,6 +451,7 @@ mod tests {
         assert_eq!((w.provider.as_str(), w.route_host.as_str(), w.requested_model.as_str(), w.served_model.as_str()), ("echo", "llm.bench", "gpt-5", ""));
         assert_eq!((w.request_bytes, w.response_bytes, w.key_id, w.request_id), (100, 200, 7, 42));
         assert_eq!((w.rule.as_str(), w.client_request_id.as_str(), w.first_byte_micros, w.on_behalf_of.as_str()), ("", "turn-7", 1, "bob@example.com"));
+        assert_eq!(w.upstream_client, "tools-client");
         r.tokens = None;
         r.refusal = Some(crate::ai::usage::RefusalKind::BudgetExhausted);
         r.rule = UsageRecord::name("llm/daily");

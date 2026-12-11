@@ -87,6 +87,8 @@ pub struct Summary {
     pub refused_model_not_allowed: u64,
     pub refused_tool_not_allowed: u64,
     pub refused_budget_exhausted: u64,
+    /// The provider's minted credential was not held; nothing was sent.
+    pub refused_upstream_credential_unavailable: u64,
     /// Forwarded requests the provider answered with a 5xx.
     pub upstream_errors: u64,
     pub input_tokens: u64,
@@ -141,6 +143,10 @@ pub struct Row {
     pub first_byte_micros: u64,
     /// The user a trusted caller acted for; empty otherwise.
     pub on_behalf_of: String,
+    /// The OAuth client of the credential Portus minted for the provider
+    /// (AIProvider `credential.oauth2`); empty for a static key.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub upstream_client: String,
     /// The key's labels, when it has any.
     #[serde(skip_serializing_if = "Labels::is_empty")]
     pub key_labels: Labels,
@@ -174,7 +180,8 @@ CREATE TABLE IF NOT EXISTS usage (
     rule TEXT NOT NULL DEFAULT '',
     client_request_id TEXT NOT NULL DEFAULT '',
     first_byte_micros INTEGER NOT NULL DEFAULT 0,
-    on_behalf_of TEXT NOT NULL DEFAULT ''
+    on_behalf_of TEXT NOT NULL DEFAULT '',
+    upstream_client TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS usage_ts ON usage (ts_unix_micros);
 CREATE INDEX IF NOT EXISTS usage_key_ts ON usage (key_id, ts_unix_micros);
@@ -226,6 +233,13 @@ impl Store {
                  ALTER TABLE usage ADD COLUMN first_byte_micros INTEGER NOT NULL DEFAULT 0;
                  ALTER TABLE usage ADD COLUMN on_behalf_of TEXT NOT NULL DEFAULT ''",
             )?;
+        }
+        // Ledgers created before 0.7.3 lack the minted-credential client.
+        let has_upstream_client: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('usage') WHERE name = 'upstream_client'")?
+            .exists([])?;
+        if !has_upstream_client {
+            conn.execute_batch("ALTER TABLE usage ADD COLUMN upstream_client TEXT NOT NULL DEFAULT ''")?;
         }
         conn.execute_batch(keys::SCHEMA)?;
         // Ledgers created before MCP lack the tool list on keys.
@@ -384,8 +398,8 @@ impl Store {
                 "INSERT INTO usage (node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host,
                  requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens,
                  cache_creation_tokens, request_bytes, response_bytes, key_id, request_id, refusal, tenant, subject,
-                 rule, client_request_id, first_byte_micros, on_behalf_of)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                 rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             )?;
             for r in records {
                 stmt.execute(params![
@@ -415,6 +429,7 @@ impl Store {
                     r.client_request_id,
                     r.first_byte_micros as i64,
                     r.on_behalf_of,
+                    r.upstream_client,
                 ])?;
             }
             // Refusals of the configured kinds become events in the same
@@ -441,7 +456,7 @@ impl Store {
         const COLUMNS: &str = "SELECT id, node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host,
              requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens,
              cache_creation_tokens, request_bytes, response_bytes, key_id, request_id, refusal, tenant, subject,
-             rule, client_request_id, first_byte_micros, on_behalf_of FROM usage";
+             rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client FROM usage";
         let (sql, from) = match after_id {
             Some(id) => (format!("{COLUMNS} WHERE id > ?1 ORDER BY id LIMIT ?2"), id),
             None => (format!("{COLUMNS} WHERE ts_unix_micros >= ?1 ORDER BY ts_unix_micros, id LIMIT ?2"), since as i64),
@@ -477,6 +492,7 @@ impl Store {
                 client_request_id: r.get(24)?,
                 first_byte_micros: r.get::<_, i64>(25)? as u64,
                 on_behalf_of: r.get(26)?,
+                upstream_client: r.get(27)?,
                 key_labels: Labels::new(),
             })
         })?;
@@ -531,7 +547,8 @@ impl Store {
                     SUM(u.input_tokens), SUM(u.output_tokens), SUM(u.cache_read_tokens), SUM(u.cache_creation_tokens),
                     SUM(CASE WHEN u.refusal = '' THEN u.duration_micros ELSE 0 END),
                     SUM(u.first_byte_micros), SUM(CASE WHEN u.first_byte_micros > 0 THEN 1 ELSE 0 END),
-                    MAX(u.ts_unix_micros)
+                    MAX(u.ts_unix_micros),
+                    SUM(CASE WHEN u.refusal = 'upstream_credential_unavailable' THEN 1 ELSE 0 END)
              FROM usage u LEFT JOIN api_keys k ON k.id = u.key_id
              WHERE u.ts_unix_micros >= ?1
              {group_by}
@@ -561,6 +578,7 @@ impl Store {
                 refused_model_not_allowed: n(12)?,
                 refused_tool_not_allowed: n(13)?,
                 refused_budget_exhausted: n(14)?,
+                refused_upstream_credential_unavailable: n(24)?,
                 upstream_errors: n(15)?,
                 input_tokens: n(16)?,
                 output_tokens: n(17)?,
@@ -623,7 +641,24 @@ mod tests {
             client_request_id: String::new(),
             first_byte_micros: 0,
             on_behalf_of: String::new(),
+            upstream_client: String::new(),
         }
+    }
+
+    #[test]
+    fn requests_refused_for_want_of_a_minted_credential_are_counted_per_provider() {
+        let mut store = Store::in_memory().unwrap();
+        let mut ok = record(10, "tools/call", None);
+        ok.provider = "tools".into();
+        ok.upstream_client = "svc-tools".into();
+        let mut refused = record(20, "tools/call", None);
+        refused.provider = "tools".into();
+        refused.status = 503;
+        refused.refusal = "upstream_credential_unavailable".into();
+        store.insert_batch("pod", &[ok, refused]).unwrap();
+        let route = store.summary(0, GroupBy::Route).unwrap();
+        assert_eq!(route.len(), 1);
+        assert_eq!((route[0].requests, route[0].refusals, route[0].refused_upstream_credential_unavailable, route[0].upstream_errors), (1, 1, 1, 0));
     }
 
     #[test]
@@ -657,7 +692,7 @@ mod tests {
         let k = &by_key[0];
         assert_eq!((k.key_id, k.tenant.as_str(), k.name.as_str(), k.subject.as_str()), (hub.id, "team-a", "hub", ""));
         assert_eq!((k.requests, k.refusals, k.upstream_errors), (4, 2, 1));
-        assert_eq!((k.refused_unauthenticated, k.refused_model_not_allowed, k.refused_tool_not_allowed, k.refused_budget_exhausted), (0, 1, 0, 1));
+        assert_eq!((k.refused_unauthenticated, k.refused_model_not_allowed, k.refused_tool_not_allowed, k.refused_budget_exhausted, k.refused_upstream_credential_unavailable), (0, 1, 0, 1, 0));
         assert_eq!((k.input_tokens, k.output_tokens), (160, 16));
         assert_eq!((k.duration_micros_total, k.first_byte_micros_total, k.first_byte_samples), (4 * 1500, 4 * 700, 4), "latency sums cover forwarded rows only");
         assert_eq!(k.bucket_start_unix_micros, 0);
@@ -706,11 +741,14 @@ mod tests {
         r.client_request_id = "turn-12".into();
         r.first_byte_micros = 321;
         r.on_behalf_of = "alice@example.com".into();
+        r.upstream_client = "tools-client".into();
         store.insert_batch("pod", &[r]).unwrap();
         let rows = store.export(0, None, 10).unwrap();
         assert_eq!((rows[0].rule.as_str(), rows[0].client_request_id.as_str(), rows[0].first_byte_micros, rows[0].on_behalf_of.as_str()), ("llm/daily", "turn-12", 321, "alice@example.com"));
         let line = serde_json::to_string(&rows[0]).unwrap();
         assert!(line.contains("\"on_behalf_of\":\"alice@example.com\"") && line.contains("\"first_byte_micros\":321"), "{line}");
+        assert_eq!(rows[0].upstream_client, "tools-client");
+        assert!(line.contains("\"upstream_client\":\"tools-client\""), "{line}");
     }
 
     #[test]
@@ -786,8 +824,9 @@ mod tests {
     rule TEXT NOT NULL DEFAULT '',
     client_request_id TEXT NOT NULL DEFAULT '',
     first_byte_micros INTEGER NOT NULL DEFAULT 0,
-    on_behalf_of TEXT NOT NULL DEFAULT ''", "");
-            assert!(!old.contains("on_behalf_of") && !old.contains("refusal"), "{old}");
+    on_behalf_of TEXT NOT NULL DEFAULT '',
+    upstream_client TEXT NOT NULL DEFAULT ''", "");
+            assert!(!old.contains("on_behalf_of") && !old.contains("refusal") && !old.contains("upstream_client"), "{old}");
             c.execute_batch(&old).unwrap();
             c.execute_batch(&keys::SCHEMA.replace(",
     expires_unix_secs INTEGER", "")).unwrap();
@@ -797,7 +836,7 @@ mod tests {
         let rows = store.export(0, None, 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].refusal, "", "pre-existing rows read as forwarded");
-        assert_eq!((rows[0].rule.as_str(), rows[0].first_byte_micros, rows[0].on_behalf_of.as_str()), ("", 0, ""));
+        assert_eq!((rows[0].rule.as_str(), rows[0].first_byte_micros, rows[0].on_behalf_of.as_str(), rows[0].upstream_client.as_str()), ("", 0, "", ""));
         let (row, _) = store.issue_key(&keys::NewKey { expires_in_secs: Some(60), ..keys::new_key("t", "k") }).unwrap();
         assert!(row.expires_unix_secs.is_some(), "the key table gained its expiry column");
         let _ = std::fs::remove_dir_all(&dir);
