@@ -100,6 +100,11 @@ pub fn looks_like_jwt(token: &str) -> bool {
 /// The subject's key info when `token` is a valid token from the policy's
 /// issuer; `None` refuses it.
 pub fn verify(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) -> Option<(KeyInfo, u64)> {
+    verify_chain(token, policy, jwks, now_unix_secs).map(|(info, exp, _)| (info, exp))
+}
+
+/// [`verify`], with who the token speaks for (`sub` and `act` chain).
+fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) -> Option<Verified> {
     let audiences: &[&str] = match &policy.audience {
         Some(aud) => &[aud.as_ref()],
         None => &[],
@@ -141,18 +146,30 @@ pub fn verify(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) 
         .iter()
         .find_map(|c| claims.get(*c).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
         .unwrap_or(sub);
+    // A delegated token is the agent's (the outermost actor) acting for the
+    // user: the agent is charged, the user is the row's subject.
+    let actor = claims.get("act").and_then(|a| a.get("sub")).and_then(|s| s.as_str()).filter(|s| !s.is_empty());
+    let (key_sub, key_name, acting_for) = match actor {
+        Some(agent) => (agent, agent, Some(Arc::from(name))),
+        None => (sub, name, None),
+    };
     let info = KeyInfo {
-        id: subject_id(&policy.issuer, sub),
+        id: subject_id(&policy.issuer, key_sub),
         tenant: Arc::from(tenant),
-        name: Arc::from(name),
+        name: Arc::from(key_name),
         allowed_models: Arc::from(Vec::new()),
         allowed_tools: Arc::from(tools),
         expires_unix_secs: exp,
         token_limit: 0,
         call_limit: 0,
         labels: Arc::from(Vec::new()),
+        acting_for,
+        tool_ceiling: match claims.get("agent_tools") {
+            Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
+            _ => Arc::from(Vec::new()),
+        },
     };
-    Some((info, exp))
+    Some((info, exp, crate::jwt::acting_chain(&claims)))
 }
 
 /// A stable id for (issuer, subject) that fits the ledger's signed 64-bit
@@ -166,9 +183,13 @@ pub fn subject_id(issuer: &str, sub: &str) -> u64 {
     u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]) >> 1
 }
 
+/// A verified token: its subject, expiry, and who it speaks for (so a
+/// subject denied since is refused on a cache hit too).
+type Verified = (KeyInfo, u64, Vec<Arc<str>>);
+
 /// Verified tokens by hash, until they expire.
 pub struct TokenCache {
-    entries: DashMap<[u8; 32], (KeyInfo, u64)>,
+    entries: DashMap<[u8; 32], Verified>,
     cap: usize,
 }
 
@@ -182,17 +203,17 @@ impl TokenCache {
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some(hit) = self.entries.get(&hash) {
             if hit.1 > now_unix_secs {
-                return Some(hit.0.clone());
+                return (!jwks.denies(&policy.issuer, &hit.2)).then(|| hit.0.clone());
             }
             drop(hit);
             self.entries.remove(&hash);
         }
-        let (info, exp) = verify(token, policy, jwks, now_unix_secs)?;
+        let (info, exp, chain) = verify_chain(token, policy, jwks, now_unix_secs)?;
         if self.entries.len() >= self.cap {
             // Simple and rare: forget everything rather than track recency.
             self.entries.clear();
         }
-        self.entries.insert(hash, (info.clone(), exp));
+        self.entries.insert(hash, (info.clone(), exp, chain));
         Some(info)
     }
 
@@ -302,6 +323,39 @@ mod tests {
         assert!(info.id < 1 << 63);
         // Without an audience requirement the same token also passes.
         assert!(verify(&t, &policy(None), &set, now()).is_some());
+    }
+
+    #[test]
+    fn a_delegated_token_charges_the_agent_for_the_user_and_a_denied_agent_is_refused_even_from_the_cache() {
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://dex.example.com";
+        let t = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"u-1","email":"alice@example.com","aud":"portus","exp":now()+60,"act":{"sub":"agent:apps/helper"}}));
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let (info, _) = verify(&t, &policy(Some("portus")), &set, now()).unwrap();
+        assert_eq!((info.name.as_ref(), info.acting_for.as_deref()), ("agent:apps/helper", Some("alice@example.com")));
+        assert_eq!(info.id, subject_id(iss, "agent:apps/helper"), "budgets per agent");
+        let cache = TokenCache::new(16);
+        assert!(cache.get_or_verify(&t, &policy(Some("portus")), &set, now()).is_some());
+        let denied = vec!["agent:apps/helper".to_string()];
+        let disabled = Jwks::from_issuers([(iss, jwks.as_str(), denied.as_slice())]);
+        assert!(cache.get_or_verify(&t, &policy(Some("portus")), &disabled, now()).is_none(), "disabled after it was cached");
+    }
+
+    #[test]
+    fn an_agent_s_tools_cap_what_its_scopes_grant() {
+        use super::super::keys::{check_access, Access, Refusal};
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://dex.example.com";
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let t = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"u-1","aud":"portus","exp":now()+60,"scope":"github.* echo","agent_tools":["github.read*"],"act":{"sub":"agent:apps/helper"}}));
+        let (info, _) = verify(&t, &policy(Some("portus")), &set, now()).unwrap();
+        assert_eq!(check_access(&info, Access::ToolCall(Some("github.read_issue"))), Ok(()));
+        assert_eq!(check_access(&info, Access::ToolCall(Some("github.write_issue"))), Err(Refusal::ToolNotAllowed), "the scope grants it, the agent may not");
+        assert_eq!(check_access(&info, Access::ToolCall(Some("echo"))), Err(Refusal::ToolNotAllowed));
+        let unscoped = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"agent:apps/helper","aud":"portus","exp":now()+60,"agent_tools":["echo"]}));
+        let (info, _) = verify(&unscoped, &policy(Some("portus")), &set, now()).unwrap();
+        assert_eq!(check_access(&info, Access::ToolCall(Some("echo"))), Ok(()));
+        assert_eq!(check_access(&info, Access::ToolCall(Some("other"))), Err(Refusal::ToolNotAllowed), "the ceiling applies with no scope at all");
     }
 
     #[test]

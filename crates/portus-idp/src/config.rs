@@ -173,6 +173,7 @@ pub mod tests {
                 post_logout_redirect_uris: vec!["https://notes.example.com/bye".into()],
             }],
             client_metadata_hosts: Vec::new(),
+            agents: Vec::new(),
         }
     }
 

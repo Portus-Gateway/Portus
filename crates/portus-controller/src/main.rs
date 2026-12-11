@@ -341,6 +341,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::oidc_client::forget(store, ns.unwrap_or_default(), name))),
     );
+    // Agents: re-run when their IdentityProvider or namespace labels change
+    // (allowedAgents / allowedDelegation selectors).
+    let ag_ctrl = controller::<crate::idp_types::Agent>(&client);
+    let ag_event_reader = ag_ctrl.store();
+    let ag_ctrl = ag_ctrl.reconcile_on(on_events(&ctx.store, ag_event_reader, |event, reader| match event {
+        Event::IdentityProvider(idp) => reader
+            .state()
+            .iter()
+            .filter(|a| {
+                let ns = a.metadata.namespace.as_deref().unwrap_or_default();
+                a.spec.identity_provider_ref.name == idp.name && a.spec.identity_provider_ref.namespace.as_deref().unwrap_or(ns) == idp.namespace
+            })
+            .map(|a| ObjectRef::from_obj(a.as_ref()))
+            .collect(),
+        Event::Namespace(ns) => reader.state().iter().filter(|a| a.metadata.namespace.as_deref() == Some(ns.as_str())).map(|a| ObjectRef::from_obj(a.as_ref())).collect(),
+        _ => Vec::new(),
+    }));
+    let ag_reader = spawn(
+        "Agent",
+        ag_ctrl,
+        reconcilers::agent::reconcile_agent,
+        ctx.clone(),
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::agent::forget(store, ns.unwrap_or_default(), name))),
+    );
     tokio::spawn(reconcilers::identity_provider::bundle_loop(ctx.store.clone(), client.clone()));
     let tp_reader = spawn("TimeoutPolicy", policy_controller::<TimeoutPolicy>(&client, &ctx.store), reconcile_timeout_policy, ctx.clone(), Some(gone_policy("TimeoutPolicy", |s| &s.timeout_policies)));
 
@@ -411,6 +435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             request_filters: rf_reader,
             identity_providers: idp_reader,
             oidc_clients: oc_reader,
+            agents: ag_reader,
             retry_policies: rp_reader,
             ip_allowlist_policies: iap_reader,
             request_body_size_limit_policies: bsl_reader,
@@ -601,6 +626,7 @@ struct PruneReaders {
     request_filters: kube::runtime::reflector::Store<RequestFilter>,
     identity_providers: kube::runtime::reflector::Store<crate::idp_types::IdentityProvider>,
     oidc_clients: kube::runtime::reflector::Store<crate::idp_types::OIDCClient>,
+    agents: kube::runtime::reflector::Store<crate::idp_types::Agent>,
     retry_policies: kube::runtime::reflector::Store<RetryPolicy>,
     ip_allowlist_policies: kube::runtime::reflector::Store<IPAllowlistPolicy>,
     request_body_size_limit_policies: kube::runtime::reflector::Store<RequestBodySizeLimitPolicy>,
@@ -670,6 +696,7 @@ impl PruneReaders {
         self.request_filters.wait_until_ready().await?;
         self.identity_providers.wait_until_ready().await?;
         self.oidc_clients.wait_until_ready().await?;
+        self.agents.wait_until_ready().await?;
         self.retry_policies.wait_until_ready().await?;
         self.ip_allowlist_policies.wait_until_ready().await?;
         self.request_body_size_limit_policies.wait_until_ready().await?;
@@ -715,6 +742,11 @@ impl PruneReaders {
         let stale_clients: Vec<_> = store.oidc_clients.iter().map(|e| e.key().clone()).filter(|k| !live_clients.contains(&(k.namespace.clone(), k.name.clone()))).collect();
         for k in stale_clients {
             pruned += usize::from(reconcilers::oidc_client::forget(store, &k.namespace, &k.name));
+        }
+        let live_agents = live_names(&self.agents);
+        let stale_agents: Vec<_> = store.agents.iter().map(|e| e.key().clone()).filter(|k| !live_agents.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        for k in stale_agents {
+            pruned += usize::from(reconcilers::agent::forget(store, &k.namespace, &k.name));
         }
         pruned += prune_map(&store.retry_policies, &live_names(&self.retry_policies), "RetryPolicy");
         pruned += prune_map(&store.ip_allowlist_policies, &live_names(&self.ip_allowlist_policies), "IPAllowlistPolicy");

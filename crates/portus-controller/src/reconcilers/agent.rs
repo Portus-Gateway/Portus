@@ -1,0 +1,318 @@
+//! Agent reconciler: a logical agent that workloads (pods, by their service
+//! account) may be, registered with an IdentityProvider.
+//!
+//! An accepted, enabled Agent goes to portus-idp, which then issues it
+//! tokens (service-account login, client credentials, token exchange). A
+//! disabled Agent, or one its IdentityProvider no longer allows, stays in the
+//! store as denied: portus-idp stops issuing for it and the data planes
+//! refuse its live tokens (`IssuerKeys.denied_subjects`). Deleting an Agent
+//! stops new tokens; the ones it holds run out within `tokenTTL`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use kube::api::Api;
+use kube::runtime::controller::Action;
+use portus_types::idp::{Agent, Delegation};
+use serde_json::json;
+
+use super::identity_provider::{client_allowed, parse_gateway_duration, status_json};
+use super::{ReconcileContext, ReconcileError};
+use crate::idp_types::{Agent as AgentResource, AgentSpec};
+use crate::status;
+use crate::store::{AgentState, ConfigStore, NamespacedName};
+
+pub const DEFAULT_TOKEN_TTL: u64 = 300;
+pub const MAX_TOKEN_TTL: u64 = 3600;
+pub const MAX_DEPTH: u32 = 5;
+
+/// `agent:<namespace>/<name>`: the agent's subject in tokens.
+pub fn agent_id(namespace: &str, name: &str) -> String {
+    format!("agent:{namespace}/{name}")
+}
+
+/// A DNS-1123 label, as Kubernetes names service accounts.
+fn dns_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !s.starts_with(['-', '.'])
+        && !s.ends_with(['-', '.'])
+}
+
+/// An audience: an absolute URI without a fragment, or another Agent's id.
+fn valid_audience(a: &str) -> Result<(), String> {
+    if let Some(rest) = a.strip_prefix("agent:") {
+        return match rest.split_once('/') {
+            Some((ns, name)) if dns_label(ns) && dns_label(name) => Ok(()),
+            _ => Err(format!("audience {a:?} must be agent:<namespace>/<name>")),
+        };
+    }
+    let host = a.split_once("://").filter(|(scheme, _)| !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))).map(|(_, rest)| rest.split(['/', '?']).next().unwrap_or_default());
+    if a.contains('#') || a.chars().any(|c| c.is_whitespace() || c.is_control()) || host.is_none_or(str::is_empty) {
+        return Err(format!("audience {a:?} must be an absolute URI without a fragment, or agent:<namespace>/<name>"));
+    }
+    Ok(())
+}
+
+/// The spec, checked, as portus-idp will see it, with its IdentityProvider.
+pub fn validate(spec: &AgentSpec, namespace: &str, name: &str) -> Result<(NamespacedName, Agent), String> {
+    let r = &spec.identity_provider_ref;
+    if r.name.is_empty() {
+        return Err("identityProviderRef.name is empty".into());
+    }
+    if spec.workloads.is_empty() {
+        return Err("workloads must name at least one service account".into());
+    }
+    let mut service_accounts = Vec::with_capacity(spec.workloads.len());
+    for w in &spec.workloads {
+        if !dns_label(&w.service_account) {
+            return Err(format!("workloads: {:?} is not a service account name", w.service_account));
+        }
+        service_accounts.push(format!("{namespace}/{}", w.service_account));
+    }
+    service_accounts.sort();
+    service_accounts.dedup();
+    if spec.audiences.is_empty() {
+        return Err("audiences must name at least one resource".into());
+    }
+    for a in &spec.audiences {
+        valid_audience(a)?;
+    }
+    if let Some(t) = spec.tools.iter().find(|t| t.is_empty() || t.chars().any(char::is_whitespace)) {
+        return Err(format!("tools: {t:?} is not a tool name or prefix.*"));
+    }
+    let token_ttl_secs = match spec.token_ttl.as_deref() {
+        None => DEFAULT_TOKEN_TTL,
+        Some(v) => {
+            let secs = parse_gateway_duration(v).ok_or_else(|| format!("tokenTTL {v:?} is not a duration such as 5m"))? / 1000;
+            if secs == 0 || secs > MAX_TOKEN_TTL {
+                return Err(format!("tokenTTL must be between 1s and {MAX_TOKEN_TTL}s"));
+            }
+            secs
+        }
+    };
+    let delegation = match spec.delegation.as_ref().filter(|d| d.enabled) {
+        None => None,
+        Some(d) => {
+            let max_depth = d.max_depth.unwrap_or(1);
+            if max_depth == 0 || max_depth > MAX_DEPTH {
+                return Err(format!("delegation.maxDepth must be between 1 and {MAX_DEPTH}"));
+            }
+            if let Some(s) = d.max_scopes.iter().find(|s| s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\')) {
+                return Err(format!("delegation.maxScopes: {s:?} is not a scope"));
+            }
+            Some(Delegation { groups: d.groups.clone(), max_scopes: d.max_scopes.clone(), max_depth })
+        }
+    };
+    let mut audiences = spec.audiences.clone();
+    audiences.sort();
+    audiences.dedup();
+    Ok((
+        NamespacedName { namespace: r.namespace.clone().unwrap_or_else(|| namespace.to_string()), name: r.name.clone() },
+        Agent { id: agent_id(namespace, name), service_accounts, audiences, tools: spec.tools.clone(), delegation, token_ttl_secs },
+    ))
+}
+
+/// Eviction hook: the Agent is gone.
+pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
+    let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
+    let gone = store.remove_and_notify(&store.agents, &key).is_some();
+    if gone {
+        store.idp_changed.notify_one();
+    }
+    gone
+}
+
+fn store_agent(store: &ConfigStore, key: NamespacedName, state: AgentState) {
+    if store.insert_and_notify(&store.agents, key, state) {
+        store.idp_changed.notify_one();
+    }
+}
+
+/// What the store should hold for an Agent and the conditions to report.
+/// `None` state: nothing to remember (invalid, or no such IdentityProvider).
+pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str, labels: &std::collections::BTreeMap<String, String>, generation: i64) -> (Option<AgentState>, Vec<Condition>) {
+    let cond = |t: &str, ok: bool, reason: &str, msg: &str| status::build_condition(t, ok, reason, msg, generation);
+    let (idp_key, agent) = match validate(spec, namespace, name) {
+        Ok(v) => v,
+        Err(why) => return (None, vec![cond("Accepted", false, "Invalid", &why)]),
+    };
+    let Some(idp) = store.identity_providers.get(&idp_key).map(|s| s.clone()) else {
+        return (None, vec![cond("Accepted", false, "IdentityProviderNotFound", &format!("IdentityProvider {idp_key} not found or not accepted"))]);
+    };
+    let deny = |agent: Agent, reason: &str, msg: &str| {
+        (Some(AgentState { identity_provider: idp_key.clone(), agent, enabled: false }), vec![cond("Accepted", false, reason, msg)])
+    };
+    if !client_allowed(&idp.allowed_agents, &idp_key.namespace, namespace, labels) {
+        return deny(agent, "NotAllowed", &format!("IdentityProvider {idp_key} does not allow Agents from namespace {namespace} (allowedAgents)"));
+    }
+    if agent.delegation.is_some() && !client_allowed(&idp.allowed_delegation, &idp_key.namespace, namespace, labels) {
+        return deny(agent, "NotAllowed", &format!("IdentityProvider {idp_key} does not let Agents in namespace {namespace} act for users (allowedDelegation)"));
+    }
+    let id = agent.id.clone();
+    if spec.disabled == Some(true) {
+        return (
+            Some(AgentState { identity_provider: idp_key, agent, enabled: false }),
+            vec![cond("Accepted", true, "Accepted", &format!("Registered as {id}")), cond("Enabled", false, "Disabled", "disabled: no new tokens, and data planes refuse its live ones")],
+        );
+    }
+    (
+        Some(AgentState { identity_provider: idp_key, agent, enabled: true }),
+        vec![cond("Accepted", true, "Accepted", &format!("Registered as {id}")), cond("Enabled", true, "Enabled", "tokens are issued")],
+    )
+}
+
+pub async fn reconcile_agent(a: Arc<AgentResource>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
+    let name = a.metadata.name.clone().ok_or_else(|| ReconcileError::MissingField("metadata.name".into()))?;
+    let namespace = a.metadata.namespace.clone().ok_or_else(|| ReconcileError::MissingField("metadata.namespace".into()))?;
+    let generation = a.metadata.generation.unwrap_or(0);
+    let key = NamespacedName { namespace: namespace.clone(), name: name.clone() };
+    let labels = super::oidc_client::namespace_labels(&ctx, &namespace).await;
+    let (state, conditions) = decide(&ctx.store, &a.spec, &namespace, &name, &labels, generation);
+    match state {
+        Some(state) => store_agent(&ctx.store, key, state),
+        None => {
+            forget(&ctx.store, &namespace, &name);
+        }
+    }
+
+    let accepted = conditions.iter().any(|c| c.type_ == "Accepted" && c.status == "True");
+    let current: Vec<Condition> = a.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
+    let current_id = a.status.as_ref().and_then(|s| s.agent_id.clone());
+    let desired_id = accepted.then(|| agent_id(&namespace, &name));
+    let desired_status = json!({
+        "apiVersion": "portus-gateway.dev/v1alpha1",
+        "kind": "Agent",
+        "metadata": { "name": name, "namespace": namespace },
+        "status": { "agentID": desired_id, "conditions": conditions.iter().map(status_json).collect::<Vec<_>>() }
+    });
+    let api: Api<AgentResource> = Api::namespaced(ctx.client.clone(), &namespace);
+    if current_id != desired_id {
+        status::with_write_timeout(
+            "Agent status",
+            api.patch_status(&name, &kube::api::PatchParams::apply("portus-controller").force(), &kube::api::Patch::Apply(&desired_status)),
+        )
+        .await?;
+    } else {
+        status::patch_status_if_changed(&api, &name, desired_status, &current, &conditions).await?;
+    }
+    Ok(Action::requeue(Duration::from_secs(600)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::idp_types::{AgentDelegation, AgentWorkload, IdentityProviderRef};
+    use crate::store::{AllowedClientsState, IdentityProviderState};
+    use std::collections::BTreeMap;
+
+    fn spec() -> AgentSpec {
+        AgentSpec {
+            identity_provider_ref: IdentityProviderRef { name: "corp".into(), namespace: Some("portus".into()) },
+            workloads: vec![AgentWorkload { service_account: "helper".into() }],
+            audiences: vec!["https://mcp.example.com/mcp".into()],
+            ..Default::default()
+        }
+    }
+
+    fn store_with(agents: AllowedClientsState, delegation: AllowedClientsState) -> ConfigStore {
+        let store = ConfigStore::new();
+        store.identity_providers.insert(
+            NamespacedName { namespace: "portus".into(), name: "corp".into() },
+            IdentityProviderState { issuer: "https://login.example.com".into(), allowed_agents: agents, allowed_delegation: delegation, ..Default::default() },
+        );
+        store
+    }
+
+    #[test]
+    fn a_valid_agent_is_its_namespace_s_service_accounts_with_defaults() {
+        let (idp, a) = validate(&spec(), "apps", "helper").unwrap();
+        assert_eq!(idp, NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        assert_eq!(a.id, "agent:apps/helper");
+        assert_eq!(a.service_accounts, vec!["apps/helper".to_string()], "only service accounts in the Agent's own namespace");
+        assert_eq!(a.token_ttl_secs, 300);
+        assert!(a.delegation.is_none());
+        let mut s = spec();
+        s.delegation = Some(AgentDelegation { enabled: true, ..Default::default() });
+        assert_eq!(validate(&s, "apps", "helper").unwrap().1.delegation.unwrap().max_depth, 1);
+        s.delegation = Some(AgentDelegation { enabled: false, max_depth: Some(9), ..Default::default() });
+        assert!(validate(&s, "apps", "helper").unwrap().1.delegation.is_none(), "a disabled delegation block is ignored");
+    }
+
+    #[test]
+    fn invalid_agents_are_refused_with_the_reason() {
+        let bad = |f: &dyn Fn(&mut AgentSpec)| {
+            let mut s = spec();
+            f(&mut s);
+            validate(&s, "apps", "helper").unwrap_err()
+        };
+        assert!(bad(&|s| s.workloads.clear()).contains("workloads"));
+        assert!(bad(&|s| s.workloads[0].service_account = "Bad_Name".into()).contains("service account"));
+        assert!(bad(&|s| s.audiences.clear()).contains("audiences"));
+        assert!(bad(&|s| s.audiences = vec!["mcp".into()]).contains("absolute URI"));
+        assert!(bad(&|s| s.audiences = vec!["https://x.example.com/#f".into()]).contains("fragment"));
+        assert!(bad(&|s| s.audiences = vec!["agent:apps".into()]).contains("agent:<namespace>/<name>"));
+        assert!(validate(&AgentSpec { audiences: vec!["agent:apps/other".into()], ..spec() }, "apps", "helper").is_ok());
+        assert!(bad(&|s| s.token_ttl = Some("2h".into())).contains("tokenTTL"));
+        assert!(bad(&|s| s.delegation = Some(AgentDelegation { enabled: true, max_depth: Some(6), ..Default::default() })).contains("maxDepth"));
+        assert!(bad(&|s| s.delegation = Some(AgentDelegation { enabled: true, max_scopes: vec!["a b".into()], ..Default::default() })).contains("maxScopes"));
+        assert!(bad(&|s| s.identity_provider_ref.name.clear()).contains("identityProviderRef"));
+    }
+
+    #[test]
+    fn agents_need_allowed_agents_and_delegation_needs_allowed_delegation() {
+        let labels = BTreeMap::new();
+        let none = store_with(AllowedClientsState::None, AllowedClientsState::None);
+        let (state, conds) = decide(&none, &spec(), "apps", "helper", &labels, 1);
+        let state = state.expect("remembered so its live tokens are refused");
+        assert!(!state.enabled);
+        assert_eq!((conds[0].status.as_str(), conds[0].reason.as_str()), ("False", "NotAllowed"));
+
+        let agents_only = store_with(AllowedClientsState::All, AllowedClientsState::None);
+        let (state, conds) = decide(&agents_only, &spec(), "apps", "helper", &labels, 1);
+        assert!(state.unwrap().enabled);
+        assert_eq!(conds[0].status, "True");
+        let mut delegating = spec();
+        delegating.delegation = Some(AgentDelegation { enabled: true, ..Default::default() });
+        let (state, conds) = decide(&agents_only, &delegating, "apps", "helper", &labels, 1);
+        assert!(!state.unwrap().enabled);
+        assert!(conds[0].message.contains("allowedDelegation"));
+
+        let both = store_with(AllowedClientsState::All, AllowedClientsState::All);
+        assert!(decide(&both, &delegating, "apps", "helper", &labels, 1).0.unwrap().enabled);
+    }
+
+    #[test]
+    fn a_disabled_agent_is_accepted_but_not_enabled_and_a_missing_provider_forgets_it() {
+        let labels = BTreeMap::new();
+        let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
+        let (state, conds) = decide(&store, &AgentSpec { disabled: Some(true), ..spec() }, "apps", "helper", &labels, 1);
+        assert!(!state.unwrap().enabled);
+        assert_eq!(conds.iter().map(|c| (c.type_.as_str(), c.status.as_str())).collect::<Vec<_>>(), [("Accepted", "True"), ("Enabled", "False")]);
+        let mut elsewhere = spec();
+        elsewhere.identity_provider_ref.name = "nope".into();
+        let (state, conds) = decide(&store, &elsewhere, "apps", "helper", &labels, 1);
+        assert!(state.is_none());
+        assert_eq!(conds[0].reason, "IdentityProviderNotFound");
+    }
+
+    #[test]
+    fn only_enabled_agents_reach_portus_idp() {
+        use super::super::identity_provider::build_config;
+        let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
+        let idp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
+        store.identity_providers.alter(&idp, |_, mut s| {
+            s.provider = Some(portus_types::idp::Provider { key: "portus/corp".into(), ..Default::default() });
+            s
+        });
+        let labels = BTreeMap::new();
+        for (name, disabled) in [("on", None), ("off", Some(true))] {
+            let (state, _) = decide(&store, &AgentSpec { disabled, ..spec() }, "apps", name, &labels, 1);
+            store_agent(&store, NamespacedName { namespace: "apps".into(), name: name.into() }, state.unwrap());
+        }
+        let config = build_config(&store);
+        assert_eq!(config.providers[0].agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["agent:apps/on"]);
+    }
+}

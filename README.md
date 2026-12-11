@@ -25,7 +25,8 @@ for tool servers, on one data plane.
   hands each login to one upstream (Okta, Entra ID, Google, Keycloak); applications register as
   `OIDCClient`s and get their credentials in a Secret. Signing keys are created and rotated by the
   controller and reach the data planes directly, so JWTAuthPolicy verifies the issuer's tokens
-  without a fetch.
+  without a fetch. `Agent`s log in with their pods' service-account tokens and can act for a user
+  through token exchange, with a kill switch the data planes enforce at once.
 
 Three rules shape the design. The data plane never calls anything on the request path: keys,
 budgets and token verification are local lookups against state the ledger pushes in. Config

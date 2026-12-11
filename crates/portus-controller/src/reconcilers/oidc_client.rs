@@ -184,7 +184,7 @@ fn store_client(store: &ConfigStore, key: NamespacedName, state: OidcClientState
     }
 }
 
-async fn namespace_labels(ctx: &ReconcileContext, namespace: &str) -> BTreeMap<String, String> {
+pub(super) async fn namespace_labels(ctx: &ReconcileContext, namespace: &str) -> BTreeMap<String, String> {
     if let Some(l) = ctx.store.namespace_labels.get(namespace) {
         return l.clone();
     }

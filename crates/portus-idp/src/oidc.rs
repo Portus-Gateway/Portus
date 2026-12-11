@@ -42,6 +42,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::agents::Caller;
 use crate::config::{ProviderRt, Runtime};
 use crate::jwt;
 use crate::metrics::METRICS;
@@ -64,14 +65,16 @@ pub struct App {
     pub upstreams: Upstreams,
     /// Clients known by their metadata documents.
     pub cimd: crate::cimd::Fetcher,
+    /// Who a workload's service-account token belongs to.
+    pub workloads: crate::workload::Workloads,
     /// One refresh at a time per family, so the upstream never sees its
     /// refresh token twice (which it may treat as theft).
     refreshing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl App {
-    pub fn new(store: Store, upstreams: Upstreams) -> Self {
-        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), refreshing: std::sync::Mutex::new(HashMap::new()) }
+    pub fn new(store: Store, upstreams: Upstreams, workloads: crate::workload::Workloads) -> Self {
+        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), workloads, refreshing: std::sync::Mutex::new(HashMap::new()) }
     }
 
     /// A registered client, or one known by its metadata document; None when
@@ -152,7 +155,7 @@ fn respond(status: StatusCode, content_type: &str, body: impl Into<Body>) -> Res
     r
 }
 
-fn json_response(status: StatusCode, v: &Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, v: &Value) -> Response {
     let mut r = respond(status, "application/json", v.to_string());
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
@@ -205,7 +208,7 @@ fn client_error(p: &ProviderRt, redirect_uri: &str, state: Option<&str>, error: 
     redirect(&with_query(redirect_uri, &q), cookies)
 }
 
-fn token_error(status: StatusCode, error: &str, description: &str) -> Response {
+pub(crate) fn token_error(status: StatusCode, error: &str, description: &str) -> Response {
     METRICS.denials.with_label_values(&[error]).inc();
     let mut r = json_response(status, &json!({ "error": error, "error_description": description }));
     if status == StatusCode::UNAUTHORIZED {
@@ -316,7 +319,7 @@ pub fn scoped_claims(claims: &Value, scope: &str) -> Map<String, Value> {
     out
 }
 
-fn groups(claims: &Value) -> Vec<&str> {
+pub(crate) fn groups(claims: &Value) -> Vec<&str> {
     claims.get("groups").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default()
 }
 
@@ -334,7 +337,7 @@ pub fn discovery(p: &ProviderRt) -> Response {
         "end_session_endpoint": p.url("/logout"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", crate::agents::TOKEN_EXCHANGE, crate::agents::JWT_BEARER],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
@@ -738,15 +741,15 @@ fn mint(app: &App, p: &ProviderRt, m: &Mint, now: u64) -> Result<(Value, String)
     Ok((response, jti))
 }
 
-fn has_scope(scope: &str, want: &str) -> bool {
+pub(crate) fn has_scope(scope: &str, want: &str) -> bool {
     scope.split(' ').any(|s| s == want)
 }
 
-fn in_allowed_groups(client: &portus_types::idp::Client, claims: &Value) -> bool {
+pub(crate) fn in_allowed_groups(client: &portus_types::idp::Client, claims: &Value) -> bool {
     client.allowed_groups.is_empty() || groups(claims).iter().any(|g| client.allowed_groups.iter().any(|a| a == g))
 }
 
-fn server_error(p: &ProviderRt, e: &str) -> Response {
+pub(crate) fn server_error(p: &ProviderRt, e: &str) -> Response {
     log::error!("{}: {e}", p.cfg.key);
     token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again")
 }
@@ -756,7 +759,12 @@ async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Re
         Ok(f) => f,
         Err(e) => return token_error(StatusCode::BAD_REQUEST, "invalid_request", &e),
     };
-    let client = match authenticate(app, p, headers, &form).await {
+    let caller = if form.contains_key("client_assertion_type") || form.contains_key("client_assertion") {
+        crate::agents::authenticate_workload(app, p, headers, &form).await
+    } else {
+        authenticate(app, p, headers, &form).await.map(Caller::Client)
+    };
+    let caller = match caller {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -766,11 +774,16 @@ async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Re
     if form.get("scope").is_some_and(|s| !valid_scope(s)) {
         return token_error(StatusCode::BAD_REQUEST, "invalid_scope", "scope is malformed");
     }
-    match form.get("grant_type").map(String::as_str) {
-        Some("authorization_code") => code_grant(app, p, &form, &client.client_id),
-        Some("refresh_token") => refresh_grant(app, p, &form, &client).await,
-        None => token_error(StatusCode::BAD_REQUEST, "invalid_request", "grant_type is required"),
-        Some(_) => token_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "only authorization_code and refresh_token are supported"),
+    use crate::agents::{JWT_BEARER, TOKEN_EXCHANGE};
+    match (form.get("grant_type").map(String::as_str), &caller) {
+        (Some("authorization_code"), Caller::Client(client)) => code_grant(app, p, &form, &client.client_id),
+        (Some("refresh_token"), Caller::Client(client)) => refresh_grant(app, p, &form, client).await,
+        (Some("authorization_code" | "refresh_token"), Caller::Agent { .. }) => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "Agents use client_credentials, token exchange or an ID-JAG"),
+        (Some("client_credentials"), _) => crate::agents::client_credentials(app, p, &form, &caller).await,
+        (Some(TOKEN_EXCHANGE), _) => crate::agents::exchange(app, p, &form, &caller).await,
+        (Some(JWT_BEARER), _) => crate::agents::id_jag(app, p, &form, &caller).await,
+        (None, _) => token_error(StatusCode::BAD_REQUEST, "invalid_request", "grant_type is required"),
+        (Some(_), _) => token_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "grant_type is not supported"),
     }
 }
 
@@ -1040,7 +1053,7 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
     }
 }
 
-fn with_sub(claims: &Value, sub: &str) -> Value {
+pub(crate) fn with_sub(claims: &Value, sub: &str) -> Value {
     let mut c = claims.clone();
     if let Value::Object(m) = &mut c {
         m.insert("sub".into(), json!(sub));
@@ -1160,6 +1173,14 @@ mod tests {
             .route("/.well-known/openid-configuration", get(move || { let d = disc.clone(); async move { axum::Json(d) } }))
             .route("/keys", get(move || { let j = jwks.clone(); async move { ([(header::CONTENT_TYPE, "application/json")], j) } }))
             .route("/userinfo", get(|| async { axum::Json(json!({ "sub": "alice", "phone_number": "+1 555 0100" })) }))
+            // Tests get ID-JAGs signed by the upstream here: the body is the claims.
+            .route("/sign-jag", post({
+                let signer = signer.clone();
+                move |body: String| {
+                    let signer = signer.clone();
+                    async move { jwt::sign(&signer, "oauth-id-jag+jwt", &serde_json::from_str(&body).unwrap(), now()).unwrap() }
+                }
+            }))
             .route("/client.json", get({
                 let doc = json!({ "client_id": format!("{base}/client.json"), "client_name": "Mock <MCP>", "redirect_uris": [MCP_REDIRECT] });
                 move || { let d = doc.clone(); async move { axum::Json(d) } }
@@ -1227,7 +1248,13 @@ mod tests {
                 post_logout_redirect_uris: Vec::new(),
             });
             edit(&mut p);
-            let mut app = App::new(Store::memory().unwrap(), Upstreams::new(portus_types::jwks::client()));
+            let workloads = crate::workload::Workloads::Fixed(
+                [("sa-helper", "apps/helper"), ("sa-second", "apps/second"), ("sa-stranger", "apps/stranger"), ("sa-shared", "apps/shared")]
+                    .into_iter()
+                    .map(|(t, sa)| (t.to_string(), crate::workload::Workload { service_account: sa.into(), pod: Some(format!("{t}-pod")) }))
+                    .collect(),
+            );
+            let mut app = App::new(Store::memory().unwrap(), Upstreams::new(portus_types::jwks::client()), workloads);
             app.cimd = crate::cimd::Fetcher::allowing_private();
             let app = Arc::new(app);
             app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
@@ -1501,7 +1528,7 @@ mod tests {
         assert_eq!(d["token_endpoint"], format!("{ISSUER}/token"));
         assert_eq!(d["code_challenge_methods_supported"], json!(["S256"]));
         assert_eq!(d["response_types_supported"], json!(["code"]));
-        assert_eq!(d["grant_types_supported"], json!(["authorization_code", "refresh_token"]));
+        assert_eq!(d["grant_types_supported"], json!(["authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:token-exchange", "urn:ietf:params:oauth:grant-type:jwt-bearer"]));
         assert_eq!((d["revocation_endpoint"].as_str(), d["end_session_endpoint"].as_str()), (Some("https://login.example.com/revoke"), Some("https://login.example.com/logout")));
         assert!(d["scopes_supported"].as_array().unwrap().contains(&json!("offline_access")));
         let (_, _, keys) = h.get("/keys", "").await;
@@ -1859,6 +1886,233 @@ mod tests {
         assert_eq!(query_of(&location(&headers))["error"], "invalid_target");
         let (_, headers, _) = h.get(&authorize_path("").replace("scope=openid", "scope=openid%22x"), "").await;
         assert_eq!(query_of(&location(&headers))["error"], "invalid_scope");
+    }
+
+    // ---- Agents and services ----
+
+    use crate::agents::{ACCESS_TOKEN_TYPE, CLIENT_ASSERTION_TYPE, JWT_BEARER, TOKEN_EXCHANGE};
+    use portus_types::idp::{Agent, Delegation};
+
+    const MCP: &str = "https://mcp.example.com/mcp";
+
+    fn agent(name: &str, audiences: &[&str], delegation: Option<Delegation>) -> Agent {
+        Agent {
+            id: format!("agent:apps/{name}"),
+            service_accounts: vec![format!("apps/{name}")],
+            audiences: audiences.iter().map(|a| a.to_string()).collect(),
+            tools: Vec::new(),
+            delegation,
+            token_ttl_secs: 300,
+        }
+    }
+
+    fn delegating(max_depth: u32) -> Option<Delegation> {
+        Some(Delegation { groups: Vec::new(), max_scopes: Vec::new(), max_depth })
+    }
+
+    async fn agent_harness(agents: Vec<Agent>) -> Harness {
+        Harness::new(move |p| p.agents = agents).await
+    }
+
+    /// POST /token as the workload holding `sa_token`.
+    async fn as_workload(h: &Harness, sa_token: &str, body: &str) -> (StatusCode, Value) {
+        let body = format!("{body}&client_assertion_type={}&client_assertion={sa_token}", form_encode(CLIENT_ASSERTION_TYPE));
+        let (status, _, body) = post_form(h, "/token", None, &body).await;
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    fn claims_of(token: &Value) -> Value {
+        jwt::unverified_claims(token.as_str().unwrap()).unwrap()
+    }
+
+    /// alice's access token for `resource`, through the browser login.
+    async fn user_token(h: &Harness, resource: &str, scope: &str, groups: &[&str]) -> String {
+        let path = authorize_path(&format!("&resource={}", form_encode(resource))).replace("scope=openid%20email%20profile%20groups", &format!("scope={}", form_encode(scope)));
+        let (back, _) = login(h, &path, json!({ "sub": "alice", "email": "alice@example.com", "groups": groups })).await;
+        let (status, tokens) = exchange(h, &query_of(&back)["code"], "").await;
+        assert_eq!(status, StatusCode::OK, "{tokens}");
+        tokens["access_token"].as_str().unwrap().to_string()
+    }
+
+    async fn exchange_as(h: &Harness, sa_token: &str, subject: &str, extra: &str) -> (StatusCode, Value) {
+        let body = format!("grant_type={}&subject_token={subject}&subject_token_type={}{extra}", form_encode(TOKEN_EXCHANGE), form_encode(ACCESS_TOKEN_TYPE));
+        as_workload(h, sa_token, &body).await
+    }
+
+    #[tokio::test]
+    async fn a_confidential_client_gets_a_token_for_itself_and_a_public_one_does_not() {
+        let h = Harness::new(|_| {}).await;
+        let (status, _, body) = post_form(&h, "/token", Some("notes.notes:s3cret"), &format!("grant_type=client_credentials&scope=reports.read&resource={}", form_encode(MCP))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str(), c["scope"].as_str()), (Some("notes.notes"), Some(MCP), Some("reports.read")));
+        assert!(v.get("refresh_token").is_none() && v.get("id_token").is_none());
+        let (status, _, body) = post_form(&h, "/token", Some("notes.notes:s3cret"), "grant_type=client_credentials&scope=openid").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("invalid_scope"));
+        let (status, _, body) = post_form(&h, "/token", None, "grant_type=client_credentials&client_id=cli.public").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("unauthorized_client"));
+    }
+
+    #[tokio::test]
+    async fn an_agent_logs_in_with_its_workload_s_service_account_token() {
+        let mut helper = agent("helper", &[MCP], None);
+        helper.tools = vec!["github.*".into()];
+        let mut shared_a = agent("shared-a", &[MCP], None);
+        shared_a.service_accounts = vec!["apps/shared".into()];
+        let mut shared_b = agent("shared-b", &[MCP], None);
+        shared_b.service_accounts = vec!["apps/shared".into()];
+        let h = agent_harness(vec![helper, shared_a, shared_b]).await;
+
+        let (status, v) = as_workload(&h, "sa-helper", "grant_type=client_credentials").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["client_id"].as_str(), c["aud"].as_str()), (Some("agent:apps/helper"), Some("agent:apps/helper"), Some(MCP)), "its only audience");
+        assert_eq!(c["agent_tools"], json!(["github.*"]));
+        assert_eq!(v["expires_in"], 300);
+
+        assert_eq!(as_workload(&h, "forged", "grant_type=client_credentials").await.0, StatusCode::UNAUTHORIZED, "the API server does not vouch for it");
+        assert_eq!(as_workload(&h, "sa-stranger", "grant_type=client_credentials").await.0, StatusCode::UNAUTHORIZED, "a service account no Agent names");
+        let (status, v) = as_workload(&h, "sa-helper", &format!("grant_type=client_credentials&resource={}", form_encode("https://elsewhere.example.com/"))).await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_target")));
+        assert_eq!(as_workload(&h, "sa-shared", "grant_type=client_credentials").await.0, StatusCode::UNAUTHORIZED, "ambiguous without client_id");
+        let (status, v) = as_workload(&h, "sa-shared", &format!("grant_type=client_credentials&client_id={}", form_encode("agent:apps/shared-b"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(claims_of(&v["access_token"])["sub"], "agent:apps/shared-b");
+        assert_eq!(as_workload(&h, "sa-helper", &format!("grant_type=client_credentials&client_id={}", form_encode("agent:apps/shared-a"))).await.0, StatusCode::UNAUTHORIZED, "not one this workload may be");
+        let (status, v) = as_workload(&h, "sa-helper", "grant_type=authorization_code&code=x").await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("unauthorized_client")));
+        let (status, _, _) = h
+            .send(Method::POST, "/token", &[("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("notes.notes:s3cret"))), ("content-type", "application/x-www-form-urlencoded".into())], &format!("grant_type=client_credentials&client_assertion_type={}&client_assertion=sa-helper", form_encode(CLIENT_ASSERTION_TYPE)))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "one authentication method");
+    }
+
+    #[tokio::test]
+    async fn an_agent_exchanges_a_user_token_meant_for_it_for_one_that_acts_for_the_user() {
+        let mut helper = agent("helper", &[MCP], delegating(1));
+        helper.tools = vec!["github.*".into()];
+        if let Some(d) = helper.delegation.as_mut() {
+            d.max_scopes = vec!["github.read".into(), "github.write".into()];
+        }
+        let h = agent_harness(vec![helper, agent("second", &[MCP], None)]).await;
+        let user = user_token(&h, "agent:apps/helper", "openid github.read github.write admin", &["staff"]).await;
+
+        let (status, v) = exchange_as(&h, "sa-helper", &user, "").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["issued_token_type"], ACCESS_TOKEN_TYPE);
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str(), c["client_id"].as_str()), (Some("alice"), Some(MCP), Some("agent:apps/helper")));
+        assert_eq!(c["act"], json!({ "sub": "agent:apps/helper" }));
+        assert_eq!(c["scope"], "github.read github.write", "the user's scopes within maxScopes, without openid");
+        assert_eq!(c["agent_tools"], json!(["github.*"]));
+        let user_exp = claims_of(&json!(user))["exp"].as_u64().unwrap();
+        assert!(c["exp"].as_u64().unwrap() <= user_exp);
+        assert_eq!(userinfo_status(&h, &v["access_token"]).await, StatusCode::FORBIDDEN, "no openid: a delegated token is for the resource, not userinfo");
+
+        let (status, v) = exchange_as(&h, "sa-helper", &user, "&scope=github.read").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(claims_of(&v["access_token"])["scope"], "github.read");
+        let (status, v) = exchange_as(&h, "sa-helper", &user, "&scope=admin").await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_scope")), "beyond maxScopes");
+
+        let (status, v) = exchange_as(&h, "sa-second", &user, "").await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("unauthorized_client")), "second may not act for users");
+        let for_mcp = user_token(&h, MCP, "openid github.read", &["staff"]).await;
+        let (status, v) = exchange_as(&h, "sa-helper", &for_mcp, "").await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "the user's token was not for this agent");
+        let (status, own) = as_workload(&h, "sa-helper", "grant_type=client_credentials").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = exchange_as(&h, "sa-helper", own["access_token"].as_str().unwrap(), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "an agent's own token is no user's");
+        let (status, _, _) = post_form(&h, "/token", Some("notes.notes:s3cret"), &format!("grant_type={}&subject_token={user}&subject_token_type={}", form_encode(TOKEN_EXCHANGE), form_encode(ACCESS_TOKEN_TYPE))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "token exchange is for Agents");
+    }
+
+    #[tokio::test]
+    async fn delegation_groups_and_revocation_are_honoured() {
+        let mut helper = agent("helper", &[MCP], delegating(1));
+        if let Some(d) = helper.delegation.as_mut() {
+            d.groups = vec!["agents-ok".into()];
+        }
+        let h = agent_harness(vec![helper]).await;
+        let staff = user_token(&h, "agent:apps/helper", "openid github.read", &["staff"]).await;
+        let (status, v) = exchange_as(&h, "sa-helper", &staff, "").await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{v}");
+        let ok = user_token(&h, "agent:apps/helper", "openid github.read", &["agents-ok"]).await;
+        assert_eq!(exchange_as(&h, "sa-helper", &ok, "").await.0, StatusCode::OK);
+        let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), &format!("token={ok}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(exchange_as(&h, "sa-helper", &ok, "").await.0, StatusCode::BAD_REQUEST, "a revoked user token cannot be exchanged");
+    }
+
+    #[tokio::test]
+    async fn a_delegated_token_for_another_agent_is_re_exchanged_up_to_max_depth() {
+        let mut first = agent("helper", &[MCP, "agent:apps/second"], delegating(1));
+        first.tools = vec!["github.*".into(), "jira.*".into()];
+        let mut second = agent("second", &[MCP], delegating(2));
+        second.tools = vec!["github.read*".into()];
+        let h = agent_harness(vec![first.clone(), second.clone()]).await;
+        let user = user_token(&h, "agent:apps/helper", "openid github.read", &[]).await;
+        let (status, hop1) = exchange_as(&h, "sa-helper", &user, &format!("&resource={}", form_encode("agent:apps/second"))).await;
+        assert_eq!(status, StatusCode::OK, "{hop1}");
+        let (status, hop2) = exchange_as(&h, "sa-second", hop1["access_token"].as_str().unwrap(), "").await;
+        assert_eq!(status, StatusCode::OK, "{hop2}");
+        let c = claims_of(&hop2["access_token"]);
+        assert_eq!(c["sub"], "alice");
+        assert_eq!(c["act"], json!({ "sub": "agent:apps/second", "act": { "sub": "agent:apps/helper" } }));
+        assert_eq!(c["agent_tools"], json!(["github.read*"]), "within every agent on the way");
+
+        if let Some(d) = second.delegation.as_mut() {
+            d.max_depth = 1;
+        }
+        let h = agent_harness(vec![first, second]).await;
+        let user = user_token(&h, "agent:apps/helper", "openid github.read", &[]).await;
+        let (_, hop1) = exchange_as(&h, "sa-helper", &user, &format!("&resource={}", form_encode("agent:apps/second"))).await;
+        let (status, v) = exchange_as(&h, "sa-second", hop1["access_token"].as_str().unwrap(), "").await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "past maxDepth");
+    }
+
+    async fn jag(h: &Harness, claims: Value) -> String {
+        let resp = reqwest::Client::new().post(format!("{}/sign-jag", h.upstream)).body(claims.to_string()).send().await.unwrap();
+        resp.text().await.unwrap()
+    }
+
+    fn jag_claims(h: &Harness, client_id: &str, jti: &str) -> Value {
+        json!({ "iss": h.upstream, "aud": ISSUER, "sub": "alice", "email": "alice@example.com", "groups": ["staff"], "client_id": client_id, "jti": jti, "exp": now() + 300, "iat": now(), "scope": "github.read github.write" })
+    }
+
+    #[tokio::test]
+    async fn an_id_jag_from_the_upstream_gets_its_client_a_token_for_the_user_once() {
+        let h = agent_harness(vec![agent("helper", &[MCP], delegating(1)), agent("second", &[MCP], None)]).await;
+        let assertion = jag(&h, jag_claims(&h, "agent:apps/helper", "j1")).await;
+        let body = format!("grant_type={}&assertion={assertion}&scope=github.read", form_encode(JWT_BEARER));
+        let (status, v) = as_workload(&h, "sa-helper", &body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str(), c["scope"].as_str()), (Some("alice"), Some(MCP), Some("github.read")));
+        assert_eq!(c["act"], json!({ "sub": "agent:apps/helper" }));
+        let (status, v) = as_workload(&h, "sa-helper", &body).await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "replayed");
+
+        let other = jag(&h, jag_claims(&h, "agent:apps/helper", "j2")).await;
+        let (status, _) = as_workload(&h, "sa-second", &format!("grant_type={}&assertion={other}", form_encode(JWT_BEARER))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "issued to another client");
+        let mut wrong_aud = jag_claims(&h, "agent:apps/helper", "j3");
+        wrong_aud["aud"] = json!("https://other.example.com");
+        let (status, _) = as_workload(&h, "sa-helper", &format!("grant_type={}&assertion={}", form_encode(JWT_BEARER), jag(&h, wrong_aud).await)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "for another authorization server");
+        let (status, _) = as_workload(&h, "sa-helper", &format!("grant_type={}&assertion={}&scope=admin", form_encode(JWT_BEARER), jag(&h, jag_claims(&h, "agent:apps/helper", "j4")).await)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "beyond the assertion's scopes");
+
+        let for_notes = jag(&h, jag_claims(&h, "notes.notes", "j5")).await;
+        let (status, _, body) = post_form(&h, "/token", Some("notes.notes:s3cret"), &format!("grant_type={}&assertion={for_notes}", form_encode(JWT_BEARER))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let c = claims_of(&serde_json::from_str::<Value>(&body).unwrap()["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str()), (Some("alice"), Some("notes.notes")));
+        assert!(c.get("act").is_none(), "a client's own user token");
     }
 
     #[test]

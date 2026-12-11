@@ -42,6 +42,13 @@ pub struct IdentityProviderSpec {
     /// unless set.
     #[serde(rename = "clientIDMetadataDocuments", default, skip_serializing_if = "Option::is_none")]
     pub client_id_metadata_documents: Option<ClientMetadataDocumentsSpec>,
+    /// Which namespaces may have Agents with this issuer. None by default.
+    #[serde(rename = "allowedAgents", default, skip_serializing_if = "Option::is_none")]
+    pub allowed_agents: Option<AllowedClients>,
+    /// Which namespaces' Agents may act for users (`delegation.enabled`).
+    /// None by default; only namespaces allowed Agents at all count.
+    #[serde(rename = "allowedDelegation", default, skip_serializing_if = "Option::is_none")]
+    pub allowed_delegation: Option<AllowedClients>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -165,6 +172,70 @@ pub struct OIDCClientSpec {
     /// Where RP-initiated logout may return the browser to (exact match).
     #[serde(rename = "postLogoutRedirectURIs", default, skip_serializing_if = "Vec::is_empty")]
     pub post_logout_redirect_uris: Vec<String>,
+}
+
+/// An Agent: a logical agent that workloads (pods, by service account) may
+/// be, what its tokens may reach, and whether it may act for users. Several
+/// workloads may be one agent.
+#[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[kube(
+    group = "portus-gateway.dev",
+    version = "v1alpha1",
+    kind = "Agent",
+    plural = "agents",
+    namespaced,
+    status = "AgentStatus",
+    derive = "Default"
+)]
+pub struct AgentSpec {
+    #[serde(rename = "identityProviderRef")]
+    pub identity_provider_ref: IdentityProviderRef,
+    /// Who may be this agent: service accounts in the Agent's namespace.
+    pub workloads: Vec<AgentWorkload>,
+    /// Audiences (resources) its tokens may be for. `agent:<ns>/<name>`
+    /// lets it hand a delegated token on to that agent.
+    pub audiences: Vec<String>,
+    /// MCP tools it may call, exact or `prefix.*`; a ceiling on what its
+    /// tokens' scopes grant. Empty: no narrowing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<AgentDelegation>,
+    /// Lifetime of its tokens. Default 5m, at most 1h.
+    #[serde(rename = "tokenTTL", default, skip_serializing_if = "Option::is_none")]
+    pub token_ttl: Option<String>,
+    /// Kill switch: no new tokens, and data planes refuse its live ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AgentWorkload {
+    #[serde(rename = "serviceAccount")]
+    pub service_account: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AgentDelegation {
+    pub enabled: bool,
+    /// Only for users in one of these groups; empty: any user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// A delegated token never carries other scopes; empty: no ceiling.
+    #[serde(rename = "maxScopes", default, skip_serializing_if = "Vec::is_empty")]
+    pub max_scopes: Vec<String>,
+    /// Most `act` claims a delegated token may nest. Default 1, at most 5.
+    #[serde(rename = "maxDepth", default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AgentStatus {
+    /// `agent:<namespace>/<name>`, once accepted.
+    #[serde(rename = "agentID", default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

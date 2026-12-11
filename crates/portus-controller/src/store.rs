@@ -35,6 +35,8 @@ pub struct ConfigStore {
     pub identity_providers: DashMap<NamespacedName, IdentityProviderState>,
     /// OIDCClients that are registered with an IdentityProvider.
     pub oidc_clients: DashMap<NamespacedName, OidcClientState>,
+    /// Agents, enabled or not.
+    pub agents: DashMap<NamespacedName, AgentState>,
     /// Issuer URL -> the IdentityProvider serving it. These issuers' keys
     /// come from the IdentityProvider, never from a fetch.
     pub idp_issuers: DashMap<String, NamespacedName>,
@@ -203,6 +205,7 @@ impl ConfigStore {
             request_filters: DashMap::new(),
             identity_providers: DashMap::new(),
             oidc_clients: DashMap::new(),
+            agents: DashMap::new(),
             idp_issuers: DashMap::new(),
             idp_changed: Notify::new(),
             issuer_keys: DashMap::new(),
@@ -1114,18 +1117,31 @@ pub struct ExtAuthPolicyState {
 }
 
 /// An IdentityProvider as the store keeps it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdentityProviderState {
     pub issuer: String,
     /// What portus-idp serves for it, without clients; None while it cannot
     /// serve (upstream secret missing), so it fails closed.
     pub provider: Option<portus_types::idp::Provider>,
     pub allowed_clients: AllowedClientsState,
+    pub allowed_agents: AllowedClientsState,
+    pub allowed_delegation: AllowedClientsState,
 }
 
-/// Which namespaces may register OIDCClients with an IdentityProvider.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An Agent the controller knows. A disabled or no-longer-allowed one stays
+/// here so data planes refuse its live tokens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentState {
+    pub identity_provider: NamespacedName,
+    pub agent: portus_types::idp::Agent,
+    pub enabled: bool,
+}
+
+/// Which namespaces may register OIDCClients (or Agents) with an
+/// IdentityProvider.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum AllowedClientsState {
+    #[default]
     None,
     Same,
     All,

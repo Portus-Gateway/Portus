@@ -28,6 +28,7 @@ pub mod reference_grant;
 pub mod request_body_size_limit_policy;
 pub mod request_filter;
 pub mod identity_provider;
+pub mod agent;
 pub mod oidc_client;
 pub mod retry_policy;
 pub mod secret;

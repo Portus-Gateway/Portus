@@ -1,0 +1,132 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    # A CRD deletion deletes every object of its kind: uninstall keeps them.
+    helm.sh/resource-policy: keep
+  name: agents.portus-gateway.dev
+spec:
+  group: portus-gateway.dev
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Agent ID
+          type: string
+          jsonPath: .status.agentID
+        - name: Accepted
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Accepted")].status
+        - name: Enabled
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Enabled")].status
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            A logical agent registered with an IdentityProvider. Pods running
+            as one of its service accounts get tokens as agent:<namespace>/<name>
+            (service-account login or token exchange); with delegation they may
+            exchange a user's token for one that acts for that user.
+          properties:
+            spec:
+              type: object
+              required: [identityProviderRef, workloads, audiences]
+              properties:
+                identityProviderRef:
+                  type: object
+                  required: [name]
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                workloads:
+                  type: array
+                  description: Service accounts in this namespace that are this agent.
+                  minItems: 1
+                  maxItems: 32
+                  items:
+                    type: object
+                    required: [serviceAccount]
+                    properties:
+                      serviceAccount:
+                        type: string
+                        maxLength: 253
+                audiences:
+                  type: array
+                  description: Resources (absolute URIs) its tokens may be for; agent:<namespace>/<name> lets it hand a delegated token on to that agent.
+                  minItems: 1
+                  maxItems: 32
+                  items:
+                    type: string
+                    maxLength: 2048
+                tools:
+                  type: array
+                  description: MCP tools it may call (exact or prefix.*); a ceiling on what its tokens grant. Empty means no narrowing.
+                  maxItems: 256
+                  items:
+                    type: string
+                    maxLength: 256
+                delegation:
+                  type: object
+                  description: Whether it may act for users (RFC 8693 token exchange). Needs the IdentityProvider's allowedDelegation.
+                  required: [enabled]
+                  properties:
+                    enabled:
+                      type: boolean
+                    groups:
+                      type: array
+                      description: Only for users in one of these groups. Empty allows any user.
+                      items:
+                        type: string
+                    maxScopes:
+                      type: array
+                      description: A delegated token never carries other scopes. Empty means no ceiling beyond the user's.
+                      items:
+                        type: string
+                    maxDepth:
+                      type: integer
+                      minimum: 1
+                      maximum: 5
+                      description: Most nested act claims a delegated token may carry. Default 1.
+                tokenTTL:
+                  type: string
+                  description: Lifetime of its tokens. Default 5m, at most 1h.
+                disabled:
+                  type: boolean
+                  description: Kill switch. No new tokens, and data planes refuse its live ones.
+            status:
+              type: object
+              properties:
+                agentID:
+                  type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+  scope: Namespaced
+  names:
+    plural: agents
+    singular: agent
+    kind: Agent
+    listKind: AgentList
+{{- end }}

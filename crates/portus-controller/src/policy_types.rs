@@ -513,7 +513,7 @@ pub fn is_policy_winner(
 mod crd_manifest_tests {
     use super::*;
     use crate::ai_types::{AIProvider, AIRoute, AIUsagePolicy};
-    use crate::idp_types::{IdentityProvider, OIDCClient};
+    use crate::idp_types::{Agent, IdentityProvider, OIDCClient};
     use kube::Resource;
 
     /// (kind, version) the controller watches, for every Portus CRD.
@@ -523,7 +523,7 @@ mod crd_manifest_tests {
         }
         of!(RateLimitPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy,
             ExtAuthPolicy, RetryPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy, CORSPolicy,
-            TimeoutPolicy, AIProvider, AIRoute, AIUsagePolicy, RequestFilter, IdentityProvider, OIDCClient)
+            TimeoutPolicy, AIProvider, AIRoute, AIUsagePolicy, RequestFilter, IdentityProvider, OIDCClient, Agent)
     }
 
     /// The chart's CRD manifests with the `crds.install` guard stripped.

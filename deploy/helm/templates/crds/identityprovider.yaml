@@ -137,6 +137,42 @@ spec:
                               type: object
                               additionalProperties:
                                 type: string
+                allowedAgents:
+                  type: object
+                  description: Which namespaces may have Agents with this issuer. None when unset.
+                  required: [namespaces]
+                  properties:
+                    namespaces:
+                      type: object
+                      properties:
+                        from:
+                          type: string
+                          enum: [None, Same, Selector, All]
+                        selector:
+                          type: object
+                          properties:
+                            matchLabels:
+                              type: object
+                              additionalProperties:
+                                type: string
+                allowedDelegation:
+                  type: object
+                  description: Which namespaces' Agents may act for users (token exchange). None when unset.
+                  required: [namespaces]
+                  properties:
+                    namespaces:
+                      type: object
+                      properties:
+                        from:
+                          type: string
+                          enum: [None, Same, Selector, All]
+                        selector:
+                          type: object
+                          properties:
+                            matchLabels:
+                              type: object
+                              additionalProperties:
+                                type: string
                 clientIDMetadataDocuments:
                   type: object
                   description: Clients that identify themselves by an https URL serving their metadata (Client ID Metadata Documents, used by MCP clients). Off when unset.

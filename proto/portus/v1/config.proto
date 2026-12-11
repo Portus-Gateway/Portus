@@ -474,6 +474,10 @@ message ExtAuthConfig {
 message IssuerKeys {
   string issuer = 1;
   string jwks_json = 2;
+  // Subjects whose tokens are refused at once, before they expire: disabled
+  // or withdrawn Agents (`agent:<namespace>/<name>`), as `sub` or anywhere in
+  // the `act` chain. Only for issuers the controller serves.
+  repeated string denied_subjects = 3;
 }
 
 message BasicAuthConfig {

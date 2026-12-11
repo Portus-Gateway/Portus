@@ -121,13 +121,32 @@ impl Upstreams {
     /// Verify an ID token, once more with refetched keys if they may have
     /// rotated since they were cached.
     async fn verified_id_token(&self, cached: &Cached, up: &Upstream, token: &str, nonce: Option<&str>, now: u64) -> Result<serde_json::Map<String, Value>, String> {
-        match self.check_id_token(cached, up, token, nonce, now) {
+        let want = Want { what: "upstream ID token", typ: None, audience: &up.client_id, nonce };
+        match check_jwt(cached, up, token, &want, now) {
             Ok(c) => Ok(c),
             Err(_) => {
                 let fresh = self.load(&up.issuer, true).await?;
-                self.check_id_token(&fresh, up, token, nonce, now)
+                check_jwt(&fresh, up, token, &want, now)
             }
         }
+    }
+
+    /// Verify an Identity Assertion JWT Authorization Grant the upstream
+    /// issued for `audience` (this issuer): its claims, which carry `sub`,
+    /// `client_id`, `jti` and `exp`.
+    pub async fn verify_id_jag(&self, up: &Upstream, token: &str, audience: &str, now: u64) -> Result<serde_json::Map<String, Value>, String> {
+        let want = Want { what: "ID-JAG", typ: Some("oauth-id-jag+jwt"), audience, nonce: None };
+        let cached = self.load(&up.issuer, false).await?;
+        let claims = match check_jwt(&cached, up, token, &want, now) {
+            Ok(c) => c,
+            Err(_) => check_jwt(&*self.load(&up.issuer, true).await?, up, token, &want, now)?,
+        };
+        for c in ["sub", "client_id", "jti"] {
+            if !claims.get(c).and_then(Value::as_str).is_some_and(|v| !v.is_empty()) {
+                return Err(format!("ID-JAG has no {c}"));
+            }
+        }
+        Ok(claims)
     }
 
     /// userinfo for `access_token`, if it answers for `sub`; best effort.
@@ -200,35 +219,51 @@ impl Upstreams {
         let refresh_token = body.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
         Ok(Refreshed { claims, refresh_token })
     }
+}
 
-    /// The upstream's ID token, checked: signature, issuer, audience, and the
-    /// nonce we sent (a refresh sends none).
-    fn check_id_token(&self, cached: &Cached, up: &Upstream, token: &str, nonce: Option<&str>, now: u64) -> Result<serde_json::Map<String, Value>, String> {
-        let header = jsonwebtoken::decode_header(token).map_err(|e| format!("upstream ID token: {e}"))?;
-        let jwk = match &header.kid {
-            Some(kid) => cached.jwks.find(kid),
-            None => cached.jwks.keys.first(),
-        }
-        .ok_or("upstream ID token signed with an unknown key")?;
-        let key = jsonwebtoken::DecodingKey::from_jwk(jwk).map_err(|e| format!("upstream key: {e}"))?;
-        if !matches!(header.alg, jsonwebtoken::Algorithm::RS256 | jsonwebtoken::Algorithm::RS384 | jsonwebtoken::Algorithm::RS512 | jsonwebtoken::Algorithm::PS256 | jsonwebtoken::Algorithm::ES256 | jsonwebtoken::Algorithm::ES384 | jsonwebtoken::Algorithm::EdDSA) {
-            return Err(format!("upstream ID token algorithm {:?} not accepted", header.alg));
-        }
-        let mut v = jsonwebtoken::Validation::new(header.alg);
-        v.set_issuer(&[&up.issuer, &cached.discovery.issuer]);
-        v.set_audience(&[&up.client_id]);
-        v.leeway = 60;
-        let claims = jsonwebtoken::decode::<serde_json::Map<String, Value>>(token, &key, &v).map_err(|e| format!("upstream ID token: {e}"))?.claims;
-        if let Some(nonce) = nonce
-            && claims.get("nonce").and_then(Value::as_str) != Some(nonce)
-        {
-            return Err("upstream ID token nonce does not match".into());
-        }
-        if claims.get("iat").and_then(Value::as_u64).is_some_and(|iat| iat > now + 300) {
-            return Err("upstream ID token issued in the future".into());
-        }
-        Ok(claims)
+/// What a JWT from the upstream must be.
+struct Want<'a> {
+    what: &'a str,
+    /// The `typ` header it must carry, if any.
+    typ: Option<&'a str>,
+    audience: &'a str,
+    /// The nonce we sent (a refresh and an ID-JAG carry none).
+    nonce: Option<&'a str>,
+}
+
+/// Check a JWT the upstream signed: key, algorithm, issuer, audience, expiry
+/// and what `want` adds.
+fn check_jwt(cached: &Cached, up: &Upstream, token: &str, want: &Want, now: u64) -> Result<serde_json::Map<String, Value>, String> {
+    let what = want.what;
+    let header = jsonwebtoken::decode_header(token).map_err(|e| format!("{what}: {e}"))?;
+    if let Some(typ) = want.typ
+        && !header.typ.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(typ))
+    {
+        return Err(format!("{what} is not typ {typ}"));
     }
+    let jwk = match &header.kid {
+        Some(kid) => cached.jwks.find(kid),
+        None => cached.jwks.keys.first(),
+    }
+    .ok_or(format!("{what} signed with an unknown key"))?;
+    let key = jsonwebtoken::DecodingKey::from_jwk(jwk).map_err(|e| format!("upstream key: {e}"))?;
+    if !matches!(header.alg, jsonwebtoken::Algorithm::RS256 | jsonwebtoken::Algorithm::RS384 | jsonwebtoken::Algorithm::RS512 | jsonwebtoken::Algorithm::PS256 | jsonwebtoken::Algorithm::ES256 | jsonwebtoken::Algorithm::ES384 | jsonwebtoken::Algorithm::EdDSA) {
+        return Err(format!("{what} algorithm {:?} not accepted", header.alg));
+    }
+    let mut v = jsonwebtoken::Validation::new(header.alg);
+    v.set_issuer(&[&up.issuer, &cached.discovery.issuer]);
+    v.set_audience(&[want.audience]);
+    v.leeway = 60;
+    let claims = jsonwebtoken::decode::<serde_json::Map<String, Value>>(token, &key, &v).map_err(|e| format!("{what}: {e}"))?.claims;
+    if let Some(nonce) = want.nonce
+        && claims.get("nonce").and_then(Value::as_str) != Some(nonce)
+    {
+        return Err(format!("{what} nonce does not match"));
+    }
+    if claims.get("iat").and_then(Value::as_u64).is_some_and(|iat| iat > now + 300) {
+        return Err(format!("{what} issued in the future"));
+    }
+    Ok(claims)
 }
 
 /// `application/x-www-form-urlencoded` for client_secret_basic (RFC 6749 §2.3.1).

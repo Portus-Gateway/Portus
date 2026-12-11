@@ -1259,8 +1259,22 @@ fn compile_issuer_keys(store: &ConfigStore, routes: &[RouteConfig], listeners: &
         .map(|issuer| IssuerKeys {
             issuer: issuer.to_string(),
             jwks_json: store.issuer_keys.get(issuer).and_then(|k| k.jwks_json.clone()).unwrap_or_default(),
+            denied_subjects: denied_agents(store, issuer),
         })
         .collect()
+}
+
+/// Agents of the IdentityProvider serving `issuer` that are disabled or no
+/// longer allowed: data planes refuse their live tokens, sorted.
+fn denied_agents(store: &ConfigStore, issuer: &str) -> Vec<String> {
+    let mut denied: Vec<String> = store
+        .agents
+        .iter()
+        .filter(|a| !a.enabled && store.identity_providers.get(&a.identity_provider).is_some_and(|i| i.issuer == issuer))
+        .map(|a| a.agent.id.clone())
+        .collect();
+    denied.sort();
+    denied
 }
 
 /// A listener's `filters.requests` as the data plane runs them: ExternalAuth
@@ -2584,7 +2598,7 @@ mod tests {
 
     #[test]
     fn an_ai_route_trusting_an_identity_provider_gets_its_issuer_and_keys_from_the_controller() {
-        use crate::store::{AIJwtState, AIProviderState, AIRouteRuleState, AIRouteState, AllowedClientsState, IdentityProviderState};
+        use crate::store::{AIJwtState, AIProviderState, AIRouteRuleState, AIRouteState, IdentityProviderState};
         let store = empty_store();
         let parent = setup_default_gateway(&store);
         let provider = AIProviderState {
@@ -2620,7 +2634,7 @@ mod tests {
         assert_eq!(issuer(&config).as_deref(), Some(""), "an IdentityProvider that does not exist names no issuer, so every token is refused");
         assert!(config.issuer_keys.is_empty());
 
-        store.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), provider: None, allowed_clients: AllowedClientsState::None });
+        store.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
         store.idp_issuers.insert("https://login.example.com".into(), idp);
         keys(&store, "https://login.example.com", Some(r#"{"keys":[]}"#));
         let config = compile_config(&store);
@@ -2628,6 +2642,26 @@ mod tests {
         assert_eq!(config.issuer_keys.iter().map(|k| (k.issuer.as_str(), k.jwks_json.as_str())).collect::<Vec<_>>(), vec![("https://login.example.com", r#"{"keys":[]}"#)]);
         let slice = scope_config(&config, "default", "test-gw");
         assert_eq!(slice.issuer_keys.len(), 1, "the Gateway's data planes get the keys of the issuers its routes trust");
+    }
+
+    #[test]
+    fn a_disabled_agent_of_a_trusted_identity_provider_is_denied_to_the_data_planes() {
+        use crate::store::{AgentState, IdentityProviderState};
+        let store = empty_store();
+        let idp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
+        store.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
+        let agent = |name: &str, enabled: bool| AgentState {
+            identity_provider: idp.clone(),
+            agent: portus_types::idp::Agent { id: format!("agent:apps/{name}"), ..Default::default() },
+            enabled,
+        };
+        store.agents.insert(NamespacedName { namespace: "apps".into(), name: "on".into() }, agent("on", true));
+        store.agents.insert(NamespacedName { namespace: "apps".into(), name: "off".into() }, agent("off", false));
+        let other = NamespacedName { namespace: "portus".into(), name: "other".into() };
+        store.identity_providers.insert(other.clone(), IdentityProviderState { issuer: "https://other.example.com".into(), ..Default::default() });
+        store.agents.insert(NamespacedName { namespace: "apps".into(), name: "x".into() }, AgentState { identity_provider: other, ..agent("x", false) });
+        assert_eq!(denied_agents(&store, "https://login.example.com"), vec!["agent:apps/off".to_string()]);
+        assert!(denied_agents(&store, "https://elsewhere.example.com").is_empty());
     }
 
     #[test]
@@ -8546,7 +8580,7 @@ mod tests {
         store.jwt_auth_policies.insert(nn("api-jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]));
         keys(&store, "https://dex.example.com", Some(r#"{"keys":[1]}"#));
         let mut config = compile_config(&store);
-        config.issuer_keys.push(IssuerKeys { issuer: "https://elsewhere.example.com".to_string(), jwks_json: "{}".to_string() });
+        config.issuer_keys.push(IssuerKeys { issuer: "https://elsewhere.example.com".to_string(), jwks_json: "{}".to_string(), ..Default::default() });
         let mine = scope_config(&config, "default", "test-gw");
         assert_eq!(mine.issuer_keys.iter().map(|k| k.issuer.as_str()).collect::<Vec<_>>(), vec!["https://dex.example.com"]);
         assert!(scope_config(&config, "default", "other-gw").issuer_keys.is_empty());

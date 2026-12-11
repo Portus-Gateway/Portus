@@ -150,7 +150,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS refresh (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, body TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
              CREATE INDEX IF NOT EXISTS refresh_family ON refresh (family);
              CREATE TABLE IF NOT EXISTS consent_pending (id_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (provider, sub, client_id));",
+             CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (provider, sub, client_id));
+             CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires INTEGER NOT NULL);",
         )
         .map_err(e)?;
         // Columns added after the first release of these tables.
@@ -299,6 +300,12 @@ impl Store {
         })
     }
 
+    /// Record a one-time assertion (an ID-JAG's issuer and jti) until it
+    /// expires. False when it was already used.
+    pub fn use_assertion(&self, key: &str, expires: u64) -> R<bool> {
+        self.with(|db| db.execute("INSERT OR IGNORE INTO assertions (key, expires) VALUES (?1, ?2)", params![sha256_hex(key), expires as i64]).map(|n| n == 1))
+    }
+
     pub fn grant(&self, jti: &str, now: u64) -> R<Option<Grant>> {
         let body: Option<String> =
             self.with(|db| db.query_row("SELECT body FROM grants WHERE jti = ?1 AND revoked = 0 AND expires > ?2", params![jti, now as i64], |r| r.get(0)).optional())?;
@@ -362,6 +369,7 @@ impl Store {
             n += db.execute("DELETE FROM families WHERE expires <= ?1", params![now])?;
             n += db.execute("DELETE FROM consent_pending WHERE expires <= ?1", params![now])?;
             n += db.execute("DELETE FROM consents WHERE expires <= ?1", params![now])?;
+            n += db.execute("DELETE FROM assertions WHERE expires <= ?1", params![now])?;
             Ok(n)
         })
     }
@@ -398,6 +406,16 @@ mod tests {
         assert_eq!(s.use_code("nope", 50).unwrap(), CodeUse::Unknown);
         s.put_code("late", &code()).unwrap();
         assert_eq!(s.use_code("late", 100).unwrap(), CodeUse::Unknown, "expired");
+    }
+
+    #[test]
+    fn an_assertion_is_used_once_until_it_expires() {
+        let s = Store::memory().unwrap();
+        assert!(s.use_assertion("https://okta/|j1", 100).unwrap());
+        assert!(!s.use_assertion("https://okta/|j1", 100).unwrap(), "replayed");
+        assert!(s.use_assertion("https://okta/|j2", 100).unwrap());
+        s.purge(101, 0).unwrap();
+        assert!(s.use_assertion("https://okta/|j1", 200).unwrap(), "forgotten once it could no longer be accepted anyway");
     }
 
     #[test]

@@ -68,6 +68,7 @@ rules:
       - aiusagepolicies
       - identityproviders
       - oidcclients
+      - agents
     verbs: ["get", "list", "watch"]
   # Policy CRDs - portus-gateway.dev (status write)
   - apiGroups: ["portus-gateway.dev"]
@@ -91,6 +92,7 @@ rules:
       - aiusagepolicies/status
       - identityproviders/status
       - oidcclients/status
+      - agents/status
     verbs: ["get", "patch", "update"]
   # HTTPRoutes the controller owns: one per IdentityProvider, routing its
   # issuer URL to portus-idp (server-side apply).

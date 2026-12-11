@@ -46,6 +46,43 @@ pub struct Provider {
     /// Documents): exact hosts, `*.suffix` or `*`. Empty: off.
     #[serde(default)]
     pub client_metadata_hosts: Vec<String>,
+    /// Accepted, enabled Agents.
+    #[serde(default)]
+    pub agents: Vec<Agent>,
+}
+
+/// An Agent: a logical agent that workloads may be, what it may reach, and
+/// whether it may act for users.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Agent {
+    /// `agent:<namespace>/<name>`: the `sub` of its own tokens and the
+    /// `act.sub` of tokens it holds for users. Also the audience a user
+    /// token must carry to be exchanged by this agent.
+    pub id: String,
+    /// Kubernetes service accounts that are this agent, `namespace/name`.
+    pub service_accounts: Vec<String>,
+    /// Audiences (resources) its tokens may be for. Another agent's id here
+    /// lets it hand a delegated token on to that agent.
+    pub audiences: Vec<String>,
+    /// MCP tools it may call (exact or `prefix.*`); empty: no narrowing.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Present when it may act for users.
+    #[serde(default)]
+    pub delegation: Option<Delegation>,
+    pub token_ttl_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Delegation {
+    /// Only for users in one of these groups; empty: any user.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// A delegated token never carries other scopes; empty: no ceiling.
+    #[serde(default)]
+    pub max_scopes: Vec<String>,
+    /// Most `act` claims a delegated token may nest.
+    pub max_depth: u32,
 }
 
 fn default_groups_claim() -> String {

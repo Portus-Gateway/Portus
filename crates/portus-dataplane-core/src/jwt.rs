@@ -18,6 +18,8 @@ pub type Claims = serde_json::Map<String, serde_json::Value>;
 /// One issuer's public keys.
 struct IssuerKeys {
     keys: Vec<(Option<String>, Algorithm, DecodingKey)>,
+    /// Subjects refused before their tokens expire (disabled Agents).
+    denied: Vec<Arc<str>>,
 }
 
 /// Every issuer's keys, as the config or key snapshot carried them.
@@ -29,8 +31,13 @@ pub struct Jwks {
 impl Jwks {
     /// Build from `(issuer, jwks_json)` pairs; malformed keys are skipped.
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        Self::from_issuers(entries.into_iter().map(|(i, j)| (i, j, &[][..])))
+    }
+
+    /// As [`Self::from_entries`], with each issuer's denied subjects.
+    pub fn from_issuers<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>) -> Self {
         let mut issuers = HashMap::new();
-        for (issuer, json) in entries {
+        for (issuer, json, denied) in entries {
             let Ok(set) = serde_json::from_str::<JwkSet>(json) else {
                 log::warn!("issuer {issuer}: JWKS is not valid JSON, its tokens will be refused");
                 continue;
@@ -55,13 +62,18 @@ impl Jwks {
                     Some((jwk.common.key_id.clone(), alg, key))
                 })
                 .collect();
-            issuers.insert(Arc::from(issuer), IssuerKeys { keys });
+            issuers.insert(Arc::from(issuer), IssuerKeys { keys, denied: denied.iter().map(|d| Arc::from(d.as_str())).collect() });
         }
         Self { issuers }
     }
 
     pub fn issuer_count(&self) -> usize {
         self.issuers.len()
+    }
+
+    /// Whether `issuer` refuses any subject in `chain` (see [`acting_chain`]).
+    pub fn denies(&self, issuer: &str, chain: &[Arc<str>]) -> bool {
+        self.issuers.get(issuer).is_some_and(|k| !k.denied.is_empty() && chain.iter().any(|c| k.denied.contains(c)))
     }
 
     /// Whether this set has keys for `issuer`.
@@ -116,7 +128,23 @@ pub fn verify_claims(token: &str, issuer: &str, audiences: &[impl ToString], jwk
     if exp <= now_unix_secs {
         return None;
     }
+    if !keys.denied.is_empty() && acting_chain(&claims).iter().any(|c| keys.denied.contains(c)) {
+        return None;
+    }
     Some((claims, exp))
+}
+
+/// Who a token speaks for: its `sub`, then each actor in its (nested)
+/// RFC 8693 `act` claim, outermost first. At most 16 actors.
+pub fn acting_chain(claims: &Claims) -> Vec<Arc<str>> {
+    let mut chain: Vec<Arc<str>> = claims.get("sub").and_then(|s| s.as_str()).map(Arc::from).into_iter().collect();
+    let mut act = claims.get("act");
+    while let Some(a) = act.filter(|_| chain.len() < 17) {
+        let Some(sub) = a.get("sub").and_then(|s| s.as_str()) else { break };
+        chain.push(Arc::from(sub));
+        act = a.get("act");
+    }
+    chain
 }
 
 /// The bearer token of an `Authorization` value (`Bearer` in any case).
@@ -229,6 +257,30 @@ fn claim_value(v: &serde_json::Value) -> Option<HeaderValue> {
         other => scalar(other)?,
     };
     HeaderValue::from_str(&text).ok()
+}
+
+#[cfg(test)]
+mod deny_tests {
+    use super::tests::{issuer_keys, now, token};
+    use super::*;
+
+    #[test]
+    fn a_denied_subject_is_refused_as_sub_or_anywhere_in_the_act_chain() {
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://login.example.com";
+        let denied = vec!["agent:apps/rogue".to_string()];
+        let set = Jwks::from_issuers([(iss, jwks.as_str(), denied.as_slice())]);
+        let none: &[String] = &[];
+        let ok = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60, "act": { "sub": "agent:apps/good" } }));
+        let (claims, _) = verify_claims(&ok, iss, none, &set, now()).unwrap();
+        assert_eq!(acting_chain(&claims).iter().map(|c| c.as_ref()).collect::<Vec<_>>(), ["alice", "agent:apps/good"]);
+        let own = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/rogue", "exp": now() + 60 }));
+        assert!(verify_claims(&own, iss, none, &set, now()).is_none());
+        let nested = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60, "act": { "sub": "agent:apps/good", "act": { "sub": "agent:apps/rogue" } } }));
+        assert!(verify_claims(&nested, iss, none, &set, now()).is_none());
+        assert!(set.denies(iss, &[Arc::from("agent:apps/rogue")]));
+        assert!(!set.denies("https://other", &[Arc::from("agent:apps/rogue")]));
+    }
 }
 
 #[cfg(test)]

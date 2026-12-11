@@ -1683,7 +1683,7 @@ pub fn apply_config(mut config: portus_types::CompiledConfig, state: &ProxyState
         lb_signatures: new_lb_signatures,
         federations: build_federations_from_proto(&config.mcp_federations),
         budget_policies: budget_policies_from_proto(&config.routes),
-        jwks: Arc::new(crate::jwt::Jwks::from_entries(config.issuer_keys.iter().map(|k| (k.issuer.as_str(), k.jwks_json.as_str())))),
+        jwks: Arc::new(crate::jwt::Jwks::from_issuers(config.issuer_keys.iter().map(|k| (k.issuer.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice())))),
     }));
     state.l4_config.store(Arc::new(new_l4));
 
@@ -6725,8 +6725,8 @@ mod tests {
             version: 1,
             routes: vec![RouteConfig { auth: Some(auth), ..backend_route("gw", "api", 80) }],
             issuer_keys: vec![
-                portus_types::IssuerKeys { issuer: "https://dex.example.com".to_string(), jwks_json: jwks },
-                portus_types::IssuerKeys { issuer: "https://down.example.com".to_string(), jwks_json: String::new() },
+                portus_types::IssuerKeys { issuer: "https://dex.example.com".to_string(), jwks_json: jwks, ..Default::default() },
+                portus_types::IssuerKeys { issuer: "https://down.example.com".to_string(), jwks_json: String::new(), ..Default::default() },
             ],
             ..Default::default()
         };

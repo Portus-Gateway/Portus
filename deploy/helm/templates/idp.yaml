@@ -2,7 +2,9 @@
 {{- /*
 portus-idp, the OpenID provider: one replica (the single writer of its SQLite
 file), Recreate so two never share the volume. It reads one Secret, the
-configuration the controller writes (portus-idp-config); nothing else.
+configuration the controller writes (portus-idp-config), and asks the API
+server who a service-account token belongs to (TokenReview) when an Agent
+logs in.
 */ -}}
 apiVersion: v1
 kind: ServiceAccount
@@ -38,6 +40,34 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ include "portus-gateway.idpServiceName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "portus-gateway.idpServiceName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}-tokenreview
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}-tokenreview
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "portus-gateway.idpServiceName" . }}-tokenreview
 subjects:
   - kind: ServiceAccount
     name: {{ include "portus-gateway.idpServiceName" . }}

@@ -11,6 +11,7 @@
 //!   the Secret the controller writes; watched. Or `IDP_CONFIG_FILE`: a file
 //!   with the same JSON, re-read every few seconds (local runs and tests).
 
+mod agents;
 mod cimd;
 mod config;
 mod jwt;
@@ -18,6 +19,7 @@ mod metrics;
 mod oidc;
 mod store;
 mod upstream;
+mod workload;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,7 +101,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
     let http = portus_types::jwks::client_builder().timeout(Duration::from_secs(10)).build()?;
-    let app = Arc::new(App::new(store::Store::open(&db_path)?, upstream::Upstreams::new(http)));
+    // Workload logins ask the API server (TokenReview); local runs have none.
+    let workloads = match kube::Client::try_default().await {
+        Ok(c) => workload::Workloads::Kube(c),
+        Err(e) => {
+            log::info!("no Kubernetes API ({e}): Agents cannot log in");
+            workload::Workloads::Off
+        }
+    };
+    let app = Arc::new(App::new(store::Store::open(&db_path)?, upstream::Upstreams::new(http), workloads));
     log::info!("portus-idp store at {}", db_path.display());
 
     match std::env::var("IDP_CONFIG_FILE").ok().filter(|v| !v.is_empty()) {

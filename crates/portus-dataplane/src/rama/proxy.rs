@@ -324,10 +324,11 @@ impl ProxyService {
                     match (ai.jwt.as_ref(), bearer) {
                         (Some(policy), Some(token)) if looks_like_jwt(token) => {
                             via_jwt = true;
-                            // A Portus IdentityProvider's keys come with the config;
-                            // other issuers' with the ledger's key snapshot.
+                            // A Portus IdentityProvider's keys (and its denied agents)
+                            // come with the config; other issuers' with the ledger's
+                            // key snapshot.
                             let config = self.snapshot.load();
-                            let jwks = if keys.jwks.has(&policy.issuer) { &keys.jwks } else { config.jwks.as_ref() };
+                            let jwks = if config.jwks.has(&policy.issuer) { config.jwks.as_ref() } else { &keys.jwks };
                             ledger.tokens.get_or_verify(token, policy, jwks, unix_now()).ok_or(Refusal::Unauthenticated)
                         }
                         _ => authorize(&keys, &request_headers, Access::Other, unix_now()).cloned(),
@@ -352,6 +353,10 @@ impl ProxyService {
                     (key_token_limit, key_call_limit) = (info.token_limit, info.call_limit);
                     if let Some(policy) = ai.on_behalf_of.as_ref() {
                         on_behalf_of = policy.user(&Headers(req.headers()), &info).map(str::to_string);
+                    }
+                    // A delegated token: the agent is charged, the user is the subject.
+                    if on_behalf_of.is_none() {
+                        on_behalf_of = info.acting_for.as_deref().map(str::to_string);
                     }
                 }
                 Err(refusal) => {

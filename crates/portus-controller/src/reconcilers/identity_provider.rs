@@ -31,7 +31,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{ReconcileContext, ReconcileError};
-use crate::idp_types::{IdentityProvider, IdentityProviderSpec};
+use crate::idp_types::{AllowedClients, IdentityProvider, IdentityProviderSpec};
 use crate::status;
 use crate::store::{AllowedClientsState, ConfigStore, Event, IdentityProviderState, IssuerKeysState, NamespacedName};
 
@@ -85,6 +85,8 @@ pub struct ValidSpec {
     pub refresh_ttl: u64,
     pub revalidate: bool,
     pub allowed_clients: AllowedClientsState,
+    pub allowed_agents: AllowedClientsState,
+    pub allowed_delegation: AllowedClientsState,
     /// Client ID Metadata Document hosts; empty: off.
     pub client_metadata_hosts: Vec<String>,
 }
@@ -178,20 +180,27 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
     let session_ttl = duration_secs(tokens.session_ttl.as_deref(), DEFAULT_SESSION_TTL, MAX_SESSION_TTL, "tokens.sessionTTL")?;
     let refresh_ttl = duration_secs(tokens.refresh_ttl.as_deref(), DEFAULT_REFRESH_TTL, MAX_REFRESH_TTL, "tokens.refreshTTL")?;
     let revalidate = up.revalidate_on_refresh.unwrap_or(true);
-    let allowed_clients = match spec.allowed_clients.as_ref().map(|a| (a.namespaces.from.as_deref().unwrap_or("None"), &a.namespaces.selector)) {
-        None | Some(("None", _)) => AllowedClientsState::None,
-        Some(("Same", _)) => AllowedClientsState::Same,
-        Some(("All", _)) => AllowedClientsState::All,
-        Some(("Selector", Some(sel))) if !sel.match_labels.is_empty() => AllowedClientsState::Selector(sel.match_labels.clone()),
-        Some(("Selector", _)) => return Err("allowedClients from Selector needs selector.matchLabels".into()),
-        Some((other, _)) => return Err(format!("allowedClients.namespaces.from {other:?} is not None, Same, Selector or All")),
-    };
+    let allowed_clients = allowed_namespaces(spec.allowed_clients.as_ref(), "allowedClients")?;
+    let allowed_agents = allowed_namespaces(spec.allowed_agents.as_ref(), "allowedAgents")?;
+    let allowed_delegation = allowed_namespaces(spec.allowed_delegation.as_ref(), "allowedDelegation")?;
     let client_metadata_hosts = match &spec.client_id_metadata_documents {
         None => Vec::new(),
         Some(c) if c.allowed_hosts.is_empty() => return Err("clientIDMetadataDocuments.allowedHosts must name at least one host (or \"*\")".into()),
         Some(c) => c.allowed_hosts.iter().map(|h| valid_host_pattern(h)).collect::<Result<_, _>>()?,
     };
-    Ok(ValidSpec { issuer, host, path, upstream_issuer, scopes, groups_claim, access_ttl, id_ttl, session_ttl, refresh_ttl, revalidate, allowed_clients, client_metadata_hosts })
+    Ok(ValidSpec { issuer, host, path, upstream_issuer, scopes, groups_claim, access_ttl, id_ttl, session_ttl, refresh_ttl, revalidate, allowed_clients, allowed_agents, allowed_delegation, client_metadata_hosts })
+}
+
+/// Which namespaces an `allowed*` field lets in; absent means none.
+fn allowed_namespaces(a: Option<&AllowedClients>, field: &str) -> Result<AllowedClientsState, String> {
+    Ok(match a.map(|a| (a.namespaces.from.as_deref().unwrap_or("None"), &a.namespaces.selector)) {
+        None | Some(("None", _)) => AllowedClientsState::None,
+        Some(("Same", _)) => AllowedClientsState::Same,
+        Some(("All", _)) => AllowedClientsState::All,
+        Some(("Selector", Some(sel))) if !sel.match_labels.is_empty() => AllowedClientsState::Selector(sel.match_labels.clone()),
+        Some(("Selector", _)) => return Err(format!("{field} from Selector needs selector.matchLabels")),
+        Some((other, _)) => return Err(format!("{field}.namespaces.from {other:?} is not None, Same, Selector or All")),
+    })
 }
 
 /// A host pattern for client id URLs: a lower-case DNS name, `*.` and a DNS
@@ -456,6 +465,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                         keys: keys.clone(),
                         clients: Vec::new(),
                         client_metadata_hosts: valid.client_metadata_hosts.clone(),
+                        agents: Vec::new(),
                     })
                 }
                 (Err(why), _) | (_, Err(why)) => {
@@ -478,7 +488,14 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                 }
                 None => conditions.push(cond("Programmed", false, "NotDeployed", "portus-idp is not deployed (chart value idp.enabled)")),
             }
-            publish(&ctx.store, &key, IdentityProviderState { issuer: valid.issuer.clone(), provider, allowed_clients: valid.allowed_clients.clone() });
+            publish(&ctx.store, &key, IdentityProviderState {
+                    issuer: valid.issuer.clone(),
+                    provider,
+                    allowed_clients: valid.allowed_clients.clone(),
+                    allowed_agents: valid.allowed_agents.clone(),
+                    allowed_delegation: valid.allowed_delegation.clone(),
+                },
+            );
             conditions
         }
     };
@@ -518,6 +535,8 @@ pub fn build_config(store: &ConfigStore) -> IdpConfig {
             let idp_key = e.key().clone();
             p.clients = store.oidc_clients.iter().filter(|c| c.identity_provider == idp_key).map(|c| c.client.clone()).collect();
             p.clients.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+            p.agents = store.agents.iter().filter(|a| a.identity_provider == idp_key && a.enabled).map(|a| a.agent.clone()).collect();
+            p.agents.sort_by(|a, b| a.id.cmp(&b.id));
             Some(p)
         })
         .collect();
@@ -571,7 +590,7 @@ pub async fn bundle_loop(store: Arc<ConfigStore>, client: kube::Client) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::idp_types::{AllowedClients, AllowedNamespaces, LabelSelector, SecretKeyRef, TokensSpec, UpstreamOidcSpec, UpstreamSpec};
+    use crate::idp_types::{AllowedNamespaces, LabelSelector, SecretKeyRef, TokensSpec, UpstreamOidcSpec, UpstreamSpec};
 
     pub(crate) fn spec() -> IdentityProviderSpec {
         IdentityProviderSpec {
@@ -746,6 +765,7 @@ mod tests {
             issuer: issuer.into(),
             provider: Some(Provider { key: "portus/corp".into(), issuer: issuer.into(), keys, ..Default::default() }),
             allowed_clients: AllowedClientsState::All,
+            ..Default::default()
         }
     }
 

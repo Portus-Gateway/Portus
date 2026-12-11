@@ -28,8 +28,8 @@ codes and issued tokens) in the release namespace.
 
 | | |
 |---|---|
-| Flows | Authorization code, refresh token. PKCE S256 (required for public clients; on by default for confidential ones) |
-| Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients and Client ID Metadata Document clients) |
+| Flows | Authorization code, refresh token. PKCE S256 (required for public clients; on by default for confidential ones). Without a browser: client credentials, token exchange (RFC 8693) and JWT bearer with an ID-JAG (see [Agents and services](#agents-and-services)) |
+| Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients and Client ID Metadata Document clients); Agents: a Kubernetes service-account token as a JWT client assertion (RFC 7523) |
 | Clients | `OIDCClient`s, and (opt-in) clients identified by a metadata-document URL, as MCP clients are |
 | Tokens | RS256. Access token is a JWT (`typ: at+jwt`, RFC 9068), `aud` = `resource` if given, else the client id. ID token with `nonce`, `auth_time`, `at_hash`, `azp` |
 | Endpoints | discovery (`/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`), `/keys`, `/authorize` (GET, POST), `/token`, `/userinfo` (GET, POST), `/revoke` (RFC 7009), `/logout` (RP-Initiated Logout, GET, POST), `/consent` |
@@ -85,6 +85,15 @@ spec:
           login.example.com/clients: "true"
   clientIDMetadataDocuments:      # optional: MCP clients, see below
     allowedHosts: [claude.ai, "*.example.com"]
+  allowedAgents:                  # which namespaces may have Agents: None by default
+    namespaces:
+      from: Selector
+      selector:
+        matchLabels:
+          login.example.com/agents: "true"
+  allowedDelegation:              # which of those may act for users: None by default
+    namespaces:
+      from: Same
 ```
 
 Register `https://login.example.com/callback` as the redirect URI of the
@@ -223,6 +232,144 @@ it shows a page. A hint that does not verify, or a return address without a
 hint, gets an error page and no logout. Refresh-token families survive logout
 (that is what `offline_access` asks for); revoke them at `/revoke`.
 
+## Agents and services
+
+Three grants issue tokens without a browser.
+
+| Grant | Who calls | Token |
+|---|---|---|
+| `client_credentials` | a Confidential OIDCClient (its secret) or an Agent | for the caller itself: `sub` is the client id or `agent:<namespace>/<name>` |
+| `urn:ietf:params:oauth:grant-type:token-exchange` (RFC 8693) | an Agent with delegation | acts for the user whose token it presents: `sub` is the user, `act.sub` the Agent |
+| `urn:ietf:params:oauth:grant-type:jwt-bearer` with an ID-JAG | a Confidential OIDCClient or an Agent with delegation | for the user the upstream's Identity Assertion JWT Authorization Grant names (an Agent's acts for the user) |
+
+None of them issues a refresh or ID token, and `openid` and
+`offline_access` are refused.
+
+### Agent
+
+An `Agent` is a logical agent: the pods running as one of its service accounts
+are it, wherever they run in its namespace. Several workloads can be one
+agent.
+
+```yaml
+apiVersion: portus-gateway.dev/v1alpha1
+kind: Agent
+metadata:
+  name: triage
+  namespace: support
+spec:
+  identityProviderRef: {name: login, namespace: portus}
+  workloads:
+    - serviceAccount: triage-bot        # in this namespace
+  audiences:                            # what its tokens may be for
+    - https://mcp.example.com/mcp
+    - agent:support/escalation          # may hand a delegated token on to this Agent
+  tools: ["github.read*", "jira.*"]     # a ceiling on the MCP tools its tokens grant
+  delegation:
+    enabled: true                       # needs the IdentityProvider's allowedDelegation
+    groups: [support]                   # only for users in one of these groups
+    maxScopes: [github.read, jira.write]
+    maxDepth: 1                         # most nested act claims; default 1, at most 5
+  tokenTTL: 5m                          # default 5m, at most 1h
+  disabled: false                       # the kill switch
+```
+
+Its status carries `agentID` (`agent:support/triage`), `Accepted` and
+`Enabled`. An Agent its IdentityProvider does not allow (`allowedAgents`, or
+`allowedDelegation` when delegation is on) is `Accepted=False NotAllowed`.
+
+### Logging in as an Agent
+
+The pod mounts a projected service-account token whose audience is the
+issuer, and presents it as its client assertion. portus-idp asks the API
+server who it belongs to (TokenReview, which also checks that the pod still
+exists); a pod's default API token is for another audience and is refused.
+
+```yaml
+volumes:
+  - name: portus-token
+    projected:
+      sources:
+        - serviceAccountToken:
+            path: token
+            audience: https://login.example.com
+            expirationSeconds: 600
+```
+
+```sh
+curl -s https://login.example.com/token \
+  -d grant_type=client_credentials \
+  -d resource=https://mcp.example.com/mcp \
+  -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+  --data-urlencode client_assertion@/var/run/portus/token
+```
+
+`resource` must be one of the Agent's `audiences`; it may be left out when
+there is only one. When a service account is named by several Agents, send
+`client_id=agent:<namespace>/<name>` to pick one.
+
+### Acting for a user
+
+A user's access token can be exchanged only by the Agent it was issued for:
+the user's client asks for it with `resource=agent:<namespace>/<name>`. The
+Agent trades it:
+
+```sh
+curl -s https://login.example.com/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  -d subject_token="$USER_TOKEN" \
+  -d subject_token_type=urn:ietf:params:oauth:token-type:access_token \
+  -d resource=https://mcp.example.com/mcp \
+  -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+  --data-urlencode client_assertion@/var/run/portus/token
+```
+
+The result only narrows what the user's token allowed:
+
+- `scope`: what was asked for, else all the user's scopes, never beyond the
+  user's token nor `delegation.maxScopes`. An explicit ask beyond either is
+  `invalid_scope`.
+- `agent_tools`: the Agent's `tools`, intersected with those of every Agent
+  earlier in the chain.
+- `exp`: the Agent's `tokenTTL`, never later than the user's token.
+- the user must be in `delegation.groups` when it is set, and the user's token
+  must not be revoked.
+
+A delegated token whose audience is another Agent (one of the first Agent's
+`audiences`) can be exchanged again by that Agent: its `act` nests the
+first (`{"sub": "agent:support/escalation", "act": {"sub": "agent:support/triage"}}`).
+Each Agent's `maxDepth` bounds the nesting; an Agent cannot appear twice in a
+chain, and every Agent in it must still be enabled.
+
+### ID-JAG
+
+With an Identity Assertion JWT Authorization Grant from the upstream (draft
+`oauth-identity-assertion-authz-grant`: `typ: oauth-id-jag+jwt`, `aud` this
+issuer, `client_id` the caller's id), a client gets a token for the user
+without a browser:
+
+```sh
+-d grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer -d assertion="$ID_JAG"
+```
+
+The assertion is verified with the upstream's keys and used once. Its `scope`
+is a ceiling, its `resource` the default audience. An Agent's token acts for
+the user, under the same delegation rules as an exchange.
+
+### On the data planes
+
+- A delegated token charges the Agent and names the user: on an AIRoute the
+  ledger row's key is the Agent and its `on_behalf_of` is the user, as with
+  `auth.onBehalfOf`.
+- `agent_tools` caps the tools a `tools/call` may name, whatever the token's
+  scopes or groups grant.
+- A disabled Agent, or one its IdentityProvider no longer allows, is refused
+  at once: the controller sends the data planes its id, and a token whose
+  `sub` or any `act` is that Agent is rejected, cached or not. Deleting an
+  Agent stops new tokens; the ones it holds run out within `tokenTTL`.
+- portus-idp logs every token it issues without a browser with the
+  workload's service account and pod, the `act` chain and its depth.
+
 ## Protecting a route with the issuer's tokens
 
 ```yaml
@@ -275,9 +422,11 @@ configuration) and `/metrics` on port 8081:
 | `portus_idp_revocations_total{kind}` | Tokens revoked at `/revoke`: `access_token`, `refresh_token` |
 | `portus_idp_logouts_total{result}` | Logouts: `ok`, `redirected`, `refused` |
 | `portus_idp_consents_total{decision}` | Consent page answers: `allowed`, `denied` |
+| `portus_idp_agent_tokens_total{grant}` | Tokens without a browser: `client_credentials`, `token_exchange`, `id_jag` |
 
 Each login, refresh and logout is logged with its `sub` and client; a revoked
 family is logged with the reason.
 
 It reads one Secret, `portus-idp-config`, which the controller writes; its Role
-allows nothing else.
+allows nothing else. A ClusterRole lets it create TokenReviews, to check an
+Agent's service-account token.

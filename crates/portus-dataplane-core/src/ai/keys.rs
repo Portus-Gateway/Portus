@@ -36,6 +36,12 @@ pub struct KeyInfo {
     pub call_limit: u64,
     /// Labels, sorted by key, for trust rules (`label:owner=hub`).
     pub labels: Arc<[(String, String)]>,
+    /// For a delegated OAuth token (RFC 8693 `act`): the user the agent
+    /// acts for. The key is then the agent, as with `onBehalfOf`.
+    pub acting_for: Option<Arc<str>>,
+    /// An Agent's tools (`agent_tools` claim of a Portus token): a ceiling
+    /// on `allowed_tools`, whatever its scopes or groups grant. Empty: none.
+    pub tool_ceiling: Arc<[String]>,
 }
 
 impl KeyInfo {
@@ -119,6 +125,8 @@ impl KeySet {
                         l.sort();
                         Arc::from(l)
                     },
+                    acting_for: None,
+                    tool_ceiling: Arc::from(Vec::new()),
                 },
             );
         }
@@ -239,9 +247,10 @@ pub fn check_access(info: &KeyInfo, access: Access<'_>) -> Result<(), Refusal> {
                 return Err(Refusal::ModelNotAllowed);
             }
         }
-        Access::ToolCall(tool) if !info.allowed_tools.is_empty() => {
+        Access::ToolCall(tool) if !info.allowed_tools.is_empty() || !info.tool_ceiling.is_empty() => {
             let Some(t) = tool else { return Err(Refusal::ToolNotAllowed) };
-            if !tool_allowed(&info.allowed_tools, t) {
+            let within = |list: &[String]| list.is_empty() || tool_allowed(list, t);
+            if !within(&info.allowed_tools) || !within(&info.tool_ceiling) {
                 return Err(Refusal::ToolNotAllowed);
             }
         }
