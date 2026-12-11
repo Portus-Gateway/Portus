@@ -302,6 +302,16 @@ async fn workload_cas(client: &kube::Client, namespace: &str, refs: &[(String, S
     (cas, errors)
 }
 
+/// ResolvedRefs=True: what resolved, so an operator can see the workload
+/// CAs were read without reading logs.
+fn resolved_message(workload_cas: usize) -> String {
+    match workload_cas {
+        0 => "Upstream secret and signing keys resolved".into(),
+        1 => "Upstream secret, signing keys and 1 workload CA resolved".into(),
+        n => format!("Upstream secret, signing keys and {n} workload CAs resolved"),
+    }
+}
+
 pub fn generate_key(now: u64, sign_from: u64) -> Result<SigningKey, String> {
     let pair = KeyPair::generate(KeySize::Rsa2048).map_err(|_| "RSA key generation failed".to_string())?;
     let der = aws_lc_rs::encoding::AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&pair).map_err(|_| "PKCS#8 encoding failed".to_string())?;
@@ -518,7 +528,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                 (Ok(secret), Ok((keys, token_key))) => {
                     // Workload CAs that do not resolve stop certificate logins only.
                     conditions.push(match ca_errors.is_empty() {
-                        true => cond("ResolvedRefs", true, "ResolvedRefs", "Upstream secret and signing keys resolved"),
+                        true => cond("ResolvedRefs", true, "ResolvedRefs", &resolved_message(cas.len())),
                         false => cond("ResolvedRefs", false, "InvalidRef", &format!("workloadCertificates: {}", ca_errors.join("; "))),
                     });
                     Some(Provider {
@@ -713,6 +723,13 @@ mod tests {
         assert!(bad(&|s| s.tokens = Some(TokensSpec { access_ttl: Some("2d".into()), ..Default::default() })).contains("accessTTL"));
         assert!(bad(&|s| s.tokens = Some(TokensSpec { id_ttl: Some("25h".into()), ..Default::default() })).contains("between"));
         assert!(bad(&|s| s.allowed_clients = Some(AllowedClients { namespaces: AllowedNamespaces { from: Some("Selector".into()), selector: None } })).contains("matchLabels"));
+    }
+
+    #[test]
+    fn resolved_refs_says_how_many_workload_cas_were_read() {
+        assert_eq!(resolved_message(0), "Upstream secret and signing keys resolved");
+        assert!(resolved_message(1).contains("1 workload CA resolved"));
+        assert!(resolved_message(2).contains("2 workload CAs"));
     }
 
     #[test]
