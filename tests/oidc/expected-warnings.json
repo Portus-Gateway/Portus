@@ -3,7 +3,7 @@
     "test-name": "oidcc-scope-email",
     "variant": "*",
     "configuration-filename": "*",
-    "current-block": "Verify authorization endpoint response",
+    "current-block": "*",
     "condition": "EnsureIdTokenDoesNotContainEmailForScopeEmail",
     "expected-result": "warning",
     "comment": "Scope claims are also put in the ID token: Kubernetes OIDC auth and most apps read email and groups from it (as from Dex)."
@@ -12,7 +12,7 @@
     "test-name": "oidcc-alternate-happy-flow",
     "variant": "*",
     "configuration-filename": "*",
-    "current-block": "Verify authorization endpoint response",
+    "current-block": "*",
     "condition": "EnsureIdTokenDoesNotContainEmailForScopeEmail",
     "expected-result": "warning",
     "comment": "Scope claims are also put in the ID token: Kubernetes OIDC auth and most apps read email and groups from it (as from Dex)."
@@ -21,7 +21,7 @@
     "test-name": "oidcc-ensure-request-with-acr-values-succeeds",
     "variant": "*",
     "configuration-filename": "*",
-    "current-block": "Verify authorization endpoint response",
+    "current-block": "*",
     "condition": "ValidateIdTokenACRClaimAgainstAcrValuesRequest",
     "expected-result": "warning",
     "comment": "acr is not issued."
@@ -30,7 +30,7 @@
     "test-name": "oidcc-claims-essential",
     "variant": "*",
     "configuration-filename": "*",
-    "current-block": "Userinfo endpoint tests",
+    "current-block": "*",
     "condition": "EnsureUserInfoContainsName",
     "expected-result": "warning",
     "comment": "The claims request parameter is not supported (claims_parameter_supported: false)."
