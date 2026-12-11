@@ -422,7 +422,9 @@ curl -s -u "$CLIENT_ID:$CLIENT_SECRET" https://login.example.com/token \
   -d resource=agent:support/triage
 ```
 
-The app is not an actor: the chain reads user → Agent. The Agent must allow
+The app is not an actor: the chain reads user → Agent. It is named
+instead: the token it gets, and every token the Agent (and any Agent after
+it) exchanges it for, carries `handoff_by: <the app's client id>`. The Agent must allow
 delegation, the subject must be the user's own token issued to this client
 (not one already meant for an Agent), and the result lives no longer than
 the Agent's `tokenTTL` (default 5m) or the user token, whichever ends first. With

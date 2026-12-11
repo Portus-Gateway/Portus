@@ -418,6 +418,10 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
     if !tools.is_empty() {
         extra.insert("agent_tools".into(), json!(tools));
     }
+    // The client that handed the user over stays named down the chain.
+    if let Some(by) = claims.get("handoff_by").filter(|v| v.is_string()) {
+        extra.insert("handoff_by".into(), by.clone());
+    }
     issue(app, p, Issue { grant: "token_exchange", sub, client_id: &agent.id, audience, scope, ttl, user: user_grant.claims, extra, typed: true, workload: Some(workload) }, now)
 }
 
@@ -478,7 +482,10 @@ fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client
     if ttl == 0 {
         return bad("subject_token has expired");
     }
-    issue(app, p, Issue { grant: "token_exchange", sub, client_id: &c.client_id, audience: target, scope, ttl, user: user_grant.claims, extra: Map::new(), typed: true, workload: None }, now)
+    // Not an actor (act is for Agents and their depth), but named: tokens
+    // down the chain say which client handed the user over.
+    let extra = Map::from_iter([("handoff_by".to_string(), json!(c.client_id))]);
+    issue(app, p, Issue { grant: "token_exchange", sub, client_id: &c.client_id, audience: target, scope, ttl, user: user_grant.claims, extra, typed: true, workload: None }, now)
 }
 
 /// JWT bearer with an ID-JAG from the upstream: a token for the user it

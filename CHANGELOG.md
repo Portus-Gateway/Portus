@@ -6,7 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-11
+
 ### Added
+- Tokens from an OIDCClient's hand-off to an Agent, and every token exchanged from them down the chain, carry `handoff_by: <client id>`: the client is named without becoming an actor in `act`.
 - `IdentityProvider.spec.claims.sources.<claim>` names where each standard user claim comes from (`IDToken`, `AccessToken` or `UserInfo`); `claims.groups.source` takes `UserInfo` too. A claim with a source comes only from there. `upstream.oidc.accessTokenAudience` optionally checks the upstream access token's `aud`.
 
 ### Changed
