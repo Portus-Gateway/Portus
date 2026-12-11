@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The OpenID Connect conformance run against an IdentityProvider on k3d.
 # Needs: Portus installed with idp.enabled, the conformance suite's source
-# (OIDF_SRC, for its plan runner) and docker. Plans: Basic OP + Config OP.
+# (OIDF_SRC, for its plan runner) and docker. Plans: Basic OP, Config OP and
+# RP-Initiated Logout OP.
 set -euo pipefail
 cd "$(dirname "$0")"
 OIDF_SRC=${OIDF_SRC:?path to a checkout of gitlab.com/openid/conformance-suite}
@@ -51,6 +52,7 @@ docker run --rm --network "$NET" -v "$OIDF_SRC/scripts:/scripts:ro" -v "$WORK:/w
   -e CONFORMANCE_SERVER=https://localhost.emobix.co.uk:8443/ -e CONFORMANCE_SERVER_MTLS=https://localhost.emobix.co.uk:8444/ \
   -e CONFORMANCE_DEV_MODE=1 python:3.12-slim sh -c "pip install -q httpx pyparsing 2>/dev/null && cd /scripts && python run-test-plan.py --export-dir /work/results --expected-failures-file /oidc/expected-warnings.json --expected-skips-file /oidc/expected-skips.json \
     'oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]' /work/config.json \
-    'oidcc-config-certification-test-plan' /work/config.json" | tee "$WORK/run.log" || status=$?
+    'oidcc-config-certification-test-plan' /work/config.json \
+    'oidcc-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]' /work/config.json" | tee "$WORK/run.log" || status=$?
 echo "results: $WORK"
 exit "${status:-0}"

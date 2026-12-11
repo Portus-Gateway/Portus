@@ -55,6 +55,10 @@ pub struct UpstreamOidcSpec {
     /// Scopes asked of the upstream; `openid` is always added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
+    /// Ask the upstream again on every refresh (default true). Needs the
+    /// upstream to issue refresh tokens (Okta: the `offline_access` scope).
+    #[serde(rename = "revalidateOnRefresh", default, skip_serializing_if = "Option::is_none")]
+    pub revalidate_on_refresh: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -84,6 +88,9 @@ pub struct TokensSpec {
     pub id_ttl: Option<String>,
     #[serde(rename = "sessionTTL", default, skip_serializing_if = "Option::is_none")]
     pub session_ttl: Option<String>,
+    /// How long a refresh-token family lives from its login. Default 30d.
+    #[serde(rename = "refreshTTL", default, skip_serializing_if = "Option::is_none")]
+    pub refresh_ttl: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -142,6 +149,9 @@ pub struct OIDCClientSpec {
     /// into. Default `<name>-oidc`.
     #[serde(rename = "secretName", default, skip_serializing_if = "Option::is_none")]
     pub secret_name: Option<String>,
+    /// Where RP-initiated logout may return the browser to (exact match).
+    #[serde(rename = "postLogoutRedirectURIs", default, skip_serializing_if = "Vec::is_empty")]
+    pub post_logout_redirect_uris: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

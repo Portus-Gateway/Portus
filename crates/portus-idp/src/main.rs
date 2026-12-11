@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
@@ -99,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
     let http = portus_types::jwks::client_builder().timeout(Duration::from_secs(10)).build()?;
-    let app = Arc::new(App { runtime: ArcSwap::from_pointee(Runtime::empty()), store: store::Store::open(&db_path)?, upstreams: upstream::Upstreams::new(http) });
+    let app = Arc::new(App::new(store::Store::open(&db_path)?, upstream::Upstreams::new(http)));
     log::info!("portus-idp store at {}", db_path.display());
 
     match std::env::var("IDP_CONFIG_FILE").ok().filter(|v| !v.is_empty()) {

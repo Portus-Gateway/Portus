@@ -1,6 +1,7 @@
 //! The upstream OpenID provider logins are handed to (Okta, Keycloak, ...):
 //! its discovery document and keys, the authorization request portus-idp
-//! sends the browser to, and the code exchange and ID-token check on return.
+//! sends the browser to, the code exchange and ID-token check on return, and
+//! the refresh that re-asks it whether a user may still log in.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -42,6 +43,26 @@ pub struct Login {
     /// The upstream's claims (ID token, then userinfo for what it lacked).
     pub claims: serde_json::Map<String, Value>,
     pub auth_time: Option<u64>,
+    /// The upstream's refresh token, when it gave one.
+    pub refresh_token: Option<String>,
+}
+
+/// The upstream's answer to a refresh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refreshed {
+    /// Fresh claims, when the upstream sent an ID token or answered userinfo.
+    pub claims: Option<serde_json::Map<String, Value>>,
+    /// A new refresh token, when the upstream rotated it.
+    pub refresh_token: Option<String>,
+}
+
+/// Why a refresh at the upstream did not succeed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RefreshError {
+    /// The upstream said no (the user or grant is gone): stop the family.
+    Refused(String),
+    /// The upstream could not be asked: try again later.
+    Unavailable(String),
 }
 
 impl Upstreams {
@@ -81,50 +102,108 @@ impl Upstreams {
         Ok(self.load(&up.issuer, false).await?.discovery.clone())
     }
 
-    /// Exchange the upstream's code and verify its ID token.
-    pub async fn finish(&self, up: &Upstream, code: &str, redirect_uri: &str, verifier: &str, nonce: &str, now: u64) -> Result<Login, String> {
-        let cached = self.load(&up.issuer, false).await?;
-        let form = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri), ("code_verifier", verifier)];
+    /// POST to the upstream's token endpoint as its client. Ok carries the
+    /// HTTP status and the JSON body; Err means no usable answer.
+    async fn token_request(&self, cached: &Cached, up: &Upstream, form: &[(&str, &str)]) -> Result<(reqwest::StatusCode, Value), String> {
         let resp = self
             .http
             .post(&cached.discovery.token_endpoint)
             .basic_auth(form_encode(&up.client_id), Some(form_encode(&up.client_secret)))
-            .form(&form)
+            .form(form)
             .send()
             .await
             .map_err(|e| format!("upstream token endpoint: {e}"))?;
         let status = resp.status();
-        let body: Value = serde_json::from_str(&resp.text().await.map_err(|e| e.to_string())?).map_err(|e| format!("upstream token response: {e}"))?;
+        let body = serde_json::from_str(&resp.text().await.map_err(|e| e.to_string())?).map_err(|e| format!("upstream token response (HTTP {status}): {e}"))?;
+        Ok((status, body))
+    }
+
+    /// Verify an ID token, once more with refetched keys if they may have
+    /// rotated since they were cached.
+    async fn verified_id_token(&self, cached: &Cached, up: &Upstream, token: &str, nonce: Option<&str>, now: u64) -> Result<serde_json::Map<String, Value>, String> {
+        match self.check_id_token(cached, up, token, nonce, now) {
+            Ok(c) => Ok(c),
+            Err(_) => {
+                let fresh = self.load(&up.issuer, true).await?;
+                self.check_id_token(&fresh, up, token, nonce, now)
+            }
+        }
+    }
+
+    /// userinfo for `access_token`, if it answers for `sub`; best effort.
+    async fn userinfo(&self, cached: &Cached, access_token: &str, sub: &str) -> Option<serde_json::Map<String, Value>> {
+        let url = cached.discovery.userinfo_endpoint.as_ref()?;
+        let resp = self.http.get(url).bearer_auth(access_token).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        match serde_json::from_str::<Value>(&resp.text().await.ok()?).ok()? {
+            Value::Object(info) if info.get("sub").and_then(Value::as_str) == Some(sub) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// Exchange the upstream's code and verify its ID token.
+    pub async fn finish(&self, up: &Upstream, code: &str, redirect_uri: &str, verifier: &str, nonce: &str, now: u64) -> Result<Login, String> {
+        let cached = self.load(&up.issuer, false).await?;
+        let form = [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri), ("code_verifier", verifier)];
+        let (status, body) = self.token_request(&cached, up, &form).await?;
         if !status.is_success() {
             return Err(format!("upstream token endpoint: HTTP {status}: {}", body.get("error").and_then(Value::as_str).unwrap_or("?")));
         }
         let id_token = body.get("id_token").and_then(Value::as_str).ok_or("upstream returned no id_token")?;
-        let mut claims = match self.check_id_token(&cached, up, id_token, nonce, now) {
-            Ok(c) => c,
-            Err(_) => {
-                // Keys may have rotated since they were cached: once more with fresh ones.
-                let fresh = self.load(&up.issuer, true).await?;
-                self.check_id_token(&fresh, up, id_token, nonce, now)?
-            }
-        };
-        // userinfo fills in what the ID token left out; best effort.
-        if let (Some(url), Some(at)) = (&cached.discovery.userinfo_endpoint, body.get("access_token").and_then(Value::as_str))
-            && let Ok(resp) = self.http.get(url).bearer_auth(at).send().await
-            && resp.status().is_success()
-            && let Ok(text) = resp.text().await
-            && let Ok(Value::Object(info)) = serde_json::from_str::<Value>(&text)
-            && info.get("sub") == claims.get("sub")
+        let mut claims = self.verified_id_token(&cached, up, id_token, Some(nonce), now).await?;
+        let sub = claims.get("sub").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("upstream ID token has no sub")?.to_string();
+        // userinfo fills in what the ID token left out.
+        if let Some(at) = body.get("access_token").and_then(Value::as_str)
+            && let Some(info) = self.userinfo(&cached, at, &sub).await
         {
             for (k, v) in info {
                 claims.entry(k).or_insert(v);
             }
         }
-        let sub = claims.get("sub").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("upstream ID token has no sub")?.to_string();
         let auth_time = claims.get("auth_time").and_then(Value::as_u64);
-        Ok(Login { sub, claims, auth_time })
+        let refresh_token = body.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
+        Ok(Login { sub, claims, auth_time, refresh_token })
     }
 
-    fn check_id_token(&self, cached: &Cached, up: &Upstream, token: &str, nonce: &str, now: u64) -> Result<serde_json::Map<String, Value>, String> {
+    /// Ask the upstream again for `sub` with its refresh token. A refused
+    /// refresh (`invalid_grant`, or the client no longer allowed) means the
+    /// user may not log in any more.
+    pub async fn refresh(&self, up: &Upstream, refresh_token: &str, sub: &str, now: u64) -> Result<Refreshed, RefreshError> {
+        let cached = self.load(&up.issuer, false).await.map_err(RefreshError::Unavailable)?;
+        let form = [("grant_type", "refresh_token"), ("refresh_token", refresh_token)];
+        let (status, body) = self.token_request(&cached, up, &form).await.map_err(RefreshError::Unavailable)?;
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(RefreshError::Unavailable(format!("upstream token endpoint: HTTP {status}")));
+        }
+        if !status.is_success() {
+            return Err(RefreshError::Refused(format!("upstream refused the refresh: HTTP {status}: {}", body.get("error").and_then(Value::as_str).unwrap_or("?"))));
+        }
+        let mut claims = match body.get("id_token").and_then(Value::as_str) {
+            Some(t) => Some(self.verified_id_token(&cached, up, t, None, now).await.map_err(RefreshError::Refused)?),
+            None => None,
+        };
+        if let Some(c) = &claims
+            && c.get("sub").and_then(Value::as_str) != Some(sub)
+        {
+            return Err(RefreshError::Refused("upstream refresh named another subject".into()));
+        }
+        if let Some(at) = body.get("access_token").and_then(Value::as_str)
+            && let Some(info) = self.userinfo(&cached, at, sub).await
+        {
+            let c = claims.get_or_insert_with(|| serde_json::Map::from_iter([("sub".to_string(), Value::String(sub.to_string()))]));
+            for (k, v) in info {
+                c.entry(k).or_insert(v);
+            }
+        }
+        let refresh_token = body.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
+        Ok(Refreshed { claims, refresh_token })
+    }
+
+    /// The upstream's ID token, checked: signature, issuer, audience, and the
+    /// nonce we sent (a refresh sends none).
+    fn check_id_token(&self, cached: &Cached, up: &Upstream, token: &str, nonce: Option<&str>, now: u64) -> Result<serde_json::Map<String, Value>, String> {
         let header = jsonwebtoken::decode_header(token).map_err(|e| format!("upstream ID token: {e}"))?;
         let jwk = match &header.kid {
             Some(kid) => cached.jwks.find(kid),
@@ -140,7 +219,9 @@ impl Upstreams {
         v.set_audience(&[&up.client_id]);
         v.leeway = 60;
         let claims = jsonwebtoken::decode::<serde_json::Map<String, Value>>(token, &key, &v).map_err(|e| format!("upstream ID token: {e}"))?.claims;
-        if claims.get("nonce").and_then(Value::as_str) != Some(nonce) {
+        if let Some(nonce) = nonce
+            && claims.get("nonce").and_then(Value::as_str) != Some(nonce)
+        {
             return Err("upstream ID token nonce does not match".into());
         }
         if claims.get("iat").and_then(Value::as_u64).is_some_and(|iat| iat > now + 300) {
@@ -195,7 +276,7 @@ mod tests {
             jwks_uri: "https://up/keys".into(),
             userinfo_endpoint: None,
         };
-        let up = Upstream { issuer: "https://up".into(), client_id: "c id".into(), client_secret: "s".into(), scopes: vec!["openid".into(), "email".into()] };
+        let up = Upstream { issuer: "https://up".into(), client_id: "c id".into(), client_secret: "s".into(), revalidate: true, scopes: vec!["openid".into(), "email".into()] };
         let url = authorize_url(&d, &up, "https://login/callback", "st", "no", "ch", true, Some(0), Some("a@b"));
         assert!(url.starts_with("https://up/authorize?response_type=code&client_id=c+id&redirect_uri=https%3A%2F%2Flogin%2Fcallback&scope=openid+email&state=st&nonce=no&code_challenge=ch&code_challenge_method=S256"), "{url}");
         assert!(url.ends_with("&prompt=login&max_age=0&login_hint=a%40b"), "{url}");

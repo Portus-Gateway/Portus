@@ -89,6 +89,9 @@ spec:
                           description: Scopes asked of the upstream; openid is always added.
                           items:
                             type: string
+                        revalidateOnRefresh:
+                          type: boolean
+                          description: Ask the upstream again on every refresh (default true). Needs upstream refresh tokens (Okta - the offline_access scope).
                 claims:
                   type: object
                   properties:
@@ -111,6 +114,10 @@ spec:
                       pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
                     sessionTTL:
                       type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                    refreshTTL:
+                      type: string
+                      description: How long a refresh-token family lives from its login. Default 720h, at most 2160h.
                       pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
                 allowedClients:
                   type: object

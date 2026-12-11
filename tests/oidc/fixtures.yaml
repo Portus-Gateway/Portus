@@ -52,7 +52,7 @@ spec:
       clientSecretRef:
         name: oidc-upstream
         key: client-secret
-      scopes: [openid, profile, email]
+      scopes: [openid, profile, email, offline_access]
   allowedClients:
     namespaces:
       from: All
@@ -70,6 +70,8 @@ spec:
   requirePKCE: false
   redirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/callback
+  postLogoutRedirectURIs:
+    - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
 ---
 apiVersion: portus-gateway.dev/v1alpha1
 kind: OIDCClient
@@ -84,6 +86,8 @@ spec:
   requirePKCE: false
   redirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/callback
+  postLogoutRedirectURIs:
+    - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
 ---
 apiVersion: portus-gateway.dev/v1alpha1
 kind: OIDCClient
@@ -98,3 +102,5 @@ spec:
   requirePKCE: false
   redirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/callback
+  postLogoutRedirectURIs:
+    - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect

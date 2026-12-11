@@ -14,7 +14,14 @@
 //!    session and resumes the client's request.
 //! 3. `/token` authenticates the client, uses the code once (a replay revokes
 //!    what it produced), checks the redirect URI and PKCE, and signs an
-//!    access token (`at+jwt`) and an ID token.
+//!    access token (`at+jwt`) and an ID token; with `offline_access`, also a
+//!    refresh token.
+//!
+//! Refresh tokens are opaque and rotate on every use; a rotated-away token
+//! presented again revokes its whole family. With `revalidate` on, each
+//! refresh first asks the upstream (with the upstream's own refresh token,
+//! kept encrypted) whether the user may still log in, and fails closed.
+//! `/revoke` is RFC 7009; `/logout` is OpenID RP-Initiated Logout.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,8 +40,8 @@ use subtle::ConstantTimeEq;
 use crate::config::{ProviderRt, Runtime};
 use crate::jwt;
 use crate::metrics::METRICS;
-use crate::store::{Code, CodeUse, Grant, Pending, Session, Store};
-use crate::upstream::{self, Upstreams};
+use crate::store::{Code, CodeUse, Grant, Pending, RefreshGrant, RefreshState, Session, Store};
+use crate::upstream::{self, RefreshError, Upstreams};
 
 /// Authorization codes live this long.
 pub const CODE_TTL: u64 = 60;
@@ -45,6 +52,22 @@ pub struct App {
     pub runtime: ArcSwap<Runtime>,
     pub store: Store,
     pub upstreams: Upstreams,
+    /// One refresh at a time per family, so the upstream never sees its
+    /// refresh token twice (which it may treat as theft).
+    refreshing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl App {
+    pub fn new(store: Store, upstreams: Upstreams) -> Self {
+        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, refreshing: std::sync::Mutex::new(HashMap::new()) }
+    }
+
+    fn family_lock(&self, family: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.refreshing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Drop locks nobody holds or waits on, so the map stays small.
+        map.retain(|_, l| Arc::strong_count(l) > 1);
+        map.entry(family.to_string()).or_default().clone()
+    }
 }
 
 pub fn now() -> u64 {
@@ -268,14 +291,17 @@ pub fn discovery(p: &ProviderRt) -> Response {
         "token_endpoint": p.url("/token"),
         "userinfo_endpoint": p.url("/userinfo"),
         "jwks_uri": p.url("/keys"),
+        "revocation_endpoint": p.url("/revoke"),
+        "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
+        "end_session_endpoint": p.url("/logout"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],
-        "scopes_supported": ["openid", "profile", "email", "address", "phone", "groups"],
+        "scopes_supported": ["openid", "profile", "email", "address", "phone", "groups", "offline_access"],
         "claims_supported": ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "at_hash", "azp", "name", "family_name", "given_name", "middle_name", "nickname",
             "preferred_username", "profile", "picture", "website", "gender", "birthdate", "zoneinfo", "locale", "updated_at", "email", "email_verified", "address",
             "phone_number", "phone_number_verified", "groups"],
@@ -440,6 +466,7 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
         claims: Value::Object(user_claims(&login.claims, &p.cfg.groups_claim)),
         auth_time: login.auth_time.filter(|t| *t <= now).unwrap_or(now),
         expires: now + p.cfg.session_ttl_secs,
+        upstream_refresh: if p.cfg.upstream.revalidate { login.refresh_token.as_deref().and_then(|t| p.seal(t)) } else { None },
     };
     let sid = random_token();
     if let Err(e) = app.store.put_session(&sid, &session) {
@@ -454,7 +481,7 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
 
 fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, cookies: Vec<String>) -> Response {
     let Some(client) = p.cfg.client(&req.client_id) else { return error_page(StatusCode::BAD_REQUEST, "The client is no longer registered.") };
-    if !client.allowed_groups.is_empty() && !groups(&session.claims).iter().any(|g| client.allowed_groups.iter().any(|a| a == g)) {
+    if !in_allowed_groups(client, &session.claims) {
         log::info!("{}: sub={} is in none of client {}'s allowedGroups", p.cfg.key, session.sub, client.client_id);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application", &cookies);
     }
@@ -471,6 +498,7 @@ fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, c
         claims: session.claims.clone(),
         auth_time: session.auth_time,
         expires: now() + CODE_TTL,
+        upstream_refresh: session.upstream_refresh.clone(),
     };
     if let Err(e) = app.store.put_code(&code, &grant) {
         log::error!("{}: {e}", p.cfg.key);
@@ -511,7 +539,68 @@ fn authenticate(p: &ProviderRt, headers: &HeaderMap, form: &HashMap<String, Stri
     }
 }
 
-fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response {
+/// What one token response is about.
+struct Mint<'a> {
+    client_id: &'a str,
+    sub: &'a str,
+    scope: &'a str,
+    claims: &'a Value,
+    auth_time: u64,
+    audience: &'a str,
+    nonce: Option<&'a str>,
+    family: Option<&'a str>,
+}
+
+/// Sign an access token (and an ID token with `openid`), and record the
+/// access token for userinfo and revocation: the response body and its jti.
+fn mint(app: &App, p: &ProviderRt, m: &Mint, now: u64) -> Result<(Value, String), String> {
+    let jti = random_token();
+    let access_exp = now + p.cfg.access_ttl_secs;
+    let access_claims = json!({
+        "iss": p.cfg.issuer, "sub": m.sub, "aud": m.audience, "client_id": m.client_id, "scope": m.scope,
+        "iat": now, "exp": access_exp, "jti": jti, "auth_time": m.auth_time,
+    });
+    let access = jwt::sign(p, "at+jwt", &access_claims, now)?;
+    let mut response = json!({ "access_token": access, "token_type": "Bearer", "expires_in": p.cfg.access_ttl_secs, "scope": m.scope });
+    if has_scope(m.scope, "openid") {
+        let mut id = scoped_claims(m.claims, m.scope);
+        let digest = Sha256::digest(access.as_bytes());
+        for (k, v) in [
+            ("iss", json!(p.cfg.issuer)),
+            ("sub", json!(m.sub)),
+            ("aud", json!(m.client_id)),
+            ("azp", json!(m.client_id)),
+            ("iat", json!(now)),
+            ("exp", json!(now + p.cfg.id_ttl_secs)),
+            ("auth_time", json!(m.auth_time)),
+            ("at_hash", json!(b64url(&digest[..16]))),
+        ] {
+            id.insert(k.into(), v);
+        }
+        if let Some(n) = m.nonce {
+            id.insert("nonce".into(), json!(n));
+        }
+        response["id_token"] = json!(jwt::sign(p, "JWT", &Value::Object(id), now)?);
+    }
+    let stored = Grant { provider: p.cfg.key.clone(), scope: m.scope.to_string(), claims: with_sub(m.claims, m.sub), expires: access_exp };
+    app.store.put_grant(&jti, &stored, m.family)?;
+    Ok((response, jti))
+}
+
+fn has_scope(scope: &str, want: &str) -> bool {
+    scope.split(' ').any(|s| s == want)
+}
+
+fn in_allowed_groups(client: &portus_types::idp::Client, claims: &Value) -> bool {
+    client.allowed_groups.is_empty() || groups(claims).iter().any(|g| client.allowed_groups.iter().any(|a| a == g))
+}
+
+fn server_error(p: &ProviderRt, e: &str) -> Response {
+    log::error!("{}: {e}", p.cfg.key);
+    token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again")
+}
+
+async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response {
     let form = match params(body) {
         Ok(f) => f,
         Err(e) => return token_error(StatusCode::BAD_REQUEST, "invalid_request", &e),
@@ -520,26 +609,30 @@ fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response
         Ok(id) => id,
         Err(r) => return r,
     };
-    if form.get("grant_type").map(String::as_str) != Some("authorization_code") {
-        return token_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "only authorization_code is supported");
+    match form.get("grant_type").map(String::as_str) {
+        Some("authorization_code") => code_grant(app, p, &form, &client_id),
+        Some("refresh_token") => refresh_grant(app, p, &form, &client_id).await,
+        None => token_error(StatusCode::BAD_REQUEST, "invalid_request", "grant_type is required"),
+        Some(_) => token_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "only authorization_code and refresh_token are supported"),
     }
+}
+
+fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_id: &str) -> Response {
     let Some(code) = form.get("code") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "code is required") };
     let now = now();
     let grant = match app.store.use_code(code, now) {
         Ok(CodeUse::Fresh(g)) => g,
-        Ok(CodeUse::Reused(jtis)) => {
+        Ok(CodeUse::Reused { jtis, family }) => {
             METRICS.code_replays.inc();
-            log::warn!("{}: authorization code replayed; revoking {} token(s) it produced", p.cfg.key, jtis.len());
-            if let Err(e) = app.store.revoke(&jtis) {
+            log::warn!("{}: authorization code replayed; revoking {} token(s) and the refresh family it produced", p.cfg.key, jtis.len());
+            let revoked = app.store.revoke(&jtis).and_then(|()| family.map_or(Ok(()), |f| app.store.revoke_family(&f)));
+            if let Err(e) = revoked {
                 log::error!("{}: {e}", p.cfg.key);
             }
             return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the code was already used");
         }
         Ok(CodeUse::Unknown) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the code is unknown or expired"),
-        Err(e) => {
-            log::error!("{}: {e}", p.cfg.key);
-            return token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again");
-        }
+        Err(e) => return server_error(p, &e),
     };
     if grant.provider != p.cfg.key || grant.client_id != client_id {
         return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the code was issued to another client");
@@ -555,55 +648,239 @@ fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response
     let audience = match (&grant.resource, form.get("resource")) {
         (Some(a), Some(b)) if a != b => return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource differs from the authorization request"),
         (Some(a), _) | (None, Some(a)) => a.clone(),
-        (None, None) => client_id.clone(),
+        (None, None) => client_id.to_string(),
     };
-    let jti = random_token();
-    let access_exp = now + p.cfg.access_ttl_secs;
-    let access_claims = json!({
-        "iss": p.cfg.issuer, "sub": grant.sub, "aud": audience, "client_id": client_id, "scope": grant.scope,
-        "iat": now, "exp": access_exp, "jti": jti, "auth_time": grant.auth_time,
-    });
-    let access = match jwt::sign(p, "at+jwt", &access_claims, now) {
-        Ok(t) => t,
-        Err(e) => {
-            log::error!("{}: {e}", p.cfg.key);
-            return token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "tokens could not be signed");
-        }
-    };
-    let mut response = json!({ "access_token": access, "token_type": "Bearer", "expires_in": p.cfg.access_ttl_secs, "scope": grant.scope });
-    if grant.scope.split(' ').any(|s| s == "openid") {
-        let mut id = scoped_claims(&grant.claims, &grant.scope);
-        let digest = Sha256::digest(access.as_bytes());
-        for (k, v) in [
-            ("iss", json!(p.cfg.issuer)),
-            ("sub", json!(grant.sub)),
-            ("aud", json!(client_id)),
-            ("azp", json!(client_id)),
-            ("iat", json!(now)),
-            ("exp", json!(now + p.cfg.id_ttl_secs)),
-            ("auth_time", json!(grant.auth_time)),
-            ("at_hash", json!(b64url(&digest[..16]))),
-        ] {
-            id.insert(k.into(), v);
-        }
-        if let Some(n) = &grant.nonce {
-            id.insert("nonce".into(), json!(n));
-        }
-        match jwt::sign(p, "JWT", &Value::Object(id), now) {
-            Ok(t) => response["id_token"] = json!(t),
-            Err(e) => {
-                log::error!("{}: {e}", p.cfg.key);
-                return token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "tokens could not be signed");
-            }
-        }
+    // A refresh token with offline_access; with revalidation on, only when
+    // the upstream gave one to revalidate with.
+    let family = (has_scope(&grant.scope, "offline_access") && (!p.cfg.upstream.revalidate || grant.upstream_refresh.is_some())).then(random_token);
+    if has_scope(&grant.scope, "offline_access") && family.is_none() {
+        log::warn!("{}: no refresh token for client {}: the upstream gave none to revalidate with (ask it for offline_access)", p.cfg.key, client_id);
     }
-    let stored = Grant { provider: p.cfg.key.clone(), scope: grant.scope.clone(), claims: with_sub(&grant.claims, &grant.sub), expires: access_exp };
-    if let Err(e) = app.store.put_grant(&jti, &stored).and_then(|()| app.store.code_issued(code, std::slice::from_ref(&jti))) {
-        log::error!("{}: {e}", p.cfg.key);
-        return token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again");
+    let m = Mint {
+        client_id,
+        sub: &grant.sub,
+        scope: &grant.scope,
+        claims: &grant.claims,
+        auth_time: grant.auth_time,
+        audience: &audience,
+        nonce: grant.nonce.as_deref(),
+        family: family.as_deref(),
+    };
+    let (mut response, jti) = match mint(app, p, &m, now) {
+        Ok(r) => r,
+        Err(e) => return server_error(p, &e),
+    };
+    if let Some(family) = &family {
+        let token = random_token();
+        let rg = RefreshGrant {
+            provider: p.cfg.key.clone(),
+            client_id: client_id.to_string(),
+            sub: grant.sub.clone(),
+            scope: grant.scope.clone(),
+            claims: grant.claims.clone(),
+            auth_time: grant.auth_time,
+            resource: grant.resource.clone().or_else(|| form.get("resource").cloned()),
+        };
+        if let Err(e) = app.store.put_family(family, now + p.cfg.refresh_ttl_secs, grant.upstream_refresh.as_deref(), &token, &rg) {
+            return server_error(p, &e);
+        }
+        response["refresh_token"] = json!(token);
+    }
+    if let Err(e) = app.store.code_issued(code, std::slice::from_ref(&jti), family.as_deref()) {
+        return server_error(p, &e);
     }
     METRICS.tokens.inc();
     json_response(StatusCode::OK, &response)
+}
+
+/// End a refresh family because of `why`, and say so.
+fn end_family(app: &App, p: &ProviderRt, family: &str, result: &str, why: &str) -> Response {
+    METRICS.refreshes.with_label_values(&[result]).inc();
+    log::warn!("{}: refresh family revoked: {why}", p.cfg.key);
+    if let Err(e) = app.store.revoke_family(family) {
+        log::error!("{}: {e}", p.cfg.key);
+    }
+    token_error(StatusCode::BAD_REQUEST, "invalid_grant", why)
+}
+
+async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_id: &str) -> Response {
+    let Some(token) = form.get("refresh_token") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "refresh_token is required") };
+    let now = now();
+    let family = match app.store.peek_refresh(token, now) {
+        Ok(RefreshState::Live(rec)) => rec.family,
+        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Ok(RefreshState::Unknown) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token is unknown, expired or revoked"),
+        Err(e) => return server_error(p, &e),
+    };
+    // Serialise refreshes of one family, then look again: a racing refresh
+    // may have rotated this token meanwhile.
+    let lock = app.family_lock(&family);
+    let _held = lock.lock().await;
+    let rec = match app.store.peek_refresh(token, now) {
+        Ok(RefreshState::Live(rec)) => rec,
+        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Ok(RefreshState::Unknown) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token is unknown, expired or revoked"),
+        Err(e) => return server_error(p, &e),
+    };
+    let mut grant = rec.grant;
+    if grant.provider != p.cfg.key || grant.client_id != client_id {
+        return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token was issued to another client");
+    }
+    let scope = match form.get("scope") {
+        Some(asked) if asked.split(' ').filter(|s| !s.is_empty()).all(|s| has_scope(&grant.scope, s)) => asked.split(' ').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "),
+        Some(_) => return token_error(StatusCode::BAD_REQUEST, "invalid_scope", "scope exceeds the original grant"),
+        None => grant.scope.clone(),
+    };
+    let audience = match (&grant.resource, form.get("resource")) {
+        (Some(a), Some(b)) if a != b => return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource differs from the original grant"),
+        (Some(a), _) => a.clone(),
+        (None, Some(_)) => return token_error(StatusCode::BAD_REQUEST, "invalid_target", "the original grant named no resource"),
+        (None, None) => client_id.to_string(),
+    };
+    let mut upstream_refresh = None;
+    if p.cfg.upstream.revalidate {
+        let Some(sealed) = &rec.upstream_refresh else { return end_family(app, p, &family, "upstream_refused", "nothing to revalidate the login with") };
+        let Some(up_token) = p.open(sealed) else { return end_family(app, p, &family, "upstream_refused", "the upstream refresh token could not be read") };
+        match app.upstreams.refresh(&p.cfg.upstream, &up_token, &grant.sub, now).await {
+            Ok(r) => {
+                if let Some(c) = r.claims {
+                    grant.claims = Value::Object(user_claims(&c, &p.cfg.groups_claim));
+                }
+                upstream_refresh = r.refresh_token.as_deref().and_then(|t| p.seal(t));
+            }
+            Err(RefreshError::Refused(e)) => return end_family(app, p, &family, "upstream_refused", &format!("the upstream no longer accepts this login ({e})")),
+            Err(RefreshError::Unavailable(e)) => {
+                METRICS.refreshes.with_label_values(&["upstream_unavailable"]).inc();
+                log::warn!("{}: refresh for sub={} deferred: {e}", p.cfg.key, grant.sub);
+                return token_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "the upstream identity provider cannot be reached; retry later");
+            }
+        }
+    }
+    let Some(client) = p.cfg.client(client_id) else { return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the client is no longer registered") };
+    if !in_allowed_groups(client, &grant.claims) {
+        return end_family(app, p, &family, "denied", "the user is in none of the client's allowed groups");
+    }
+    let new_token = random_token();
+    match app.store.rotate_refresh(token, &new_token, &family, &grant, upstream_refresh.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Err(e) => return server_error(p, &e),
+    }
+    let m = Mint { client_id, sub: &grant.sub, scope: &scope, claims: &grant.claims, auth_time: grant.auth_time, audience: &audience, nonce: None, family: Some(&family) };
+    let (mut response, _) = match mint(app, p, &m, now) {
+        Ok(r) => r,
+        Err(e) => return server_error(p, &e),
+    };
+    response["refresh_token"] = json!(new_token);
+    METRICS.refreshes.with_label_values(&["ok"]).inc();
+    METRICS.tokens.inc();
+    log::info!("{}: refresh sub={} for client {}", p.cfg.key, grant.sub, client_id);
+    json_response(StatusCode::OK, &response)
+}
+
+/// RFC 7009. Unknown tokens, and tokens of another client, are answered
+/// 200 like any other so the endpoint reveals nothing.
+fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response {
+    let form = match params(body) {
+        Ok(f) => f,
+        Err(e) => return token_error(StatusCode::BAD_REQUEST, "invalid_request", &e),
+    };
+    let client_id = match authenticate(p, headers, &form) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let Some(token) = form.get("token") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "token is required") };
+    let result = if let Ok(claims) = jwt::verify(p, token, "at+jwt") {
+        match claims.get("jti").and_then(Value::as_str) {
+            Some(jti) if claims.get("client_id").and_then(Value::as_str) == Some(client_id.as_str()) => {
+                METRICS.revocations.with_label_values(&["access_token"]).inc();
+                app.store.revoke(&[jti.to_string()])
+            }
+            _ => Ok(()),
+        }
+    } else {
+        match app.store.refresh_owner(token) {
+            Ok(Some((family, owner))) if owner == client_id => {
+                METRICS.revocations.with_label_values(&["refresh_token"]).inc();
+                log::info!("{}: client {} revoked a refresh family", p.cfg.key, client_id);
+                app.store.revoke_family(&family)
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    };
+    match result {
+        Ok(()) => json_response(StatusCode::OK, &json!({})),
+        Err(e) => server_error(p, &e),
+    }
+}
+
+/// A page the user sees after logging out.
+fn logged_out_page(cookies: &[String]) -> Response {
+    let body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Logged out</title></head><body><h1>Logged out</h1><p>You have been logged out.</p></body></html>";
+    let mut r = respond(StatusCode::OK, "text/html; charset=utf-8", body);
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    for c in cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            r.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    r
+}
+
+/// OpenID RP-Initiated Logout 1.0. The browser's session ends; the user is
+/// sent back to `post_logout_redirect_uri` only when an ID token we issued
+/// names the client and the URI is registered for it, else shown a page.
+fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Response {
+    let refuse = |msg: &str| {
+        METRICS.logouts.with_label_values(&["refused"]).inc();
+        error_page(StatusCode::BAD_REQUEST, msg)
+    };
+    let q = match params(raw) {
+        Ok(q) => q,
+        Err(e) => return refuse(&e),
+    };
+    let hint = match q.get("id_token_hint").map(|t| jwt::verify_hint(p, t)) {
+        None => None,
+        Some(Ok(c)) => Some(c),
+        Some(Err(_)) => return refuse("The logout request carries an ID token this issuer did not sign."),
+    };
+    let hint_client = hint.as_ref().and_then(|c| c.get("azp").or_else(|| c.get("aud")).and_then(Value::as_str));
+    if let (Some(asked), Some(h)) = (q.get("client_id"), hint_client)
+        && asked != h
+    {
+        return refuse("The logout request names another client than its ID token.");
+    }
+    let target = match q.get("post_logout_redirect_uri") {
+        None => None,
+        Some(uri) => {
+            let Some(client_id) = hint_client else { return refuse("A logout that returns to the application needs its id_token_hint.") };
+            match p.cfg.client(client_id) {
+                Some(c) if c.post_logout_redirect_uris.iter().any(|u| u == uri) => Some(uri),
+                _ => return refuse("The post_logout_redirect_uri is not registered for this client."),
+            }
+        }
+    };
+    if let Some(sid) = cookie(headers, &session_cookie_name(p)) {
+        if let Ok(Some(s)) = app.store.session(sid, &p.cfg.key, now()) {
+            log::info!("{}: logout sub={}", p.cfg.key, s.sub);
+        }
+        if let Err(e) = app.store.delete_session(sid) {
+            log::error!("{}: {e}", p.cfg.key);
+        }
+    }
+    let clear = vec![set_cookie(p, &session_cookie_name(p), "", 0)];
+    match target {
+        Some(uri) => {
+            METRICS.logouts.with_label_values(&["redirected"]).inc();
+            let state: Vec<(&str, &str)> = q.get("state").map(|s| vec![("state", s.as_str())]).unwrap_or_default();
+            redirect(&if state.is_empty() { uri.clone() } else { with_query(uri, &state) }, &clear)
+        }
+        None => {
+            METRICS.logouts.with_label_values(&["ok"]).inc();
+            logged_out_page(&clear)
+        }
+    }
 }
 
 fn with_sub(claims: &Value, sub: &str) -> Value {
@@ -666,9 +943,12 @@ pub async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, heade
         ("/authorize", &Method::GET) => authorize(&app, &p, query, &headers).await,
         ("/authorize", &Method::POST) => authorize(&app, &p, &form(), &headers).await,
         ("/callback", &Method::GET) => callback(&app, &p, query, &headers).await,
-        ("/token", &Method::POST) => token(&app, &p, &headers, &form()),
+        ("/token", &Method::POST) => token(&app, &p, &headers, &form()).await,
+        ("/revoke", &Method::POST) => revoke(&app, &p, &headers, &form()),
         ("/userinfo", &Method::GET | &Method::POST) => userinfo(&app, &p, &headers, &method, &form()),
-        ("/.well-known/openid-configuration" | "/.well-known/oauth-authorization-server" | "/keys" | "/authorize" | "/callback" | "/token" | "/userinfo", _) => {
+        ("/logout", &Method::GET) => logout(&app, &p, query, &headers),
+        ("/logout", &Method::POST) => logout(&app, &p, &form(), &headers),
+        ("/.well-known/openid-configuration" | "/.well-known/oauth-authorization-server" | "/keys" | "/authorize" | "/callback" | "/token" | "/revoke" | "/userinfo" | "/logout", _) => {
             respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "method not allowed")
         }
         _ => respond(StatusCode::NOT_FOUND, "text/plain", "not found"),
@@ -688,10 +968,24 @@ mod tests {
     const ISSUER: &str = "https://login.example.com";
     const REDIRECT: &str = "https://notes.example.com/cb";
 
+    /// How the mock upstream answers a refresh.
+    #[derive(Default)]
+    struct MockCtl {
+        /// Refuse refreshes (the user was removed upstream).
+        refuse: bool,
+        /// Answer refreshes with 503.
+        down: bool,
+        /// Claims for refreshed ID tokens instead of the login's.
+        claims: Option<Value>,
+        /// The upstream refresh tokens portus-idp sent back.
+        seen: Vec<String>,
+    }
+
     /// An upstream OpenID provider on a real port. Its "code" is the claims
     /// it should put in the ID token, base64url JSON, so a test can log in as
-    /// anyone. Its token endpoint checks portus-idp's client credentials.
-    async fn mock_upstream() -> String {
+    /// anyone; its refresh tokens are `rt<n>.<the same>`. Its token endpoint
+    /// checks portus-idp's client credentials.
+    async fn mock_upstream(ctl: Arc<std::sync::Mutex<MockCtl>>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let mut signer_cfg = provider(&base, "unused");
@@ -710,21 +1004,38 @@ mod tests {
             .route(
                 "/token",
                 post(move |headers: HeaderMap, body: String| {
-                    let (signer, base) = (s2.clone(), b2.clone());
+                    let (signer, base, ctl) = (s2.clone(), b2.clone(), ctl.clone());
                     async move {
                         let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
                         if auth != format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("up-client:up-secret")) {
                             return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": "invalid_client" })));
                         }
                         let form = params(&body).unwrap();
-                        assert!(form.contains_key("code_verifier"), "portus-idp uses PKCE upstream");
-                        let mut claims: Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&form["code"]).unwrap()).unwrap();
+                        let decode = |b: &str| -> Value { serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b).unwrap()).unwrap() };
+                        let (mut claims, generation) = if form["grant_type"] == "refresh_token" {
+                            let mut c = ctl.lock().unwrap();
+                            c.seen.push(form["refresh_token"].clone());
+                            if c.down {
+                                return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({ "error": "temporarily_unavailable" })));
+                            }
+                            if c.refuse {
+                                return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "invalid_grant" })));
+                            }
+                            let (n, b) = form["refresh_token"].strip_prefix("rt").unwrap().split_once('.').unwrap();
+                            let mut claims = c.claims.clone().unwrap_or_else(|| decode(b));
+                            claims.as_object_mut().unwrap().remove("nonce");
+                            (claims, n.parse::<u32>().unwrap() + 1)
+                        } else {
+                            assert!(form.contains_key("code_verifier"), "portus-idp uses PKCE upstream");
+                            (decode(&form["code"]), 1)
+                        };
+                        let rt = format!("rt{generation}.{}", upstream_code(json!({ "sub": claims["sub"], "groups": claims["groups"] })));
                         claims["iss"] = json!(base);
                         claims["aud"] = json!("up-client");
                         claims["exp"] = json!(now() + 300);
                         claims["iat"] = json!(now());
                         let id_token = jwt::sign(&signer, "JWT", &claims, now()).unwrap();
-                        (StatusCode::OK, axum::Json(json!({ "id_token": id_token, "access_token": "up-at", "token_type": "Bearer" })))
+                        (StatusCode::OK, axum::Json(json!({ "id_token": id_token, "access_token": "up-at", "token_type": "Bearer", "refresh_token": rt })))
                     }
                 }),
             );
@@ -736,11 +1047,13 @@ mod tests {
         app: Arc<App>,
         router: Router,
         upstream: String,
+        ctl: Arc<std::sync::Mutex<MockCtl>>,
     }
 
     impl Harness {
         async fn new(edit: impl FnOnce(&mut portus_types::idp::Provider)) -> Self {
-            let upstream = mock_upstream().await;
+            let ctl = Arc::new(std::sync::Mutex::new(MockCtl::default()));
+            let upstream = mock_upstream(ctl.clone()).await;
             let mut p = provider(ISSUER, &upstream);
             p.clients.push(Client {
                 client_id: "cli.public".into(),
@@ -748,15 +1061,13 @@ mod tests {
                 redirect_uris: vec!["http://127.0.0.1:9999/cb".into()],
                 allowed_groups: Vec::new(),
                 require_pkce: true,
+                post_logout_redirect_uris: Vec::new(),
             });
             edit(&mut p);
-            let app = Arc::new(App {
-                runtime: ArcSwap::from_pointee(Runtime::build(&IdpConfig { providers: vec![p] })),
-                store: Store::memory().unwrap(),
-                upstreams: Upstreams::new(portus_types::jwks::client()),
-            });
+            let app = Arc::new(App::new(Store::memory().unwrap(), Upstreams::new(portus_types::jwks::client())));
+            app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
             let router = Router::new().fallback(handle).with_state(app.clone());
-            Self { app, router, upstream }
+            Self { app, router, upstream, ctl }
         }
 
         async fn send(&self, method: Method, path_and_query: &str, headers: &[(&str, String)], body: &str) -> (StatusCode, HeaderMap, String) {
@@ -1025,12 +1336,240 @@ mod tests {
         assert_eq!(d["token_endpoint"], format!("{ISSUER}/token"));
         assert_eq!(d["code_challenge_methods_supported"], json!(["S256"]));
         assert_eq!(d["response_types_supported"], json!(["code"]));
+        assert_eq!(d["grant_types_supported"], json!(["authorization_code", "refresh_token"]));
+        assert_eq!((d["revocation_endpoint"].as_str(), d["end_session_endpoint"].as_str()), (Some("https://login.example.com/revoke"), Some("https://login.example.com/logout")));
+        assert!(d["scopes_supported"].as_array().unwrap().contains(&json!("offline_access")));
         let (_, _, keys) = h.get("/keys", "").await;
         assert!(portus_types::jwks::looks_like_jwks(&keys));
         let (status, _, _) = h.send(Method::POST, "/keys", &[], "").await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         let (status, _, _) = h.get("/nothing", "").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // ---- Refresh tokens, revocation, logout ----
+
+    fn offline_path() -> String {
+        authorize_path("").replace("groups&state", "groups%20offline_access&state")
+    }
+
+    async fn post_form(h: &Harness, path: &str, basic: Option<&str>, body: &str) -> (StatusCode, HeaderMap, String) {
+        let mut headers = vec![("content-type", "application/x-www-form-urlencoded".to_string())];
+        if let Some(b) = basic {
+            headers.push(("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(b))));
+        }
+        h.send(Method::POST, path, &headers, body).await
+    }
+
+    async fn refresh(h: &Harness, token: &str, extra: &str) -> (StatusCode, Value) {
+        let (status, _, body) = post_form(h, "/token", Some("notes.notes:s3cret"), &format!("grant_type=refresh_token&refresh_token={token}{extra}")).await;
+        (status, serde_json::from_str(&body).unwrap())
+    }
+
+    /// Log in with offline_access: the token response.
+    async fn offline_tokens(h: &Harness, claims: Value) -> Value {
+        let (back, _) = login(h, &offline_path(), claims).await;
+        let (status, tokens) = exchange(h, &query_of(&back)["code"], "").await;
+        assert_eq!(status, StatusCode::OK, "{tokens}");
+        tokens
+    }
+
+    fn rt(v: &Value) -> String {
+        v["refresh_token"].as_str().unwrap().to_string()
+    }
+
+    async fn userinfo_status(h: &Harness, access: &Value) -> StatusCode {
+        h.send(Method::GET, "/userinfo", &[("authorization", format!("Bearer {}", access.as_str().unwrap()))], "").await.0
+    }
+
+    #[tokio::test]
+    async fn a_refresh_token_comes_only_with_offline_access_and_rotates_keeping_the_id_token_s_identity() {
+        let h = Harness::new(|_| {}).await;
+        let (back, _) = login(&h, &authorize_path(""), alice()).await;
+        let (_, plain) = exchange(&h, &query_of(&back)["code"], "").await;
+        assert!(plain.get("refresh_token").is_none(), "no offline_access, no refresh token");
+
+        let first = offline_tokens(&h, alice()).await;
+        let p = h.app.runtime.load().providers[0].clone();
+        let id1 = jwt::verify(&p, first["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let (status, second) = refresh(&h, &rt(&first), "&scope=openid%20email%20offline_access").await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_ne!(rt(&second), rt(&first), "rotated");
+        assert_eq!(second["scope"], "openid email offline_access");
+        let id2 = jwt::verify(&p, second["id_token"].as_str().unwrap(), "JWT").unwrap();
+        for k in ["iss", "sub", "aud", "azp", "auth_time"] {
+            assert_eq!(id1[k], id2[k], "{k} is kept across a refresh");
+        }
+        assert!(id2.get("nonce").is_none(), "a refreshed ID token carries no nonce");
+        assert!(id2.get("name").is_none(), "the narrower scope releases less");
+        assert_eq!(userinfo_status(&h, &second["access_token"]).await, StatusCode::OK);
+        assert_eq!(h.ctl.lock().unwrap().seen.len(), 1, "the refresh asked the upstream");
+        let (status, third) = refresh(&h, &rt(&second), "").await;
+        assert_eq!(status, StatusCode::OK, "{third}");
+        let seen = h.ctl.lock().unwrap().seen.clone();
+        assert!(seen[0].starts_with("rt1.") && seen[1].starts_with("rt2."), "the upstream's rotated token is the one sent next: {seen:?}");
+        let (status, err) = refresh(&h, &rt(&third), "&scope=openid%20phone").await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_scope")), "never wider than the grant");
+    }
+
+    #[tokio::test]
+    async fn a_reused_refresh_token_revokes_its_whole_family() {
+        let h = Harness::new(|_| {}).await;
+        let first = offline_tokens(&h, alice()).await;
+        let (_, second) = refresh(&h, &rt(&first), "").await;
+        let (status, err) = refresh(&h, &rt(&first), "").await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")));
+        let (status, _) = refresh(&h, &rt(&second), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the family is gone, the thief's copy and the owner's alike");
+        assert_eq!(userinfo_status(&h, &second["access_token"]).await, StatusCode::UNAUTHORIZED, "and the access tokens it produced");
+        assert_eq!(userinfo_status(&h, &first["access_token"]).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_code_also_revokes_the_refresh_family_it_started() {
+        let h = Harness::new(|_| {}).await;
+        let (back, _) = login(&h, &offline_path(), alice()).await;
+        let code = query_of(&back)["code"].clone();
+        let (_, tokens) = exchange(&h, &code, "").await;
+        exchange(&h, &code, "").await;
+        let (status, _) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn another_client_cannot_use_a_refresh_token_and_does_not_spoil_it() {
+        let h = Harness::new(|_| {}).await;
+        let tokens = offline_tokens(&h, alice()).await;
+        let (status, _, body) = post_form(&h, "/token", None, &format!("grant_type=refresh_token&client_id=cli.public&refresh_token={}", rt(&tokens))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("invalid_grant"), "{body}");
+        let (status, _) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!(status, StatusCode::OK, "the owner's token still works");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_the_upstream_refuses_ends_the_family_and_an_unreachable_upstream_defers_it() {
+        let h = Harness::new(|_| {}).await;
+        let tokens = offline_tokens(&h, alice()).await;
+        h.ctl.lock().unwrap().down = true;
+        let (status, err) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("temporarily_unavailable")));
+        h.ctl.lock().unwrap().down = false;
+        let (status, next) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!(status, StatusCode::OK, "a deferred refresh does not use the token up: {next}");
+
+        h.ctl.lock().unwrap().refuse = true;
+        let (status, err) = refresh(&h, &rt(&next), "").await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "fail closed");
+        h.ctl.lock().unwrap().refuse = false;
+        let (status, _) = refresh(&h, &rt(&next), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the family stays ended");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_picks_up_the_upstream_s_new_claims_and_rechecks_allowed_groups() {
+        let h = Harness::new(|p| p.clients[0].allowed_groups = vec!["notes-users".into()]).await;
+        let tokens = offline_tokens(&h, alice()).await;
+        h.ctl.lock().unwrap().claims = Some(json!({ "sub": "alice", "email": "alice@new.example.com", "groups": ["notes-users"] }));
+        let (status, next) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        let p = h.app.runtime.load().providers[0].clone();
+        assert_eq!(jwt::verify(&p, next["id_token"].as_str().unwrap(), "JWT").unwrap()["email"], "alice@new.example.com");
+
+        h.ctl.lock().unwrap().claims = Some(json!({ "sub": "alice", "groups": ["staff"] }));
+        let (status, err) = refresh(&h, &rt(&next), "").await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "removed from the allowed group upstream");
+        h.ctl.lock().unwrap().claims = None;
+        let (status, _) = refresh(&h, &rt(&next), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn without_revalidation_a_refresh_never_calls_the_upstream() {
+        let h = Harness::new(|p| p.upstream.revalidate = false).await;
+        let tokens = offline_tokens(&h, alice()).await;
+        h.ctl.lock().unwrap().refuse = true;
+        let (status, _) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(h.ctl.lock().unwrap().seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revocation_ends_refresh_families_and_access_tokens_of_the_calling_client_only() {
+        let h = Harness::new(|_| {}).await;
+        let tokens = offline_tokens(&h, alice()).await;
+        let (status, _, _) = post_form(&h, "/revoke", None, &format!("client_id=cli.public&token={}", rt(&tokens))).await;
+        assert_eq!(status, StatusCode::OK, "another client's token: answered, not revoked");
+        let (status, _, _) = post_form(&h, "/revoke", None, &format!("client_id=cli.public&token={}", tokens["access_token"].as_str().unwrap())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(userinfo_status(&h, &tokens["access_token"]).await, StatusCode::OK);
+
+        let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), &format!("token={}&token_type_hint=access_token", tokens["access_token"].as_str().unwrap())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(userinfo_status(&h, &tokens["access_token"]).await, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), &format!("token={}", rt(&tokens))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = refresh(&h, &rt(&tokens), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), "token=never-issued").await;
+        assert_eq!(status, StatusCode::OK, "unknown tokens are not an error (RFC 7009 §2.2)");
+        let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:wrong"), "token=x").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn logout_ends_the_session_and_returns_only_to_a_registered_uri_named_by_a_valid_hint() {
+        let h = Harness::new(|_| {}).await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        let hint = tokens["id_token"].as_str().unwrap().to_string();
+        let bye = form_encode("https://notes.example.com/bye");
+
+        // Refused, and the session survives.
+        let p = h.app.runtime.load().providers[0].clone();
+        let mut forged = provider(ISSUER, "x");
+        forged.keys = vec![crate::config::tests::signing_key("k1")];
+        let forged = ProviderRt::build(&forged).unwrap();
+        let foreign = jwt::sign(&forged, "JWT", &json!({ "iss": ISSUER, "sub": "alice", "aud": "notes.notes", "exp": now() + 60 }), now()).unwrap();
+        let mut parts: Vec<&str> = hint.split('.').collect();
+        let none_header = b64url(br#"{"alg":"none"}"#);
+        parts[0] = &none_header;
+        let unsigned = format!("{}.{}.", parts[0], parts[1]);
+        for (q, why) in [
+            (format!("post_logout_redirect_uri={bye}"), "a return address needs a hint"),
+            (format!("id_token_hint={hint}&post_logout_redirect_uri={}", form_encode("https://evil.example.com/bye")), "unregistered"),
+            (format!("id_token_hint={hint}&post_logout_redirect_uri={bye}%3Fx%3D1"), "registered plus a query is another URI"),
+            (format!("id_token_hint={unsigned}&post_logout_redirect_uri={bye}"), "alg none"),
+            (format!("id_token_hint={foreign}&post_logout_redirect_uri={bye}"), "signed by someone else"),
+            (format!("id_token_hint={hint}&client_id=cli.public"), "the hint names another client"),
+        ] {
+            let (status, headers, _) = h.get(&format!("/logout?{q}"), &session).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
+            assert!(headers.get(header::LOCATION).is_none(), "{why}");
+        }
+        let (_, headers, _) = h.get(&authorize_path("&prompt=none"), &session).await;
+        assert!(query_of(&location(&headers)).contains_key("code"), "refused logouts leave the session");
+
+        let (status, headers, _) = h.get(&format!("/logout?id_token_hint={hint}&post_logout_redirect_uri={bye}&state=s-1"), &session).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(location(&headers), "https://notes.example.com/bye?state=s-1");
+        assert!(headers.get_all(header::SET_COOKIE).iter().any(|c| c.to_str().unwrap().contains("Max-Age=0")), "the cookie is cleared");
+        let (_, headers, _) = h.get(&authorize_path("&prompt=none"), &session).await;
+        assert_eq!(query_of(&location(&headers))["error"], "login_required", "the session has ended");
+
+        // No parameters: a page. An expired hint still names its client.
+        let (_, session) = login(&h, &authorize_path(""), alice()).await;
+        let (status, _, body) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("logged out"), "{body}");
+        let (_, headers, _) = h.get(&authorize_path("&prompt=none"), &session).await;
+        assert_eq!(query_of(&location(&headers))["error"], "login_required");
+        let expired = jwt::sign(&p, "JWT", &json!({ "iss": ISSUER, "sub": "alice", "aud": "notes.notes", "exp": now() - 3600 }), now()).unwrap();
+        let (status, _, _) = h.send(Method::POST, "/logout", &[("content-type", "application/x-www-form-urlencoded".into())], &format!("id_token_hint={expired}&post_logout_redirect_uri={bye}")).await;
+        assert_eq!(status, StatusCode::FOUND, "logout by POST, with an expired hint");
     }
 
     #[test]

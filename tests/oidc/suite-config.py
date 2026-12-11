@@ -33,6 +33,25 @@ upstream_login = {"task": "Upstream login", "optional": True, "match": f"{UPSTRE
 screenshot_login = dict(upstream_login, commands=[["wait", "xpath", "//*", 10, "Sign-in", "update-image-placeholder-optional"]] + upstream_login["commands"])
 done = {"task": "Verify Complete", "match": "*/test/*/callback*", "commands": [["wait", "id", "submission_complete", 10]]}
 login = [{"match": f"{ISSUER}/authorize*", "tasks": [upstream_login, done]}]
+# RP-initiated logout: back to the suite, or a page whose text says why.
+logout_back = {"match": f"{ISSUER}/logout*", "tasks": [{"task": "Verify Complete", "match": "*/test/*/post*"}]}
+
+
+def logout_page(text):
+    return login + [{"match": f"{ISSUER}/logout*", "tasks": [{"task": "Logout page", "match": f"{ISSUER}/logout*",
+                                                              "commands": [["wait", "xpath", "//*", 10, text, "update-image-placeholder"]]}]}]
+
+
+LOGOUT_PAGES = {
+    "oidcc-rp-initiated-logout-bad-post-logout-redirect-uri": "not registered",
+    "oidcc-rp-initiated-logout-query-added-to-post-logout-redirect-uri": "not registered",
+    "oidcc-rp-initiated-logout-modified-id-token-hint": "did not sign",
+    "oidcc-rp-initiated-logout-bad-id-token-hint": "did not sign",
+    "oidcc-rp-initiated-logout-no-id-token-hint": "needs its id_token_hint",
+    "oidcc-rp-initiated-logout-no-params": "logged out",
+    "oidcc-rp-initiated-logout-no-post-logout-redirect-uri": "logged out",
+    "oidcc-rp-initiated-logout-only-state": "logged out",
+}
 error_page = [{
     "match": f"{ISSUER}/authorize*",
     "tasks": [{"task": "Expect an error page", "match": f"{ISSUER}/authorize*",
@@ -45,10 +64,11 @@ config = {
     "client": client("suite"),
     "client2": client("suite2"),
     "client_secret_post": client("suite-post"),
-    "browser": login,
+    "browser": login + [logout_back],
     "override": {
         **{m: {"browser": error_page} for m in ["oidcc-ensure-registered-redirect-uri", "oidcc-ensure-request-object-with-redirect-uri"]},
         **{m: {"browser": [{"match": f"{ISSUER}/authorize*", "tasks": [screenshot_login, done]}]} for m in ["oidcc-prompt-login", "oidcc-max-age-1"]},
+        **{m: {"browser": logout_page(text)} for m, text in LOGOUT_PAGES.items()},
     },
 }
 json.dump(config, sys.stdout, indent=2)

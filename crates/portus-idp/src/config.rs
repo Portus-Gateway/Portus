@@ -22,6 +22,9 @@ pub struct ProviderRt {
     pub jwks_json: String,
     /// Distinguishes this provider's cookies from another's on the same host.
     pub cookie_tag: String,
+    /// Encrypts the upstream's refresh tokens at rest; None without a key,
+    /// and then none are kept.
+    token_key: Option<aws_lc_rs::aead::LessSafeKey>,
 }
 
 pub struct Runtime {
@@ -86,7 +89,43 @@ impl ProviderRt {
         }
         let digest = <sha2::Sha256 as sha2::Digest>::digest(cfg.issuer.as_bytes());
         let cookie_tag = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-        Ok(Self { cfg: cfg.clone(), host, path, keys, verify, jwks_json: portus_types::idp::public_jwks(&cfg.keys)?, cookie_tag })
+        let token_key = match cfg.token_key_b64.as_str() {
+            "" => None,
+            k => {
+                let raw = base64::engine::general_purpose::STANDARD.decode(k).map_err(|e| format!("token key: {e}"))?;
+                let key = aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::AES_256_GCM, &raw).map_err(|_| "token key is not 32 bytes".to_string())?;
+                Some(aws_lc_rs::aead::LessSafeKey::new(key))
+            }
+        };
+        Ok(Self { cfg: cfg.clone(), host, path, keys, verify, jwks_json: portus_types::idp::public_jwks(&cfg.keys)?, cookie_tag, token_key })
+    }
+
+    /// Encrypt an upstream secret for the store: base64url(nonce || ciphertext),
+    /// bound to this provider. None without a key.
+    pub fn seal(&self, plain: &str) -> Option<String> {
+        use aws_lc_rs::aead::{Aad, Nonce, NONCE_LEN};
+        let key = self.token_key.as_ref()?;
+        let nonce: [u8; NONCE_LEN] = rand::random();
+        let mut buf = plain.as_bytes().to_vec();
+        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(self.cfg.issuer.as_bytes()), &mut buf).ok()?;
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&buf);
+        Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out))
+    }
+
+    /// The plain text of [`Self::seal`]'s output; None if it does not open
+    /// with this provider's key.
+    pub fn open(&self, sealed: &str) -> Option<String> {
+        use aws_lc_rs::aead::{Aad, Nonce, NONCE_LEN};
+        let key = self.token_key.as_ref()?;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sealed).ok()?;
+        if raw.len() < NONCE_LEN {
+            return None;
+        }
+        let (nonce, ct) = raw.split_at(NONCE_LEN);
+        let mut buf = ct.to_vec();
+        let plain = key.open_in_place(Nonce::try_assume_unique_for_key(nonce).ok()?, Aad::from(self.cfg.issuer.as_bytes()), &mut buf).ok()?;
+        String::from_utf8(plain.to_vec()).ok()
     }
 
     /// `<issuer><suffix>`.
@@ -111,11 +150,19 @@ pub mod tests {
         Provider {
             key: "portus/corp".into(),
             issuer: issuer.into(),
-            upstream: Upstream { issuer: upstream.into(), client_id: "up-client".into(), client_secret: "up-secret".into(), scopes: vec!["openid".into(), "email".into()] },
+            upstream: Upstream {
+                issuer: upstream.into(),
+                client_id: "up-client".into(),
+                client_secret: "up-secret".into(),
+                scopes: vec!["openid".into(), "email".into()],
+                revalidate: true,
+            },
             groups_claim: "groups".into(),
             access_ttl_secs: 3600,
             id_ttl_secs: 3600,
             session_ttl_secs: 3600,
+            refresh_ttl_secs: 86_400,
+            token_key_b64: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             keys: vec![signing_key("k1")],
             clients: vec![Client {
                 client_id: "notes.notes".into(),
@@ -123,8 +170,24 @@ pub mod tests {
                 redirect_uris: vec!["https://notes.example.com/cb".into()],
                 allowed_groups: Vec::new(),
                 require_pkce: false,
+                post_logout_redirect_uris: vec!["https://notes.example.com/bye".into()],
             }],
         }
+    }
+
+    #[test]
+    fn sealed_upstream_tokens_open_only_with_their_provider_s_key_and_issuer() {
+        let p = ProviderRt::build(&provider("https://login.example.com", "https://up")).unwrap();
+        let sealed = p.seal("upstream-refresh").unwrap();
+        assert!(!sealed.contains("upstream-refresh"));
+        assert_ne!(p.seal("upstream-refresh").unwrap(), sealed, "a fresh nonce each time");
+        assert_eq!(p.open(&sealed).as_deref(), Some("upstream-refresh"));
+        let mut other = provider("https://other.example.com", "https://up");
+        other.key = "other".into();
+        assert_eq!(ProviderRt::build(&other).unwrap().open(&sealed), None, "same key, another issuer");
+        let mut keyless = provider("https://login.example.com", "https://up");
+        keyless.token_key_b64 = String::new();
+        assert_eq!(ProviderRt::build(&keyless).unwrap().seal("x"), None);
     }
 
     #[test]

@@ -37,6 +37,22 @@ pub fn verify(p: &ProviderRt, token: &str, typ: &str) -> Result<Value, String> {
     jsonwebtoken::decode::<Value>(token, key, &v).map(|d| d.claims).map_err(|e| e.to_string())
 }
 
+/// An ID token this provider issued, expired or not: the claims of an
+/// `id_token_hint` at logout (OpenID RP-Initiated Logout §2).
+pub fn verify_hint(p: &ProviderRt, token: &str) -> Result<Value, String> {
+    let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
+    if header.alg != jsonwebtoken::Algorithm::RS256 || header.typ.as_deref().is_some_and(|t| t != "JWT") {
+        return Err("not an ID token".into());
+    }
+    let key = header.kid.as_ref().and_then(|k| p.verify.get(k)).ok_or("unknown key")?;
+    let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    v.set_issuer(&[&p.cfg.issuer]);
+    v.validate_aud = false;
+    v.validate_exp = false;
+    v.set_required_spec_claims(&["iss", "sub", "aud"]);
+    jsonwebtoken::decode::<Value>(token, key, &v).map(|d| d.claims).map_err(|e| e.to_string())
+}
+
 /// The claims of a JWT without checking anything: only for hints
 /// (`id_token_hint`) that can force a new login but never grant one.
 pub fn unverified_claims(token: &str) -> Option<Value> {

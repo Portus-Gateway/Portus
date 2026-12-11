@@ -1,7 +1,9 @@
 //! portus-idp's state, in SQLite: logins in flight at the upstream,
-//! browser sessions, authorization codes and issued tokens (for userinfo and
-//! revocation). Secrets (session ids, codes) are stored as SHA-256 hashes, so
-//! a copy of the database cannot be replayed.
+//! browser sessions, authorization codes, refresh-token families and issued
+//! access tokens (for userinfo and revocation). Secrets we issue (session
+//! ids, codes, refresh tokens) are stored as SHA-256 hashes, so a copy of the
+//! database cannot be replayed; the upstream's refresh tokens, which must be
+//! sent back to it, are stored encrypted ([`crate::config::ProviderRt::seal`]).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -32,6 +34,9 @@ pub struct Session {
     pub claims: serde_json::Value,
     pub auth_time: u64,
     pub expires: u64,
+    /// The upstream's refresh token from this login, sealed.
+    #[serde(default)]
+    pub upstream_refresh: Option<String>,
 }
 
 /// An authorization code's grant.
@@ -48,6 +53,9 @@ pub struct Code {
     pub claims: serde_json::Value,
     pub auth_time: u64,
     pub expires: u64,
+    /// The session's upstream refresh token, sealed.
+    #[serde(default)]
+    pub upstream_refresh: Option<String>,
 }
 
 /// What became of a code presented at the token endpoint.
@@ -55,8 +63,40 @@ pub struct Code {
 pub enum CodeUse {
     /// First use: the grant.
     Fresh(Box<Code>),
-    /// Used before: the tokens it produced, to revoke.
-    Reused(Vec<String>),
+    /// Used before: the access tokens and refresh family it produced, to revoke.
+    Reused { jtis: Vec<String>, family: Option<String> },
+    Unknown,
+}
+
+/// What a refresh token stands for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefreshGrant {
+    pub provider: String,
+    pub client_id: String,
+    pub sub: String,
+    pub scope: String,
+    pub claims: serde_json::Value,
+    pub auth_time: u64,
+    pub resource: Option<String>,
+}
+
+/// A live refresh token, as found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefreshRecord {
+    pub grant: RefreshGrant,
+    pub family: String,
+    /// When the family ends.
+    pub expires: u64,
+    pub upstream_refresh: Option<String>,
+}
+
+/// What a refresh token presented at the token endpoint is.
+#[derive(Debug, PartialEq)]
+pub enum RefreshState {
+    Live(Box<RefreshRecord>),
+    /// Rotated away already: whoever holds it may have stolen it.
+    Reused { family: String },
+    /// Unknown, expired, or its family was revoked.
     Unknown,
 }
 
@@ -95,9 +135,20 @@ impl Store {
              CREATE TABLE IF NOT EXISTS pending (state_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS codes (code_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, jtis TEXT NOT NULL DEFAULT '[]');
-             CREATE TABLE IF NOT EXISTS grants (jti TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);",
+             CREATE TABLE IF NOT EXISTS grants (jti TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS families (family TEXT PRIMARY KEY, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, upstream_refresh TEXT);
+             CREATE TABLE IF NOT EXISTS refresh (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, body TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS refresh_family ON refresh (family);",
         )
         .map_err(e)?;
+        // Columns added after the first release of these tables.
+        for alter in ["ALTER TABLE codes ADD COLUMN family TEXT", "ALTER TABLE grants ADD COLUMN family TEXT"] {
+            if let Err(err) = db.execute(alter, [])
+                && !err.to_string().contains("duplicate column")
+            {
+                return Err(e(err));
+            }
+        }
         Ok(Self { db: Mutex::new(db) })
     }
 
@@ -146,23 +197,94 @@ impl Store {
             if let Some(body) = fresh {
                 return Ok(serde_json::from_str(&body).map(|c| CodeUse::Fresh(Box::new(c))).unwrap_or(CodeUse::Unknown));
             }
-            let used: Option<String> = db.query_row("SELECT jtis FROM codes WHERE code_hash = ?1 AND used = 1", params![hash], |r| r.get(0)).optional()?;
+            let used: Option<(String, Option<String>)> =
+                db.query_row("SELECT jtis, family FROM codes WHERE code_hash = ?1 AND used = 1", params![hash], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             Ok(match used {
-                Some(jtis) => CodeUse::Reused(serde_json::from_str(&jtis).unwrap_or_default()),
+                Some((jtis, family)) => CodeUse::Reused { jtis: serde_json::from_str(&jtis).unwrap_or_default(), family },
                 None => CodeUse::Unknown,
             })
         })
     }
 
     /// Remember which tokens a code produced.
-    pub fn code_issued(&self, code: &str, jtis: &[String]) -> R<()> {
+    pub fn code_issued(&self, code: &str, jtis: &[String], family: Option<&str>) -> R<()> {
         let list = serde_json::to_string(jtis).map_err(e)?;
-        self.with(|db| db.execute("UPDATE codes SET jtis = ?2 WHERE code_hash = ?1", params![sha256_hex(code), list]).map(drop))
+        self.with(|db| db.execute("UPDATE codes SET jtis = ?2, family = ?3 WHERE code_hash = ?1", params![sha256_hex(code), list, family]).map(drop))
     }
 
-    pub fn put_grant(&self, jti: &str, g: &Grant) -> R<()> {
+    pub fn put_grant(&self, jti: &str, g: &Grant, family: Option<&str>) -> R<()> {
         let body = serde_json::to_string(g).map_err(e)?;
-        self.with(|db| db.execute("INSERT INTO grants (jti, body, expires) VALUES (?1, ?2, ?3)", params![jti, body, g.expires as i64]).map(drop))
+        self.with(|db| db.execute("INSERT INTO grants (jti, body, expires, family) VALUES (?1, ?2, ?3, ?4)", params![jti, body, g.expires as i64, family]).map(drop))
+    }
+
+    pub fn delete_session(&self, id: &str) -> R<()> {
+        self.with(|db| db.execute("DELETE FROM sessions WHERE id_hash = ?1", params![sha256_hex(id)]).map(drop))
+    }
+
+    /// Start a refresh-token family with its first token.
+    pub fn put_family(&self, family: &str, expires: u64, upstream_refresh: Option<&str>, token: &str, grant: &RefreshGrant) -> R<()> {
+        let body = serde_json::to_string(grant).map_err(e)?;
+        self.with(|db| {
+            db.execute("INSERT INTO families (family, expires, upstream_refresh) VALUES (?1, ?2, ?3)", params![family, expires as i64, upstream_refresh])?;
+            db.execute("INSERT INTO refresh (token_hash, family, body) VALUES (?1, ?2, ?3)", params![sha256_hex(token), family, body])?;
+            Ok(())
+        })
+    }
+
+    /// What `token` is, without using it up.
+    pub fn peek_refresh(&self, token: &str, now: u64) -> R<RefreshState> {
+        let row: Option<(String, String, bool, i64, bool, Option<String>)> = self.with(|db| {
+            db.query_row(
+                "SELECT r.family, r.body, r.used, f.expires, f.revoked, f.upstream_refresh FROM refresh r JOIN families f ON f.family = r.family WHERE r.token_hash = ?1",
+                params![sha256_hex(token)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+        })?;
+        Ok(match row {
+            None => RefreshState::Unknown,
+            Some((_, _, _, expires, revoked, _)) if revoked || expires as u64 <= now => RefreshState::Unknown,
+            Some((family, _, true, ..)) => RefreshState::Reused { family },
+            Some((family, body, false, expires, _, upstream_refresh)) => match serde_json::from_str(&body) {
+                Ok(grant) => RefreshState::Live(Box::new(RefreshRecord { grant, family, expires: expires as u64, upstream_refresh })),
+                Err(_) => RefreshState::Unknown,
+            },
+        })
+    }
+
+    /// Replace `old` with `new` in its family, at most once: false when `old`
+    /// was used meanwhile (two refreshes racing, one of them a thief's).
+    /// A new upstream refresh token replaces the family's.
+    pub fn rotate_refresh(&self, old: &str, new: &str, family: &str, grant: &RefreshGrant, upstream_refresh: Option<&str>) -> R<bool> {
+        let body = serde_json::to_string(grant).map_err(e)?;
+        self.with(|db| {
+            let used = db.execute("UPDATE refresh SET used = 1 WHERE token_hash = ?1 AND used = 0", params![sha256_hex(old)])?;
+            if used == 0 {
+                return Ok(false);
+            }
+            db.execute("INSERT INTO refresh (token_hash, family, body) VALUES (?1, ?2, ?3)", params![sha256_hex(new), family, body])?;
+            if let Some(u) = upstream_refresh {
+                db.execute("UPDATE families SET upstream_refresh = ?2 WHERE family = ?1", params![family, u])?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// The family and client of a refresh token, used or not (for revocation).
+    pub fn refresh_owner(&self, token: &str) -> R<Option<(String, String)>> {
+        let row: Option<(String, String)> =
+            self.with(|db| db.query_row("SELECT family, body FROM refresh WHERE token_hash = ?1", params![sha256_hex(token)], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        Ok(row.and_then(|(family, body)| Some((family, serde_json::from_str::<RefreshGrant>(&body).ok()?.client_id))))
+    }
+
+    /// End a family: its refresh tokens stop working, and so does userinfo
+    /// for the access tokens it produced.
+    pub fn revoke_family(&self, family: &str) -> R<()> {
+        self.with(|db| {
+            db.execute("UPDATE families SET revoked = 1, upstream_refresh = NULL WHERE family = ?1", params![family])?;
+            db.execute("UPDATE grants SET revoked = 1 WHERE family = ?1", params![family])?;
+            Ok(())
+        })
     }
 
     pub fn grant(&self, jti: &str, now: u64) -> R<Option<Grant>> {
@@ -189,6 +311,8 @@ impl Store {
             n += db.execute("DELETE FROM sessions WHERE expires <= ?1", params![now])?;
             n += db.execute("DELETE FROM codes WHERE expires <= ?1 - ?2", params![now, keep_used_codes_secs as i64])?;
             n += db.execute("DELETE FROM grants WHERE expires <= ?1", params![now])?;
+            n += db.execute("DELETE FROM refresh WHERE family IN (SELECT family FROM families WHERE expires <= ?1)", params![now])?;
+            n += db.execute("DELETE FROM families WHERE expires <= ?1", params![now])?;
             Ok(n)
         })
     }
@@ -211,6 +335,7 @@ mod tests {
             claims: serde_json::json!({}),
             auth_time: 1,
             expires: 100,
+            upstream_refresh: None,
         }
     }
 
@@ -219,8 +344,8 @@ mod tests {
         let s = Store::memory().unwrap();
         s.put_code("abc", &code()).unwrap();
         assert_eq!(s.use_code("abc", 50).unwrap(), CodeUse::Fresh(Box::new(code())));
-        s.code_issued("abc", &["j1".into()]).unwrap();
-        assert_eq!(s.use_code("abc", 51).unwrap(), CodeUse::Reused(vec!["j1".into()]));
+        s.code_issued("abc", &["j1".into()], Some("fam")).unwrap();
+        assert_eq!(s.use_code("abc", 51).unwrap(), CodeUse::Reused { jtis: vec!["j1".into()], family: Some("fam".into()) });
         assert_eq!(s.use_code("nope", 50).unwrap(), CodeUse::Unknown);
         s.put_code("late", &code()).unwrap();
         assert_eq!(s.use_code("late", 100).unwrap(), CodeUse::Unknown, "expired");
@@ -230,7 +355,7 @@ mod tests {
     fn revoked_or_expired_grants_are_gone() {
         let s = Store::memory().unwrap();
         let g = Grant { provider: "p".into(), scope: "openid".into(), claims: serde_json::json!({"sub": "u"}), expires: 100 };
-        s.put_grant("j1", &g).unwrap();
+        s.put_grant("j1", &g, None).unwrap();
         assert_eq!(s.grant("j1", 10).unwrap(), Some(g));
         assert_eq!(s.grant("j1", 100).unwrap(), None);
         s.revoke(&["j1".into()]).unwrap();
@@ -240,7 +365,7 @@ mod tests {
     #[test]
     fn sessions_belong_to_one_provider_and_pending_logins_are_read_once() {
         let s = Store::memory().unwrap();
-        let sess = Session { provider: "p".into(), sub: "u".into(), claims: serde_json::json!({}), auth_time: 1, expires: 100 };
+        let sess = Session { provider: "p".into(), sub: "u".into(), claims: serde_json::json!({}), auth_time: 1, expires: 100, upstream_refresh: None };
         s.put_session("sid", &sess).unwrap();
         assert_eq!(s.session("sid", "p", 10).unwrap(), Some(sess));
         assert_eq!(s.session("sid", "other", 10).unwrap(), None);
@@ -256,6 +381,46 @@ mod tests {
         s.put_pending("st", &p).unwrap();
         assert_eq!(s.take_pending("st", 10).unwrap(), Some(p));
         assert_eq!(s.take_pending("st", 10).unwrap(), None);
+        s.delete_session("sid").unwrap();
+        s.put_session("sid", &Session { expires: 100, ..s_clone() }).unwrap();
+        s.delete_session("sid").unwrap();
+        assert_eq!(s.session("sid", "p", 10).unwrap(), None, "logged out");
         assert!(s.purge(1_000, 0).is_ok());
+    }
+
+    fn s_clone() -> Session {
+        Session { provider: "p".into(), sub: "u".into(), claims: serde_json::json!({}), auth_time: 1, expires: 100, upstream_refresh: None }
+    }
+
+    fn rgrant() -> RefreshGrant {
+        RefreshGrant { provider: "p".into(), client_id: "c".into(), sub: "u".into(), scope: "openid offline_access".into(), claims: serde_json::json!({}), auth_time: 1, resource: None }
+    }
+
+    #[test]
+    fn a_refresh_token_rotates_once_and_its_reuse_names_the_family() {
+        let s = Store::memory().unwrap();
+        s.put_family("fam", 100, Some("up1"), "rt1", &rgrant()).unwrap();
+        let RefreshState::Live(rec) = s.peek_refresh("rt1", 10).unwrap() else { panic!("live") };
+        assert_eq!((rec.family.as_str(), rec.expires, rec.upstream_refresh.as_deref()), ("fam", 100, Some("up1")));
+        assert!(s.rotate_refresh("rt1", "rt2", "fam", &rgrant(), Some("up2")).unwrap());
+        assert!(!s.rotate_refresh("rt1", "rt3", "fam", &rgrant(), None).unwrap(), "a token rotates once");
+        assert_eq!(s.peek_refresh("rt1", 10).unwrap(), RefreshState::Reused { family: "fam".into() });
+        let RefreshState::Live(rec) = s.peek_refresh("rt2", 10).unwrap() else { panic!("live") };
+        assert_eq!(rec.upstream_refresh.as_deref(), Some("up2"), "the upstream's rotated token replaces the old one");
+        assert_eq!(s.refresh_owner("rt1").unwrap(), Some(("fam".into(), "c".into())));
+        assert_eq!(s.peek_refresh("rt2", 100).unwrap(), RefreshState::Unknown, "the family has ended");
+    }
+
+    #[test]
+    fn revoking_a_family_stops_its_refresh_tokens_and_access_tokens() {
+        let s = Store::memory().unwrap();
+        s.put_family("fam", 100, None, "rt1", &rgrant()).unwrap();
+        let g = Grant { provider: "p".into(), scope: "openid".into(), claims: serde_json::json!({"sub": "u"}), expires: 100 };
+        s.put_grant("j1", &g, Some("fam")).unwrap();
+        s.put_grant("j2", &g, None).unwrap();
+        s.revoke_family("fam").unwrap();
+        assert_eq!(s.peek_refresh("rt1", 10).unwrap(), RefreshState::Unknown);
+        assert_eq!(s.grant("j1", 10).unwrap(), None);
+        assert!(s.grant("j2", 10).unwrap().is_some(), "another family's token is untouched");
     }
 }

@@ -28,15 +28,16 @@ codes and issued tokens) in the release namespace.
 
 | | |
 |---|---|
-| Flows | Authorization code. PKCE S256 (required for public clients; on by default for confidential ones) |
+| Flows | Authorization code, refresh token. PKCE S256 (required for public clients; on by default for confidential ones) |
 | Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients) |
 | Tokens | RS256. Access token is a JWT (`typ: at+jwt`, RFC 9068), `aud` = `resource` if given, else the client id. ID token with `nonce`, `auth_time`, `at_hash`, `azp` |
-| Endpoints | discovery (`/.well-known/openid-configuration`), `/keys`, `/authorize` (GET, POST), `/token`, `/userinfo` (GET, POST) |
+| Endpoints | discovery (`/.well-known/openid-configuration`), `/keys`, `/authorize` (GET, POST), `/token`, `/userinfo` (GET, POST), `/revoke` (RFC 7009), `/logout` (RP-Initiated Logout, GET, POST) |
 | Sessions | Browser session at the issuer: `prompt=none`, `prompt=login`, `max_age`, `id_token_hint` |
-| Scopes | `openid`, `profile`, `email`, `address`, `phone`, `groups` |
-| Not yet | Refresh tokens, logout endpoints, dynamic registration, request objects (`request_not_supported`), implicit and hybrid flows |
+| Scopes | `openid`, `profile`, `email`, `address`, `phone`, `groups`, `offline_access` |
+| Not yet | Dynamic registration, request objects (`request_not_supported`), front- and back-channel logout, implicit and hybrid flows |
 
-The OpenID Foundation conformance suite's Basic OP and Config OP plans pass
+The OpenID Foundation conformance suite's Basic OP, Config OP and
+RP-Initiated Logout OP plans pass
 against an IdentityProvider on k3d (`tests/oidc/run.sh`). Portus is not
 certified.
 
@@ -64,7 +65,8 @@ spec:
       clientSecretRef:
         name: okta-client
         key: client-secret
-      scopes: [openid, profile, email, groups]   # openid is always sent
+      scopes: [openid, profile, email, groups, offline_access]   # openid is always sent
+      revalidateOnRefresh: true   # default: each refresh asks the upstream again
   claims:
     groups:
       from: groups                # the upstream claim with the user's groups
@@ -72,6 +74,7 @@ spec:
     accessTTL: 1h                 # default 1h, at most 24h
     idTTL: 1h                     # default 1h, at most 24h
     sessionTTL: 8h                # default 8h, at most 30 days
+    refreshTTL: 720h              # a refresh-token family's life: default 30 days, at most 90
   allowedClients:
     namespaces:
       from: Selector              # None (default), Same, Selector, All
@@ -88,7 +91,8 @@ The controller:
 - writes an HTTPRoute `idp-<name>` in the release namespace routing the issuer's
   host and path to `portus-idp`. The Gateway's listener must allow routes from
   that namespace and serve HTTPS for the issuer's host.
-- keeps the signing keys in the Secret `<name>-signing-keys`. A key signs for
+- keeps the signing keys in the Secret `<name>-signing-keys`, with the AES key
+  portus-idp encrypts the upstream's refresh tokens with (`token.key`). A key signs for
   30 days; its successor is published an hour before it starts signing, and an
   old key stays published until every token it signed has expired.
 - sets `Accepted`, `ResolvedRefs` (the upstream client Secret) and `Programmed`.
@@ -108,6 +112,8 @@ spec:
   type: Confidential              # or Public (PKCE, no secret)
   redirectURIs:
     - https://notes.example.com/oauth/callback
+  postLogoutRedirectURIs:         # optional: where /logout may send the user back
+    - https://notes.example.com/logged-out
   allowedGroups: [notes-users]    # optional: only users in one of these groups
   # requirePKCE: true             # default; Public clients always use PKCE
   # secretName: notes-oidc        # default <name>-oidc
@@ -119,13 +125,51 @@ The client id is `<namespace>.<name>` (`notes.notes`), also in
 only ever sees the secret's SHA-256. Delete the Secret's `client_secret` key to
 rotate it.
 
-Redirect URIs are matched exactly. `https` with a host; `http` only on
+Redirect URIs (and post-logout redirect URIs) are matched exactly. `https` with a host; `http` only on
 `127.0.0.1`, `[::1]` or `localhost`; public clients may also use a reverse-DNS
 custom scheme (`com.example.app:/callback`).
 
 `Accepted=False` reasons: `Invalid`, `IdentityProviderNotFound`, `NotAllowed`
 (the IdentityProvider's `allowedClients` does not include this namespace),
 `SecretConflict` (the Secret exists and another object owns it).
+
+## Refresh tokens
+
+A client gets a refresh token when it asks for the `offline_access` scope.
+Refresh tokens are opaque, stored as hashes, and rotate on every use; the
+tokens issued from one authorization code form a family that ends after
+`refreshTTL`. A refresh may narrow the scope, never widen it. The refreshed ID
+token keeps `sub`, `aud`, `azp` and `auth_time`, and carries no `nonce`.
+
+With `revalidateOnRefresh` (the default), every refresh first refreshes the
+upstream login with the upstream's own refresh token, so a user disabled or
+removed at Okta stops getting tokens at their next refresh, not when the family
+expires. Claims and groups come back fresh and `allowedGroups` is checked
+again. This fails closed:
+
+| The upstream | Result |
+|---|---|
+| answers | new tokens with the upstream's current claims |
+| refuses (`invalid_grant`, 4xx) | `invalid_grant`; the family is revoked |
+| cannot be reached (network, 5xx, 429) | `503 temporarily_unavailable`; the refresh token is not used up, retry it |
+| gave no refresh token at login | no refresh token is issued (the upstream needs `offline_access` in `scopes`, or the equivalent) |
+
+Turn it off and refresh tokens live their `refreshTTL` regardless of the
+upstream.
+
+## Revocation and logout
+
+`/revoke` (RFC 7009) takes the client's credentials and a refresh token (its
+whole family is revoked) or an access token (userinfo stops answering for it;
+data planes verifying the JWT locally still accept it until it expires).
+Unknown tokens and tokens of another client get the same `200`.
+
+`/logout` ends the browser's session at the issuer. It sends the user back to
+`post_logout_redirect_uri` (with `state`) only when an `id_token_hint` signed
+by this issuer names the client and the URI is registered for it; otherwise
+it shows a page. A hint that does not verify, or a return address without a
+hint, gets an error page and no logout. Refresh-token families survive logout
+(that is what `offline_access` asks for); revoke them at `/revoke`.
 
 ## Protecting a route with the issuer's tokens
 
@@ -154,10 +198,15 @@ The keys come from the IdentityProvider, not from a fetch of `/keys`.
 - A login is bound to the browser that started it (a cookie checked on the
   callback), and its state is used once.
 - An authorization code is used once; a second use is refused and revokes the
-  tokens the first produced.
+  tokens the first produced, refresh family included.
+- A refresh token is used once; presenting a rotated-away one revokes its
+  whole family (the thief's copy and the owner's alike). Refreshes of one
+  family run one at a time, so the upstream never sees its refresh token twice.
 - A PKCE verifier sent for a code issued without a challenge is refused.
 - Session cookies are `__Host-` prefixed, `Secure`, `HttpOnly`, `SameSite=Lax`.
-- Session ids and codes are stored as SHA-256 hashes.
+- Session ids, codes and refresh tokens are stored as SHA-256 hashes. The
+  upstream's refresh tokens, which must be sent back to it, are stored
+  encrypted (AES-256-GCM, bound to the issuer).
 
 ## Operating
 
@@ -170,8 +219,12 @@ configuration) and `/metrics` on port 8081:
 | `portus_idp_tokens_issued_total` | Token responses |
 | `portus_idp_code_replays_total` | Codes presented twice: worth an alert |
 | `portus_idp_denials_total{error}` | Refused requests by OAuth error |
+| `portus_idp_refreshes_total{result}` | Refreshes: `ok`, `reused` (a rotated-away token came back: worth an alert), `upstream_refused`, `upstream_unavailable`, `denied` (groups) |
+| `portus_idp_revocations_total{kind}` | Tokens revoked at `/revoke`: `access_token`, `refresh_token` |
+| `portus_idp_logouts_total{result}` | Logouts: `ok`, `redirected`, `refused` |
 
-Each login is logged with its `sub` and client.
+Each login, refresh and logout is logged with its `sub` and client; a revoked
+family is logged with the reason.
 
 It reads one Secret, `portus-idp-config`, which the controller writes; its Role
 allows nothing else.

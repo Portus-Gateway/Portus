@@ -50,6 +50,8 @@ const DEFAULT_SESSION_TTL: u64 = 8 * 3_600;
 /// offboarding.
 const MAX_TOKEN_TTL: u64 = 86_400;
 const MAX_SESSION_TTL: u64 = 30 * 86_400;
+const DEFAULT_REFRESH_TTL: u64 = 30 * 86_400;
+const MAX_REFRESH_TTL: u64 = 90 * 86_400;
 
 /// Where portus-idp runs, from the chart (`PORTUS_IDP_SERVICE=name:port`);
 /// None when it is not deployed.
@@ -80,6 +82,8 @@ pub struct ValidSpec {
     pub access_ttl: u64,
     pub id_ttl: u64,
     pub session_ttl: u64,
+    pub refresh_ttl: u64,
+    pub revalidate: bool,
     pub allowed_clients: AllowedClientsState,
 }
 
@@ -170,6 +174,8 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
     let access_ttl = duration_secs(tokens.access_ttl.as_deref(), DEFAULT_ACCESS_TTL, MAX_TOKEN_TTL, "tokens.accessTTL")?;
     let id_ttl = duration_secs(tokens.id_ttl.as_deref(), DEFAULT_ID_TTL, MAX_TOKEN_TTL, "tokens.idTTL")?;
     let session_ttl = duration_secs(tokens.session_ttl.as_deref(), DEFAULT_SESSION_TTL, MAX_SESSION_TTL, "tokens.sessionTTL")?;
+    let refresh_ttl = duration_secs(tokens.refresh_ttl.as_deref(), DEFAULT_REFRESH_TTL, MAX_REFRESH_TTL, "tokens.refreshTTL")?;
+    let revalidate = up.revalidate_on_refresh.unwrap_or(true);
     let allowed_clients = match spec.allowed_clients.as_ref().map(|a| (a.namespaces.from.as_deref().unwrap_or("None"), &a.namespaces.selector)) {
         None | Some(("None", _)) => AllowedClientsState::None,
         Some(("Same", _)) => AllowedClientsState::Same,
@@ -178,7 +184,7 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
         Some(("Selector", _)) => return Err("allowedClients from Selector needs selector.matchLabels".into()),
         Some((other, _)) => return Err(format!("allowedClients.namespaces.from {other:?} is not None, Same, Selector or All")),
     };
-    Ok(ValidSpec { issuer, host, path, upstream_issuer, scopes, groups_claim, access_ttl, id_ttl, session_ttl, allowed_clients })
+    Ok(ValidSpec { issuer, host, path, upstream_issuer, scopes, groups_claim, access_ttl, id_ttl, session_ttl, refresh_ttl, revalidate, allowed_clients })
 }
 
 /// Whether a client in `client_ns` may register with an IdentityProvider in
@@ -256,7 +262,9 @@ fn owner_ref(idp: &IdentityProvider) -> Option<OwnerReference> {
 }
 
 /// Read, rotate and (if changed) write the provider's keys Secret.
-async fn ensure_keys(api: &Api<Secret>, idp: &IdentityProvider, name: &str, max_token_ttl: u64) -> Result<Vec<SigningKey>, String> {
+/// The signing keys and the key portus-idp encrypts upstream refresh tokens
+/// with, both kept in the `<name>-signing-keys` Secret.
+async fn ensure_keys(api: &Api<Secret>, idp: &IdentityProvider, name: &str, max_token_ttl: u64) -> Result<(Vec<SigningKey>, String), String> {
     let secret_name = keys_secret_name(name);
     let existing = api.get_opt(&secret_name).await.map_err(|e| format!("reading Secret {secret_name}: {e}"))?;
     let mut keys: Vec<SigningKey> = existing
@@ -266,7 +274,16 @@ async fn ensure_keys(api: &Api<Secret>, idp: &IdentityProvider, name: &str, max_
         .transpose()?
         .unwrap_or_default();
     let changed = rotate(&mut keys, now_unix(), max_token_ttl, generate_key)?;
-    if changed || existing.is_none() {
+    let stored_token_key = existing
+        .as_ref()
+        .and_then(|s| s.data.as_ref()?.get(TOKEN_KEY))
+        .map(|b| base64::engine::general_purpose::STANDARD.encode(&b.0))
+        .filter(|k| k.len() == 44);
+    let token_key = stored_token_key.clone().unwrap_or_else(|| {
+        let bytes: [u8; 32] = rand::random();
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    });
+    if changed || existing.is_none() || stored_token_key.is_none() {
         let body = serde_json::to_vec(&keys).map_err(|e| e.to_string())?;
         let mut secret = existing.clone().unwrap_or_default();
         secret.metadata.name = Some(secret_name.clone());
@@ -274,7 +291,8 @@ async fn ensure_keys(api: &Api<Secret>, idp: &IdentityProvider, name: &str, max_
         secret.metadata.owner_references = owner_ref(idp).map(|o| vec![o]);
         secret.metadata.labels.get_or_insert_with(Default::default).insert("app.kubernetes.io/managed-by".into(), "portus-gateway".into());
         secret.type_ = Some("Opaque".into());
-        secret.data = Some(BTreeMap::from([("keys.json".to_string(), ByteString(body))]));
+        let raw_token_key = base64::engine::general_purpose::STANDARD.decode(&token_key).map_err(|e| e.to_string())?;
+        secret.data = Some(BTreeMap::from([("keys.json".to_string(), ByteString(body)), (TOKEN_KEY.to_string(), ByteString(raw_token_key))]));
         let result = if existing.is_some() {
             status::with_write_timeout("replace signing keys", api.replace(&secret_name, &PostParams::default(), &secret)).await
         } else {
@@ -283,8 +301,11 @@ async fn ensure_keys(api: &Api<Secret>, idp: &IdentityProvider, name: &str, max_
         result.map_err(|e| format!("writing Secret {secret_name}: {e}"))?;
         log::info!("IdentityProvider {name}: signing keys now {:?}", keys.iter().map(|k| &k.kid).collect::<Vec<_>>());
     }
-    Ok(keys)
+    Ok((keys, token_key))
 }
+
+/// The Secret key holding the 32-byte AES key for upstream refresh tokens.
+const TOKEN_KEY: &str = "token.key";
 
 /// The HTTPRoute sending the issuer to portus-idp.
 pub fn issuer_route(idp: &IdentityProvider, valid: &ValidSpec, service: &(String, u16)) -> serde_json::Value {
@@ -392,7 +413,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
             let keys = ensure_keys(&secrets, &idp, &name, max_ttl).await;
             let mut conditions = vec![cond("Accepted", true, "Accepted", "IdentityProvider accepted")];
             let provider = match (&upstream_secret, &keys) {
-                (Ok(secret), Ok(keys)) => {
+                (Ok(secret), Ok((keys, token_key))) => {
                     conditions.push(cond("ResolvedRefs", true, "ResolvedRefs", "Upstream secret and signing keys resolved"));
                     Some(Provider {
                         key: key.to_string(),
@@ -402,11 +423,14 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                             client_id: up.client_id.clone(),
                             client_secret: secret.clone(),
                             scopes: valid.scopes.clone(),
+                            revalidate: valid.revalidate,
                         },
                         groups_claim: valid.groups_claim.clone(),
                         access_ttl_secs: valid.access_ttl,
                         id_ttl_secs: valid.id_ttl,
                         session_ttl_secs: valid.session_ttl,
+                        refresh_ttl_secs: valid.refresh_ttl,
+                        token_key_b64: token_key.clone(),
                         keys: keys.clone(),
                         clients: Vec::new(),
                     })
@@ -536,6 +560,7 @@ mod tests {
                     client_id: "0oa1".into(),
                     client_secret_ref: SecretKeyRef { name: "okta".into(), key: "secret".into() },
                     scopes: vec!["email".into(), "groups".into(), "email".into()],
+                    revalidate_on_refresh: None,
                 },
             },
             ..Default::default()
@@ -549,6 +574,7 @@ mod tests {
         assert_eq!((v.host.as_str(), v.path.as_str()), ("login.example.com", ""));
         assert_eq!(v.scopes, ["openid", "email", "groups"], "openid first, duplicates dropped");
         assert_eq!((v.access_ttl, v.id_ttl, v.session_ttl), (3600, 3600, 8 * 3600));
+        assert_eq!((v.refresh_ttl, v.revalidate), (30 * 86_400, true), "refresh families last 30 days and re-ask the upstream");
         assert_eq!(v.groups_claim, "groups");
         assert_eq!(v.allowed_clients, AllowedClientsState::None, "no namespace may register clients until the owner says so");
     }
@@ -569,6 +595,17 @@ mod tests {
         assert!(bad(&|s| s.tokens = Some(TokensSpec { access_ttl: Some("2d".into()), ..Default::default() })).contains("accessTTL"));
         assert!(bad(&|s| s.tokens = Some(TokensSpec { id_ttl: Some("25h".into()), ..Default::default() })).contains("between"));
         assert!(bad(&|s| s.allowed_clients = Some(AllowedClients { namespaces: AllowedNamespaces { from: Some("Selector".into()), selector: None } })).contains("matchLabels"));
+    }
+
+    #[test]
+    fn refresh_lifetime_is_capped_and_revalidation_can_be_turned_off() {
+        let mut sp = spec();
+        sp.tokens = Some(TokensSpec { refresh_ttl: Some("2160h".into()), ..Default::default() });
+        sp.upstream.oidc.revalidate_on_refresh = Some(false);
+        let v = validate(&sp).unwrap();
+        assert_eq!((v.refresh_ttl, v.revalidate), (90 * 86_400, false));
+        sp.tokens = Some(TokensSpec { refresh_ttl: Some("2161h".into()), ..Default::default() });
+        assert!(validate(&sp).unwrap_err().contains("tokens.refreshTTL"));
     }
 
     #[test]

@@ -14,6 +14,14 @@ pub struct Metrics {
     pub code_replays: IntCounter,
     /// Refused requests by OAuth error code.
     pub denials: IntCounterVec,
+    /// Refresh-token grants by result: ok, reused (a rotated-away token came
+    /// back: its family is revoked, worth an alert), upstream_refused (the
+    /// user may no longer log in), upstream_unavailable, denied (groups).
+    pub refreshes: IntCounterVec,
+    /// Logouts at the end-session endpoint by result: ok, redirected, refused.
+    pub logouts: IntCounterVec,
+    /// Tokens revoked at the revocation endpoint, by kind.
+    pub revocations: IntCounterVec,
 }
 
 pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
@@ -22,8 +30,19 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let tokens = IntCounter::new("portus_idp_tokens_issued_total", "Token responses issued").expect("metric");
     let code_replays = IntCounter::new("portus_idp_code_replays_total", "Authorization codes presented more than once").expect("metric");
     let denials = IntCounterVec::new(Opts::new("portus_idp_denials_total", "Refused requests by error code"), &["error"]).expect("metric");
-    for c in [Box::new(logins.clone()) as Box<dyn prometheus::core::Collector>, Box::new(tokens.clone()), Box::new(code_replays.clone()), Box::new(denials.clone())] {
+    let refreshes = IntCounterVec::new(Opts::new("portus_idp_refreshes_total", "Refresh-token grants by result"), &["result"]).expect("metric");
+    let logouts = IntCounterVec::new(Opts::new("portus_idp_logouts_total", "Logouts by result"), &["result"]).expect("metric");
+    let revocations = IntCounterVec::new(Opts::new("portus_idp_revocations_total", "Tokens revoked at the revocation endpoint by kind"), &["kind"]).expect("metric");
+    for c in [
+        Box::new(logins.clone()) as Box<dyn prometheus::core::Collector>,
+        Box::new(tokens.clone()),
+        Box::new(code_replays.clone()),
+        Box::new(denials.clone()),
+        Box::new(refreshes.clone()),
+        Box::new(logouts.clone()),
+        Box::new(revocations.clone()),
+    ] {
         let _ = r.register(c);
     }
-    Metrics { logins, tokens, code_replays, denials }
+    Metrics { logins, tokens, code_replays, denials, refreshes, logouts, revocations }
 });

@@ -256,9 +256,10 @@ Field reference for the three CRDs, the key API and the refusal shapes:
 ## OpenID Connect provider
 
 Enable with `idp.enabled=true`. Authorization code with PKCE, `client_secret_basic` and
-`client_secret_post`, browser sessions with `prompt` and `max_age`, userinfo. The OpenID
-Foundation conformance suite's Basic OP and Config OP plans pass (`tests/oidc/run.sh`); Portus is
-not certified. Refresh tokens and logout are not there yet.
+`client_secret_post`, browser sessions with `prompt` and `max_age`, userinfo, rotating refresh
+tokens that re-check the upstream login on every refresh, revocation and RP-initiated logout. The
+OpenID Foundation conformance suite's Basic OP, Config OP and RP-Initiated Logout OP plans pass
+(`tests/oidc/run.sh`); Portus is not certified.
 Reference: [`docs/identity-provider.md`](docs/identity-provider.md).
 
 ## Performance

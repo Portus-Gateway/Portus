@@ -64,6 +64,13 @@ spec:
                 secretName:
                   type: string
                   description: Where Portus writes the credentials. Default <name>-oidc.
+                postLogoutRedirectURIs:
+                  type: array
+                  description: Where RP-initiated logout may return the browser to (exact match).
+                  maxItems: 16
+                  items:
+                    type: string
+                    maxLength: 2048
             status:
               type: object
               properties:
