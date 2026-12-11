@@ -46,7 +46,7 @@ use super::usage::{observe, record_refusal, RequestSide};
 use portus_dataplane_core::ai::usage::RefusalKind;
 use portus_dataplane_core::ai::budget::{cost, exhausted_reply, now_micros, remaining_header, rewrite_model, BudgetPolicy, Scope, Verdict, FALLBACK_HEADER};
 use portus_dataplane_core::ai::keys::{authorize, check_access, presented_key, Access, KeyInfo, Refusal};
-use portus_dataplane_core::ai::jwt::{challenge_header, looks_like_jwt};
+use portus_dataplane_core::ai::jwt::{challenge_header, looks_like_jwt, step_up_header};
 use portus_dataplane_core::readiness::unix_now;
 use portus_dataplane_core::ai::usage::Dialect;
 use portus_dataplane_core::ai::mcp::{split_session, tag_session};
@@ -324,7 +324,11 @@ impl ProxyService {
                     match (ai.jwt.as_ref(), bearer) {
                         (Some(policy), Some(token)) if looks_like_jwt(token) => {
                             via_jwt = true;
-                            ledger.tokens.get_or_verify(token, policy, &keys.jwks, unix_now()).ok_or(Refusal::Unauthenticated)
+                            // A Portus IdentityProvider's keys come with the config;
+                            // other issuers' with the ledger's key snapshot.
+                            let config = self.snapshot.load();
+                            let jwks = if keys.jwks.has(&policy.issuer) { &keys.jwks } else { config.jwks.as_ref() };
+                            ledger.tokens.get_or_verify(token, policy, jwks, unix_now()).ok_or(Refusal::Unauthenticated)
                         }
                         _ => authorize(&keys, &request_headers, Access::Other, unix_now()).cloned(),
                     }
@@ -361,6 +365,19 @@ impl ProxyService {
                         let path_only = req.uri().path().map(|p| p.as_encoded_str().into_owned()).unwrap_or_else(|| "/".to_string());
                         let presented = presented_key(&Headers(req.headers())).is_some();
                         if let Ok(v) = http::HeaderValue::from_str(&challenge_header(scheme, host, &path_only, policy, presented)) {
+                            reply = reply.with_header(http::header::WWW_AUTHENTICATE, v);
+                        }
+                    }
+                    // An OAuth caller refused a tool its scope could grant is
+                    // told which scopes to come back with (MCP step-up).
+                    if refusal == Refusal::ToolNotAllowed
+                        && via_jwt
+                        && let (Some(policy), Some(info), Some(tool)) = (ai.jwt.as_ref(), known.as_ref(), subject)
+                    {
+                        let scheme = if socket_is_tls { "https" } else { "http" };
+                        let path_only = req.uri().path().map(|p| p.as_encoded_str().into_owned()).unwrap_or_else(|| "/".to_string());
+                        if let Some(v) = step_up_header(scheme, host, &path_only, policy, &info.allowed_tools, tool).and_then(|h| http::HeaderValue::from_str(&h).ok()) {
+                            reply.status = 403;
                             reply = reply.with_header(http::header::WWW_AUTHENTICATE, v);
                         }
                     }

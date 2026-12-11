@@ -137,6 +137,19 @@ spec:
                               type: object
                               additionalProperties:
                                 type: string
+                clientIDMetadataDocuments:
+                  type: object
+                  description: Clients that identify themselves by an https URL serving their metadata (Client ID Metadata Documents, used by MCP clients). Off when unset.
+                  required: [allowedHosts]
+                  properties:
+                    allowedHosts:
+                      type: array
+                      description: Hosts a client id URL may name - an exact host, *.domain, or * for any public host.
+                      minItems: 1
+                      maxItems: 64
+                      items:
+                        type: string
+                        maxLength: 253
             status:
               type: object
               properties:

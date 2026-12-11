@@ -138,8 +138,12 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
     let wanted: std::collections::HashSet<&str> = routes.iter().map(|r| r.ai_federation.as_str()).filter(|f| !f.is_empty()).collect();
     let mcp_federations: Vec<portus_types::McpFederation> = config.mcp_federations.iter().filter(|f| wanted.contains(f.name.as_str())).cloned().collect();
     // Keys of the issuers the slice's routes trust.
-    let wanted: std::collections::HashSet<&str> =
-        routes.iter().flat_map(jwt_issuers).chain(listeners.iter().flat_map(listener_jwt_issuers)).collect();
+    let wanted: std::collections::HashSet<&str> = routes
+        .iter()
+        .flat_map(jwt_issuers)
+        .chain(routes.iter().filter_map(ai_jwt_issuer))
+        .chain(listeners.iter().flat_map(listener_jwt_issuers))
+        .collect();
     let issuer_keys: Vec<IssuerKeys> = config.issuer_keys.iter().filter(|k| wanted.contains(k.issuer.as_str())).cloned().collect();
     let mut scoped = CompiledConfig {
         schema_version: config.schema_version.clone(),
@@ -926,7 +930,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             Some((
                 (e.key().namespace.clone(), e.key().name.clone()),
                 portus_types::AiJwt {
-                    issuer: j.issuer.clone(),
+                    // An IdentityProvider that is gone names no issuer: every token is refused.
+                    issuer: match &j.identity_provider {
+                        Some(idp) => store.identity_providers.get(idp).map(|s| s.issuer.clone()).unwrap_or_default(),
+                        None => j.issuer.clone(),
+                    },
                     audience: j.audience.clone().unwrap_or_default(),
                     tenant_claim: j.tenant_claim.clone(),
                     tools_claim: j.tools_claim.clone(),
@@ -1238,8 +1246,14 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 /// The issuers JWTAuthPolicies on `routes` trust, each once, sorted, with the
 /// keys the controller last fetched (empty when it has none yet).
 fn compile_issuer_keys(store: &ConfigStore, routes: &[RouteConfig], listeners: &[Listener]) -> Vec<IssuerKeys> {
-    let issuers: std::collections::BTreeSet<&str> =
-        routes.iter().flat_map(jwt_issuers).chain(listeners.iter().flat_map(listener_jwt_issuers)).collect();
+    // AIRoutes' issuers travel here only when the controller holds their
+    // keys (Portus IdentityProviders); the ledger brings the others'.
+    let issuers: std::collections::BTreeSet<&str> = routes
+        .iter()
+        .flat_map(jwt_issuers)
+        .chain(listeners.iter().flat_map(listener_jwt_issuers))
+        .chain(routes.iter().filter_map(ai_jwt_issuer).filter(|i| store.idp_issuers.contains_key(*i)))
+        .collect();
     issuers
         .into_iter()
         .map(|issuer| IssuerKeys {
@@ -1313,6 +1327,10 @@ fn listener_jwt_issuers(listener: &Listener) -> impl Iterator<Item = &str> {
 }
 
 /// The issuers a route's JWTAuthPolicy names.
+fn ai_jwt_issuer(route: &RouteConfig) -> Option<&str> {
+    route.ai_jwt.as_ref().map(|j| j.issuer.as_str()).filter(|i| !i.is_empty())
+}
+
 fn jwt_issuers(route: &RouteConfig) -> impl Iterator<Item = &str> {
     let providers = match route.auth.as_ref().and_then(|a| a.auth_type.as_ref()) {
         Some(auth_config::AuthType::Jwt(jwt)) => jwt.providers.as_slice(),
@@ -2565,6 +2583,54 @@ mod tests {
     }
 
     #[test]
+    fn an_ai_route_trusting_an_identity_provider_gets_its_issuer_and_keys_from_the_controller() {
+        use crate::store::{AIJwtState, AIProviderState, AIRouteRuleState, AIRouteState, AllowedClientsState, IdentityProviderState};
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        let provider = AIProviderState {
+            namespace: "default".into(),
+            name: "mcp".into(),
+            kind: "MCP".into(),
+            host: "mcp.internal.example.com".into(),
+            port: 443,
+            tls: true,
+            credential: None,
+            session_affinity: false,
+            members: Vec::new(),
+            generation: 1,
+        };
+        store.endpoints.insert(provider.service_key(), vec![BackendEndpoint { address: "10.0.0.9".into(), port: 443 }]);
+        store.ai_providers.insert(NamespacedName { namespace: "default".into(), name: "mcp".into() }, provider);
+        let idp = NamespacedName { namespace: "portus".into(), name: "login".into() };
+        store.ai_routes.insert(
+            NamespacedName { namespace: "default".into(), name: "tools".into() },
+            AIRouteState {
+                namespace: "default".into(),
+                hostnames: vec!["mcp.example.com".into()],
+                parent_refs: vec![parent],
+                rules: vec![AIRouteRuleState { matches: vec![], backend_refs: vec![], provider: NamespacedName { namespace: "default".into(), name: "mcp".into() }, filters: vec![] }],
+                require_api_key: true,
+                jwt: Some(AIJwtState { issuer: String::new(), identity_provider: Some(idp.clone()), audience: Some("https://mcp.example.com/mcp".into()), tenant_claim: "groups".into(), tools_claim: "scope".into(), scopes: "openid mcp".into(), groups_claim: "groups".into(), tools_by_group: vec![] }),
+                on_behalf_of: None,
+                generation: 1,
+            },
+        );
+        let issuer = |c: &CompiledConfig| c.routes.iter().find(|r| r.host == "mcp.example.com").and_then(|r| r.ai_jwt.as_ref()).map(|j| j.issuer.clone());
+        let config = compile_config(&store);
+        assert_eq!(issuer(&config).as_deref(), Some(""), "an IdentityProvider that does not exist names no issuer, so every token is refused");
+        assert!(config.issuer_keys.is_empty());
+
+        store.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), provider: None, allowed_clients: AllowedClientsState::None });
+        store.idp_issuers.insert("https://login.example.com".into(), idp);
+        keys(&store, "https://login.example.com", Some(r#"{"keys":[]}"#));
+        let config = compile_config(&store);
+        assert_eq!(issuer(&config).as_deref(), Some("https://login.example.com"));
+        assert_eq!(config.issuer_keys.iter().map(|k| (k.issuer.as_str(), k.jwks_json.as_str())).collect::<Vec<_>>(), vec![("https://login.example.com", r#"{"keys":[]}"#)]);
+        let slice = scope_config(&config, "default", "test-gw");
+        assert_eq!(slice.issuer_keys.len(), 1, "the Gateway's data planes get the keys of the issuers its routes trust");
+    }
+
+    #[test]
     fn ai_routes_compile_to_body_field_header_matches_with_provider_tls_and_credential() {
         use crate::store::{AICredentialState, AIProviderState, AIRouteRuleState, AIRouteState, SecretState, ServiceKey};
         let store = empty_store();
@@ -2615,7 +2681,7 @@ mod tests {
                     filters: vec![crate::store::HTTPFilterState::URLRewrite { hostname: None, path: Some("/mcp".into()), path_type: Some("ReplaceFullPath".into()) }],
                 }],
                 require_api_key: true,
-                jwt: Some(crate::store::AIJwtState { issuer: "https://dex.example.com".into(), audience: None, tenant_claim: "groups".into(), tools_claim: "scope".into(), scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: vec![("eng".into(), vec!["github.*".into()])] }),
+                jwt: Some(crate::store::AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: None, tenant_claim: "groups".into(), tools_claim: "scope".into(), scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: vec![("eng".into(), vec!["github.*".into()])] }),
                 on_behalf_of: Some(crate::store::AIOnBehalfOfState { header: "x-portus-on-behalf-of".into(), trusted_keys: vec!["default/hub".into()] }),
                 generation: 1,
             },
@@ -2732,6 +2798,7 @@ mod tests {
         assert!(route.ai_key_required);
         assert_eq!(route.ai_jwt.as_ref().map(|j| (j.issuer.as_str(), j.audience.as_str(), j.tenant_claim.as_str(), j.tools_claim.as_str())), Some(("https://dex.example.com", "", "groups", "scope")));
         assert_eq!(route.ai_jwt.as_ref().map(|j| (j.groups_claim.as_str(), j.tools_by_group.iter().map(|g| (g.group.as_str(), g.tools.clone())).collect::<Vec<_>>())), Some(("groups", vec![("eng", vec!["github.*".to_string()])])));
+        assert!(config.issuer_keys.is_empty(), "the ledger brings a non-Portus issuer's keys");
         assert_eq!(route.request_timeout_ms, 600_000, "TimeoutPolicy targeting the AIRoute applies");
         assert_eq!(route.rate_limit.as_ref().map(|r| (r.requests_per_second, r.per_client)), Some((5, true)), "RateLimitPolicy targeting the AIRoute applies, the HTTPRoute one does not");
         let budget = route.ai_budget.as_ref().expect("budget attached");

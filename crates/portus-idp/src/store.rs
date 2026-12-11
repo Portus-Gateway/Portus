@@ -68,6 +68,16 @@ pub enum CodeUse {
     Unknown,
 }
 
+/// An authorization request waiting for the user's consent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsentPending {
+    pub provider: String,
+    pub request: crate::oidc::AuthRequest,
+    /// SHA-256 of the session id the consent page was shown to.
+    pub sid_hash: String,
+    pub expires: u64,
+}
+
 /// What a refresh token stands for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RefreshGrant {
@@ -138,7 +148,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS grants (jti TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS families (family TEXT PRIMARY KEY, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, upstream_refresh TEXT);
              CREATE TABLE IF NOT EXISTS refresh (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, body TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-             CREATE INDEX IF NOT EXISTS refresh_family ON refresh (family);",
+             CREATE INDEX IF NOT EXISTS refresh_family ON refresh (family);
+             CREATE TABLE IF NOT EXISTS consent_pending (id_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (provider, sub, client_id));",
         )
         .map_err(e)?;
         // Columns added after the first release of these tables.
@@ -302,6 +314,41 @@ impl Store {
         })
     }
 
+    pub fn put_consent_pending(&self, id: &str, c: &ConsentPending) -> R<()> {
+        let body = serde_json::to_string(c).map_err(e)?;
+        self.with(|db| db.execute("INSERT INTO consent_pending VALUES (?1, ?2, ?3)", params![sha256_hex(id), body, c.expires as i64]).map(drop))
+    }
+
+    /// The request waiting under `id`, once.
+    pub fn take_consent_pending(&self, id: &str, now: u64) -> R<Option<ConsentPending>> {
+        let body: Option<String> = self.with(|db| {
+            db.query_row("DELETE FROM consent_pending WHERE id_hash = ?1 AND expires > ?2 RETURNING body", params![sha256_hex(id), now as i64], |r| r.get(0)).optional()
+        })?;
+        body.map(|b| serde_json::from_str(&b).map_err(e)).transpose()
+    }
+
+    /// Remember that `sub` let `client_id` have `scopes` (added to what it
+    /// had before).
+    pub fn put_consent(&self, provider: &str, sub: &str, client_id: &str, scopes: &str, expires: u64) -> R<()> {
+        let mut all: Vec<String> = self.consented(provider, sub, client_id, 0)?;
+        for s in scopes.split(' ').filter(|s| !s.is_empty()) {
+            if !all.iter().any(|a| a == s) {
+                all.push(s.to_string());
+            }
+        }
+        self.with(|db| {
+            db.execute("INSERT OR REPLACE INTO consents VALUES (?1, ?2, ?3, ?4, ?5)", params![provider, sub, client_id, all.join(" "), expires as i64]).map(drop)
+        })
+    }
+
+    /// The scopes `sub` has let `client_id` have, while the consent lasts.
+    pub fn consented(&self, provider: &str, sub: &str, client_id: &str, now: u64) -> R<Vec<String>> {
+        let scopes: Option<String> = self.with(|db| {
+            db.query_row("SELECT scopes FROM consents WHERE provider = ?1 AND sub = ?2 AND client_id = ?3 AND expires > ?4", params![provider, sub, client_id, now as i64], |r| r.get(0)).optional()
+        })?;
+        Ok(scopes.map(|s| s.split(' ').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default())
+    }
+
     /// Drop what has expired. Used codes are kept as long as the tokens they
     /// produced could live, so a late replay still revokes them.
     pub fn purge(&self, now: u64, keep_used_codes_secs: u64) -> R<usize> {
@@ -313,6 +360,8 @@ impl Store {
             n += db.execute("DELETE FROM grants WHERE expires <= ?1", params![now])?;
             n += db.execute("DELETE FROM refresh WHERE family IN (SELECT family FROM families WHERE expires <= ?1)", params![now])?;
             n += db.execute("DELETE FROM families WHERE expires <= ?1", params![now])?;
+            n += db.execute("DELETE FROM consent_pending WHERE expires <= ?1", params![now])?;
+            n += db.execute("DELETE FROM consents WHERE expires <= ?1", params![now])?;
             Ok(n)
         })
     }
@@ -409,6 +458,21 @@ mod tests {
         assert_eq!(rec.upstream_refresh.as_deref(), Some("up2"), "the upstream's rotated token replaces the old one");
         assert_eq!(s.refresh_owner("rt1").unwrap(), Some(("fam".into(), "c".into())));
         assert_eq!(s.peek_refresh("rt2", 100).unwrap(), RefreshState::Unknown, "the family has ended");
+    }
+
+    #[test]
+    fn consents_accumulate_scopes_and_lapse() {
+        let s = Store::memory().unwrap();
+        assert!(s.consented("p", "u", "c", 10).unwrap().is_empty());
+        s.put_consent("p", "u", "c", "openid mcp:read", 100).unwrap();
+        s.put_consent("p", "u", "c", "mcp:write openid", 100).unwrap();
+        assert_eq!(s.consented("p", "u", "c", 10).unwrap(), ["openid", "mcp:read", "mcp:write"]);
+        assert!(s.consented("p", "u", "c", 100).unwrap().is_empty(), "lapsed");
+        assert!(s.consented("p", "v", "c", 10).unwrap().is_empty(), "per user");
+        let pending = ConsentPending { provider: "p".into(), request: Default::default(), sid_hash: "h".into(), expires: 100 };
+        s.put_consent_pending("id", &pending).unwrap();
+        assert_eq!(s.take_consent_pending("id", 10).unwrap(), Some(pending));
+        assert_eq!(s.take_consent_pending("id", 10).unwrap(), None, "once");
     }
 
     #[test]

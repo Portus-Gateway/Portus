@@ -63,6 +63,11 @@ impl Jwks {
     pub fn issuer_count(&self) -> usize {
         self.issuers.len()
     }
+
+    /// Whether this set has keys for `issuer`.
+    pub fn has(&self, issuer: &str) -> bool {
+        self.issuers.contains_key(issuer)
+    }
 }
 
 fn algorithm(a: jsonwebtoken::jwk::KeyAlgorithm) -> Option<Algorithm> {

@@ -616,7 +616,10 @@ pub struct AIOnBehalfOfState {
 /// An AIRoute's OAuth acceptance as the compiler needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AIJwtState {
+    /// Empty when `identity_provider` names the issuer.
     pub issuer: String,
+    /// The IdentityProvider whose issuer this is, resolved at compile time.
+    pub identity_provider: Option<NamespacedName>,
     pub audience: Option<String>,
     pub tenant_claim: String,
     pub tools_claim: String,

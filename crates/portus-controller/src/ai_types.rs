@@ -136,8 +136,14 @@ pub struct AIOnBehalfOfSpec {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AIJwtSpec {
     /// The token's `iss`, an `https://` URL the ledger is configured with
-    /// (`aiGateway.jwt.issuers`).
+    /// (`aiGateway.jwt.issuers`). Exactly one of `issuer` and
+    /// `identityProviderRef`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub issuer: String,
+    /// A Portus IdentityProvider instead of `issuer`: its tokens are verified
+    /// with the keys the controller holds, with no fetch by the ledger.
+    #[serde(rename = "identityProviderRef", default, skip_serializing_if = "Option::is_none")]
+    pub identity_provider_ref: Option<crate::idp_types::IdentityProviderRef>,
     /// Required `aud` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,

@@ -85,6 +85,8 @@ pub struct ValidSpec {
     pub refresh_ttl: u64,
     pub revalidate: bool,
     pub allowed_clients: AllowedClientsState,
+    /// Client ID Metadata Document hosts; empty: off.
+    pub client_metadata_hosts: Vec<String>,
 }
 
 /// Split an http(s) URL into (host[:port], path without trailing slash).
@@ -184,7 +186,27 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
         Some(("Selector", _)) => return Err("allowedClients from Selector needs selector.matchLabels".into()),
         Some((other, _)) => return Err(format!("allowedClients.namespaces.from {other:?} is not None, Same, Selector or All")),
     };
-    Ok(ValidSpec { issuer, host, path, upstream_issuer, scopes, groups_claim, access_ttl, id_ttl, session_ttl, refresh_ttl, revalidate, allowed_clients })
+    let client_metadata_hosts = match &spec.client_id_metadata_documents {
+        None => Vec::new(),
+        Some(c) if c.allowed_hosts.is_empty() => return Err("clientIDMetadataDocuments.allowedHosts must name at least one host (or \"*\")".into()),
+        Some(c) => c.allowed_hosts.iter().map(|h| valid_host_pattern(h)).collect::<Result<_, _>>()?,
+    };
+    Ok(ValidSpec { issuer, host, path, upstream_issuer, scopes, groups_claim, access_ttl, id_ttl, session_ttl, refresh_ttl, revalidate, allowed_clients, client_metadata_hosts })
+}
+
+/// A host pattern for client id URLs: a lower-case DNS name, `*.` and a DNS
+/// name, or `*`.
+fn valid_host_pattern(h: &str) -> Result<String, String> {
+    let h = h.trim().to_ascii_lowercase();
+    let name = h.strip_prefix("*.").unwrap_or(&h);
+    let dns = |n: &str| {
+        !n.is_empty() && n.len() <= 253 && n.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !l.starts_with('-') && !l.ends_with('-'))
+    };
+    if h == "*" || dns(name) {
+        Ok(h)
+    } else {
+        Err(format!("clientIDMetadataDocuments.allowedHosts entry {h:?} is not a host name, *.domain or *"))
+    }
 }
 
 /// Whether a client in `client_ns` may register with an IdentityProvider in
@@ -433,6 +455,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                         token_key_b64: token_key.clone(),
                         keys: keys.clone(),
                         clients: Vec::new(),
+                        client_metadata_hosts: valid.client_metadata_hosts.clone(),
                     })
                 }
                 (Err(why), _) | (_, Err(why)) => {
@@ -595,6 +618,18 @@ mod tests {
         assert!(bad(&|s| s.tokens = Some(TokensSpec { access_ttl: Some("2d".into()), ..Default::default() })).contains("accessTTL"));
         assert!(bad(&|s| s.tokens = Some(TokensSpec { id_ttl: Some("25h".into()), ..Default::default() })).contains("between"));
         assert!(bad(&|s| s.allowed_clients = Some(AllowedClients { namespaces: AllowedNamespaces { from: Some("Selector".into()), selector: None } })).contains("matchLabels"));
+    }
+
+    #[test]
+    fn client_metadata_documents_are_off_unless_hosts_are_named() {
+        assert!(validate(&spec()).unwrap().client_metadata_hosts.is_empty());
+        let mut sp = spec();
+        sp.client_id_metadata_documents = Some(crate::idp_types::ClientMetadataDocumentsSpec { allowed_hosts: vec!["Claude.AI".into(), "*.example.com".into(), "*".into()] });
+        assert_eq!(validate(&sp).unwrap().client_metadata_hosts, ["claude.ai", "*.example.com", "*"]);
+        for bad in [vec![], vec!["https://claude.ai".to_string()], vec!["a..b".to_string()], vec!["*.".to_string()]] {
+            sp.client_id_metadata_documents = Some(crate::idp_types::ClientMetadataDocumentsSpec { allowed_hosts: bad.clone() });
+            assert!(validate(&sp).unwrap_err().contains("allowedHosts"), "{bad:?}");
+        }
     }
 
     #[test]

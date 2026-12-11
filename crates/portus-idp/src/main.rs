@@ -11,6 +11,7 @@
 //!   the Secret the controller writes; watched. Or `IDP_CONFIG_FILE`: a file
 //!   with the same JSON, re-read every few seconds (local runs and tests).
 
+mod cimd;
 mod config;
 mod jwt;
 mod metrics;

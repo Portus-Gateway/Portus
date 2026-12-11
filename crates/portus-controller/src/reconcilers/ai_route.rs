@@ -83,11 +83,18 @@ fn string_match(field: &str, m: &AIStringMatch) -> Result<(String, String), Stri
 
 /// `auth.jwt` normalised: an `https://` (or `http://`) issuer without a
 /// trailing slash, claim names defaulted to `groups` and `scope`.
-pub fn jwt_state(spec: &crate::ai_types::AIJwtSpec) -> Result<AIJwtState, String> {
+pub fn jwt_state(spec: &crate::ai_types::AIJwtSpec, route_namespace: &str) -> Result<AIJwtState, String> {
     let issuer = spec.issuer.trim().trim_end_matches('/');
-    if !(issuer.starts_with("https://") || issuer.starts_with("http://")) || issuer.len() < 9 {
-        return Err(format!("issuer {:?} must be an https:// URL", spec.issuer));
-    }
+    let identity_provider = match (&spec.identity_provider_ref, issuer.is_empty()) {
+        (Some(r), true) if !r.name.is_empty() => Some(NamespacedName { namespace: r.namespace.clone().unwrap_or_else(|| route_namespace.to_string()), name: r.name.clone() }),
+        (None, false) => {
+            if !(issuer.starts_with("https://") || issuer.starts_with("http://")) || issuer.len() < 9 {
+                return Err(format!("issuer {:?} must be an https:// URL", spec.issuer));
+            }
+            None
+        }
+        _ => return Err("name exactly one of issuer and identityProviderRef".to_string()),
+    };
     let claim = |v: &Option<String>, default: &str| -> Result<String, String> {
         let c = v.as_deref().map(str::trim).unwrap_or(default);
         if c.is_empty() || c.contains(|ch: char| ch.is_whitespace()) {
@@ -113,6 +120,7 @@ pub fn jwt_state(spec: &crate::ai_types::AIJwtSpec) -> Result<AIJwtState, String
     }
     Ok(AIJwtState {
         issuer: issuer.to_string(),
+        identity_provider,
         audience: spec.audience.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string),
         tenant_claim: claim(&spec.tenant_claim, "groups")?,
         tools_claim: claim(&spec.tools_claim, "scope")?,
@@ -237,7 +245,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
     }
 
     let jwt = match route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()) {
-        Some(j) => match jwt_state(j) {
+        Some(j) => match jwt_state(j, namespace) {
             Ok(state) => Some(state),
             Err(e) => {
                 problems.push(format!("auth.jwt: {e}"));
@@ -412,28 +420,42 @@ mod tests {
         provider(&store, "anthropic");
         let mut r = route(vec![rule(None, None, &["anthropic"])]);
         r.spec.require_api_key = true;
-        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com/".into(), audience: Some("portus".into()), tenant_claim: None, tools_claim: Some("tools".into()), scopes: None, groups_claim: None, tools_by_group: None }), on_behalf_of: None });
+        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com/".into(), identity_provider_ref: None, audience: Some("portus".into()), tenant_claim: None, tools_claim: Some("tools".into()), scopes: None, groups_claim: None, tools_by_group: None }), on_behalf_of: None });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(conditions[1].status, "True", "{}", conditions[1].message);
-        assert_eq!(state.jwt, Some(AIJwtState { issuer: "https://dex.example.com".into(), audience: Some("portus".into()), tenant_claim: "groups".into(), tools_claim: "tools".into(), scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: Vec::new() }));
+        assert_eq!(state.jwt, Some(AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: Some("portus".into()), tenant_claim: "groups".into(), tools_claim: "tools".into(), scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: Vec::new() }));
         // Group map: trimmed, sorted by group, empty tool names dropped.
         let mut map = std::collections::BTreeMap::new();
         map.insert("ops".to_string(), vec!["fleet_report".to_string(), " ".to_string()]);
         map.insert("eng".to_string(), vec!["github.*".to_string()]);
-        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com".into(), audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: Some("roles".into()), tools_by_group: Some(map) }), on_behalf_of: None });
+        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: Some("roles".into()), tools_by_group: Some(map) }), on_behalf_of: None });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(conditions[1].status, "True", "{}", conditions[1].message);
         let j = state.jwt.unwrap();
         assert_eq!(j.groups_claim, "roles");
         assert_eq!(j.tools_by_group, vec![("eng".to_string(), vec!["github.*".to_string()]), ("ops".to_string(), vec!["fleet_report".to_string()])]);
-        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com".into(), audience: None, tenant_claim: None, tools_claim: None, scopes: Some(vec!["openid".into(), "email".into(), "federated:id".into()]), groups_claim: None, tools_by_group: None }), on_behalf_of: None });
+        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: Some(vec!["openid".into(), "email".into(), "federated:id".into()]), groups_claim: None, tools_by_group: None }), on_behalf_of: None });
         let (state, _) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(state.jwt.unwrap().scopes, "openid email federated:id");
-        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "dex.example.com".into(), audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: None, tools_by_group: None }), on_behalf_of: None });
+        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: None, tools_by_group: None }), on_behalf_of: None });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(conditions[1].status, "False");
         assert!(conditions[1].message.contains("auth.jwt"), "{}", conditions[1].message);
         assert!(state.jwt.is_none());
+    }
+
+    #[test]
+    fn auth_jwt_names_exactly_one_of_issuer_and_identity_provider() {
+        use crate::ai_types::AIJwtSpec;
+        use crate::idp_types::IdentityProviderRef;
+        let by_ref = AIJwtSpec { identity_provider_ref: Some(IdentityProviderRef { name: "login".into(), namespace: Some("portus".into()) }), ..Default::default() };
+        let state = jwt_state(&by_ref, "apps").unwrap();
+        assert_eq!((state.issuer.as_str(), state.identity_provider), ("", Some(NamespacedName { namespace: "portus".into(), name: "login".into() })));
+        let same_ns = AIJwtSpec { identity_provider_ref: Some(IdentityProviderRef { name: "login".into(), namespace: None }), ..Default::default() };
+        assert_eq!(jwt_state(&same_ns, "apps").unwrap().identity_provider.unwrap().namespace, "apps");
+        let both = AIJwtSpec { issuer: "https://dex.example.com".into(), ..by_ref.clone() };
+        assert!(jwt_state(&both, "apps").unwrap_err().contains("exactly one"));
+        assert!(jwt_state(&AIJwtSpec::default(), "apps").unwrap_err().contains("exactly one"));
     }
 
     #[test]

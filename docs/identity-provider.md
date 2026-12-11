@@ -29,12 +29,14 @@ codes and issued tokens) in the release namespace.
 | | |
 |---|---|
 | Flows | Authorization code, refresh token. PKCE S256 (required for public clients; on by default for confidential ones) |
-| Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients) |
+| Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients and Client ID Metadata Document clients) |
+| Clients | `OIDCClient`s, and (opt-in) clients identified by a metadata-document URL, as MCP clients are |
 | Tokens | RS256. Access token is a JWT (`typ: at+jwt`, RFC 9068), `aud` = `resource` if given, else the client id. ID token with `nonce`, `auth_time`, `at_hash`, `azp` |
-| Endpoints | discovery (`/.well-known/openid-configuration`), `/keys`, `/authorize` (GET, POST), `/token`, `/userinfo` (GET, POST), `/revoke` (RFC 7009), `/logout` (RP-Initiated Logout, GET, POST) |
+| Endpoints | discovery (`/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`), `/keys`, `/authorize` (GET, POST), `/token`, `/userinfo` (GET, POST), `/revoke` (RFC 7009), `/logout` (RP-Initiated Logout, GET, POST), `/consent` |
+| Resource indicators | `resource` (RFC 8707) on authorize and token: an absolute URI without a fragment; it becomes the access token's `aud` |
 | Sessions | Browser session at the issuer: `prompt=none`, `prompt=login`, `max_age`, `id_token_hint` |
 | Scopes | `openid`, `profile`, `email`, `address`, `phone`, `groups`, `offline_access` |
-| Not yet | Dynamic registration, request objects (`request_not_supported`), front- and back-channel logout, implicit and hybrid flows |
+| Not yet | Dynamic client registration (RFC 7591; superseded for MCP by metadata documents), request objects (`request_not_supported`), front- and back-channel logout, implicit and hybrid flows |
 
 The OpenID Foundation conformance suite's Basic OP, Config OP and
 RP-Initiated Logout OP plans pass
@@ -81,6 +83,8 @@ spec:
       selector:
         matchLabels:
           login.example.com/clients: "true"
+  clientIDMetadataDocuments:      # optional: MCP clients, see below
+    allowedHosts: [claude.ai, "*.example.com"]
 ```
 
 Register `https://login.example.com/callback` as the redirect URI of the
@@ -132,6 +136,54 @@ custom scheme (`com.example.app:/callback`).
 `Accepted=False` reasons: `Invalid`, `IdentityProviderNotFound`, `NotAllowed`
 (the IdentityProvider's `allowedClients` does not include this namespace),
 `SecretConflict` (the Secret exists and another object owns it).
+
+## MCP clients (Client ID Metadata Documents)
+
+MCP clients (Claude, Claude Code, editors) do not register in advance. Their
+client id is an https URL serving their metadata, for example
+`https://claude.ai/oauth/mcp-oauth-client-metadata`. With
+`clientIDMetadataDocuments` set, portus-idp accepts such a client id when its
+host is in `allowedHosts` (an exact host, `*.domain`, or `*` for any public
+host). Discovery then says `client_id_metadata_document_supported: true`.
+
+- portus-idp fetches the document the first time the client shows up and
+  caches it for an hour. The fetch is fenced:
+  - only an allowed host;
+  - only public addresses (no loopback, private, link-local or metadata
+    ranges), with the connection pinned to the address that was checked;
+  - no redirects, 5 s, 5 KiB.
+- The document must name itself (`client_id` equal to the URL) and list
+  `redirect_uris`. It must be a public client (`token_endpoint_auth_method`
+  `none`), so PKCE (S256) is required.
+- **Consent.** Such a client is a stranger, so the user is asked once on a
+  page naming the client, its host (which its URL proves), the scopes, the
+  `resource` and where it will return to. The answer is remembered for 30 days
+  per user, client and scope; asking for more scopes, or `prompt=consent`,
+  asks again. `prompt=none` without consent gets `consent_required`. The page
+  cannot be framed (`frame-ancestors 'none'`), and only the browser session
+  it was shown to can answer it, once. Registered `OIDCClient`s are
+  first-party and never see it.
+
+An MCP server behind an AIRoute trusts the issuer through
+`auth.jwt.identityProviderRef`; its tokens are then verified with the keys
+the controller already holds, with no fetch by the ledger:
+
+```yaml
+kind: AIRoute
+spec:
+  auth:
+    jwt:
+      identityProviderRef: {name: login, namespace: portus}
+      audience: https://mcp.example.com/mcp      # the `resource` clients ask for
+      scopes: [openid, mcp]
+```
+
+On a route that reads the callable tools from the token's `scope`
+(`toolsClaim: scope`, the default), a refused `tools/call` answers 403 with
+`WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`. The scope
+lists the route's scopes, the token's and the tool's, so the client can step
+up by asking for them. Routes that grant tools by group keep the JSON-RPC
+error.
 
 ## Refresh tokens
 
@@ -222,6 +274,7 @@ configuration) and `/metrics` on port 8081:
 | `portus_idp_refreshes_total{result}` | Refreshes: `ok`, `reused` (a rotated-away token came back: worth an alert), `upstream_refused`, `upstream_unavailable`, `denied` (groups) |
 | `portus_idp_revocations_total{kind}` | Tokens revoked at `/revoke`: `access_token`, `refresh_token` |
 | `portus_idp_logouts_total{result}` | Logouts: `ok`, `redirected`, `refused` |
+| `portus_idp_consents_total{decision}` | Consent page answers: `allowed`, `denied` |
 
 Each login, refresh and logout is logged with its `sub` and client; a revoked
 family is logged with the reason.

@@ -172,6 +172,7 @@ pub mod tests {
                 require_pkce: false,
                 post_logout_redirect_uris: vec!["https://notes.example.com/bye".into()],
             }],
+            client_metadata_hosts: Vec::new(),
         }
     }
 

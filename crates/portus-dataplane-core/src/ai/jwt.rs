@@ -57,6 +57,30 @@ pub fn challenge_header(scheme: &str, host: &str, path: &str, policy: &JwtPolicy
     v
 }
 
+/// MCP step-up (authorization spec, "insufficient scope"): on a route that
+/// reads the callable tools from the token's `scope`, a refused `tools/call`
+/// answers 403 with the scopes to re-authorize with: the route's, those the
+/// token already carries (`held`) and the tool's. None where more scope
+/// would not help (tools come from another claim) or the tool name cannot be
+/// quoted.
+pub fn step_up_header(scheme: &str, host: &str, path: &str, policy: &JwtPolicy, held: &[String], tool: &str) -> Option<String> {
+    let quotable = |s: &str| !s.is_empty() && !s.contains(|c: char| c == '"' || c == '\\' || c.is_whitespace() || c.is_control());
+    if policy.tools_claim.as_ref() != "scope" || !quotable(tool) {
+        return None;
+    }
+    let mut scopes: Vec<&str> = policy.scopes.split_whitespace().collect();
+    for s in held.iter().map(String::as_str).chain([tool]) {
+        if s != NO_TOOLS && quotable(s) && !scopes.contains(&s) {
+            scopes.push(s);
+        }
+    }
+    let path = path.trim_end_matches('/');
+    Some(format!(
+        r#"Bearer realm="portus", error="insufficient_scope", scope="{}", resource_metadata="{scheme}://{host}/.well-known/oauth-protected-resource{path}""#,
+        scopes.join(" ")
+    ))
+}
+
 /// The protected-resource metadata document (RFC 9728) for `resource`.
 pub fn metadata_document(resource: &str, issuer: &str, scopes: &str) -> String {
     let scopes: Vec<&str> = scopes.split_whitespace().collect();
@@ -225,6 +249,21 @@ mod tests {
         assert_eq!(super::super::keys::check_access(&info, super::super::keys::Access::Other), Ok(()), "tools/list and initialize still work");
         // Without a map the claim alone decides, and no claim means any tool.
         assert!(verify(&mint(serde_json::json!(["sales"]), None), &policy(None), &set, now()).unwrap().0.allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn a_refused_tool_asks_for_the_union_of_scopes_only_where_scope_grants_tools() {
+        let mut p = policy(None);
+        p.tools_claim = Arc::from("scope");
+        p.scopes = Arc::from("openid mcp");
+        let held = vec!["mcp".to_string(), "search".to_string(), NO_TOOLS.to_string()];
+        assert_eq!(
+            step_up_header("https", "mcp.example.com", "/mcp/", &p, &held, "deploy").as_deref(),
+            Some(r#"Bearer realm="portus", error="insufficient_scope", scope="openid mcp search deploy", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp""#)
+        );
+        assert_eq!(step_up_header("https", "h", "/", &p, &[], "bad\"name"), None, "a tool name that cannot be quoted");
+        p.tools_claim = Arc::from("tools");
+        assert_eq!(step_up_header("https", "h", "/", &p, &[], "deploy"), None, "more scope would not help");
     }
 
     #[test]

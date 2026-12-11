@@ -37,6 +37,19 @@ pub struct IdentityProviderSpec {
     /// Which namespaces may register OIDCClients. None by default.
     #[serde(rename = "allowedClients", default, skip_serializing_if = "Option::is_none")]
     pub allowed_clients: Option<AllowedClients>,
+    /// Clients that identify themselves by an https URL serving their
+    /// metadata (Client ID Metadata Documents, what MCP clients use). Off
+    /// unless set.
+    #[serde(rename = "clientIDMetadataDocuments", default, skip_serializing_if = "Option::is_none")]
+    pub client_id_metadata_documents: Option<ClientMetadataDocumentsSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ClientMetadataDocumentsSpec {
+    /// Hosts a client id URL may name: `claude.ai`, `*.example.com` (any
+    /// subdomain), or `*` (any public host).
+    #[serde(rename = "allowedHosts", default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

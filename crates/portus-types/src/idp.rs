@@ -42,6 +42,10 @@ pub struct Provider {
     pub keys: Vec<SigningKey>,
     #[serde(default)]
     pub clients: Vec<Client>,
+    /// Hosts whose https URLs may be client ids (Client ID Metadata
+    /// Documents): exact hosts, `*.suffix` or `*`. Empty: off.
+    #[serde(default)]
+    pub client_metadata_hosts: Vec<String>,
 }
 
 fn default_groups_claim() -> String {

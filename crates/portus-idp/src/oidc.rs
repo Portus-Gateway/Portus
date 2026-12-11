@@ -22,6 +22,11 @@
 //! refresh first asks the upstream (with the upstream's own refresh token,
 //! kept encrypted) whether the user may still log in, and fails closed.
 //! `/revoke` is RFC 7009; `/logout` is OpenID RP-Initiated Logout.
+//!
+//! Besides the registered OIDCClients, an issuer may accept clients that
+//! identify themselves by a metadata-document URL ([`crate::cimd`]). They are
+//! strangers, so the user is asked once (per client, per scope) on a consent
+//! page before they get a code.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,18 +45,25 @@ use subtle::ConstantTimeEq;
 use crate::config::{ProviderRt, Runtime};
 use crate::jwt;
 use crate::metrics::METRICS;
-use crate::store::{Code, CodeUse, Grant, Pending, RefreshGrant, RefreshState, Session, Store};
+use crate::cimd::MetadataClient;
+use crate::store::{Code, CodeUse, ConsentPending, Grant, Pending, RefreshGrant, RefreshState, Session, Store};
 use crate::upstream::{self, RefreshError, Upstreams};
 
 /// Authorization codes live this long.
 pub const CODE_TTL: u64 = 60;
 /// An upstream login must come back within this long.
 pub const LOGIN_TTL: u64 = 600;
+/// A consent page must be answered within this long.
+const CONSENT_PAGE_TTL: u64 = 600;
+/// How long a user's consent to a metadata-document client lasts.
+const CONSENT_TTL: u64 = 30 * 86_400;
 
 pub struct App {
     pub runtime: ArcSwap<Runtime>,
     pub store: Store,
     pub upstreams: Upstreams,
+    /// Clients known by their metadata documents.
+    pub cimd: crate::cimd::Fetcher,
     /// One refresh at a time per family, so the upstream never sees its
     /// refresh token twice (which it may treat as theft).
     refreshing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -59,7 +71,23 @@ pub struct App {
 
 impl App {
     pub fn new(store: Store, upstreams: Upstreams) -> Self {
-        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, refreshing: std::sync::Mutex::new(HashMap::new()) }
+        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), refreshing: std::sync::Mutex::new(HashMap::new()) }
+    }
+
+    /// A registered client, or one known by its metadata document; None when
+    /// neither (a document that cannot be used is logged).
+    async fn client(&self, p: &ProviderRt, client_id: &str) -> Option<Known> {
+        if let Some(c) = p.cfg.client(client_id) {
+            return Some(Known { client: c.clone(), metadata: None });
+        }
+        match self.cimd.client(&p.cfg.client_metadata_hosts, client_id).await {
+            Ok(Some(m)) => Some(Known { client: m.client.clone(), metadata: Some(m) }),
+            Ok(None) => None,
+            Err(e) => {
+                log::info!("{}: client {client_id} refused: {e}", p.cfg.key);
+                None
+            }
+        }
     }
 
     fn family_lock(&self, family: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -93,6 +121,13 @@ pub fn s256(verifier: &str) -> String {
     b64url(&Sha256::digest(verifier.as_bytes()))
 }
 
+/// A client portus-idp will deal with.
+struct Known {
+    client: portus_types::idp::Client,
+    /// Set for a client known by its metadata document: it needs consent.
+    metadata: Option<Arc<MetadataClient>>,
+}
+
 /// The client's authorization request, kept while the user logs in upstream.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AuthRequest {
@@ -103,6 +138,9 @@ pub struct AuthRequest {
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
     pub resource: Option<String>,
+    /// `prompt=consent`: ask again even if the user agreed before.
+    #[serde(default)]
+    pub prompt_consent: bool,
 }
 
 // ---- Responses ----
@@ -309,6 +347,7 @@ pub fn discovery(p: &ProviderRt) -> Response {
         "request_parameter_supported": false,
         "request_uri_parameter_supported": false,
         "authorization_response_iss_parameter_supported": true,
+        "client_id_metadata_document_supported": !p.cfg.client_metadata_hosts.is_empty(),
     });
     let mut r = respond(StatusCode::OK, "application/json", doc.to_string());
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
@@ -327,7 +366,7 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
         Err(e) => return error_page(StatusCode::BAD_REQUEST, &e),
     };
     let Some(client_id) = q.get("client_id") else { return error_page(StatusCode::BAD_REQUEST, "The request names no client_id.") };
-    let Some(client) = p.cfg.client(client_id) else { return error_page(StatusCode::BAD_REQUEST, "The client is not registered with this issuer.") };
+    let Some(Known { client, .. }) = app.client(p, client_id).await else { return error_page(StatusCode::BAD_REQUEST, "The client is not registered with this issuer.") };
     let Some(redirect_uri) = q.get("redirect_uri") else { return error_page(StatusCode::BAD_REQUEST, "The request names no redirect_uri.") };
     if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
         return error_page(StatusCode::BAD_REQUEST, "The redirect_uri is not registered for this client.");
@@ -370,6 +409,12 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
     if q.get("nonce").is_some_and(|n| n.len() > 512) || state.is_some_and(|s| s.len() > 2048) {
         return fail("invalid_request", "nonce or state is too long");
     }
+    if q.get("scope").is_some_and(|s| !valid_scope(s)) {
+        return fail("invalid_scope", "scope is malformed");
+    }
+    if q.get("resource").is_some_and(|r| !valid_resource(r)) {
+        return fail("invalid_target", "resource must be an absolute URI without a fragment");
+    }
     let request = AuthRequest {
         client_id: client_id.clone(),
         redirect_uri: redirect_uri.clone(),
@@ -378,10 +423,12 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
         nonce: q.get("nonce").cloned(),
         code_challenge: challenge,
         resource: q.get("resource").cloned(),
+        prompt_consent: prompts.contains(&"consent"),
     };
 
     let now = now();
-    let session = match cookie(headers, &session_cookie_name(p)).map(|id| app.store.session(id, &p.cfg.key, now)) {
+    let sid = cookie(headers, &session_cookie_name(p)).unwrap_or_default();
+    let session = match (!sid.is_empty()).then(|| app.store.session(sid, &p.cfg.key, now)) {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -397,12 +444,12 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
     let force = prompts.contains(&"login") || session.as_ref().is_some_and(stale) || (session.is_none() && max_age == Some(0));
     if prompts.contains(&"none") {
         return match session {
-            Some(s) if !force => issue_code(app, p, &request, &s, Vec::new()),
+            Some(s) if !force => grant(app, p, &request, &s, sid, true, Vec::new()).await,
             _ => fail("login_required", "no current login at the issuer"),
         };
     }
     match session {
-        Some(s) if !force => issue_code(app, p, &request, &s, Vec::new()),
+        Some(s) if !force => grant(app, p, &request, &s, sid, false, Vec::new()).await,
         _ => start_upstream(app, p, request, force, max_age, q.get("login_hint").map(String::as_str)).await,
     }
 }
@@ -476,15 +523,119 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
     METRICS.logins.with_label_values(&["ok"]).inc();
     log::info!("{}: login sub={} for client {}", p.cfg.key, session.sub, req.client_id);
     let cookies = vec![clear_binding, set_cookie(p, &session_cookie_name(p), &sid, p.cfg.session_ttl_secs)];
-    issue_code(app, p, req, &session, cookies)
+    grant(app, p, req, &session, &sid, false, cookies).await
+}
+
+/// A logged-in user's authorization request: refused if the user is not in
+/// the client's groups; for a client known by its metadata document, the
+/// consent page unless the user already let it have these scopes; else a
+/// code. `prompt_none` answers `consent_required` instead of a page.
+#[allow(clippy::too_many_arguments)]
+async fn grant(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, sid: &str, prompt_none: bool, cookies: Vec<String>) -> Response {
+    let Some(known) = app.client(p, &req.client_id).await else { return error_page(StatusCode::BAD_REQUEST, "The client is no longer registered.") };
+    if !in_allowed_groups(&known.client, &session.claims) {
+        log::info!("{}: sub={} is in none of client {}'s allowedGroups", p.cfg.key, session.sub, req.client_id);
+        return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application", &cookies);
+    }
+    let Some(meta) = &known.metadata else { return issue_code(app, p, req, session, cookies) };
+    let consented = match app.store.consented(&p.cfg.key, &session.sub, &req.client_id, now()) {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("{}: {e}", p.cfg.key);
+            return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "consent could not be checked", &cookies);
+        }
+    };
+    let covered = req.scope.split(' ').filter(|s| !s.is_empty()).all(|s| consented.iter().any(|c| c == s));
+    if covered && !req.prompt_consent {
+        return issue_code(app, p, req, session, cookies);
+    }
+    if prompt_none {
+        return client_error(p, &req.redirect_uri, req.state.as_deref(), "consent_required", "the user has not agreed to this client yet", &cookies);
+    }
+    let id = random_token();
+    let pending = ConsentPending { provider: p.cfg.key.clone(), request: req.clone(), sid_hash: sha256_hex(sid), expires: now() + CONSENT_PAGE_TTL };
+    if let Err(e) = app.store.put_consent_pending(&id, &pending) {
+        log::error!("{}: {e}", p.cfg.key);
+        return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "consent could not be asked", &cookies);
+    }
+    consent_page(p, meta, req, &id, &cookies)
+}
+
+/// The page asking the user to let a metadata-document client in. It names
+/// the client's host (which its client id proves), not only the name it
+/// chose for itself.
+fn consent_page(p: &ProviderRt, meta: &MetadataClient, req: &AuthRequest, id: &str, cookies: &[String]) -> Response {
+    let scopes: String = req.scope.split(' ').filter(|s| !s.is_empty()).map(|s| format!("<li><code>{}</code></li>", html_escape(s))).collect();
+    let resource = req.resource.as_deref().map(|r| format!("<p>For: <code>{}</code></p>", html_escape(r))).unwrap_or_default();
+    let body = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Allow access?</title></head><body>\
+         <h1>Allow {name}?</h1><p><b>{name}</b> at <b>{host}</b> asks to sign you in and use:</p><ul>{scopes}</ul>{resource}\
+         <p>It will return to <code>{redirect}</code>.</p>\
+         <form method=\"post\" action=\"{action}\"><input type=\"hidden\" name=\"id\" value=\"{id}\">\
+         <button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button> \
+         <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form></body></html>",
+        name = html_escape(&meta.name),
+        host = html_escape(&meta.host),
+        redirect = html_escape(&req.redirect_uri),
+        action = html_escape(&p.url("/consent")),
+    );
+    let mut r = respond(StatusCode::OK, "text/html; charset=utf-8", body);
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Never inside another site's frame: a click there would be a click here.
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; form-action 'self'"));
+    for c in cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            h.append(header::SET_COOKIE, v);
+        }
+    }
+    r
+}
+
+/// The consent page's answer. Only the browser session it was shown to can
+/// answer it, once.
+async fn consent(app: &App, p: &ProviderRt, body: &str, headers: &HeaderMap) -> Response {
+    let Ok(form) = params(body) else { return error_page(StatusCode::BAD_REQUEST, "Malformed consent.") };
+    let now = now();
+    let pending = match form.get("id").map(|id| app.store.take_consent_pending(id, now)) {
+        Some(Ok(Some(c))) if c.provider == p.cfg.key => c,
+        Some(Err(e)) => {
+            log::error!("{}: {e}", p.cfg.key);
+            return error_page(StatusCode::INTERNAL_SERVER_ERROR, "The answer could not be recorded.");
+        }
+        _ => return error_page(StatusCode::BAD_REQUEST, "This request has expired or was already answered. Start again from the application."),
+    };
+    let sid = cookie(headers, &session_cookie_name(p)).unwrap_or_default();
+    let session = (!sid.is_empty() && bool::from(sha256_hex(sid).as_bytes().ct_eq(pending.sid_hash.as_bytes())))
+        .then(|| app.store.session(sid, &p.cfg.key, now).ok().flatten())
+        .flatten();
+    let Some(session) = session else { return error_page(StatusCode::BAD_REQUEST, "This answer comes from another browser session.") };
+    let req = &pending.request;
+    if form.get("decision").map(String::as_str) != Some("allow") {
+        METRICS.consents.with_label_values(&["denied"]).inc();
+        return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "the user did not allow this client", &[]);
+    }
+    if let Err(e) = app.store.put_consent(&p.cfg.key, &session.sub, &req.client_id, &req.scope, now + CONSENT_TTL) {
+        log::error!("{}: {e}", p.cfg.key);
+        return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "consent could not be recorded", &[]);
+    }
+    METRICS.consents.with_label_values(&["allowed"]).inc();
+    log::info!("{}: sub={} allowed client {} scopes {:?}", p.cfg.key, session.sub, req.client_id, req.scope);
+    issue_code(app, p, req, &session, Vec::new())
+}
+
+/// RFC 6749 §3.3 scope tokens, space-separated.
+fn valid_scope(scope: &str) -> bool {
+    scope.len() <= 2048 && scope.split(' ').all(|t| t.bytes().all(|b| b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b)))
+}
+
+/// RFC 8707 §2: an absolute URI without a fragment.
+fn valid_resource(r: &str) -> bool {
+    r.len() <= 2048 && reqwest::Url::parse(r).is_ok_and(|u| u.fragment().is_none())
 }
 
 fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, cookies: Vec<String>) -> Response {
-    let Some(client) = p.cfg.client(&req.client_id) else { return error_page(StatusCode::BAD_REQUEST, "The client is no longer registered.") };
-    if !in_allowed_groups(client, &session.claims) {
-        log::info!("{}: sub={} is in none of client {}'s allowedGroups", p.cfg.key, session.sub, client.client_id);
-        return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application", &cookies);
-    }
     let code = random_token();
     let grant = Code {
         provider: p.cfg.key.clone(),
@@ -513,7 +664,7 @@ fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, c
 }
 
 /// Who is calling the token endpoint, from Basic or the form.
-fn authenticate(p: &ProviderRt, headers: &HeaderMap, form: &HashMap<String, String>) -> Result<String, Response> {
+async fn authenticate(app: &App, p: &ProviderRt, headers: &HeaderMap, form: &HashMap<String, String>) -> Result<portus_types::idp::Client, Response> {
     let basic = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Basic ").or_else(|| v.strip_prefix("basic ")));
     let unauthorized = || token_error(StatusCode::UNAUTHORIZED, "invalid_client", "client authentication failed");
     let (id, secret) = match (basic, form.get("client_secret")) {
@@ -531,10 +682,10 @@ fn authenticate(p: &ProviderRt, headers: &HeaderMap, form: &HashMap<String, Stri
         }
         (None, secret) => (form.get("client_id").cloned().ok_or_else(unauthorized)?, secret.cloned()),
     };
-    let client = p.cfg.client(&id).ok_or_else(unauthorized)?;
+    let client = app.client(p, &id).await.ok_or_else(unauthorized)?.client;
     match (&client.secret_sha256, secret) {
-        (Some(want), Some(got)) if bool::from(sha256_hex(&got).as_bytes().ct_eq(want.as_bytes())) => Ok(id),
-        (None, None) => Ok(id),
+        (Some(want), Some(got)) if bool::from(sha256_hex(&got).as_bytes().ct_eq(want.as_bytes())) => Ok(client),
+        (None, None) => Ok(client),
         _ => Err(unauthorized()),
     }
 }
@@ -605,13 +756,19 @@ async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Re
         Ok(f) => f,
         Err(e) => return token_error(StatusCode::BAD_REQUEST, "invalid_request", &e),
     };
-    let client_id = match authenticate(p, headers, &form) {
-        Ok(id) => id,
+    let client = match authenticate(app, p, headers, &form).await {
+        Ok(c) => c,
         Err(r) => return r,
     };
+    if form.get("resource").is_some_and(|r| !valid_resource(r)) {
+        return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource must be an absolute URI without a fragment");
+    }
+    if form.get("scope").is_some_and(|s| !valid_scope(s)) {
+        return token_error(StatusCode::BAD_REQUEST, "invalid_scope", "scope is malformed");
+    }
     match form.get("grant_type").map(String::as_str) {
-        Some("authorization_code") => code_grant(app, p, &form, &client_id),
-        Some("refresh_token") => refresh_grant(app, p, &form, &client_id).await,
+        Some("authorization_code") => code_grant(app, p, &form, &client.client_id),
+        Some("refresh_token") => refresh_grant(app, p, &form, &client).await,
         None => token_error(StatusCode::BAD_REQUEST, "invalid_request", "grant_type is required"),
         Some(_) => token_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "only authorization_code and refresh_token are supported"),
     }
@@ -703,7 +860,8 @@ fn end_family(app: &App, p: &ProviderRt, family: &str, result: &str, why: &str) 
     token_error(StatusCode::BAD_REQUEST, "invalid_grant", why)
 }
 
-async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_id: &str) -> Response {
+async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client: &portus_types::idp::Client) -> Response {
+    let client_id = client.client_id.as_str();
     let Some(token) = form.get("refresh_token") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "refresh_token is required") };
     let now = now();
     let family = match app.store.peek_refresh(token, now) {
@@ -756,7 +914,6 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
             }
         }
     }
-    let Some(client) = p.cfg.client(client_id) else { return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the client is no longer registered") };
     if !in_allowed_groups(client, &grant.claims) {
         return end_family(app, p, &family, "denied", "the user is in none of the client's allowed groups");
     }
@@ -780,13 +937,13 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
 
 /// RFC 7009. Unknown tokens, and tokens of another client, are answered
 /// 200 like any other so the endpoint reveals nothing.
-fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response {
+async fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response {
     let form = match params(body) {
         Ok(f) => f,
         Err(e) => return token_error(StatusCode::BAD_REQUEST, "invalid_request", &e),
     };
-    let client_id = match authenticate(p, headers, &form) {
-        Ok(id) => id,
+    let client_id = match authenticate(app, p, headers, &form).await {
+        Ok(c) => c.client_id,
         Err(r) => return r,
     };
     let Some(token) = form.get("token") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "token is required") };
@@ -831,7 +988,7 @@ fn logged_out_page(cookies: &[String]) -> Response {
 /// OpenID RP-Initiated Logout 1.0. The browser's session ends; the user is
 /// sent back to `post_logout_redirect_uri` only when an ID token we issued
 /// names the client and the URI is registered for it, else shown a page.
-fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Response {
+async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Response {
     let refuse = |msg: &str| {
         METRICS.logouts.with_label_values(&["refused"]).inc();
         error_page(StatusCode::BAD_REQUEST, msg)
@@ -855,8 +1012,8 @@ fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Response
         None => None,
         Some(uri) => {
             let Some(client_id) = hint_client else { return refuse("A logout that returns to the application needs its id_token_hint.") };
-            match p.cfg.client(client_id) {
-                Some(c) if c.post_logout_redirect_uris.iter().any(|u| u == uri) => Some(uri),
+            match app.client(p, client_id).await {
+                Some(c) if c.client.post_logout_redirect_uris.iter().any(|u| u == uri) => Some(uri),
                 _ => return refuse("The post_logout_redirect_uri is not registered for this client."),
             }
         }
@@ -944,11 +1101,12 @@ pub async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, heade
         ("/authorize", &Method::POST) => authorize(&app, &p, &form(), &headers).await,
         ("/callback", &Method::GET) => callback(&app, &p, query, &headers).await,
         ("/token", &Method::POST) => token(&app, &p, &headers, &form()).await,
-        ("/revoke", &Method::POST) => revoke(&app, &p, &headers, &form()),
+        ("/revoke", &Method::POST) => revoke(&app, &p, &headers, &form()).await,
+        ("/consent", &Method::POST) => consent(&app, &p, &form(), &headers).await,
         ("/userinfo", &Method::GET | &Method::POST) => userinfo(&app, &p, &headers, &method, &form()),
-        ("/logout", &Method::GET) => logout(&app, &p, query, &headers),
-        ("/logout", &Method::POST) => logout(&app, &p, &form(), &headers),
-        ("/.well-known/openid-configuration" | "/.well-known/oauth-authorization-server" | "/keys" | "/authorize" | "/callback" | "/token" | "/revoke" | "/userinfo" | "/logout", _) => {
+        ("/logout", &Method::GET) => logout(&app, &p, query, &headers).await,
+        ("/logout", &Method::POST) => logout(&app, &p, &form(), &headers).await,
+        ("/.well-known/openid-configuration" | "/.well-known/oauth-authorization-server" | "/keys" | "/authorize" | "/callback" | "/token" | "/revoke" | "/consent" | "/userinfo" | "/logout", _) => {
             respond(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "method not allowed")
         }
         _ => respond(StatusCode::NOT_FOUND, "text/plain", "not found"),
@@ -967,6 +1125,7 @@ mod tests {
 
     const ISSUER: &str = "https://login.example.com";
     const REDIRECT: &str = "https://notes.example.com/cb";
+    const MCP_REDIRECT: &str = "http://127.0.0.1:7777/cb";
 
     /// How the mock upstream answers a refresh.
     #[derive(Default)]
@@ -1001,6 +1160,10 @@ mod tests {
             .route("/.well-known/openid-configuration", get(move || { let d = disc.clone(); async move { axum::Json(d) } }))
             .route("/keys", get(move || { let j = jwks.clone(); async move { ([(header::CONTENT_TYPE, "application/json")], j) } }))
             .route("/userinfo", get(|| async { axum::Json(json!({ "sub": "alice", "phone_number": "+1 555 0100" })) }))
+            .route("/client.json", get({
+                let doc = json!({ "client_id": format!("{base}/client.json"), "client_name": "Mock <MCP>", "redirect_uris": [MCP_REDIRECT] });
+                move || { let d = doc.clone(); async move { axum::Json(d) } }
+            }))
             .route(
                 "/token",
                 post(move |headers: HeaderMap, body: String| {
@@ -1064,7 +1227,9 @@ mod tests {
                 post_logout_redirect_uris: Vec::new(),
             });
             edit(&mut p);
-            let app = Arc::new(App::new(Store::memory().unwrap(), Upstreams::new(portus_types::jwks::client())));
+            let mut app = App::new(Store::memory().unwrap(), Upstreams::new(portus_types::jwks::client()));
+            app.cimd = crate::cimd::Fetcher::allowing_private();
+            let app = Arc::new(app);
             app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
             let router = Router::new().fallback(handle).with_state(app.clone());
             Self { app, router, upstream, ctl }
@@ -1570,6 +1735,130 @@ mod tests {
         let expired = jwt::sign(&p, "JWT", &json!({ "iss": ISSUER, "sub": "alice", "aud": "notes.notes", "exp": now() - 3600 }), now()).unwrap();
         let (status, _, _) = h.send(Method::POST, "/logout", &[("content-type", "application/x-www-form-urlencoded".into())], &format!("id_token_hint={expired}&post_logout_redirect_uri={bye}")).await;
         assert_eq!(status, StatusCode::FOUND, "logout by POST, with an expired hint");
+    }
+
+    // ---- Clients known by their metadata documents ----
+
+    fn mcp_client(h: &Harness) -> String {
+        format!("{}/client.json", h.upstream)
+    }
+
+    fn mcp_authorize(h: &Harness, scope: &str, extra: &str, verifier: &str) -> String {
+        format!(
+            "/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state=st&code_challenge={}&code_challenge_method=S256&resource={}{extra}",
+            form_encode(&mcp_client(h)),
+            form_encode(MCP_REDIRECT),
+            form_encode(scope),
+            s256(verifier),
+            form_encode("https://mcp.example.com/mcp")
+        )
+    }
+
+    /// Through the upstream login: the response the callback gives, and the
+    /// browser's cookies after it.
+    async fn login_to_page(h: &Harness, authorize: &str) -> (StatusCode, HeaderMap, String, String) {
+        let (status, headers, body) = h.get(authorize, "").await;
+        assert_eq!(status, StatusCode::FOUND, "{body}");
+        let q = query_of(&location(&headers));
+        let mut claims = alice();
+        claims["nonce"] = json!(q["nonce"]);
+        let (status, headers, body) = h.get(&format!("/callback?state={}&code={}", q["state"], upstream_code(claims)), &cookies(&headers)).await;
+        let session = cookies(&headers);
+        (status, headers, body, session)
+    }
+
+    fn consent_id(page: &str) -> String {
+        let at = page.find("name=\"id\" value=\"").unwrap() + 17;
+        page[at..].split('"').next().unwrap().to_string()
+    }
+
+    async fn answer(h: &Harness, id: &str, decision: &str, session: &str) -> (StatusCode, HeaderMap, String) {
+        h.send(Method::POST, "/consent", &[("content-type", "application/x-www-form-urlencoded".into()), ("cookie", session.to_string())], &format!("id={id}&decision={decision}")).await
+    }
+
+    fn mcp_harness_edit(p: &mut portus_types::idp::Provider) {
+        p.client_metadata_hosts = vec!["127.0.0.1".into()];
+    }
+
+    #[tokio::test]
+    async fn a_metadata_document_client_is_asked_about_once_and_gets_a_token_for_its_resource() {
+        let h = Harness::new(mcp_harness_edit).await;
+        let (_, _, body) = h.get("/.well-known/openid-configuration", "").await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["client_id_metadata_document_supported"], true);
+
+        let verifier = random_token();
+        let (status, headers, page, _) = login_to_page(&h, &mcp_authorize(&h, "openid mcp:tools", "", &verifier)).await;
+        assert_eq!(status, StatusCode::OK, "a consent page, not a code: {page}");
+        assert!(page.contains("Mock &lt;MCP&gt;") && page.contains("127.0.0.1") && page.contains("mcp:tools"), "{page}");
+        assert_eq!(headers.get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert!(headers.get(header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap().contains("frame-ancestors 'none'"));
+        let id = consent_id(&page);
+        let (status, _, _) = answer(&h, &id, "allow", "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "only the session the page was shown to can answer");
+        let (status, headers, page, session) = login_to_page(&h, &mcp_authorize(&h, "openid mcp:tools", "", &verifier)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let id = consent_id(&page);
+        let (status, headers2, _) = answer(&h, &id, "allow", &session).await;
+        assert_eq!(status, StatusCode::FOUND);
+        let back = location(&headers2);
+        assert!(back.starts_with(MCP_REDIRECT), "{back}");
+        let (status, _, _) = answer(&h, &id, "allow", &session).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "answered once");
+        let _ = headers;
+
+        let body = format!("grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={verifier}", query_of(&back)["code"], form_encode(MCP_REDIRECT), form_encode(&mcp_client(&h)));
+        let (status, _, body) = h.send(Method::POST, "/token", &[("content-type", "application/x-www-form-urlencoded".into())], &body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tokens: Value = serde_json::from_str(&body).unwrap();
+        let p = h.app.runtime.load().providers[0].clone();
+        let at = jwt::verify(&p, tokens["access_token"].as_str().unwrap(), "at+jwt").unwrap();
+        assert_eq!((at["aud"].as_str(), at["scope"].as_str()), (Some("https://mcp.example.com/mcp"), Some("openid mcp:tools")));
+
+        // Agreed already: straight to a code. More scopes, or prompt=consent: asked again.
+        let (_, headers, _) = h.get(&mcp_authorize(&h, "openid mcp:tools", "", &verifier), &session).await;
+        assert!(query_of(&location(&headers)).contains_key("code"));
+        let (status, _, page) = h.get(&mcp_authorize(&h, "openid mcp:tools mcp:admin", "", &verifier), &session).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("mcp:admin"));
+        let (status, _, _) = h.get(&mcp_authorize(&h, "openid mcp:tools", "&prompt=consent", &verifier), &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, headers, _) = h.get(&mcp_authorize(&h, "openid mcp:tools mcp:admin", "&prompt=none", &verifier), &session).await;
+        assert_eq!(query_of(&location(&headers))["error"], "consent_required");
+    }
+
+    #[tokio::test]
+    async fn denying_consent_sends_the_client_access_denied() {
+        let h = Harness::new(mcp_harness_edit).await;
+        let (_, _, page, session) = login_to_page(&h, &mcp_authorize(&h, "openid", "", &random_token())).await;
+        let (status, headers, _) = answer(&h, &consent_id(&page), "deny", &session).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(query_of(&location(&headers))["error"], "access_denied");
+    }
+
+    #[tokio::test]
+    async fn metadata_document_clients_need_an_allowed_host_and_pkce() {
+        let h = Harness::new(|_| {}).await;
+        let (status, _, body) = h.get(&mcp_authorize(&h, "openid", "", &random_token()), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "off unless the issuer names hosts");
+        assert!(body.contains("not registered"));
+        let h = Harness::new(|p| p.client_metadata_hosts = vec!["mcp.example.org".into()]).await;
+        let (status, _, _) = h.get(&mcp_authorize(&h, "openid", "", &random_token()), "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "host not allowed");
+        let h = Harness::new(mcp_harness_edit).await;
+        let no_pkce = mcp_authorize(&h, "openid", "", "x").replace("&code_challenge=", "&ignored=").replace("&code_challenge_method=S256", "");
+        let (_, headers, _) = h.get(&no_pkce, "").await;
+        assert_eq!(query_of(&location(&headers))["error"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn malformed_resources_and_scopes_are_refused() {
+        let h = Harness::new(|_| {}).await;
+        let (_, headers, _) = h.get(&authorize_path("&resource=%2Frelative"), "").await;
+        assert_eq!(query_of(&location(&headers))["error"], "invalid_target");
+        let (_, headers, _) = h.get(&authorize_path("&resource=https%3A%2F%2Fapi.example.com%2F%23frag"), "").await;
+        assert_eq!(query_of(&location(&headers))["error"], "invalid_target");
+        let (_, headers, _) = h.get(&authorize_path("").replace("scope=openid", "scope=openid%22x"), "").await;
+        assert_eq!(query_of(&location(&headers))["error"], "invalid_scope");
     }
 
     #[test]

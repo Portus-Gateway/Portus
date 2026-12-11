@@ -62,11 +62,19 @@ spec:
                   properties:
                     jwt:
                       type: object
-                      required: [issuer]
-                      description: "OAuth bearer tokens from one issuer are accepted in place of a Portus key; verified on the data plane against the issuer's JWKS (ledger: aiGateway.jwt.issuers)"
+                      description: "OAuth bearer tokens from one issuer are accepted in place of a Portus key; verified on the data plane against the issuer's JWKS (ledger: aiGateway.jwt.issuers, or the controller for identityProviderRef). Name exactly one of issuer and identityProviderRef."
                       properties:
                         issuer:
                           type: string
+                        identityProviderRef:
+                          type: object
+                          description: "A Portus IdentityProvider as the issuer; its keys come from the controller"
+                          required: [name]
+                          properties:
+                            name:
+                              type: string
+                            namespace:
+                              type: string
                         audience:
                           type: string
                         tenantClaim:
@@ -274,11 +282,19 @@ spec:
                   properties:
                     jwt:
                       type: object
-                      required: [issuer]
-                      description: "OAuth bearer tokens from one issuer are accepted in place of a Portus key; verified on the data plane against the issuer's JWKS (ledger: aiGateway.jwt.issuers)"
+                      description: "OAuth bearer tokens from one issuer are accepted in place of a Portus key; verified on the data plane against the issuer's JWKS (ledger: aiGateway.jwt.issuers, or the controller for identityProviderRef). Name exactly one of issuer and identityProviderRef."
                       properties:
                         issuer:
                           type: string
+                        identityProviderRef:
+                          type: object
+                          description: "A Portus IdentityProvider as the issuer; its keys come from the controller"
+                          required: [name]
+                          properties:
+                            name:
+                              type: string
+                            namespace:
+                              type: string
                         audience:
                           type: string
                         tenantClaim:

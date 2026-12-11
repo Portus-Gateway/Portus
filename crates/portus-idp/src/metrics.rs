@@ -22,6 +22,8 @@ pub struct Metrics {
     pub logouts: IntCounterVec,
     /// Tokens revoked at the revocation endpoint, by kind.
     pub revocations: IntCounterVec,
+    /// Answers on the consent page for metadata-document clients.
+    pub consents: IntCounterVec,
 }
 
 pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
@@ -32,6 +34,7 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let denials = IntCounterVec::new(Opts::new("portus_idp_denials_total", "Refused requests by error code"), &["error"]).expect("metric");
     let refreshes = IntCounterVec::new(Opts::new("portus_idp_refreshes_total", "Refresh-token grants by result"), &["result"]).expect("metric");
     let logouts = IntCounterVec::new(Opts::new("portus_idp_logouts_total", "Logouts by result"), &["result"]).expect("metric");
+    let consents = IntCounterVec::new(Opts::new("portus_idp_consents_total", "Consent page answers"), &["decision"]).expect("metric");
     let revocations = IntCounterVec::new(Opts::new("portus_idp_revocations_total", "Tokens revoked at the revocation endpoint by kind"), &["kind"]).expect("metric");
     for c in [
         Box::new(logins.clone()) as Box<dyn prometheus::core::Collector>,
@@ -41,8 +44,9 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         Box::new(refreshes.clone()),
         Box::new(logouts.clone()),
         Box::new(revocations.clone()),
+        Box::new(consents.clone()),
     ] {
         let _ = r.register(c);
     }
-    Metrics { logins, tokens, code_replays, denials, refreshes, logouts, revocations }
+    Metrics { logins, tokens, code_replays, denials, refreshes, logouts, revocations, consents }
 });
