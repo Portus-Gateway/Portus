@@ -1,0 +1,208 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    # A CRD deletion deletes every object of its kind: uninstall keeps them.
+    helm.sh/resource-policy: keep
+  name: trafficpolicies.portus-gateway.dev
+  labels:
+    # A policy on a Gateway applies to the routes under it.
+    gateway.networking.k8s.io/policy: Inherited
+spec:
+  group: portus-gateway.dev
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Accepted
+          type: string
+          jsonPath: .status.ancestors[0].conditions[?(@.type=="Accepted")].status
+        - name: Programmed
+          type: string
+          jsonPath: .status.ancestors[0].conditions[?(@.type=="Programmed")].status
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            How requests to the targeted Gateways, HTTPRoutes, GRPCRoutes and
+            AIRoutes are handled: timeouts, retries, CORS and a rate limit.
+            A route takes each member from its own TrafficPolicy and, where
+            that leaves one out, from its Gateway's. An HTTPRoute rule's own
+            timeouts, retry and CORS filter take precedence over both. When
+            two TrafficPolicies target the same object the older applies.
+          properties:
+            spec:
+              type: object
+              required: [targetRefs]
+              x-kubernetes-validations:
+                - message: set at least one of timeouts, retry, cors and rateLimit
+                  rule: has(self.timeouts) || has(self.retry) || has(self.cors) || has(self.rateLimit)
+              properties:
+                targetRefs:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  items:
+                    type: object
+                    required: [group, kind, name]
+                    x-kubernetes-validations:
+                      - message: AIRoute is in group portus-gateway.dev; Gateway, HTTPRoute and GRPCRoute in gateway.networking.k8s.io
+                        rule: "self.kind == 'AIRoute' ? self.group == 'portus-gateway.dev' : self.group == 'gateway.networking.k8s.io'"
+                    properties:
+                      group:
+                        type: string
+                      kind:
+                        type: string
+                        enum: [Gateway, HTTPRoute, GRPCRoute, AIRoute]
+                      name:
+                        type: string
+                        minLength: 1
+                      sectionName:
+                        type: string
+                        description: On a Gateway, the listener the policy applies to.
+                timeouts:
+                  type: object
+                  description: Gateway API Durations. Each is optional; an unset one sets no deadline.
+                  x-kubernetes-validations:
+                    - message: set at least one of request, backendRequest and connect
+                      rule: has(self.request) || has(self.backendRequest) || has(self.connect)
+                    - message: backendRequest must not be longer than request
+                      rule: "!(has(self.request) && has(self.backendRequest)) || duration(self.backendRequest) <= duration(self.request)"
+                  properties:
+                    request:
+                      description: The whole request, across every retry.
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                    backendRequest:
+                      description: Each attempt's wait for the backend's response.
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                    connect:
+                      description: Opening the connection to the backend.
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                retry:
+                  type: object
+                  description: >-
+                    The Gateway API HTTPRouteRetry shape. A failed connection is
+                    retried while attempts remain; codes also retry those
+                    response statuses (bodies up to 64 KiB are replayed).
+                  properties:
+                    attempts:
+                      type: integer
+                      minimum: 0
+                      maximum: 10
+                    codes:
+                      type: array
+                      items:
+                        type: integer
+                        minimum: 400
+                        maximum: 599
+                cors:
+                  type: object
+                  description: The Gateway API HTTPCORSFilter.
+                  properties:
+                    allowOrigins:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    allowCredentials:
+                      type: boolean
+                    allowMethods:
+                      type: array
+                      maxItems: 9
+                      items:
+                        type: string
+                        enum: [GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH, "*"]
+                    allowHeaders:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    exposeHeaders:
+                      type: array
+                      maxItems: 64
+                      items:
+                        type: string
+                    maxAge:
+                      type: integer
+                      minimum: 1
+                      default: 5
+                rateLimit:
+                  type: object
+                  required: [requestsPerSecond]
+                  properties:
+                    requestsPerSecond:
+                      type: integer
+                      minimum: 1
+                    perClient:
+                      type: boolean
+                      default: false
+                      description: >-
+                        When true, each client IP gets its own bucket instead of
+                        sharing one per route.
+            status:
+              type: object
+              description: GEP-713 policy status, one entry per Gateway the policy takes effect on.
+              properties:
+                ancestors:
+                  type: array
+                  maxItems: 16
+                  items:
+                    type: object
+                    required: [ancestorRef, controllerName]
+                    properties:
+                      ancestorRef:
+                        type: object
+                        required: [name]
+                        properties:
+                          group:
+                            type: string
+                          kind:
+                            type: string
+                          namespace:
+                            type: string
+                          name:
+                            type: string
+                          sectionName:
+                            type: string
+                          port:
+                            type: integer
+                      controllerName:
+                        type: string
+                      conditions:
+                        type: array
+                        maxItems: 8
+                        items:
+                          type: object
+                          required: [type, status, reason, message, lastTransitionTime]
+                          properties:
+                            type:
+                              type: string
+                            status:
+                              type: string
+                              enum: ["True", "False", "Unknown"]
+                            reason:
+                              type: string
+                            message:
+                              type: string
+                            observedGeneration:
+                              type: integer
+                            lastTransitionTime:
+                              type: string
+                              format: date-time
+  scope: Namespaced
+  names:
+    plural: trafficpolicies
+    singular: trafficpolicy
+    kind: TrafficPolicy
+    shortNames: [trafficpol]
+{{- end }}

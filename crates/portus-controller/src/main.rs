@@ -27,9 +27,9 @@ use tokio::sync::watch;
 use crate::ai_types::{AIProvider, AIRoute, AIUsagePolicy};
 use crate::gateway_types::{GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute, UDPRoute};
 use crate::policy_types::{
-    APIKeyAuthPolicy, BasicAuthPolicy, CORSPolicy, CircuitBreakerPolicy, ConnectionPolicy,
-    ExtAuthPolicy, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RateLimitPolicy, RequestBodySizeLimitPolicy, RequestFilter,
-    RetryPolicy, TimeoutPolicy,
+    APIKeyAuthPolicy, BasicAuthPolicy, CircuitBreakerPolicy, ConnectionPolicy,
+    ExtAuthPolicy, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RequestBodySizeLimitPolicy, RequestFilter,
+    TrafficPolicy,
 };
 use crate::gateway_types::BackendTLSPolicy;
 use crate::reconcilers::backend_tls_policy::reconcile_backend_tls_policy;
@@ -44,7 +44,6 @@ use crate::reconcilers::request_filter::reconcile_request_filter;
 use crate::reconcilers::ext_auth_policy::reconcile_ext_auth_policy;
 use crate::reconcilers::circuit_breaker_policy::reconcile_circuit_breaker_policy;
 use crate::reconcilers::connection_policy::reconcile_connection_policy;
-use crate::reconcilers::cors_policy::reconcile_cors_policy;
 use crate::reconcilers::endpointslice::reconcile_endpointslice;
 use crate::reconcilers::gateway::reconcile_gateway;
 use crate::reconcilers::gateway_class::reconcile_gateway_class;
@@ -54,20 +53,18 @@ use crate::reconcilers::http_route::reconcile_http_route;
 use crate::reconcilers::listener_set::reconcile_listener_set;
 use crate::reconcilers::namespace::reconcile_namespace;
 use crate::reconcilers::ip_allowlist_policy::reconcile_ip_allowlist_policy;
-use crate::reconcilers::rate_limit_policy::reconcile_rate_limit_policy;
+use crate::reconcilers::traffic_policy::reconcile_traffic_policy;
 use crate::reconcilers::reference_grant::reconcile_reference_grant;
 use crate::reconcilers::request_body_size_limit_policy::reconcile_request_body_size_limit_policy;
-use crate::reconcilers::retry_policy::reconcile_retry_policy;
 use crate::reconcilers::secret::{reconcile_inner as reconcile_secret_inner, reconcile_secret};
 use crate::reconcilers::service::reconcile_service;
 use crate::reconcilers::l4_route::reconcile_l4_route;
-use crate::reconcilers::timeout_policy::reconcile_timeout_policy;
 use crate::reconcilers::tls_route::reconcile_tls_route;
 use crate::reconcilers::ReconcileContext;
 use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
 use crate::registry::{cache_then, controller, gone_map, spawn, spec_controller};
 use crate::store::{ConfigStore, Event, RouteKind};
-use crate::triggers::{ai_providers_for, backend_tls_policies_for, gateways_for, listener_sets_for, on_events, policies_for, routes_for, PolicyRefs, RouteRefs};
+use crate::triggers::{ai_providers_for, backend_tls_policies_for, gateways_for, listener_sets_for, on_events, policies_for, routes_for, traffic_policies_for, PolicyRefs, RouteRefs};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -294,18 +291,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Policies: re-run on data plane acks (Programmed) and when a sibling on
     // the same target changes (conflict resolution).
-    let rlp_reader = spawn("RateLimitPolicy", policy_controller::<RateLimitPolicy>(&client, &ctx.store), reconcile_rate_limit_policy, ctx.clone(), Some(gone_policy("RateLimitPolicy", |s| &s.rate_limit_policies)));
+    // TrafficPolicy: several targets, so it follows its own events
+    // (`triggers::traffic_policies_for`) and wakes the siblings on each target.
+    let traffic_ctrl = spec_controller::<TrafficPolicy>(&client);
+    let traffic_events = traffic_ctrl.store();
+    let traffic_ctrl =
+        traffic_ctrl.reconcile_on(on_events(&ctx.store, traffic_events, |event, reader| traffic_policies_for(event, &reader.state())));
+    let traffic_reader = spawn(
+        "TrafficPolicy",
+        traffic_ctrl,
+        reconcile_traffic_policy,
+        ctx.clone(),
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::traffic_policy::forget(store, ns.unwrap_or_default(), name))),
+    );
     let cbp_reader = spawn("CircuitBreakerPolicy", policy_controller::<CircuitBreakerPolicy>(&client, &ctx.store), reconcile_circuit_breaker_policy, ctx.clone(), Some(gone_policy("CircuitBreakerPolicy", |s| &s.circuit_breaker_policies)));
     let cp_reader = spawn("ConnectionPolicy", policy_controller::<ConnectionPolicy>(&client, &ctx.store), reconcile_connection_policy, ctx.clone(), Some(gone_policy("ConnectionPolicy", |s| &s.connection_policies)));
     let bap_reader = spawn("BasicAuthPolicy", policy_controller::<BasicAuthPolicy>(&client, &ctx.store), reconcile_basic_auth_policy, ctx.clone(), Some(gone_policy("BasicAuthPolicy", |s| &s.basic_auth_policies)));
     let akp_reader = spawn("APIKeyAuthPolicy", policy_controller::<APIKeyAuthPolicy>(&client, &ctx.store), reconcile_api_key_auth_policy, ctx.clone(), Some(gone_policy("APIKeyAuthPolicy", |s| &s.api_key_auth_policies)));
     let jwt_reader = spawn("JWTAuthPolicy", policy_controller::<JWTAuthPolicy>(&client, &ctx.store), reconcile_jwt_auth_policy, ctx.clone(), Some(gone_policy("JWTAuthPolicy", |s| &s.jwt_auth_policies)));
     let eap_reader = spawn("ExtAuthPolicy", policy_controller::<ExtAuthPolicy>(&client, &ctx.store), reconcile_ext_auth_policy, ctx.clone(), Some(gone_policy("ExtAuthPolicy", |s| &s.ext_auth_policies)));
-    let rp_reader = spawn("RetryPolicy", policy_controller::<RetryPolicy>(&client, &ctx.store), reconcile_retry_policy, ctx.clone(), Some(gone_policy("RetryPolicy", |s| &s.retry_policies)));
     let iap_reader = spawn("IPAllowlistPolicy", policy_controller::<IPAllowlistPolicy>(&client, &ctx.store), reconcile_ip_allowlist_policy, ctx.clone(), Some(gone_policy("IPAllowlistPolicy", |s| &s.ip_allowlist_policies)));
     let bsl_reader = spawn("RequestBodySizeLimitPolicy", policy_controller::<RequestBodySizeLimitPolicy>(&client, &ctx.store), reconcile_request_body_size_limit_policy, ctx.clone(), Some(gone_policy("RequestBodySizeLimitPolicy", |s| &s.request_body_size_limit_policies)));
     let hcp_reader = spawn("HealthCheckPolicy", policy_controller::<HealthCheckPolicy>(&client, &ctx.store), reconcile_health_check_policy, ctx.clone(), Some(gone_policy("HealthCheckPolicy", |s| &s.health_check_policies)));
-    let cors_reader = spawn("CORSPolicy", policy_controller::<CORSPolicy>(&client, &ctx.store), reconcile_cors_policy, ctx.clone(), Some(gone_policy("CORSPolicy", |s| &s.cors_policies)));
     // RequestFilters (listener filters' extensionRef targets): their Gateways
     // re-run through Event::RequestFilter.
     let rf_reader = spawn(
@@ -372,7 +379,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::agent::forget(store, ns.unwrap_or_default(), name))),
     );
     tokio::spawn(reconcilers::identity_provider::bundle_loop(ctx.store.clone(), client.clone()));
-    let tp_reader = spawn("TimeoutPolicy", policy_controller::<TimeoutPolicy>(&client, &ctx.store), reconcile_timeout_policy, ctx.clone(), Some(gone_policy("TimeoutPolicy", |s| &s.timeout_policies)));
 
     // BackendTLSPolicy: re-run when the ConfigMap holding its CA changes, and
     // (as store events) on acks, siblings, and routes using its target Service
@@ -431,7 +437,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tls_routes: tls_reader,
             tcp_routes: tcp_reader,
             udp_routes: udp_reader,
-            rate_limit_policies: rlp_reader,
+            traffic_policies: traffic_reader,
             circuit_breaker_policies: cbp_reader,
             connection_policies: cp_reader,
             basic_auth_policies: bap_reader,
@@ -442,13 +448,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             identity_providers: idp_reader,
             oidc_clients: oc_reader,
             agents: ag_reader,
-            retry_policies: rp_reader,
             ip_allowlist_policies: iap_reader,
             request_body_size_limit_policies: bsl_reader,
             health_check_policies: hcp_reader,
             backend_tls_policies: btls_reader,
-            cors_policies: cors_reader,
-            timeout_policies: tp_reader,
             ai_providers: aip_reader,
             ai_routes: air_reader,
             ai_usage_policies: aiup_reader,
@@ -622,7 +625,7 @@ struct PruneReaders {
     tls_routes: kube::runtime::reflector::Store<TLSRoute>,
     tcp_routes: kube::runtime::reflector::Store<TCPRoute>,
     udp_routes: kube::runtime::reflector::Store<UDPRoute>,
-    rate_limit_policies: kube::runtime::reflector::Store<RateLimitPolicy>,
+    traffic_policies: kube::runtime::reflector::Store<TrafficPolicy>,
     circuit_breaker_policies: kube::runtime::reflector::Store<CircuitBreakerPolicy>,
     connection_policies: kube::runtime::reflector::Store<ConnectionPolicy>,
     basic_auth_policies: kube::runtime::reflector::Store<BasicAuthPolicy>,
@@ -633,13 +636,10 @@ struct PruneReaders {
     identity_providers: kube::runtime::reflector::Store<crate::idp_types::IdentityProvider>,
     oidc_clients: kube::runtime::reflector::Store<crate::idp_types::OIDCClient>,
     agents: kube::runtime::reflector::Store<crate::idp_types::Agent>,
-    retry_policies: kube::runtime::reflector::Store<RetryPolicy>,
     ip_allowlist_policies: kube::runtime::reflector::Store<IPAllowlistPolicy>,
     request_body_size_limit_policies: kube::runtime::reflector::Store<RequestBodySizeLimitPolicy>,
     health_check_policies: kube::runtime::reflector::Store<HealthCheckPolicy>,
     backend_tls_policies: kube::runtime::reflector::Store<BackendTLSPolicy>,
-    cors_policies: kube::runtime::reflector::Store<CORSPolicy>,
-    timeout_policies: kube::runtime::reflector::Store<TimeoutPolicy>,
     ai_providers: kube::runtime::reflector::Store<AIProvider>,
     ai_routes: kube::runtime::reflector::Store<AIRoute>,
     ai_usage_policies: kube::runtime::reflector::Store<AIUsagePolicy>,
@@ -692,7 +692,7 @@ impl PruneReaders {
         self.tls_routes.wait_until_ready().await?;
         self.tcp_routes.wait_until_ready().await?;
         self.udp_routes.wait_until_ready().await?;
-        self.rate_limit_policies.wait_until_ready().await?;
+        self.traffic_policies.wait_until_ready().await?;
         self.circuit_breaker_policies.wait_until_ready().await?;
         self.connection_policies.wait_until_ready().await?;
         self.basic_auth_policies.wait_until_ready().await?;
@@ -703,13 +703,10 @@ impl PruneReaders {
         self.identity_providers.wait_until_ready().await?;
         self.oidc_clients.wait_until_ready().await?;
         self.agents.wait_until_ready().await?;
-        self.retry_policies.wait_until_ready().await?;
         self.ip_allowlist_policies.wait_until_ready().await?;
         self.request_body_size_limit_policies.wait_until_ready().await?;
         self.health_check_policies.wait_until_ready().await?;
         self.backend_tls_policies.wait_until_ready().await?;
-        self.cors_policies.wait_until_ready().await?;
-        self.timeout_policies.wait_until_ready().await?;
         self.ai_providers.wait_until_ready().await?;
         self.ai_routes.wait_until_ready().await?;
         self.ai_usage_policies.wait_until_ready().await?;
@@ -730,7 +727,11 @@ impl PruneReaders {
         pruned += prune_map(&store.tls_routes, &live_names(&self.tls_routes), "TLSRoute");
         pruned += prune_map(&store.tcp_routes, &live_names(&self.tcp_routes), "TCPRoute");
         pruned += prune_map(&store.udp_routes, &live_names(&self.udp_routes), "UDPRoute");
-        pruned += prune_map(&store.rate_limit_policies, &live_names(&self.rate_limit_policies), "RateLimitPolicy");
+        let live_traffic = live_names(&self.traffic_policies);
+        let stale_traffic: Vec<_> = store.traffic_policies.iter().map(|e| e.key().clone()).filter(|k| !live_traffic.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        for k in stale_traffic {
+            pruned += usize::from(reconcilers::traffic_policy::forget(store, &k.namespace, &k.name));
+        }
         pruned += prune_map(&store.circuit_breaker_policies, &live_names(&self.circuit_breaker_policies), "CircuitBreakerPolicy");
         pruned += prune_map(&store.connection_policies, &live_names(&self.connection_policies), "ConnectionPolicy");
         pruned += prune_map(&store.basic_auth_policies, &live_names(&self.basic_auth_policies), "BasicAuthPolicy");
@@ -754,13 +755,10 @@ impl PruneReaders {
         for k in stale_agents {
             pruned += usize::from(reconcilers::agent::forget(store, &k.namespace, &k.name));
         }
-        pruned += prune_map(&store.retry_policies, &live_names(&self.retry_policies), "RetryPolicy");
         pruned += prune_map(&store.ip_allowlist_policies, &live_names(&self.ip_allowlist_policies), "IPAllowlistPolicy");
         pruned += prune_map(&store.request_body_size_limit_policies, &live_names(&self.request_body_size_limit_policies), "RequestBodySizeLimitPolicy");
         pruned += prune_map(&store.health_check_policies, &live_names(&self.health_check_policies), "HealthCheckPolicy");
         pruned += prune_map(&store.backend_tls_policies, &live_names(&self.backend_tls_policies), "BackendTLSPolicy");
-        pruned += prune_map(&store.cors_policies, &live_names(&self.cors_policies), "CORSPolicy");
-        pruned += prune_map(&store.timeout_policies, &live_names(&self.timeout_policies), "TimeoutPolicy");
         pruned += prune_map(&store.ai_providers, &live_names(&self.ai_providers), "AIProvider");
         pruned += prune_map(&store.ai_routes, &live_names(&self.ai_routes), "AIRoute");
         pruned += prune_map(&store.ai_usage_policies, &live_names(&self.ai_usage_policies), "AIUsagePolicy");

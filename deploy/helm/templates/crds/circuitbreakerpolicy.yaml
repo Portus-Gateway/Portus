@@ -7,7 +7,7 @@ metadata:
     helm.sh/resource-policy: keep
   name: circuitbreakerpolicies.portus-gateway.dev
   labels:
-    gateway.networking.k8s.io/policy: direct
+    gateway.networking.k8s.io/policy: Direct
 spec:
   group: portus-gateway.dev
   versions:
@@ -52,25 +52,54 @@ spec:
                       minimum: 1
             status:
               type: object
+              description: GEP-713 policy status, one entry per Gateway the policy takes effect on.
               properties:
-                conditions:
+                ancestors:
                   type: array
+                  maxItems: 16
                   items:
                     type: object
+                    required: [ancestorRef, controllerName]
                     properties:
-                      type:
+                      ancestorRef:
+                        type: object
+                        required: [name]
+                        properties:
+                          group:
+                            type: string
+                          kind:
+                            type: string
+                          namespace:
+                            type: string
+                          name:
+                            type: string
+                          sectionName:
+                            type: string
+                          port:
+                            type: integer
+                      controllerName:
                         type: string
-                      status:
-                        type: string
-                      reason:
-                        type: string
-                      message:
-                        type: string
-                      observedGeneration:
-                        type: integer
-                      lastTransitionTime:
-                        type: string
-                        format: date-time
+                      conditions:
+                        type: array
+                        maxItems: 8
+                        items:
+                          type: object
+                          required: [type, status, reason, message, lastTransitionTime]
+                          properties:
+                            type:
+                              type: string
+                            status:
+                              type: string
+                              enum: ["True", "False", "Unknown"]
+                            reason:
+                              type: string
+                            message:
+                              type: string
+                            observedGeneration:
+                              type: integer
+                            lastTransitionTime:
+                              type: string
+                              format: date-time
     - name: v1alpha1
       served: true
       storage: false
@@ -114,25 +143,54 @@ spec:
                       minimum: 1
             status:
               type: object
+              description: GEP-713 policy status, one entry per Gateway the policy takes effect on.
               properties:
-                conditions:
+                ancestors:
                   type: array
+                  maxItems: 16
                   items:
                     type: object
+                    required: [ancestorRef, controllerName]
                     properties:
-                      type:
+                      ancestorRef:
+                        type: object
+                        required: [name]
+                        properties:
+                          group:
+                            type: string
+                          kind:
+                            type: string
+                          namespace:
+                            type: string
+                          name:
+                            type: string
+                          sectionName:
+                            type: string
+                          port:
+                            type: integer
+                      controllerName:
                         type: string
-                      status:
-                        type: string
-                      reason:
-                        type: string
-                      message:
-                        type: string
-                      observedGeneration:
-                        type: integer
-                      lastTransitionTime:
-                        type: string
-                        format: date-time
+                      conditions:
+                        type: array
+                        maxItems: 8
+                        items:
+                          type: object
+                          required: [type, status, reason, message, lastTransitionTime]
+                          properties:
+                            type:
+                              type: string
+                            status:
+                              type: string
+                              enum: ["True", "False", "Unknown"]
+                            reason:
+                              type: string
+                            message:
+                              type: string
+                            observedGeneration:
+                              type: integer
+                            lastTransitionTime:
+                              type: string
+                              format: date-time
   scope: Namespaced
   names:
     plural: circuitbreakerpolicies

@@ -315,7 +315,7 @@ pub struct AIProviderRef {
     kind = "AIUsagePolicy",
     plural = "aiusagepolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "crate::policy_types::PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct AIUsagePolicySpec {

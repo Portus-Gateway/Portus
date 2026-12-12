@@ -24,7 +24,7 @@ kubectl apply --server-side --force-conflicts \
 The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/portus-gateway/controller`, `ghcr.io/portus-gateway/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.7.6 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.8.0 \
   --namespace portus --create-namespace
 ```
 
@@ -34,7 +34,7 @@ The chart creates:
 - the **GatewayClass** `controller.gatewayClassName` (default `portus-gateway`);
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease;
 - the mTLS **Secret** for the config stream (see below);
-- Portus's own **CRDs** (`portus-gateway.dev/v1beta1`): the policies (RateLimitPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, ExtAuthPolicy, RetryPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy, CORSPolicy, TimeoutPolicy) and the AI gateway's AIProvider, AIRoute and AIUsagePolicy. They are chart templates, so `helm upgrade` upgrades them, and they carry `helm.sh/resource-policy: keep`, so `helm uninstall` leaves them (deleting a CRD deletes every object of its kind). `crds.install: false` leaves them to you. See [Upgrading](#upgrading).
+- Portus's own **CRDs** (`portus-gateway.dev`): the policies (TrafficPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, ExtAuthPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy), the AI gateway's AIProvider, AIRoute and AIUsagePolicy, RequestFilter, and the identity provider's IdentityProvider, OIDCClient and Agent. They are chart templates, so `helm upgrade` upgrades them, and they carry `helm.sh/resource-policy: keep`, so `helm uninstall` leaves them (deleting a CRD deletes every object of its kind). `crds.install: false` leaves them to you. See [Upgrading](#upgrading).
 
 Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Generated objects are named `portus-<gateway>-<uid prefix>`, labelled `gateway.portus.dev/name` / `gateway.portus.dev/namespace` and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
@@ -57,6 +57,27 @@ helm upgrade portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version
 A plain `helm upgrade` without the loop changes nothing and fails with `invalid ownership metadata`; run the loop and upgrade again.
 
 **`v1alpha1` → `v1beta1`.** The CRDs moved to `v1beta1`. `v1alpha1` is still served, with the same schema and a deprecation warning, so existing objects and manifests keep working; `kubectl get` returns them as `v1beta1` once its discovery cache refreshes (up to 10 minutes; `kubectl api-resources` refreshes it now). Change `apiVersion: portus-gateway.dev/v1alpha1` to `v1beta1` in your manifests: a later release stops serving `v1alpha1`.
+
+**To 0.8.0.** TimeoutPolicy, RetryPolicy, CORSPolicy and RateLimitPolicy are replaced by one `TrafficPolicy` (`portus-gateway.dev/v1alpha1`) that carries any of their settings. The 0.8 controller no longer reads the old kinds, so their objects stop applying when it starts. Convert them before upgrading, apply the new objects after the upgrade, then delete the old CRDs, which the upgrade leaves in place (`helm.sh/resource-policy: keep`):
+
+| 0.7 | 0.8 `TrafficPolicy.spec` |
+|---|---|
+| `targetRef: X` (any of the four kinds) | `targetRefs: [X]` |
+| TimeoutPolicy `timeout.requestTimeoutMs: 30000` | `timeouts.request: 30s` |
+| TimeoutPolicy `timeout.backendRequestTimeoutMs` | `timeouts.backendRequest` |
+| TimeoutPolicy `timeout.connectTimeoutMs` | `timeouts.connect` |
+| RetryPolicy `retry.maxRetries: 2`, `retryOn: [connect-failure]` | `retry.attempts: 2` (connection failures are always retried; `retry.codes` adds response statuses) |
+| CORSPolicy `cors` | `cors` (same fields; `maxAge` defaults to 5, as in the HTTPRoute CORS filter) |
+| RateLimitPolicy `rateLimit` | `rateLimit` (unchanged) |
+
+Policies of the four old kinds on the same target merge into one TrafficPolicy. A rule's own `timeouts` in the HTTPRoute now take precedence over the policy's, as these docs always said; 0.7 let a TimeoutPolicy override them.
+
+```bash
+kubectl delete crd timeoutpolicies.portus-gateway.dev retrypolicies.portus-gateway.dev \
+  corspolicies.portus-gateway.dev ratelimitpolicies.portus-gateway.dev   # deletes their objects
+```
+
+Every policy kind's status is now GEP-713 `status.ancestors` (one entry per Gateway, with `Accepted` and `Programmed`) instead of `status.conditions`; scripts that read or wait on `status.conditions` of a policy should read `status.ancestors[*].conditions`.
 
 ### mTLS on the config stream
 

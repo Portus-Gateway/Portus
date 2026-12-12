@@ -49,7 +49,7 @@ rules:
   # Policy CRDs - portus-gateway.dev (read)
   - apiGroups: ["portus-gateway.dev"]
     resources:
-      - ratelimitpolicies
+      - trafficpolicies
       - circuitbreakerpolicies
       - connectionpolicies
       - basicauthpolicies
@@ -57,12 +57,9 @@ rules:
       - jwtauthpolicies
       - extauthpolicies
       - requestfilters
-      - retrypolicies
       - ipallowlistpolicies
       - requestbodysizelimitpolicies
       - healthcheckpolicies
-      - corspolicies
-      - timeoutpolicies
       - aiproviders
       - airoutes
       - aiusagepolicies
@@ -73,7 +70,7 @@ rules:
   # Policy CRDs - portus-gateway.dev (status write)
   - apiGroups: ["portus-gateway.dev"]
     resources:
-      - ratelimitpolicies/status
+      - trafficpolicies/status
       - circuitbreakerpolicies/status
       - connectionpolicies/status
       - basicauthpolicies/status
@@ -81,12 +78,9 @@ rules:
       - jwtauthpolicies/status
       - extauthpolicies/status
       - requestfilters/status
-      - retrypolicies/status
       - ipallowlistpolicies/status
       - requestbodysizelimitpolicies/status
       - healthcheckpolicies/status
-      - corspolicies/status
-      - timeoutpolicies/status
       - aiproviders/status
       - airoutes/status
       - aiusagepolicies/status

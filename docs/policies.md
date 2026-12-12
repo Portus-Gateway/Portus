@@ -1,33 +1,38 @@
 # Policies
 
-Portus policies are CRDs in the `portus-gateway.dev/v1beta1` group that attach to a
-Gateway API object with a `targetRef` (GEP-713 style). The controller compiles them into
-the route config; the data plane enforces them on the request path. The only call-out on
-the request path is the one an ExtAuthPolicy asks for.
+Portus policies are CRDs in the `portus-gateway.dev` group that attach to a Gateway API
+object (GEP-713 policy attachment). The controller compiles them into the route config;
+the data plane enforces them on the request path. The only call-out on the request path
+is the one an ExtAuthPolicy asks for.
 
 Common rules:
 
-- `targetRef` is `{group, kind, name, sectionName}` in the policy's own namespace. Route
-  kinds accepted per policy are listed below; `Gateway` applies the policy to every route
-  attached to it, `sectionName` narrows a Gateway target to one listener.
-- Two policies of one kind on the same target conflict; the oldest (by
-  `creationTimestamp`) wins and the other gets `Accepted: False`, reason `Conflicted`.
+- TrafficPolicy names its targets in `targetRefs`, a list; the other kinds name one in
+  `targetRef`. A target is `{group, kind, name, sectionName}` in the policy's own
+  namespace. The kinds each policy accepts are listed below. A policy on a `Gateway`
+  applies to every route attached to it, and `sectionName` narrows it to one listener; a
+  policy on a listener beats one on the whole Gateway.
+- Two policies of one kind on the same target conflict: the oldest (by
+  `creationTimestamp`) applies there and the other reports `Accepted: False`, reason
+  `Conflicted`. A TrafficPolicy with several targets can win on one and lose on another.
 - A route-level policy overrides a Gateway-level one of the same kind for that route.
-- Every policy reports `status.conditions[type=Accepted]` with a reason (`Accepted`,
-  `Invalid`, `Conflicted`, `TargetNotFound`).
+  TrafficPolicy goes member by member: a route takes each of `timeouts`, `retry`, `cors`
+  and `rateLimit` from its own policy and, where that leaves one out, from its Gateway's.
+- Status is GEP-713 `status.ancestors`: one entry per Gateway the policy takes effect
+  on, each with `Accepted` (reason `Accepted`, `Invalid`, `Conflicted` or
+  `RefNotPermitted`) and `Programmed` (that Gateway's data planes run it). A target that
+  does not exist is reported under the target itself with `Accepted: False`, reason
+  `TargetNotFound`; one that reaches no Gateway yet, with `Programmed: False`.
 
 The chart installs all CRDs; `kubectl get <plural> -A` lists each kind with its
 printer columns.
 
 | Policy | Targets | What it does |
 |---|---|---|
-| [TimeoutPolicy](#timeoutpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | Request, backend-request and connect deadlines |
-| [RetryPolicy](#retrypolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | Replay to another endpoint when the connection fails |
-| [RateLimitPolicy](#ratelimitpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | Token bucket, per route or per client IP |
+| [TrafficPolicy](#trafficpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | Timeouts, retries, CORS and a rate limit |
 | [CircuitBreakerPolicy](#circuitbreakerpolicy) | HTTPRoute, GRPCRoute, Service | Stop sending to a backend after consecutive 5xx |
 | [ConnectionPolicy](#connectionpolicy) | Service, HTTPRoute | Cap concurrent in-flight requests to a backend |
 | [HealthCheckPolicy](#healthcheckpolicy) | Service | Active HTTP health checks on the endpoints |
-| [CORSPolicy](#corspolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | Preflight answers and CORS response headers |
 | [IPAllowlistPolicy](#ipallowlistpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | Allow and deny CIDRs, with trusted proxies |
 | [RequestBodySizeLimitPolicy](#requestbodysizelimitpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | 413 above `maxBytes`, streamed bodies included |
 | [BasicAuthPolicy](#basicauthpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | HTTP Basic against bcrypt hashes in a Secret |
@@ -37,52 +42,55 @@ printer columns.
 | [AIUsagePolicy](ai-gateway.md#aiusagepolicy) | AIRoute | Token or call budgets per key, tenant or route |
 | BackendTLSPolicy | Service | Gateway API v1: CA bundle and SANs for TLS to a backend |
 
-## TimeoutPolicy
+## TrafficPolicy
 
 ```yaml
-apiVersion: portus-gateway.dev/v1beta1
-kind: TimeoutPolicy
-metadata: {name: slow-backend, namespace: apps}
+apiVersion: portus-gateway.dev/v1alpha1
+kind: TrafficPolicy
+metadata: {name: api-traffic, namespace: apps}
 spec:
-  targetRef: {group: gateway.networking.k8s.io, kind: HTTPRoute, name: reports}
-  timeout:
-    requestTimeoutMs: 30000        # whole exchange, client-facing
-    backendRequestTimeoutMs: 10000 # read timeout on the backend response
-    connectTimeoutMs: 2000
-```
-
-All three are optional; `0` or absent means no deadline of that kind. A rule's own
-`timeouts` in the HTTPRoute takes precedence over the policy.
-
-## RetryPolicy
-
-```yaml
-spec:
-  targetRef: {group: gateway.networking.k8s.io, kind: HTTPRoute, name: api}
-  retry:
-    maxRetries: 2                  # 0–10
-    retryOn: [connect-failure]     # connect-failure | gateway-error (alias)
-```
-
-Retries happen at connection time only: when the connection to an endpoint fails the
-request is replayed to another one. A response already received is never retried by
-this policy; use the HTTPRoute rule's `retry.codes` for that (bodies up to 64 KiB are
-buffered for replay, larger bodies get one attempt). Ignored on rules that carry their
-own `retry`.
-
-## RateLimitPolicy
-
-```yaml
-spec:
-  targetRef: {group: gateway.networking.k8s.io, kind: HTTPRoute, name: api}
+  targetRefs:
+    - {group: gateway.networking.k8s.io, kind: HTTPRoute, name: api}
+    - {group: portus-gateway.dev, kind: AIRoute, name: claude}
+  timeouts:                          # Gateway API Durations; each optional
+    request: 30s                     # the whole exchange, across every retry
+    backendRequest: 10s              # each attempt's wait for the response
+    connect: 2s
+  retry:                             # the Gateway API HTTPRouteRetry shape
+    attempts: 2                      # 0–10
+    codes: [502, 503]                # optional: also retry these statuses
+  cors:                              # the Gateway API HTTPCORSFilter
+    allowOrigins: ["https://app.example.com"]   # or ["*"]
+    allowMethods: [GET, POST]
+    allowHeaders: [content-type, authorization]
+    exposeHeaders: [x-request-id]
+    allowCredentials: true
+    maxAge: 600                      # seconds; default 5
   rateLimit:
     requestsPerSecond: 100
-    perClient: true                # default false: one bucket for the route
+    perClient: true                  # default false: one bucket for the route
 ```
 
-Token bucket with a burst of one second's worth. `perClient` keys the bucket by client
-IP (after `IPAllowlistPolicy.trustedProxyCIDRs`, if set). Over the limit answers `429`.
-Limiters survive config reloads when path and rate are unchanged.
+Set any of the four members; the policy needs at least one.
+
+- **Precedence.** An HTTPRoute rule's own `timeouts`, `retry` and CORS filter take
+  precedence over the policy. For timeouts this goes field by field: the policy fills in
+  `backendRequest` when the rule sets only `request`. `connect` has no rule-level
+  equivalent.
+- **Timeouts.** `backendRequest` must not be longer than `request`.
+- **Retry.** A failed connection is replayed to another endpoint while attempts remain.
+  `codes` also retries those response statuses. Bodies up to 64 KiB are buffered for
+  replay; larger bodies get one attempt.
+- **CORS.** The gateway answers preflight (`OPTIONS` with
+  `Access-Control-Request-Method`) and adds the CORS response headers to other requests.
+  An origin not in the list gets no CORS headers.
+- **Rate limit.** A token bucket with a burst of one second's worth; over the limit
+  answers `429`. `perClient` keys the bucket by client IP (after
+  `IPAllowlistPolicy.trustedProxyCIDRs`, if set). Limiters survive config reloads when
+  path and rate are unchanged.
+
+TrafficPolicy replaces the TimeoutPolicy, RetryPolicy, CORSPolicy and RateLimitPolicy
+kinds of Portus 0.7 and earlier; see the [0.8.0 upgrade notes](deployment.md#upgrading).
 
 ## CircuitBreakerPolicy
 
@@ -126,24 +134,6 @@ Each data plane probes every endpoint of the Service with `GET path` on a fresh
 connection; `200` is healthy. An endpoint flips after a run of `healthyThreshold` or
 `unhealthyThreshold` consecutive results, and only ready endpoints are load-balanced to.
 Endpoints start healthy.
-
-## CORSPolicy
-
-```yaml
-spec:
-  targetRef: {group: gateway.networking.k8s.io, kind: HTTPRoute, name: api}
-  cors:
-    allowOrigins: ["https://app.example.com"]   # or ["*"]
-    allowMethods: [GET, POST]
-    allowHeaders: [content-type, authorization]
-    exposeHeaders: [x-request-id]
-    allowCredentials: true
-    maxAge: 600
-```
-
-Preflight (`OPTIONS` with `Access-Control-Request-Method`) is answered by the gateway;
-other requests get the CORS response headers added. An origin not in the list gets no
-CORS headers.
 
 ## IPAllowlistPolicy
 

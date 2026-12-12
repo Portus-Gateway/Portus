@@ -26,6 +26,23 @@ struct RouteSource {
     gateway_refs: Vec<(String, String, Option<String>)>,
 }
 
+/// The name a backend goes by in the compiled config and on the data plane:
+/// `namespace/name`. Bare Service names let same-named Services in two
+/// namespaces share one endpoint pool, so a Gateway could dial the other
+/// namespace's pods. AIProvider backends' synthetic names
+/// (`aiprovider/<ns>/<name>`) already carry their namespace.
+pub(crate) fn backend_id(namespace: &str, name: &str) -> String {
+    if name.contains('/') { name.to_string() } else { format!("{namespace}/{name}") }
+}
+
+/// The Service (namespace, name) a [`backend_id`] made from a Service names.
+fn service_of(id: &str) -> Option<(&str, &str)> {
+    if id.starts_with(crate::store::AI_PROVIDER_SERVICE_PREFIX) {
+        return None;
+    }
+    id.split_once('/')
+}
+
 /// The Gateway a parentRef ultimately belongs to: the Gateway itself, or the
 /// parent Gateway of a ListenerSet.
 fn owner_gateway(
@@ -229,7 +246,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     let mut listeners = Vec::new();
     let mut backend_keys = std::collections::HashSet::new();
     let mut route_sources: Vec<RouteSource> = Vec::new();
-    let mut backend_ns_index: HashMap<(String, u16), String> = HashMap::new();
 
     // Snapshot DashMaps into owned collections at the start of compilation.
     // This bounds shard lock hold time to O(n) copies instead of holding
@@ -383,10 +399,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         port: backend_ref.port,
                     });
                 }
-                backend_ns_index.insert(
-                    (backend_ref.name.clone(), backend_ref.port),
-                    backend_ref.namespace.clone(),
-                );
             }
         }
 
@@ -504,11 +516,13 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     // resolved.
                     for rc in &base_configs {
                         for mb in &rc.mirror_backends {
-                            backend_keys.insert(ServiceKey {
-                                namespace: hr.namespace.clone(),
-                                name: mb.service_name.clone(),
-                                port: u16::try_from(mb.port).unwrap_or(0),
-                            });
+                            if let Some((namespace, name)) = service_of(&mb.service_name) {
+                                backend_keys.insert(ServiceKey {
+                                    namespace: namespace.to_string(),
+                                    name: name.to_string(),
+                                    port: u16::try_from(mb.port).unwrap_or(0),
+                                });
+                            }
                         }
                     }
 
@@ -522,29 +536,20 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             );
 
                             // Cross-namespace grant revocation check
-                            if !route.service_name.is_empty() {
-                                let backend_ns = rule
-                                    .backend_refs
-                                    .iter()
-                                    .find(|b| {
-                                        b.name == route.service_name
-                                            && b.port as u32 == route.port
-                                    })
-                                    .map(|b| b.namespace.as_str())
-                                    .unwrap_or(&hr.namespace);
-                                if backend_ns != hr.namespace
+                            let revoked = service_of(&route.service_name).is_some_and(|(backend_ns, backend_name)| {
+                                backend_ns != hr.namespace
                                     && !crate::reconcilers::is_reference_allowed(
                                         &store.reference_grants,
                                         &hr.namespace,
                                         "HTTPRoute",
                                         backend_ns,
                                         "Service",
-                                        Some(&route.service_name),
+                                        Some(backend_name),
                                     )
-                                {
-                                    route.service_name = String::new();
-                                    route.port = 0;
-                                }
+                            });
+                            if revoked {
+                                route.service_name = String::new();
+                                route.port = 0;
                             }
                             // AIRoutes travel through this loop under a
                             // marked key; their source is the AIRoute itself,
@@ -687,7 +692,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         rule.backend_refs
                             .iter()
                             .map(|b| WeightedBackend {
-                                service_name: b.name.clone(),
+                                service_name: backend_id(&b.namespace, &b.name),
                                 port: b.port as u32,
                                 weight: b.weight,
                                 request_headers: None,
@@ -748,7 +753,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         routes.push(RouteConfig {
                             host: host.clone(),
                             paths: paths.clone(),
-                            service_name: primary.name.clone(),
+                            service_name: backend_id(&primary.namespace, &primary.name),
                             port: primary.port as u32,
                             protocol: "GRPC".to_string(),
                             grpc_match: grpc_match.clone(),
@@ -807,7 +812,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             {
                                 (String::new(), 0u32)
                             } else {
-                                (backend_ref.name.clone(), backend_ref.port as u32)
+                                (backend_id(&backend_ref.namespace, &backend_ref.name), backend_ref.port as u32)
                             };
                         routes.push(RouteConfig {
                             host: host.clone(),
@@ -843,7 +848,8 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // ExtAuthPolicy and listener ExternalAuth Services need endpoint pools like any backend.
     let listener_ext_auths = listeners.iter().flat_map(listener_ext_auths);
     for ext in routes.iter().filter_map(|r| r.ext_auth.as_ref()).chain(listener_ext_auths).filter(|e| !e.service_name.is_empty()) {
-        backend_keys.insert(ServiceKey { namespace: ext.service_namespace.clone(), name: ext.service_name.clone(), port: ext.port as u16 });
+        let name = service_of(&ext.service_name).map_or(ext.service_name.as_str(), |(_, name)| name);
+        backend_keys.insert(ServiceKey { namespace: ext.service_namespace.clone(), name: name.to_string(), port: ext.port as u16 });
     }
 
     // Override backend protocol based on Service appProtocol.
@@ -852,13 +858,10 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         if route.service_name.is_empty() || route.protocol == "GRPC" {
             continue;
         }
-        let backend_ns = backend_ns_index
-            .get(&(route.service_name.clone(), u16::try_from(route.port).unwrap_or(0)))
-            .cloned();
-        if let Some(ns) = backend_ns {
+        if let Some((ns, name)) = service_of(&route.service_name).map(|(ns, name)| (ns.to_string(), name.to_string())) {
             let key = ServiceKey {
                 namespace: ns,
-                name: route.service_name.clone(),
+                name: name.clone(),
                 port: u16::try_from(route.port).unwrap_or(0),
             };
             if let Some(app_proto) = store.service_app_protocols.get(&key) {
@@ -874,7 +877,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         route.upstream_tls = Some(UpstreamTlsConfig {
                             enabled: true,
                             verify_cert: true,
-                            sni: route.service_name.clone(),
+                            sni: name.clone(),
                         });
                     }
                     _ => {}
@@ -1073,7 +1076,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
             tls_passthrough_routes.push(TlsPassthroughRoute {
                 sni_hostnames: effective_hostnames,
-                backend_service: backend.name.clone(),
+                backend_service: backend_id(&backend.namespace, &backend.name),
                 backend_port: backend.port as u32,
                 listener_name: listener_name.clone(),
                 listener_hostname: listener_hostname.clone(),
@@ -1205,7 +1208,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         };
 
         backends.push(BackendGroup {
-            service_name: key.name.clone(),
+            service_name: backend_id(&key.namespace, &key.name),
             port: key.port as u32,
             endpoints,
             health_check,
@@ -1306,7 +1309,7 @@ fn compile_listener_filters(store: &ConfigStore, filters: &[crate::store::Listen
             let kind = match f {
                 ListenerFilterState::ExtAuth { service_namespace, service_name, port, path_prefix, allowed_headers, allowed_response_headers } => {
                     Kind::ExtAuth(ExtAuthConfig {
-                        service_name: service_name.clone(),
+                        service_name: backend_id(service_namespace, service_name),
                         service_namespace: service_namespace.clone(),
                         port: u32::from(*port),
                         path: path_prefix.clone(),
@@ -1439,7 +1442,7 @@ fn compile_l4_routes(
         .map(|c| {
             let first = &c.route.backend_refs[0];
             L4ProxyRoute {
-                backend_service: first.name.clone(),
+                backend_service: backend_id(&first.namespace, &first.name),
                 backend_port: first.port as u32,
                 listener_name: c.listener_key.2.clone(),
                 listener_port: c.listener_port,
@@ -1448,7 +1451,7 @@ fn compile_l4_routes(
                     .backend_refs
                     .iter()
                     .map(|b| WeightedBackend {
-                        service_name: b.name.clone(),
+                        service_name: backend_id(&b.namespace, &b.name),
                         port: b.port as u32,
                         weight: b.weight,
                         request_headers: None,
@@ -1612,22 +1615,24 @@ fn find_matching_policy<T>(
         && let Some(&idx) = indices.first() {
             return Some(idx);
         }
-    // Linear scan only over gateway-targeted policies (typically few)
+    // Linear scan only over gateway-targeted policies (typically few). One
+    // naming the route's listener beats one on the whole Gateway.
+    let mut whole_gateway = None;
     for &idx in gateway_policies {
         let target = get_target(&policies[idx]);
         for (gw_ns, gw_name, section) in &source.gateway_refs {
             if target.namespace == *gw_ns && target.name == *gw_name {
-                if let Some(ref policy_section) = target.section_name {
-                    if section.as_deref() == Some(policy_section.as_str()) {
-                        return Some(idx);
+                match target.section_name.as_deref() {
+                    Some(listener) if section.as_deref() == Some(listener) => return Some(idx),
+                    Some(_) => {}
+                    None => {
+                        whole_gateway.get_or_insert(idx);
                     }
-                } else {
-                    return Some(idx);
                 }
             }
         }
     }
-    None
+    whole_gateway
 }
 
 /// (kind, namespace, name) of a policy's route target.
@@ -1671,10 +1676,21 @@ fn apply_policies(
 ) {
     // Collect accepted policies from DashMaps into Vecs (one scan each).
     // This avoids holding DashMap shard locks during the per-route iteration.
-    let rate_limits: Vec<_> = store.rate_limit_policies.iter()
-        .filter(|e| e.value().accepted)
-        .map(|e| e.value().clone())
-        .collect();
+    // TrafficPolicy: the winner on each target, split by member so a route
+    // takes each member from its own policy and falls back to its Gateway's.
+    let mut rate_limits = Vec::new();
+    let mut retries = Vec::new();
+    let mut cors_policies = Vec::new();
+    let mut timeouts = Vec::new();
+    let mut winners: Vec<_> = store.traffic_policy_winners().into_iter().collect();
+    winners.sort();
+    for (target, key) in winners {
+        let Some(policy) = store.traffic_policies.get(&key) else { continue };
+        rate_limits.extend(policy.rate_limit.clone().map(|member| Targeted { target: target.clone(), member }));
+        retries.extend(policy.retry.clone().map(|member| Targeted { target: target.clone(), member }));
+        cors_policies.extend(policy.cors.clone().map(|member| Targeted { target: target.clone(), member }));
+        timeouts.extend(policy.timeouts.clone().map(|member| Targeted { target: target.clone(), member }));
+    }
     let circuit_breakers: Vec<_> = store.circuit_breaker_policies.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
@@ -1699,23 +1715,11 @@ fn apply_policies(
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
-    let retries: Vec<_> = store.retry_policies.iter()
-        .filter(|e| e.value().accepted)
-        .map(|e| e.value().clone())
-        .collect();
     let ip_allowlists: Vec<_> = store.ip_allowlist_policies.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
     let body_size_limits: Vec<_> = store.request_body_size_limit_policies.iter()
-        .filter(|e| e.value().accepted)
-        .map(|e| e.value().clone())
-        .collect();
-    let cors_policies: Vec<_> = store.cors_policies.iter()
-        .filter(|e| e.value().accepted)
-        .map(|e| e.value().clone())
-        .collect();
-    let timeouts: Vec<_> = store.timeout_policies.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
@@ -1739,7 +1743,7 @@ fn apply_policies(
 
         // Rate limit policies
         if let Some(idx) = find_matching_policy(&rate_limits, &rl_ri, &rl_gi, source, |p| &p.target) {
-            let policy = &rate_limits[idx];
+            let policy = &rate_limits[idx].member;
             route.rate_limit = Some(RateLimitConfig {
                 requests_per_second: policy.requests_per_second,
                 per_client: policy.per_client,
@@ -1828,7 +1832,7 @@ fn apply_policies(
             let p = &ext_auths[idx];
             let permitted = crate::reconcilers::ext_auth_policy::reference_permitted(store, &p.target.namespace, p);
             route.ext_auth = Some(ExtAuthConfig {
-                service_name: if permitted { p.service_name.clone() } else { String::new() },
+                service_name: if permitted { backend_id(&p.service_namespace, &p.service_name) } else { String::new() },
                 service_namespace: p.service_namespace.clone(),
                 port: u32::from(p.port),
                 path: p.path.clone(),
@@ -1840,13 +1844,13 @@ fn apply_policies(
             });
         }
 
-        // RetryPolicy: the rule's own `retry` (HTTPRouteRetryCodes) wins over a policy.
+        // TrafficPolicy retry: the rule's own `retry` wins over a policy.
         if route.max_retries == 0
             && route.retry_codes.is_empty()
             && let Some(idx) = find_matching_policy(&retries, &rt_ri, &rt_gi, source, |p| &p.target)
         {
-            route.max_retries = retries[idx].max_retries;
-            route.retry_on = retries[idx].retry_on.clone();
+            route.max_retries = retries[idx].member.attempts;
+            route.retry_codes = retries[idx].member.codes.clone();
         }
 
         // IPAllowlistPolicy
@@ -1863,10 +1867,10 @@ fn apply_policies(
             route.max_request_body_bytes = body_size_limits[idx].max_bytes;
         }
 
-        // CORSPolicy -- overrides route-level CORS if no filter-based CORS
+        // TrafficPolicy cors: the rule's own CORS filter wins over a policy.
         if route.cors.is_none()
             && let Some(idx) = find_matching_policy(&cors_policies, &co_ri, &co_gi, source, |p| &p.target) {
-                let policy = &cors_policies[idx];
+                let policy = &cors_policies[idx].member;
                 route.cors = Some(CorsConfig {
                     allow_origins: policy.allow_origins.clone(),
                     allow_methods: policy.allow_methods.clone(),
@@ -1877,28 +1881,26 @@ fn apply_policies(
                 });
             }
 
-        // TimeoutPolicy -- overrides route-level timeouts
+        // TrafficPolicy timeouts: fill in only what the rule's own `timeouts` leave unset.
         if let Some(idx) = find_matching_policy(&timeouts, &to_ri, &to_gi, source, |p| &p.target) {
-            let policy = &timeouts[idx];
-            if policy.request_timeout_ms > 0 {
-                route.request_timeout_ms = policy.request_timeout_ms;
+            let policy = &timeouts[idx].member;
+            if route.request_timeout_ms == 0 {
+                route.request_timeout_ms = policy.request_ms;
             }
-            if policy.backend_request_timeout_ms > 0 {
-                route.backend_request_timeout_ms = policy.backend_request_timeout_ms;
+            if route.backend_request_timeout_ms == 0 {
+                route.backend_request_timeout_ms = policy.backend_request_ms;
             }
-            if policy.connect_timeout_ms > 0 {
-                if let Some(ref mut t) = route.timeouts {
-                    t.connect_timeout_ms = policy.connect_timeout_ms;
-                } else {
-                    route.timeouts = Some(TimeoutConfig {
-                        connect_timeout_ms: policy.connect_timeout_ms,
-                        read_timeout_ms: 0,
-                        write_timeout_ms: 0,
-                    });
-                }
+            if policy.connect_ms > 0 {
+                route.timeouts.get_or_insert_with(TimeoutConfig::default).connect_timeout_ms = policy.connect_ms;
             }
         }
     }
+}
+
+/// A TrafficPolicy member, with the target its policy won.
+struct Targeted<T> {
+    target: PolicyTargetKey,
+    member: T,
 }
 
 /// Every accepted AIRoute as the HTTPRouteState the HTTP compile loop
@@ -2157,13 +2159,13 @@ fn compile_http_rule(
                 });
             }
             HTTPFilterState::RequestMirror {
-                backend_namespace: _,
+                backend_namespace,
                 backend_name,
                 backend_port,
                 percent,
             } => {
                 mirror_backends.push(MirrorBackend {
-                    service_name: backend_name.clone(),
+                    service_name: backend_id(backend_namespace, backend_name),
                     port: *backend_port as u32,
                     percent: *percent,
                 });
@@ -2198,7 +2200,7 @@ fn compile_http_rule(
         rule.backend_refs
             .iter()
             .map(|b| WeightedBackend {
-                service_name: b.name.clone(),
+                service_name: backend_id(&b.namespace, &b.name),
                 port: b.port as u32,
                 weight: b.weight,
                 request_headers: filters_to_request_header_mutation(&b.filters),
@@ -2279,7 +2281,7 @@ fn compile_http_rule(
             result.push(RouteConfig {
                 host: default_host.to_string(),
                 paths: paths.clone(),
-                service_name: primary.name.clone(),
+                service_name: backend_id(&primary.namespace, &primary.name),
                 port: primary.port as u32,
                 protocol: "HTTP".to_string(),
                 header_matches: header_matches.clone(),
@@ -2337,7 +2339,7 @@ fn compile_http_rule(
                 result.push(RouteConfig {
                     host: default_host.to_string(),
                     paths: paths.clone(),
-                    service_name: backend_ref.name.clone(),
+                    service_name: backend_id(&backend_ref.namespace, &backend_ref.name),
                     port: backend_ref.port as u32,
                     protocol: "HTTP".to_string(),
                     header_matches: header_matches.clone(),
@@ -2642,7 +2644,7 @@ mod tests {
         assert_eq!(route.paths.len(), 1);
         assert_eq!(route.paths[0].path, "/v1");
         assert_eq!(route.paths[0].match_type, "Prefix");
-        assert_eq!(route.service_name, "backend-svc");
+        assert_eq!(route.service_name, "default/backend-svc");
         assert_eq!(route.port, 8080);
         assert_eq!(route.protocol, "HTTP");
     }
@@ -2863,39 +2865,21 @@ mod tests {
         );
 
         // Ordinary policies target the AIRoute by its own kind and name.
-        store.timeout_policies.insert(
+        use crate::store::{PolicyTargetKey, TrafficPolicyState, TrafficRateLimitState, TrafficTimeoutsState};
+        store.traffic_policies.insert(
             NamespacedName { namespace: "default".into(), name: "slow-llm".into() },
-            crate::store::TimeoutPolicyState {
-                target: crate::store::PolicyTargetKey { group: "portus-gateway.dev".into(), kind: "AIRoute".into(), namespace: "default".into(), name: "claude".into(), section_name: None },
-                request_timeout_ms: 600_000,
-                backend_request_timeout_ms: 0,
-                connect_timeout_ms: 0,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
-        store.rate_limit_policies.insert(
-            NamespacedName { namespace: "default".into(), name: "rpm".into() },
-            crate::store::RateLimitPolicyState {
-                target: crate::store::PolicyTargetKey { group: "portus-gateway.dev".into(), kind: "AIRoute".into(), namespace: "default".into(), name: "claude".into(), section_name: None },
-                requests_per_second: 5,
-                per_client: true,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
+            TrafficPolicyState {
+                timeouts: Some(TrafficTimeoutsState { request_ms: 600_000, ..Default::default() }),
+                rate_limit: Some(TrafficRateLimitState { requests_per_second: 5, per_client: true }),
+                ..TrafficPolicyState::on(vec![PolicyTargetKey::of("AIRoute", "default", "claude")], 100)
             },
         );
         // An HTTPRoute policy with the same name must not leak onto the AIRoute.
-        store.rate_limit_policies.insert(
+        store.traffic_policies.insert(
             NamespacedName { namespace: "default".into(), name: "other".into() },
-            crate::store::RateLimitPolicyState {
-                target: crate::store::PolicyTargetKey { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), namespace: "default".into(), name: "claude".into(), section_name: None },
-                requests_per_second: 99,
-                per_client: false,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
+            TrafficPolicyState {
+                rate_limit: Some(TrafficRateLimitState { requests_per_second: 99, per_client: false }),
+                ..TrafficPolicyState::on(vec![PolicyTargetKey::of("HTTPRoute", "default", "claude")], 100)
             },
         );
 
@@ -2906,8 +2890,8 @@ mod tests {
         assert_eq!(route.ai_jwt.as_ref().map(|j| (j.issuer.as_str(), j.audience.as_str(), j.tenant_claim.as_str(), j.tools_claim.as_str())), Some(("https://dex.example.com", "", "groups", "scope")));
         assert_eq!(route.ai_jwt.as_ref().map(|j| (j.groups_claim.as_str(), j.tools_by_group.iter().map(|g| (g.group.as_str(), g.tools.clone())).collect::<Vec<_>>())), Some(("groups", vec![("eng", vec!["github.*".to_string()])])));
         assert!(config.issuer_keys.is_empty(), "the ledger brings a non-Portus issuer's keys");
-        assert_eq!(route.request_timeout_ms, 600_000, "TimeoutPolicy targeting the AIRoute applies");
-        assert_eq!(route.rate_limit.as_ref().map(|r| (r.requests_per_second, r.per_client)), Some((5, true)), "RateLimitPolicy targeting the AIRoute applies, the HTTPRoute one does not");
+        assert_eq!(route.request_timeout_ms, 600_000, "a TrafficPolicy targeting the AIRoute applies");
+        assert_eq!(route.rate_limit.as_ref().map(|r| (r.requests_per_second, r.per_client)), Some((5, true)), "its rate limit applies, the HTTPRoute policy's does not");
         let budget = route.ai_budget.as_ref().expect("budget attached");
         assert_eq!((budget.fallback_model.as_str(), budget.overflow_limit), ("claude-haiku-4-5", 100_000), "the fallback reaches the route");
         assert_eq!((budget.policy.as_str(), budget.limit, budget.unit.as_str(), budget.window.as_str(), budget.per.as_str(), budget.fail_open), ("default/cap", 1_000_000, "TOKENS", "DAILY", "KEY", false));
@@ -3274,7 +3258,7 @@ mod tests {
         let route = &config.routes[0];
         assert_eq!(route.protocol, "GRPC");
         assert_eq!(route.host, "grpc.example.com");
-        assert_eq!(route.service_name, "grpc-backend");
+        assert_eq!(route.service_name, "default/grpc-backend");
         assert_eq!(route.port, 50051);
         let gm = route.grpc_match.as_ref().unwrap();
         assert_eq!(gm.service, "mypackage.MyService");
@@ -3402,7 +3386,7 @@ mod tests {
 
         let config = compile_config(&store);
         assert_eq!(config.backends.len(), 1);
-        assert_eq!(config.backends[0].service_name, "my-svc");
+        assert_eq!(config.backends[0].service_name, "default/my-svc");
         assert_eq!(config.backends[0].port, 8080);
         assert_eq!(config.backends[0].endpoints.len(), 2);
     }
@@ -3456,11 +3440,11 @@ mod tests {
         let route = &config.routes[0];
         // Backward compat: mirror_backend (singular) is populated from first mirror
         let mb = route.mirror_backend.as_ref().expect("should have mirror_backend");
-        assert_eq!(mb.service_name, "mirror-svc");
+        assert_eq!(mb.service_name, "default/mirror-svc");
         assert_eq!(mb.port, 9090);
         // New field: mirror_backends (plural) contains all mirrors
         assert_eq!(route.mirror_backends.len(), 1);
-        assert_eq!(route.mirror_backends[0].service_name, "mirror-svc");
+        assert_eq!(route.mirror_backends[0].service_name, "default/mirror-svc");
         assert_eq!(route.mirror_backends[0].port, 9090);
         assert_eq!(route.mirror_backends[0].percent, 0);
     }
@@ -3518,8 +3502,8 @@ mod tests {
         assert_eq!(config.routes.len(), 1);
         let route = &config.routes[0];
         assert_eq!(route.mirror_backends.len(), 2);
-        assert_eq!(route.mirror_backends[0].service_name, "mirror-svc-v2");
-        assert_eq!(route.mirror_backends[1].service_name, "mirror-svc-v3");
+        assert_eq!(route.mirror_backends[0].service_name, "default/mirror-svc-v2");
+        assert_eq!(route.mirror_backends[1].service_name, "default/mirror-svc-v3");
     }
 
     #[test]
@@ -3567,7 +3551,7 @@ mod tests {
         assert_eq!(config.routes.len(), 1);
         let route = &config.routes[0];
         assert_eq!(route.mirror_backends.len(), 1);
-        assert_eq!(route.mirror_backends[0].service_name, "mirror-svc");
+        assert_eq!(route.mirror_backends[0].service_name, "default/mirror-svc");
         assert_eq!(route.mirror_backends[0].percent, 20);
     }
 
@@ -3622,11 +3606,11 @@ mod tests {
         // Multiple weighted backends should produce a single RouteConfig
         assert_eq!(config.routes.len(), 1);
         let route = &config.routes[0];
-        assert_eq!(route.service_name, "svc-a"); // primary backend
+        assert_eq!(route.service_name, "default/svc-a"); // primary backend
         assert_eq!(route.weighted_backends.len(), 2);
-        assert_eq!(route.weighted_backends[0].service_name, "svc-a");
+        assert_eq!(route.weighted_backends[0].service_name, "default/svc-a");
         assert_eq!(route.weighted_backends[0].weight, 80);
-        assert_eq!(route.weighted_backends[1].service_name, "svc-b");
+        assert_eq!(route.weighted_backends[1].service_name, "default/svc-b");
         assert_eq!(route.weighted_backends[1].weight, 20);
     }
 
@@ -3789,11 +3773,11 @@ mod tests {
         let mut hostnames = tls.sni_hostnames.clone();
         hostnames.sort();
         assert_eq!(hostnames, vec!["api.example.com", "secure.example.com"]);
-        assert_eq!(tls.backend_service, "tls-backend");
+        assert_eq!(tls.backend_service, "default/tls-backend");
         assert_eq!(tls.backend_port, 8443);
         assert_eq!(tls.listener_name, "tls-listener");
         // Backend should be in backend groups
-        assert!(config.backends.iter().any(|b| b.service_name == "tls-backend" && b.port == 8443));
+        assert!(config.backends.iter().any(|b| b.service_name == "default/tls-backend" && b.port == 8443));
     }
 
     /// Gateway API v1.7 BackendTLSPolicyTLSRouteTerminate: a BackendTLSPolicy
@@ -3852,13 +3836,13 @@ mod tests {
         store.backend_tls_policies.insert(NamespacedName { namespace: "default".to_string(), name: "btls".to_string() }, policy("btls"));
 
         let config = compile_config(&store);
-        let group = config.backends.iter().find(|b| b.service_name == "btls-backend" && b.port == 8443).expect("backend group");
+        let group = config.backends.iter().find(|b| b.service_name == "default/btls-backend" && b.port == 8443).expect("backend group");
         assert_eq!(group.backend_tls.as_ref().map(|t| t.hostname.as_str()), Some("abc.example.com"));
 
         // A policy for another port name does not apply.
         store.backend_tls_policies.insert(NamespacedName { namespace: "default".to_string(), name: "btls".to_string() }, policy("other"));
         let config = compile_config(&store);
-        let group = config.backends.iter().find(|b| b.service_name == "btls-backend").expect("backend group");
+        let group = config.backends.iter().find(|b| b.service_name == "default/btls-backend").expect("backend group");
         assert!(group.backend_tls.is_none());
     }
 
@@ -4014,14 +3998,14 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.tcp_proxy_routes.len(), 1);
         let tcp = &config.tcp_proxy_routes[0];
-        assert_eq!(tcp.backend_service, "postgres-svc");
+        assert_eq!(tcp.backend_service, "default/postgres-svc");
         assert_eq!(tcp.backend_port, 5432);
         assert_eq!(tcp.listener_name, "tcp-db");
         assert_eq!(tcp.listener_port, 5432);
         assert_eq!(tcp.backends.len(), 1);
         assert_eq!(tcp.backends[0].weight, 1);
         // Backend should be in backend groups
-        assert!(config.backends.iter().any(|b| b.service_name == "postgres-svc" && b.port == 5432));
+        assert!(config.backends.iter().any(|b| b.service_name == "default/postgres-svc" && b.port == 5432));
     }
 
     /// Helper for the TCP conformance-shaped tests below.
@@ -4125,8 +4109,8 @@ mod tests {
         let r = &config.tcp_proxy_routes[0];
         assert_eq!(r.listener_port, 9300);
         let weights: Vec<(String, u32)> = r.backends.iter().map(|b| (b.service_name.clone(), b.weight)).collect();
-        assert_eq!(weights, vec![("tcp-backend-v1".into(), 70), ("tcp-backend-v2".into(), 30), ("tcp-backend-v3".into(), 0)]);
-        for svc in ["tcp-backend-v1", "tcp-backend-v2", "tcp-backend-v3"] {
+        assert_eq!(weights, vec![("default/tcp-backend-v1".into(), 70), ("default/tcp-backend-v2".into(), 30), ("default/tcp-backend-v3".into(), 0)]);
+        for svc in ["default/tcp-backend-v1", "default/tcp-backend-v2", "default/tcp-backend-v3"] {
             assert!(config.backends.iter().any(|b| b.service_name == svc && b.port == 3000), "{svc} backend group missing");
         }
     }
@@ -4144,9 +4128,9 @@ mod tests {
             .map(|r| (r.listener_port, r.listener_name.clone(), r.backend_service.clone())).collect();
         got.sort();
         assert_eq!(got, vec![
-            (9300, "one".into(), "tcp-echo-one".into()),
-            (9301, "two".into(), "tcp-echo-two".into()),
-            (9302, "three".into(), "tcp-echo-three".into()),
+            (9300, "one".into(), "default/tcp-echo-one".into()),
+            (9301, "two".into(), "default/tcp-echo-two".into()),
+            (9302, "three".into(), "default/tcp-echo-three".into()),
         ]);
     }
 
@@ -4160,7 +4144,7 @@ mod tests {
         let mut ports: Vec<u32> = config.tcp_proxy_routes.iter().map(|r| r.listener_port).collect();
         ports.sort();
         assert_eq!(ports, vec![9310, 9311, 9312, 9313]);
-        assert!(config.tcp_proxy_routes.iter().all(|r| r.backend_service == "tcp-echo-attach-all"));
+        assert!(config.tcp_proxy_routes.iter().all(|r| r.backend_service == "default/tcp-echo-attach-all"));
     }
 
     #[test]
@@ -4172,9 +4156,9 @@ mod tests {
         tcp_route(&store, "tcproute-attach-older", "gw", Some("tcp"), None, &[("tcp-attach-backend-1", 3000, 1)], Some(100));
         let config = compile_config(&store);
         assert_eq!(config.tcp_proxy_routes.len(), 1, "one programmed route per listener");
-        assert_eq!(config.tcp_proxy_routes[0].backend_service, "tcp-attach-backend-1");
+        assert_eq!(config.tcp_proxy_routes[0].backend_service, "default/tcp-attach-backend-1");
         // Both backends are still resolved into backend groups.
-        assert!(config.backends.iter().any(|b| b.service_name == "tcp-attach-backend-2"));
+        assert!(config.backends.iter().any(|b| b.service_name == "default/tcp-attach-backend-2"));
     }
 
     #[test]
@@ -4186,7 +4170,7 @@ mod tests {
         tcp_route(&store, "no-ts", "gw", Some("tcp"), None, &[("svc-none", 3000, 1)], None);
         let config = compile_config(&store);
         assert_eq!(config.tcp_proxy_routes.len(), 1);
-        assert_eq!(config.tcp_proxy_routes[0].backend_service, "svc-a");
+        assert_eq!(config.tcp_proxy_routes[0].backend_service, "default/svc-a");
     }
 
     #[test]
@@ -4239,11 +4223,11 @@ mod tests {
         assert_eq!(config.udp_proxy_routes.len(), 1);
         let udp = &config.udp_proxy_routes[0];
         assert_eq!((udp.listener_name.as_str(), udp.listener_port), ("coredns", 5300));
-        assert_eq!((udp.backend_service.as_str(), udp.backend_port), ("coredns", 53));
+        assert_eq!((udp.backend_service.as_str(), udp.backend_port), ("default/coredns", 53));
         assert_eq!((udp.gateway_namespace.as_str(), udp.gateway_name.as_str()), ("default", "udp-gateway"));
         assert_eq!(config.tcp_proxy_routes.len(), 1);
         assert_eq!(config.tcp_proxy_routes[0].listener_name, "tcp");
-        assert!(config.backends.iter().any(|b| b.service_name == "coredns" && b.port == 53), "UDP backends get backend groups");
+        assert!(config.backends.iter().any(|b| b.service_name == "default/coredns" && b.port == 53), "UDP backends get backend groups");
     }
 
     #[test]
@@ -4257,8 +4241,8 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.udp_proxy_routes.len(), 1, "one programmed route per UDP listener");
         let weights: Vec<(String, u32)> = config.udp_proxy_routes[0].backends.iter().map(|b| (b.service_name.clone(), b.weight)).collect();
-        assert_eq!(weights, vec![("udp-backend-v1".into(), 70), ("udp-backend-v2".into(), 30), ("udp-backend-v3".into(), 0)]);
-        assert!(config.backends.iter().any(|b| b.service_name == "udp-attach-backend-2"), "the loser's backend stays resolved");
+        assert_eq!(weights, vec![("default/udp-backend-v1".into(), 70), ("default/udp-backend-v2".into(), 30), ("default/udp-backend-v3".into(), 0)]);
+        assert!(config.backends.iter().any(|b| b.service_name == "default/udp-attach-backend-2"), "the loser's backend stays resolved");
     }
 
     #[test]
@@ -4280,7 +4264,7 @@ mod tests {
         let config = compile_config(&store);
         let mut got: Vec<(u32, String)> = config.udp_proxy_routes.iter().map(|r| (r.listener_port, r.backend_service.clone())).collect();
         got.sort();
-        assert_eq!(got, vec![(5300, "udp-echo-by-port".into()), (5301, "udp-echo-by-section".into()), (5302, "udp-echo-both".into())]);
+        assert_eq!(got, vec![(5300, "default/udp-echo-by-port".into()), (5301, "default/udp-echo-by-section".into()), (5302, "default/udp-echo-both".into())]);
     }
 
     #[test]
@@ -4293,9 +4277,9 @@ mod tests {
         let config = compile_config(&store);
         let a = scope_config(&config, "default", "a");
         assert_eq!(a.udp_proxy_routes.len(), 1);
-        assert_eq!(a.udp_proxy_routes[0].backend_service, "svc-a");
-        assert!(a.backends.iter().any(|b| b.service_name == "svc-a"));
-        assert!(!a.backends.iter().any(|b| b.service_name == "svc-b"), "only the scoped Gateway's UDP backends");
+        assert_eq!(a.udp_proxy_routes[0].backend_service, "default/svc-a");
+        assert!(a.backends.iter().any(|b| b.service_name == "default/svc-a"));
+        assert!(!a.backends.iter().any(|b| b.service_name == "default/svc-b"), "only the scoped Gateway's UDP backends");
         let b = scope_config(&config, "default", "b");
         assert_ne!(a.fingerprint, b.fingerprint);
 
@@ -4358,7 +4342,7 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.tls_passthrough_routes.len(), 1);
         // Backend should have endpoints compiled
-        let backend = config.backends.iter().find(|b| b.service_name == "tls-svc").unwrap();
+        let backend = config.backends.iter().find(|b| b.service_name == "default/tls-svc").unwrap();
         assert_eq!(backend.endpoints.len(), 1);
         assert_eq!(backend.endpoints[0].address, "10.0.0.1");
     }
@@ -4698,8 +4682,8 @@ mod tests {
         assert_eq!(r1.header_matches[0].name, "color");
         assert_eq!(r1.header_matches[0].value, "green");
         // Both should point to same backend
-        assert_eq!(r0.service_name, "backend-svc");
-        assert_eq!(r1.service_name, "backend-svc");
+        assert_eq!(r0.service_name, "default/backend-svc");
+        assert_eq!(r1.service_name, "default/backend-svc");
     }
 
     #[test]
@@ -5592,7 +5576,7 @@ mod tests {
         // Route 1: very.specific.com/s1 → infra-backend-v1
         assert_eq!(
             route_map.get(&("very.specific.com".to_string(), "/s1".to_string())),
-            Some(&"infra-backend-v1".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v1".to_string()),
             "very.specific.com/s1 should route to infra-backend-v1"
         );
 
@@ -5600,15 +5584,15 @@ mod tests {
         // (intersection allows multi-level: *.wildcard.io intersects foo.bar.wildcard.io)
         assert_eq!(
             route_map.get(&("foo.wildcard.io".to_string(), "/s2".to_string())),
-            Some(&"infra-backend-v2".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v2".to_string()),
         );
         assert_eq!(
             route_map.get(&("bar.wildcard.io".to_string(), "/s2".to_string())),
-            Some(&"infra-backend-v2".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v2".to_string()),
         );
         assert_eq!(
             route_map.get(&("foo.bar.wildcard.io".to_string(), "/s2".to_string())),
-            Some(&"infra-backend-v2".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v2".to_string()),
         );
 
         // Route 2 MUST NOT have apex or non-matching
@@ -5625,7 +5609,7 @@ mod tests {
         // (wildcard *.specific.com ∩ exact very.specific.com = very.specific.com)
         assert_eq!(
             route_map.get(&("very.specific.com".to_string(), "/s3".to_string())),
-            Some(&"infra-backend-v3".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v3".to_string()),
         );
         // foo.specific.com/s3 must NOT exist
         assert!(
@@ -5636,7 +5620,7 @@ mod tests {
         // Route 4: *.anotherwildcard.io/s4 → infra-backend-v1
         assert_eq!(
             route_map.get(&("*.anotherwildcard.io".to_string(), "/s4".to_string())),
-            Some(&"infra-backend-v1".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v1".to_string()),
         );
 
         // Route 5: no routes should exist for /s5
@@ -5652,19 +5636,19 @@ mod tests {
         // Route 6 (no-hostname listener): all route hostnames should be present
         assert_eq!(
             route_map.get(&("first.com".to_string(), "/".to_string())),
-            Some(&"infra-backend-v2".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v2".to_string()),
         );
         assert_eq!(
             route_map.get(&("sub.first.com".to_string(), "/".to_string())),
-            Some(&"infra-backend-v2".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v2".to_string()),
         );
         assert_eq!(
             route_map.get(&("second.com".to_string(), "/".to_string())),
-            Some(&"infra-backend-v2".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v2".to_string()),
         );
         assert_eq!(
             route_map.get(&("sub.second.com".to_string(), "/".to_string())),
-            Some(&"infra-backend-v2".to_string()),
+            Some(&"gateway-conformance-infra/infra-backend-v2".to_string()),
         );
 
         // "third.com" must NOT have a route (not in route hostnames)
@@ -5917,7 +5901,7 @@ mod tests {
 
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1);
-        assert_eq!(config.routes[0].service_name, "cross-svc", "grant exists → service_name intact");
+        assert_eq!(config.routes[0].service_name, "backend-ns/cross-svc", "grant exists → service_name intact");
         assert_eq!(config.backends.len(), 1, "backend should be compiled");
         assert!(!config.backends[0].endpoints.is_empty(), "backend should have endpoints");
     }
@@ -6026,7 +6010,7 @@ mod tests {
 
         // Step 1: compile with grant → backend present
         let config1 = compile_config(&store);
-        assert_eq!(config1.routes[0].service_name, "web-backend", "with grant: backend intact");
+        assert_eq!(config1.routes[0].service_name, "backend-ns/web-backend", "with grant: backend intact");
         assert!(!config1.backends.is_empty(), "with grant: backend compiled");
 
         // Step 2: revoke grant → recompile → backend cleared
@@ -6264,17 +6248,17 @@ mod tests {
         let v1_routes: Vec<_> = config
             .routes
             .iter()
-            .filter(|r| r.service_name == "infra-backend-v1")
+            .filter(|r| r.service_name == "default/infra-backend-v1")
             .collect();
         let v2_routes: Vec<_> = config
             .routes
             .iter()
-            .filter(|r| r.service_name == "infra-backend-v2")
+            .filter(|r| r.service_name == "default/infra-backend-v2")
             .collect();
         let v3_routes: Vec<_> = config
             .routes
             .iter()
-            .filter(|r| r.service_name == "infra-backend-v3")
+            .filter(|r| r.service_name == "default/infra-backend-v3")
             .collect();
 
         assert!(!v1_routes.is_empty(), "v1 route missing");
@@ -6384,12 +6368,12 @@ mod tests {
                 .map(|r| r.service_name.clone())
                 .collect()
         };
-        assert_eq!(root(&same), vec!["infra-backend-v2".to_string()]);
-        assert_eq!(root(&all), vec!["infra-backend-v3".to_string()]);
+        assert_eq!(root(&same), vec!["infra/infra-backend-v2".to_string()]);
+        assert_eq!(root(&all), vec!["infra/infra-backend-v3".to_string()]);
         assert_eq!(same.listeners.len(), 1);
         assert_eq!(all.listeners.len(), 1);
-        assert!(same.routes.iter().any(|r| r.service_name == "infra-backend-v1"), "shared route present");
-        assert!(all.routes.iter().any(|r| r.service_name == "infra-backend-v1"));
+        assert!(same.routes.iter().any(|r| r.service_name == "infra/infra-backend-v1"), "shared route present");
+        assert!(all.routes.iter().any(|r| r.service_name == "infra/infra-backend-v1"));
 
         // Backends are pruned to what each slice references.
         let backend_names = |c: &CompiledConfig| -> std::collections::BTreeSet<String> {
@@ -6453,7 +6437,7 @@ mod tests {
         let v3_routes: Vec<_> = config
             .routes
             .iter()
-            .filter(|r| r.service_name == "infra-backend-v3")
+            .filter(|r| r.service_name == "default/infra-backend-v3")
             .collect();
 
         assert_eq!(v3_routes.len(), 1, "expected exactly 1 route for v3");
@@ -6464,7 +6448,7 @@ mod tests {
         let bar_v3: Vec<_> = config
             .routes
             .iter()
-            .filter(|r| r.service_name == "infra-backend-v3" && r.host == "bar.com")
+            .filter(|r| r.service_name == "default/infra-backend-v3" && r.host == "bar.com")
             .collect();
         assert!(bar_v3.is_empty(), "v3 should not have bar.com route");
     }
@@ -6616,7 +6600,7 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 2, "2 match entries should produce 2 routes");
         // Both routes should point to the same backend
-        assert!(config.routes.iter().all(|r| r.service_name == "grpc-backend"));
+        assert!(config.routes.iter().all(|r| r.service_name == "default/grpc-backend"));
         // Paths should be different
         let paths: Vec<String> = config.routes.iter().map(|r| r.paths[0].path.clone()).collect();
         assert!(paths.contains(&"/pkg.Svc/Echo".to_string()));
@@ -6677,13 +6661,13 @@ mod tests {
         // Should produce 1 route with weighted_backends (not 3 separate routes)
         assert_eq!(config.routes.len(), 1, "weighted backends should produce 1 route");
         let route = &config.routes[0];
-        assert_eq!(route.service_name, "grpc-v1"); // primary backend
+        assert_eq!(route.service_name, "default/grpc-v1"); // primary backend
         assert_eq!(route.weighted_backends.len(), 3);
-        assert_eq!(route.weighted_backends[0].service_name, "grpc-v1");
+        assert_eq!(route.weighted_backends[0].service_name, "default/grpc-v1");
         assert_eq!(route.weighted_backends[0].weight, 70);
-        assert_eq!(route.weighted_backends[1].service_name, "grpc-v2");
+        assert_eq!(route.weighted_backends[1].service_name, "default/grpc-v2");
         assert_eq!(route.weighted_backends[1].weight, 30);
-        assert_eq!(route.weighted_backends[2].service_name, "grpc-v3");
+        assert_eq!(route.weighted_backends[2].service_name, "default/grpc-v3");
         assert_eq!(route.weighted_backends[2].weight, 0);
     }
 
@@ -6938,7 +6922,7 @@ mod tests {
         assert_eq!(tls.cert_pem, "CERT-PEM-DATA");
         assert_eq!(tls.key_pem, "KEY-PEM-DATA");
         assert_eq!(tls.listener_port, 8443);
-        assert_eq!(tls.backend_service, "backend-svc");
+        assert_eq!(tls.backend_service, "default/backend-svc");
         assert_eq!(tls.backend_port, 9443);
         assert_eq!(tls.sni_hostnames, vec!["terminate.example.com"]);
     }
@@ -7176,7 +7160,7 @@ mod tests {
         assert_eq!(terminate_route.cert_pem, "TERMINATE-CERT-PEM");
         assert_eq!(terminate_route.key_pem, "TERMINATE-KEY-PEM");
         assert_eq!(terminate_route.listener_port, 8883);
-        assert_eq!(terminate_route.backend_service, "tcp-backend");
+        assert_eq!(terminate_route.backend_service, "default/tcp-backend");
         assert_eq!(terminate_route.backend_port, 3000);
         assert_eq!(
             terminate_route.listener_hostname, "tls.example.com",
@@ -7203,7 +7187,7 @@ mod tests {
             "passthrough route should have no key_pem"
         );
         assert_eq!(passthrough_route.listener_port, 8883);
-        assert_eq!(passthrough_route.backend_service, "tcp-backend");
+        assert_eq!(passthrough_route.backend_service, "default/tcp-backend");
         assert_eq!(passthrough_route.backend_port, 8443);
         assert_eq!(
             passthrough_route.listener_hostname, "abc.example.com",
@@ -7486,7 +7470,7 @@ mod tests {
         // Verify key intersection results by checking effective hostnames
         // Route 1: *.example.com on exact "abc.example.com" → intersection = abc.example.com
         let r1 = config.tls_passthrough_routes.iter()
-            .find(|r| r.listener_name == "listener-exact-hostname" && r.backend_service == "tls-backend")
+            .find(|r| r.listener_name == "listener-exact-hostname" && r.backend_service == "gateway-conformance-infra/tls-backend")
             .expect("route 1 should exist");
         assert!(
             r1.sni_hostnames.contains(&"abc.example.com".to_string()),
@@ -7591,7 +7575,7 @@ mod tests {
         );
         let tls = &config.tls_passthrough_routes[0];
         assert_eq!(tls.sni_hostnames, vec!["secure.example.com"]);
-        assert_eq!(tls.backend_service, "tls-backend");
+        assert_eq!(tls.backend_service, "default/tls-backend");
         assert_eq!(tls.tls_mode, "Passthrough");
         assert_eq!(tls.listener_port, 443);
 
@@ -7723,8 +7707,8 @@ mod tests {
         let config = compile_config(&store);
 
         // Should have routes for both hostnames
-        let v1_route = config.routes.iter().find(|r| r.service_name == "infra-backend-v1");
-        let v2_route = config.routes.iter().find(|r| r.service_name == "infra-backend-v2");
+        let v1_route = config.routes.iter().find(|r| r.service_name == "gateway-conformance-infra/infra-backend-v1");
+        let v2_route = config.routes.iter().find(|r| r.service_name == "gateway-conformance-infra/infra-backend-v2");
 
         assert!(v1_route.is_some(), "should have route for infra-backend-v1");
         assert!(v2_route.is_some(), "should have route for infra-backend-v2, routes: {:?}",
@@ -7780,34 +7764,42 @@ mod tests {
         }
     }
 
-    // ---- RetryPolicy -------------------------------------------------------
+    /// Helper: store a TrafficPolicy `name` in "default" on `targets`, created
+    /// at `created` (older wins), with the members `set` gives it.
+    fn put_traffic(
+        store: &ConfigStore,
+        name: &str,
+        created: i64,
+        targets: Vec<PolicyTargetKey>,
+        set: impl FnOnce(&mut crate::store::TrafficPolicyState),
+    ) {
+        let mut policy = crate::store::TrafficPolicyState::on(targets, created);
+        set(&mut policy);
+        store.traffic_policies.insert(NamespacedName { namespace: "default".to_string(), name: name.to_string() }, policy);
+    }
+
+    fn retry(attempts: u32, codes: &[u32]) -> Option<crate::store::TrafficRetryState> {
+        Some(crate::store::TrafficRetryState { attempts, codes: codes.to_vec() })
+    }
+
+    // ---- TrafficPolicy retry -----------------------------------------------
 
     #[test]
-    fn test_retry_policy_applies_to_matching_route() {
+    fn test_traffic_policy_retry_applies_to_matching_route() {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.retry_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "retry-pol".to_string() },
-            RetryPolicyState {
-                target: route_target("default", "my-route"),
-                max_retries: 3,
-                retry_on: vec!["5xx".to_string(), "reset".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "retry-pol", 100, vec![route_target("default", "my-route")], |p| p.retry = retry(3, &[502, 503]));
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert_eq!(route.max_retries, 3);
-        assert_eq!(route.retry_on, vec!["5xx".to_string(), "reset".to_string()]);
+        assert_eq!(route.retry_codes, vec![502, 503]);
+        assert!(route.retry_on.is_empty(), "connection failures are retried while attempts remain");
     }
 
     #[test]
-    fn test_httproute_rule_retry_compiles_to_max_retries_and_codes_and_beats_retry_policy() {
-        // httproute-retry.yaml, plus a RetryPolicy on the same route that must lose.
+    fn test_httproute_rule_retry_compiles_to_max_retries_and_codes_and_beats_traffic_policy() {
+        // httproute-retry.yaml, plus a TrafficPolicy retry on the same route that must lose.
         let store = empty_store();
         setup_route_with_backend(&store, "default", "retries", "infra-backend-v3");
         {
@@ -7816,87 +7808,62 @@ mod tests {
             route.rules[0].retry = Some(crate::store::RouteRetryState { codes: vec![500, 502, 503, 504], attempts: 2 });
             store.http_routes.insert(key, route);
         }
-        store.retry_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "retry-pol".to_string() },
-            RetryPolicyState {
-                target: route_target("default", "retries"),
-                max_retries: 7,
-                retry_on: vec!["connect-failure".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "retry-pol", 100, vec![route_target("default", "retries")], |p| p.retry = retry(7, &[429]));
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "infra-backend-v3").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/infra-backend-v3").unwrap();
         assert_eq!(route.max_retries, 2, "rule attempts, not the policy's 7");
-        assert_eq!(route.retry_codes, vec![500, 502, 503, 504]);
-        assert!(route.retry_on.is_empty(), "the policy did not apply");
+        assert_eq!(route.retry_codes, vec![500, 502, 503, 504], "rule codes, not the policy's");
 
-        // Without a rule-level retry the policy applies as before.
+        // Without a rule-level retry the policy applies.
         let store = empty_store();
         setup_route_with_backend(&store, "default", "plain", "backend-v1");
-        store.retry_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "retry-pol".to_string() },
-            RetryPolicyState {
-                target: route_target("default", "plain"),
-                max_retries: 7,
-                retry_on: vec!["connect-failure".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "retry-pol", 100, vec![route_target("default", "plain")], |p| p.retry = retry(7, &[]));
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert_eq!(route.max_retries, 7);
         assert!(route.retry_codes.is_empty());
     }
 
     #[test]
-    fn test_retry_policy_does_not_apply_to_nonmatching_route() {
+    fn test_traffic_policy_retry_does_not_apply_to_nonmatching_route() {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.retry_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "retry-pol".to_string() },
-            RetryPolicyState {
-                target: route_target("default", "other-route"),
-                max_retries: 5,
-                retry_on: vec!["5xx".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "retry-pol", 100, vec![route_target("default", "other-route")], |p| p.retry = retry(5, &[503]));
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert_eq!(route.max_retries, 0);
-        assert!(route.retry_on.is_empty());
+        assert!(route.retry_codes.is_empty());
     }
 
     #[test]
-    fn test_retry_policy_not_accepted_does_not_apply() {
+    fn test_traffic_policy_conflict_on_a_route_applies_only_the_oldest() {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.retry_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "retry-pol".to_string() },
-            RetryPolicyState {
-                target: route_target("default", "my-route"),
-                max_retries: 3,
-                retry_on: vec!["5xx".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: false,
-            },
-        );
+        put_traffic(&store, "newer", 200, vec![route_target("default", "my-route")], |p| {
+            p.retry = retry(9, &[]);
+            p.rate_limit = Some(crate::store::TrafficRateLimitState { requests_per_second: 1, per_client: false });
+        });
+        put_traffic(&store, "older", 100, vec![route_target("default", "my-route")], |p| p.retry = retry(2, &[]));
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
-        assert_eq!(route.max_retries, 0);
-        assert!(route.retry_on.is_empty());
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
+        assert_eq!(route.max_retries, 2, "the older policy wins the target");
+        assert!(route.rate_limit.is_none(), "the losing policy contributes nothing, not even members the winner lacks");
+    }
+
+    #[test]
+    fn test_traffic_policy_with_several_targets_applies_to_each_it_wins() {
+        let store = empty_store();
+        setup_route_with_backend(&store, "default", "a", "backend-a");
+        setup_route_with_backend(&store, "default", "b", "backend-b");
+        put_traffic(&store, "both", 200, vec![route_target("default", "a"), route_target("default", "b")], |p| p.retry = retry(4, &[]));
+        put_traffic(&store, "only-b", 100, vec![route_target("default", "b")], |p| p.retry = retry(1, &[]));
+
+        let config = compile_config(&store);
+        let on = |svc: &str| config.routes.iter().find(|r| r.service_name == format!("default/{svc}")).unwrap().max_retries;
+        assert_eq!(on("backend-a"), 4, "uncontested on a");
+        assert_eq!(on("backend-b"), 1, "the older single-target policy wins b");
     }
 
     // ---- IPAllowlistPolicy -------------------------------------------------
@@ -7920,7 +7887,7 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         let ip_cfg = route.ip_allowlist.as_ref().expect("ip_allowlist should be set");
         assert_eq!(ip_cfg.allow_cidrs, vec!["10.0.0.0/8".to_string()]);
         assert_eq!(ip_cfg.deny_cidrs, vec!["10.0.1.0/24".to_string()]);
@@ -7945,7 +7912,7 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert!(route.ip_allowlist.is_none(), "ip_allowlist should not be set for non-matching route");
     }
 
@@ -7968,7 +7935,7 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert!(route.ip_allowlist.is_none(), "ip_allowlist should not be set for non-accepted policy");
     }
 
@@ -7991,7 +7958,7 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert_eq!(route.max_request_body_bytes, 1_048_576);
     }
 
@@ -8012,7 +7979,7 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert_eq!(route.max_request_body_bytes, 0, "default should be 0 when no policy matches");
     }
 
@@ -8033,7 +8000,7 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert_eq!(route.max_request_body_bytes, 0, "non-accepted policy should not set body size limit");
     }
 
@@ -8067,7 +8034,7 @@ mod tests {
 
         let config = compile_config(&store);
         let bg = config.backends.iter()
-            .find(|b| b.service_name == "backend-v1")
+            .find(|b| b.service_name == "default/backend-v1")
             .expect("backend-v1 should exist");
         let hc = bg.health_check.as_ref().expect("health_check should be set on BackendGroup");
         assert_eq!(hc.path, "/healthz");
@@ -8104,7 +8071,7 @@ mod tests {
 
         let config = compile_config(&store);
         let bg = config.backends.iter()
-            .find(|b| b.service_name == "backend-v1")
+            .find(|b| b.service_name == "default/backend-v1")
             .expect("backend-v1 should exist");
         assert!(bg.health_check.is_none(), "health_check should not be set for non-matching service");
     }
@@ -8136,7 +8103,7 @@ mod tests {
 
         let config = compile_config(&store);
         let bg = config.backends.iter()
-            .find(|b| b.service_name == "backend-v1")
+            .find(|b| b.service_name == "default/backend-v1")
             .expect("backend-v1 should exist");
         assert!(bg.health_check.is_none(), "non-accepted health check policy should not apply");
     }
@@ -8169,7 +8136,7 @@ mod tests {
         let config = compile_config(&store);
         // HealthCheck is on BackendGroup, not on RouteConfig
         let bg = config.backends.iter()
-            .find(|b| b.service_name == "backend-v1")
+            .find(|b| b.service_name == "default/backend-v1")
             .expect("backend-v1 should exist");
         assert!(bg.health_check.is_some(), "health_check should be on BackendGroup");
 
@@ -8177,31 +8144,29 @@ mod tests {
         // This is verified structurally: HealthCheckConfig only appears on BackendGroup.
     }
 
-    // ---- CORSPolicy --------------------------------------------------------
+    fn cors_from(origin: &str, credentials: bool, max_age: u32) -> Option<crate::store::TrafficCorsState> {
+        Some(crate::store::TrafficCorsState {
+            allow_origins: vec![origin.to_string()],
+            allow_methods: vec!["GET".to_string(), "POST".to_string()],
+            allow_headers: vec!["Content-Type".to_string()],
+            expose_headers: vec!["X-Custom".to_string()],
+            allow_credentials: credentials,
+            max_age,
+        })
+    }
+
+    // ---- TrafficPolicy cors ------------------------------------------------
 
     #[test]
-    fn test_cors_policy_applies_to_matching_route() {
+    fn test_traffic_policy_cors_applies_to_matching_route() {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.cors_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "cors-pol".to_string() },
-            CORSPolicyState {
-                target: route_target("default", "my-route"),
-                allow_origins: vec!["https://example.com".to_string()],
-                allow_methods: vec!["GET".to_string(), "POST".to_string()],
-                allow_headers: vec!["Content-Type".to_string()],
-                expose_headers: vec!["X-Custom".to_string()],
-                allow_credentials: true,
-                max_age: 3600,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "cors-pol", 100, vec![route_target("default", "my-route")], |p| {
+            p.cors = cors_from("https://example.com", true, 3600)
+        });
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         let cors = route.cors.as_ref().expect("cors should be set");
         assert_eq!(cors.allow_origins, vec!["https://example.com".to_string()]);
         assert_eq!(cors.allow_methods, vec!["GET".to_string(), "POST".to_string()]);
@@ -8212,59 +8177,20 @@ mod tests {
     }
 
     #[test]
-    fn test_cors_policy_does_not_apply_to_nonmatching_route() {
+    fn test_traffic_policy_cors_does_not_apply_to_nonmatching_route() {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.cors_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "cors-pol".to_string() },
-            CORSPolicyState {
-                target: route_target("default", "other-route"),
-                allow_origins: vec!["https://example.com".to_string()],
-                allow_methods: vec!["GET".to_string()],
-                allow_headers: vec![],
-                expose_headers: vec![],
-                allow_credentials: false,
-                max_age: 0,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "cors-pol", 100, vec![route_target("default", "other-route")], |p| {
+            p.cors = cors_from("https://example.com", false, 0)
+        });
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert!(route.cors.is_none(), "cors should not be set for non-matching route");
     }
 
     #[test]
-    fn test_cors_policy_not_accepted_does_not_apply() {
-        let store = empty_store();
-        setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.cors_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "cors-pol".to_string() },
-            CORSPolicyState {
-                target: route_target("default", "my-route"),
-                allow_origins: vec!["https://example.com".to_string()],
-                allow_methods: vec!["GET".to_string()],
-                allow_headers: vec![],
-                expose_headers: vec![],
-                allow_credentials: false,
-                max_age: 0,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: false,
-            },
-        );
-
-        let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
-        assert!(route.cors.is_none(), "non-accepted CORS policy should not apply");
-    }
-
-    #[test]
-    fn test_cors_filter_takes_precedence_over_cors_policy() {
+    fn test_cors_filter_takes_precedence_over_traffic_policy_cors() {
         let store = empty_store();
         let parent = setup_default_gateway(&store);
 
@@ -8305,137 +8231,109 @@ mod tests {
             },
         );
 
-        // Also add a CORS policy targeting the same route
-        store.cors_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "cors-pol".to_string() },
-            CORSPolicyState {
-                target: route_target("default", "my-route"),
-                allow_origins: vec!["https://policy-origin.com".to_string()],
-                allow_methods: vec!["GET".to_string()],
-                allow_headers: vec![],
-                expose_headers: vec![],
-                allow_credentials: true,
-                max_age: 3600,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        // Also add a TrafficPolicy cors targeting the same route
+        put_traffic(&store, "cors-pol", 100, vec![route_target("default", "my-route")], |p| {
+            p.cors = cors_from("https://policy-origin.com", true, 3600)
+        });
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         let cors = route.cors.as_ref().expect("cors should be set from filter");
         // Filter CORS should win over policy CORS
         assert_eq!(cors.allow_origins, vec!["https://filter-origin.com".to_string()],
-            "filter-level CORS should take precedence over CORSPolicy");
+            "filter-level CORS should take precedence over the policy");
         assert_eq!(cors.allow_methods, vec!["DELETE".to_string()]);
         assert!(!cors.allow_credentials, "filter credentials=false should win over policy credentials=true");
     }
 
-    // ---- TimeoutPolicy -----------------------------------------------------
+    fn timeouts(request_ms: u64, backend_request_ms: u64, connect_ms: u64) -> Option<crate::store::TrafficTimeoutsState> {
+        Some(crate::store::TrafficTimeoutsState { request_ms, backend_request_ms, connect_ms })
+    }
+
+    // ---- TrafficPolicy timeouts --------------------------------------------
 
     #[test]
-    fn test_timeout_policy_applies_to_matching_route() {
+    fn test_traffic_policy_timeouts_apply_to_matching_route() {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.timeout_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "timeout-pol".to_string() },
-            TimeoutPolicyState {
-                target: route_target("default", "my-route"),
-                request_timeout_ms: 5000,
-                backend_request_timeout_ms: 3000,
-                connect_timeout_ms: 1000,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "timeout-pol", 100, vec![route_target("default", "my-route")], |p| p.timeouts = timeouts(5000, 3000, 1000));
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert_eq!(route.request_timeout_ms, 5000);
         assert_eq!(route.backend_request_timeout_ms, 3000);
-        let timeouts = route.timeouts.as_ref().expect("timeouts should be set");
-        assert_eq!(timeouts.connect_timeout_ms, 1000);
+        let t = route.timeouts.as_ref().expect("timeouts should be set");
+        assert_eq!(t.connect_timeout_ms, 1000);
     }
 
     #[test]
-    fn test_timeout_policy_does_not_apply_to_nonmatching_route() {
+    fn test_traffic_policy_timeouts_do_not_apply_to_nonmatching_route() {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.timeout_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "timeout-pol".to_string() },
-            TimeoutPolicyState {
-                target: route_target("default", "other-route"),
-                request_timeout_ms: 5000,
-                backend_request_timeout_ms: 3000,
-                connect_timeout_ms: 1000,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "timeout-pol", 100, vec![route_target("default", "other-route")], |p| p.timeouts = timeouts(5000, 3000, 1000));
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
         assert_eq!(route.request_timeout_ms, 0);
         assert_eq!(route.backend_request_timeout_ms, 0);
         assert!(route.timeouts.is_none(), "timeouts should not be set for non-matching route");
     }
 
     #[test]
-    fn test_timeout_policy_not_accepted_does_not_apply() {
+    fn test_traffic_policy_unset_timeouts_leave_the_route_alone() {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        store.timeout_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "timeout-pol".to_string() },
-            TimeoutPolicyState {
-                target: route_target("default", "my-route"),
-                request_timeout_ms: 5000,
-                backend_request_timeout_ms: 3000,
-                connect_timeout_ms: 1000,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: false,
-            },
-        );
+        // Only connect is set; request and backendRequest are not.
+        put_traffic(&store, "timeout-pol", 100, vec![route_target("default", "my-route")], |p| p.timeouts = timeouts(0, 0, 2000));
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
-        assert_eq!(route.request_timeout_ms, 0, "non-accepted timeout policy should not set request_timeout_ms");
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
+        assert_eq!(route.request_timeout_ms, 0);
         assert_eq!(route.backend_request_timeout_ms, 0);
-        assert!(route.timeouts.is_none(), "non-accepted timeout policy should not set timeouts");
+        let t = route.timeouts.as_ref().expect("timeouts should be set for connect");
+        assert_eq!(t.connect_timeout_ms, 2000);
     }
 
     #[test]
-    fn test_timeout_policy_zero_values_do_not_override() {
+    fn test_httproute_rule_timeouts_beat_traffic_policy_timeouts_field_by_field() {
+        // docs/policies.md: a rule's own `timeouts` take precedence over the
+        // policy; the policy fills in what the rule leaves unset.
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
-
-        // Only set connect_timeout_ms; request and backend timeouts are 0
-        store.timeout_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "timeout-pol".to_string() },
-            TimeoutPolicyState {
-                target: route_target("default", "my-route"),
-                request_timeout_ms: 0,
-                backend_request_timeout_ms: 0,
-                connect_timeout_ms: 2000,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        {
+            let key = NamespacedName { namespace: "default".into(), name: "my-route".into() };
+            let mut route = store.http_routes.get(&key).unwrap().clone();
+            route.rules[0].request_timeout_ms = Some(10_000);
+            store.http_routes.insert(key, route);
+        }
+        put_traffic(&store, "timeout-pol", 100, vec![route_target("default", "my-route")], |p| p.timeouts = timeouts(60_000, 4_000, 1_500));
 
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
-        // Zero values should not override (the apply_policies code checks > 0)
-        assert_eq!(route.request_timeout_ms, 0);
-        assert_eq!(route.backend_request_timeout_ms, 0);
-        let timeouts = route.timeouts.as_ref().expect("timeouts should be set for connect_timeout_ms");
-        assert_eq!(timeouts.connect_timeout_ms, 2000);
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
+        assert_eq!(route.request_timeout_ms, 10_000, "the rule's request timeout, not the policy's");
+        assert_eq!(route.backend_request_timeout_ms, 4_000, "the rule sets none, so the policy's applies");
+        assert_eq!(route.timeouts.as_ref().map(|t| t.connect_timeout_ms), Some(1_500), "rules have no connect timeout");
+    }
+
+    #[test]
+    fn test_route_traffic_policy_members_fall_back_to_the_gateways_policy() {
+        // Old behaviour kept: a route with a TimeoutPolicy and a Gateway with a
+        // RetryPolicy got both. Now: the route's TrafficPolicy sets timeouts,
+        // the Gateway's sets retry and timeouts; the route takes its own
+        // timeouts and the Gateway's retry.
+        let store = empty_store();
+        setup_route_with_backend(&store, "default", "my-route", "backend-v1");
+        let gw = PolicyTargetKey::of("Gateway", "default", "test-gw");
+        put_traffic(&store, "gw-defaults", 100, vec![gw], |p| {
+            p.timeouts = timeouts(30_000, 0, 0);
+            p.retry = retry(2, &[503]);
+        });
+        put_traffic(&store, "route-own", 200, vec![route_target("default", "my-route")], |p| p.timeouts = timeouts(5_000, 0, 0));
+
+        let config = compile_config(&store);
+        let route = config.routes.iter().find(|r| r.service_name == "default/backend-v1").unwrap();
+        assert_eq!(route.request_timeout_ms, 5_000, "the route's own policy");
+        assert_eq!((route.max_retries, route.retry_codes.clone()), (2, vec![503]), "the Gateway's retry fills in");
     }
 
     #[test]
@@ -8825,16 +8723,16 @@ mod tests {
         let config = compile_config(&store);
         let listener = config.listeners.iter().find(|l| l.name == "http").unwrap();
         let kinds: Vec<&Kind> = listener.request_filters.iter().map(|f| f.kind.as_ref().unwrap()).collect();
-        assert!(matches!(kinds[0], Kind::ExtAuth(e) if e.gateway_style && e.service_name == "authz" && e.path == "/check" && e.request_headers == vec!["x-tenant".to_string()]));
+        assert!(matches!(kinds[0], Kind::ExtAuth(e) if e.gateway_style && e.service_name == "auth/authz" && e.path == "/check" && e.request_headers == vec!["x-tenant".to_string()]));
         assert!(matches!(kinds[1], Kind::SetHeader(h) if h.name == "x-env" && h.value == "canary"));
         assert!(matches!(kinds[2], Kind::Jwt(j) if j.providers[0].issuer == "https://dex.example.com"));
         assert!(matches!(kinds[3], Kind::Unresolved(true)), "a RequestFilter that went away fails closed");
-        assert!(config.backends.iter().any(|b| b.service_name == "authz"), "the auth Service gets a pool");
+        assert!(config.backends.iter().any(|b| b.service_name == "auth/authz"), "the auth Service gets a pool");
         assert!(config.issuer_keys.iter().any(|k| k.issuer == "https://dex.example.com"));
 
         let slice = scope_config(&config, "default", "test-gw");
         assert_eq!(slice.listeners[0].request_filters.len(), 4);
-        assert!(slice.backends.iter().any(|b| b.service_name == "authz"));
+        assert!(slice.backends.iter().any(|b| b.service_name == "auth/authz"));
         assert!(slice.issuer_keys.iter().any(|k| k.issuer == "https://dex.example.com"));
 
         // A changed filter changes the fingerprint, so data planes get it.
@@ -8857,14 +8755,14 @@ mod tests {
         let config = compile_config(&store);
         let route = |host: &str| config.routes.iter().find(|r| r.host == host).unwrap();
         let ext = route("web.example.com").ext_auth.as_ref().expect("web asks the service");
-        assert_eq!((ext.service_name.as_str(), ext.port, ext.path.as_str(), ext.timeout_ms), ("oauth2-proxy", 4180, "/oauth2/auth", 500));
+        assert_eq!((ext.service_name.as_str(), ext.port, ext.path.as_str(), ext.timeout_ms), ("default/oauth2-proxy", 4180, "/oauth2/auth", 500));
         assert_eq!(ext.response_headers, vec!["x-auth-request-user".to_string()]);
         assert!(route("open.example.com").ext_auth.is_none());
-        let pool = config.backends.iter().find(|b| b.service_name == "oauth2-proxy").expect("the auth Service has a backend group");
+        let pool = config.backends.iter().find(|b| b.service_name == "default/oauth2-proxy").expect("the auth Service has a backend group");
         assert_eq!(pool.endpoints.len(), 1);
 
         let slice = scope_config(&config, "default", "test-gw");
-        assert!(slice.backends.iter().any(|b| b.service_name == "oauth2-proxy"), "the Gateway's slice carries the auth Service's endpoints");
+        assert!(slice.backends.iter().any(|b| b.service_name == "default/oauth2-proxy"), "the Gateway's slice carries the auth Service's endpoints");
     }
 
     #[test]
@@ -8876,7 +8774,7 @@ mod tests {
         let config = compile_config(&store);
         let ext = config.routes[0].ext_auth.as_ref().expect("the route keeps its policy");
         assert!(ext.service_name.is_empty(), "no grant: no service, every request refused");
-        assert!(!config.backends.iter().any(|b| b.service_name == "oauth2-proxy"));
+        assert!(!config.backends.iter().any(|b| b.service_name == "auth/oauth2-proxy"));
 
         store.reference_grants.insert(
             NamespacedName { namespace: "auth".to_string(), name: "allow".to_string() },
@@ -8887,7 +8785,7 @@ mod tests {
             },
         );
         let config = compile_config(&store);
-        assert_eq!(config.routes[0].ext_auth.as_ref().unwrap().service_name, "oauth2-proxy", "the grant is checked at compile time");
+        assert_eq!(config.routes[0].ext_auth.as_ref().unwrap().service_name, "auth/oauth2-proxy", "the grant is checked at compile time");
     }
 
     // ---- Policy sectionName targeting tests --------------------------------
@@ -8933,30 +8831,16 @@ mod tests {
             ),
         );
 
-        // RateLimitPolicy targets Gateway "multi-gw" with sectionName "http"
-        store.rate_limit_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "rl-http-only".to_string() },
-            RateLimitPolicyState {
-                target: PolicyTargetKey {
-                    group: "gateway.networking.k8s.io".to_string(),
-                    kind: "Gateway".to_string(),
-                    namespace: "default".to_string(),
-                    name: "multi-gw".to_string(),
-                    section_name: Some("http".to_string()),
-                },
-                requests_per_second: 100,
-                per_client: false,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        // A TrafficPolicy rate limit targets Gateway "multi-gw" with sectionName "http"
+        put_traffic(&store, "rl-http-only", 100, vec![PolicyTargetKey::of("Gateway", "default", "multi-gw").section("http")], |p| {
+            p.rate_limit = Some(crate::store::TrafficRateLimitState { requests_per_second: 100, per_client: false })
+        });
 
         let config = compile_config(&store);
 
-        let http_route = config.routes.iter().find(|r| r.service_name == "backend-http")
+        let http_route = config.routes.iter().find(|r| r.service_name == "default/backend-http")
             .expect("should have http route");
-        let https_route = config.routes.iter().find(|r| r.service_name == "backend-https")
+        let https_route = config.routes.iter().find(|r| r.service_name == "default/backend-https")
             .expect("should have https route");
 
         assert!(
@@ -9011,30 +8895,16 @@ mod tests {
             ),
         );
 
-        // RateLimitPolicy targets Gateway "multi-gw" with NO sectionName
-        store.rate_limit_policies.insert(
-            NamespacedName { namespace: "default".to_string(), name: "rl-all".to_string() },
-            RateLimitPolicyState {
-                target: PolicyTargetKey {
-                    group: "gateway.networking.k8s.io".to_string(),
-                    kind: "Gateway".to_string(),
-                    namespace: "default".to_string(),
-                    name: "multi-gw".to_string(),
-                    section_name: None,
-                },
-                requests_per_second: 50,
-                per_client: false,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        // A TrafficPolicy rate limit targets Gateway "multi-gw" with NO sectionName
+        put_traffic(&store, "rl-all", 100, vec![PolicyTargetKey::of("Gateway", "default", "multi-gw")], |p| {
+            p.rate_limit = Some(crate::store::TrafficRateLimitState { requests_per_second: 50, per_client: false })
+        });
 
         let config = compile_config(&store);
 
-        let http_route = config.routes.iter().find(|r| r.service_name == "backend-http")
+        let http_route = config.routes.iter().find(|r| r.service_name == "default/backend-http")
             .expect("should have http route");
-        let https_route = config.routes.iter().find(|r| r.service_name == "backend-https")
+        let https_route = config.routes.iter().find(|r| r.service_name == "default/backend-https")
             .expect("should have https route");
 
         assert!(
@@ -9047,6 +8917,36 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn test_policy_on_a_listener_beats_one_on_the_whole_gateway_whatever_their_order() {
+        for (listener_created, gateway_created) in [(100, 200), (200, 100)] {
+            let store = empty_store();
+            setup_gateway_with_listeners(
+                &store,
+                "default",
+                "multi-gw",
+                vec![make_listener_on_port("http", None, 80), make_listener_on_port("https", None, 443)],
+            );
+            for (route, listener, backend) in [("http-route", "http", "backend-http"), ("https-route", "https", "backend-https")] {
+                store.http_routes.insert(
+                    NamespacedName { namespace: "default".to_string(), name: route.to_string() },
+                    make_http_route("default", vec!["example.com"], vec![make_parent_ref("default", "multi-gw", Some(listener))], "/", backend),
+                );
+            }
+            put_traffic(&store, "on-http", listener_created, vec![PolicyTargetKey::of("Gateway", "default", "multi-gw").section("http")], |p| {
+                p.rate_limit = Some(crate::store::TrafficRateLimitState { requests_per_second: 10, per_client: false })
+            });
+            put_traffic(&store, "on-gateway", gateway_created, vec![PolicyTargetKey::of("Gateway", "default", "multi-gw")], |p| {
+                p.rate_limit = Some(crate::store::TrafficRateLimitState { requests_per_second: 99, per_client: false })
+            });
+
+            let config = compile_config(&store);
+            let rps = |svc: &str| config.routes.iter().find(|r| r.service_name == format!("default/{svc}")).unwrap().rate_limit.as_ref().map(|r| r.requests_per_second);
+            assert_eq!(rps("backend-http"), Some(10), "the listener's policy is more specific");
+            assert_eq!(rps("backend-https"), Some(99), "the other listener takes the Gateway's");
+        }
+    }
 
     // --- Gateway spec.tls: frontend client validation / backend client cert ---
 

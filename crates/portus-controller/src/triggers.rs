@@ -25,7 +25,7 @@ use crate::gateway_types::{
     BackendTLSPolicy, GRPCRoute, Gateway, HTTPRoute, ListenerSet, ParentReference, TCPRoute, TLSRoute, UDPRoute,
 };
 use crate::policy_types::PolicyTargetRef;
-use crate::store::{ConfigStore, Event, NamespacedName, ParentKind, PolicyTargetKey};
+use crate::store::{ConfigStore, Event, NamespacedName, ParentKind, PolicyTargetKey, RouteKind};
 
 /// Subscribe a controller to the store's events. `map` names the objects an
 /// event affects (given the controller's own reflector, so no API calls); a
@@ -122,6 +122,9 @@ impl PolicyRefs for crate::ai_types::AIUsagePolicy {
     const KIND: &'static str = "AIUsagePolicy";
     fn target_ref(&self) -> &PolicyTargetRef {
         &self.spec.target_ref
+    }
+    fn ancestors(&self) -> &[crate::gateway_types::PolicyAncestorStatus] {
+        self.status.as_ref().map_or(&[], |s| &s.ancestors)
     }
 }
 
@@ -379,6 +382,8 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
 pub trait PolicyRefs: Resource<DynamicType = ()> + Clone + Send + Sync + 'static {
     const KIND: &'static str;
     fn target_ref(&self) -> &PolicyTargetRef;
+    /// `status.ancestors` as last written, by every controller.
+    fn ancestors(&self) -> &[crate::gateway_types::PolicyAncestorStatus];
 
     fn target(&self) -> PolicyTargetKey {
         let t = self.target_ref();
@@ -399,36 +404,86 @@ macro_rules! policy_refs {
             fn target_ref(&self) -> &PolicyTargetRef {
                 &self.spec.target_ref
             }
+            fn ancestors(&self) -> &[crate::gateway_types::PolicyAncestorStatus] {
+                self.status.as_ref().map_or(&[], |s| &s.ancestors)
+            }
         }
     )*};
 }
 policy_refs!(
-    RateLimitPolicy,
     CircuitBreakerPolicy,
     ConnectionPolicy,
     BasicAuthPolicy,
     APIKeyAuthPolicy,
     JWTAuthPolicy,
     ExtAuthPolicy,
-    RetryPolicy,
     IPAllowlistPolicy,
     RequestBodySizeLimitPolicy,
     HealthCheckPolicy,
-    CORSPolicy,
-    TimeoutPolicy,
 );
 
 /// Policies whose status depends on the changed object: every policy when a
-/// data plane acks (`Programmed` is the aggregate), and the siblings of a
-/// policy of the same kind on the same target (oldest wins; the others report
-/// `Conflicted`). The publishing policy itself is excluded so a reconcile can
-/// never re-trigger itself.
+/// data plane acks (`Programmed` per Gateway), the siblings of a policy of the
+/// same kind on the same target (oldest wins; the others report `Conflicted`),
+/// and those whose target changed (its ancestors, `TargetNotFound`). The
+/// publishing policy itself is excluded so a reconcile can never re-trigger
+/// itself.
 pub fn policies_for<K: PolicyRefs>(event: &Event, policies: &[Arc<K>]) -> Vec<ObjectRef<K>> {
     let affected = |p: &K| -> bool {
         match event {
             Event::Programmed(_) => true,
             Event::Policy { kind, key, target } => *kind == K::KIND && key_of(p) != *key && p.target() == *target,
-            _ => false,
+            _ => touches_target(event, &p.target()),
+        }
+    };
+    policies.iter().filter(|p| affected(p)).map(|p| ObjectRef::from_obj(p.as_ref())).collect()
+}
+
+/// Whether `event` says `target` appeared, changed or went away: its Gateway,
+/// its route (a route's parents are where the policy takes effect), or for a
+/// Service, the Service itself or a route sending to it.
+pub fn touches_target(event: &Event, target: &PolicyTargetKey) -> bool {
+    let named = |k: &NamespacedName| k.namespace == target.namespace && k.name == target.name;
+    match event {
+        Event::Gateway(gw) => target.kind == "Gateway" && named(gw),
+        Event::Route { kind, key, backends, .. } => {
+            (route_kind_name(*kind) == target.kind && named(key)) || (target.kind == "Service" && backends.iter().any(named))
+        }
+        Event::Service(svc) => target.kind == "Service" && named(svc),
+        _ => false,
+    }
+}
+
+fn route_kind_name(kind: RouteKind) -> &'static str {
+    match kind {
+        RouteKind::Http => "HTTPRoute",
+        RouteKind::Grpc => "GRPCRoute",
+        RouteKind::Tls => "TLSRoute",
+        RouteKind::Tcp => "TCPRoute",
+        RouteKind::Udp => "UDPRoute",
+        RouteKind::Ai => "AIRoute",
+    }
+}
+
+/// TrafficPolicies whose status depends on the changed object: every one on a
+/// data plane ack, the others sharing a target with a changed TrafficPolicy
+/// (oldest wins per target), and those whose target changed.
+pub fn traffic_policies_for(event: &Event, policies: &[Arc<crate::policy_types::TrafficPolicy>]) -> Vec<ObjectRef<crate::policy_types::TrafficPolicy>> {
+    let affected = |p: &crate::policy_types::TrafficPolicy| -> bool {
+        let ns = p.meta().namespace.clone().unwrap_or_default();
+        let targets = p.spec.target_refs.iter().map(|t| PolicyTargetKey {
+            group: t.group.clone(),
+            kind: t.kind.clone(),
+            namespace: ns.clone(),
+            name: t.name.clone(),
+            section_name: t.section_name.clone(),
+        });
+        match event {
+            Event::Programmed(_) => true,
+            Event::Policy { kind, key, target } => {
+                *kind == crate::reconcilers::traffic_policy::KIND && key_of(p) != *key && targets.into_iter().any(|t| t == *target)
+            }
+            _ => targets.into_iter().any(|t| touches_target(event, &t)),
         }
     };
     policies.iter().filter(|p| affected(p)).map(|p| ObjectRef::from_obj(p.as_ref())).collect()
@@ -478,7 +533,7 @@ mod tests {
         GatewayBackendTLS, GatewaySpec, GatewayTLS, GatewayTLSConfig, HTTPBackendRef, HTTPRouteRule, HTTPRouteSpec,
         Listener, ListenerSetSpec, ParentGatewayReference, SecretObjectReference,
     };
-    use crate::policy_types::{RetryPolicy, RetryPolicySpec, RetrySpec};
+    use crate::policy_types::{RequestBodySizeLimitPolicy, RequestBodySizeLimitPolicySpec, TrafficPolicy, TrafficPolicySpec};
     use crate::store::{ListenerSetState, RouteKind};
     use kube::api::ObjectMeta;
 
@@ -762,37 +817,71 @@ mod tests {
         assert_eq!(names(listener_sets_for(&ev, &sets)), vec!["apps/b"]);
     }
 
-    fn retry_policy(ns: &str, name: &str, target: &str) -> Arc<RetryPolicy> {
-        Arc::new(RetryPolicy {
+    fn route_ref(target: &str) -> PolicyTargetRef {
+        PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: target.into(), section_name: None }
+    }
+
+    fn body_limit(ns: &str, name: &str, target: &str) -> Arc<RequestBodySizeLimitPolicy> {
+        Arc::new(RequestBodySizeLimitPolicy {
             metadata: meta(ns, name),
-            spec: RetryPolicySpec {
-                target_ref: PolicyTargetRef {
-                    group: "gateway.networking.k8s.io".into(),
-                    kind: "HTTPRoute".into(),
-                    name: target.into(),
-                    section_name: None,
-                },
-                retry: RetrySpec::default(),
-            },
+            spec: RequestBodySizeLimitPolicySpec { target_ref: route_ref(target), max_bytes: 1024 },
             status: None,
         })
     }
 
+    fn route_event(ns: &str, name: &str) -> Event {
+        Event::Route { kind: RouteKind::Http, key: nn(ns, name), parents: vec![], backends: vec![] }
+    }
+
     #[test]
-    fn policies_follow_acks_and_same_kind_siblings_on_the_target() {
+    fn policies_follow_acks_same_kind_siblings_and_their_target() {
         let policies = vec![
-            retry_policy("apps", "older", "route"),
-            retry_policy("apps", "newer", "route"),
-            retry_policy("apps", "elsewhere", "other-route"),
+            body_limit("apps", "older", "route"),
+            body_limit("apps", "newer", "route"),
+            body_limit("apps", "elsewhere", "other-route"),
         ];
         assert_eq!(names(policies_for(&Event::Programmed(nn("infra", "gw")), &policies)).len(), 3);
         let target = policies[0].target();
-        let ev = Event::Policy { kind: "RetryPolicy", key: nn("apps", "older"), target: target.clone() };
+        let ev = Event::Policy { kind: "RequestBodySizeLimitPolicy", key: nn("apps", "older"), target: target.clone() };
         assert_eq!(names(policies_for(&ev, &policies)), vec!["apps/newer"]);
         // Another kind on the same target is a different conflict set.
-        let ev = Event::Policy { kind: "TimeoutPolicy", key: nn("apps", "x"), target };
+        let ev = Event::Policy { kind: "IPAllowlistPolicy", key: nn("apps", "x"), target };
         assert!(policies_for(&ev, &policies).is_empty());
         assert!(policies_for(&Event::Gateway(nn("infra", "gw")), &policies).is_empty());
+        // The target appearing, changing or going away moves its ancestors.
+        assert_eq!(names(policies_for(&route_event("apps", "route"), &policies)), vec!["apps/newer", "apps/older"]);
+        assert!(policies_for(&route_event("other", "route"), &policies).is_empty(), "same name, other namespace");
+    }
+
+    #[test]
+    fn traffic_policies_follow_acks_siblings_on_any_of_their_targets_and_the_targets_themselves() {
+        let traffic = |name: &str, targets: Vec<PolicyTargetRef>| {
+            Arc::new(TrafficPolicy { metadata: meta("apps", name), spec: TrafficPolicySpec { target_refs: targets, ..Default::default() }, status: None })
+        };
+        let gateway = PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "Gateway".into(), name: "gw".into(), section_name: None };
+        let policies = vec![
+            traffic("both", vec![route_ref("a"), route_ref("b")]),
+            traffic("on-b", vec![route_ref("b")]),
+            traffic("on-gw", vec![gateway]),
+        ];
+        assert_eq!(traffic_policies_for(&Event::Programmed(nn("infra", "gw")), &policies).len(), 3);
+        let b = PolicyTargetKey { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), namespace: "apps".into(), name: "b".into(), section_name: None };
+        let ev = Event::Policy { kind: "TrafficPolicy", key: nn("apps", "on-b"), target: b.clone() };
+        assert_eq!(names(traffic_policies_for(&ev, &policies)), vec!["apps/both"], "the publisher is left out");
+        let ev = Event::Policy { kind: "RequestBodySizeLimitPolicy", key: nn("apps", "x"), target: b };
+        assert!(traffic_policies_for(&ev, &policies).is_empty());
+        assert_eq!(names(traffic_policies_for(&route_event("apps", "a"), &policies)), vec!["apps/both"]);
+        assert_eq!(names(traffic_policies_for(&Event::Gateway(nn("apps", "gw")), &policies)), vec!["apps/on-gw"]);
+    }
+
+    #[test]
+    fn a_service_target_follows_the_service_and_routes_sending_to_it() {
+        let svc = PolicyTargetKey { group: String::new(), kind: "Service".into(), namespace: "apps".into(), name: "api".into(), section_name: None };
+        assert!(touches_target(&Event::Service(nn("apps", "api")), &svc));
+        assert!(!touches_target(&Event::Service(nn("apps", "web")), &svc));
+        let sending = Event::Route { kind: RouteKind::Grpc, key: nn("apps", "r"), parents: vec![], backends: vec![nn("apps", "api")] };
+        assert!(touches_target(&sending, &svc));
+        assert!(!touches_target(&route_event("apps", "api"), &svc), "a route that happens to share the Service's name");
     }
 
     #[test]

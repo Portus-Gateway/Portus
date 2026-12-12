@@ -22,7 +22,9 @@ pub struct ConfigStore {
     pub udp_routes: DashMap<NamespacedName, L4RouteState>,
     pub reference_grants: DashMap<NamespacedName, ReferenceGrantState>,
     pub endpoints: DashMap<ServiceKey, Vec<BackendEndpoint>>,
-    pub rate_limit_policies: DashMap<NamespacedName, RateLimitPolicyState>,
+    /// TrafficPolicies that passed validation; conflicts are resolved per
+    /// target by [`ConfigStore::traffic_policy_winners`].
+    pub traffic_policies: DashMap<NamespacedName, TrafficPolicyState>,
     pub circuit_breaker_policies: DashMap<NamespacedName, CircuitBreakerPolicyState>,
     pub connection_policies: DashMap<NamespacedName, ConnectionPolicyState>,
     pub basic_auth_policies: DashMap<NamespacedName, BasicAuthPolicyState>,
@@ -44,12 +46,9 @@ pub struct ConfigStore {
     pub idp_changed: Notify,
     /// Issuers' public keys for JWTAuthPolicies, by issuer, as last fetched.
     pub issuer_keys: DashMap<String, IssuerKeysState>,
-    pub retry_policies: DashMap<NamespacedName, RetryPolicyState>,
     pub ip_allowlist_policies: DashMap<NamespacedName, IPAllowlistPolicyState>,
     pub request_body_size_limit_policies: DashMap<NamespacedName, RequestBodySizeLimitPolicyState>,
     pub health_check_policies: DashMap<NamespacedName, HealthCheckPolicyState>,
-    pub cors_policies: DashMap<NamespacedName, CORSPolicyState>,
-    pub timeout_policies: DashMap<NamespacedName, TimeoutPolicyState>,
     pub backend_tls_policies: DashMap<NamespacedName, BackendTLSPolicyState>,
     /// AI gateway: LLM providers and the routes that pick between them.
     pub ai_providers: DashMap<NamespacedName, AIProviderState>,
@@ -206,7 +205,7 @@ impl ConfigStore {
             udp_routes: DashMap::new(),
             reference_grants: DashMap::new(),
             endpoints: DashMap::new(),
-            rate_limit_policies: DashMap::new(),
+            traffic_policies: DashMap::new(),
             circuit_breaker_policies: DashMap::new(),
             connection_policies: DashMap::new(),
             basic_auth_policies: DashMap::new(),
@@ -220,12 +219,9 @@ impl ConfigStore {
             idp_issuers: DashMap::new(),
             idp_changed: Notify::new(),
             issuer_keys: DashMap::new(),
-            retry_policies: DashMap::new(),
             ip_allowlist_policies: DashMap::new(),
             request_body_size_limit_policies: DashMap::new(),
             health_check_policies: DashMap::new(),
-            cors_policies: DashMap::new(),
-            timeout_policies: DashMap::new(),
             backend_tls_policies: DashMap::new(),
             ai_providers: DashMap::new(),
             ai_routes: DashMap::new(),
@@ -352,6 +348,26 @@ impl ConfigStore {
         self.data_plane_applied.iter().any(|entry| {
             entry.value().gateway == *gateway && self.slice_is_current_or_in_grace(gateway, entry.value().fingerprint)
         })
+    }
+
+    /// For every target a TrafficPolicy names, the TrafficPolicy that applies
+    /// there: the oldest, ties broken by namespace/name (GEP-713). A policy
+    /// with several targets can win on one and lose on another.
+    pub fn traffic_policy_winners(&self) -> HashMap<PolicyTargetKey, NamespacedName> {
+        let mut winners: HashMap<PolicyTargetKey, (NamespacedName, Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>)> =
+            HashMap::new();
+        for entry in self.traffic_policies.iter() {
+            let (key, policy) = (entry.key(), entry.value());
+            for target in &policy.targets {
+                let beats = |(held, held_ts): &(NamespacedName, _)| {
+                    !crate::policy_types::is_policy_winner(held_ts, held, &policy.creation_timestamp, key)
+                };
+                if winners.get(target).is_none_or(beats) {
+                    winners.insert(target.clone(), (key.clone(), policy.creation_timestamp.clone()));
+                }
+            }
+        }
+        winners.into_iter().map(|(target, (key, _))| (target, key)).collect()
     }
 
     /// Run `change` and publish [`Event::Programmed`] for `gateway` only if its
@@ -1084,7 +1100,7 @@ pub struct L4RouteState {
     pub resolved_refs_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PolicyTargetKey {
     pub group: String,
     pub kind: String,
@@ -1093,14 +1109,84 @@ pub struct PolicyTargetKey {
     pub section_name: Option<String>,
 }
 
+/// A TrafficPolicy as the compiler applies it: durations in milliseconds,
+/// only the members the policy sets.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RateLimitPolicyState {
-    pub target: PolicyTargetKey,
-    pub requests_per_second: u32,
-    pub per_client: bool,
+pub struct TrafficPolicyState {
+    pub targets: Vec<PolicyTargetKey>,
+    pub timeouts: Option<TrafficTimeoutsState>,
+    pub retry: Option<TrafficRetryState>,
+    pub cors: Option<TrafficCorsState>,
+    pub rate_limit: Option<TrafficRateLimitState>,
     pub generation: i64,
     pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
-    pub accepted: bool,
+}
+
+#[cfg(test)]
+impl TrafficPolicyState {
+    /// A policy on `targets` that sets nothing yet, created at `created`
+    /// (unix seconds; older wins a conflict).
+    pub fn on(targets: Vec<PolicyTargetKey>, created: i64) -> Self {
+        Self {
+            targets,
+            timeouts: None,
+            retry: None,
+            cors: None,
+            rate_limit: None,
+            generation: 1,
+            creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::from_second(created).expect("valid unix time"),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PolicyTargetKey {
+    /// A target of `kind` in its own API group.
+    pub fn of(kind: &str, namespace: &str, name: &str) -> Self {
+        let group = match kind {
+            "AIRoute" => "portus-gateway.dev",
+            "Service" => "",
+            _ => "gateway.networking.k8s.io",
+        };
+        Self { group: group.into(), kind: kind.into(), namespace: namespace.into(), name: name.into(), section_name: None }
+    }
+
+    pub fn section(mut self, section: &str) -> Self {
+        self.section_name = Some(section.into());
+        self
+    }
+}
+
+/// Each deadline in milliseconds; 0 when the policy does not set it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrafficTimeoutsState {
+    pub request_ms: u64,
+    pub backend_request_ms: u64,
+    pub connect_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrafficRetryState {
+    pub attempts: u32,
+    pub codes: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrafficCorsState {
+    pub allow_origins: Vec<String>,
+    pub allow_methods: Vec<String>,
+    pub allow_headers: Vec<String>,
+    pub expose_headers: Vec<String>,
+    pub allow_credentials: bool,
+    pub max_age: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrafficRateLimitState {
+    pub requests_per_second: u32,
+    pub per_client: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1233,16 +1319,6 @@ pub struct ApiKeyAuthPolicyState {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RetryPolicyState {
-    pub target: PolicyTargetKey,
-    pub max_retries: u32,
-    pub retry_on: Vec<String>,
-    pub generation: i64,
-    pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
-    pub accepted: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct IPAllowlistPolicyState {
     pub target: PolicyTargetKey,
     pub allow_cidrs: Vec<String>,
@@ -1270,31 +1346,6 @@ pub struct HealthCheckPolicyState {
     pub timeout_secs: u32,
     pub healthy_threshold: u32,
     pub unhealthy_threshold: u32,
-    pub generation: i64,
-    pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
-    pub accepted: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CORSPolicyState {
-    pub target: PolicyTargetKey,
-    pub allow_origins: Vec<String>,
-    pub allow_methods: Vec<String>,
-    pub allow_headers: Vec<String>,
-    pub expose_headers: Vec<String>,
-    pub allow_credentials: bool,
-    pub max_age: u32,
-    pub generation: i64,
-    pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
-    pub accepted: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TimeoutPolicyState {
-    pub target: PolicyTargetKey,
-    pub request_timeout_ms: u64,
-    pub backend_request_timeout_ms: u64,
-    pub connect_timeout_ms: u64,
     pub generation: i64,
     pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
     pub accepted: bool,
@@ -1341,19 +1392,15 @@ macro_rules! impl_policy_state {
     };
 }
 
-impl_policy_state!(RateLimitPolicyState);
 impl_policy_state!(CircuitBreakerPolicyState);
 impl_policy_state!(ConnectionPolicyState);
 impl_policy_state!(BasicAuthPolicyState);
 impl_policy_state!(ApiKeyAuthPolicyState);
 impl_policy_state!(JwtAuthPolicyState);
 impl_policy_state!(ExtAuthPolicyState);
-impl_policy_state!(RetryPolicyState);
 impl_policy_state!(IPAllowlistPolicyState);
 impl_policy_state!(RequestBodySizeLimitPolicyState);
 impl_policy_state!(HealthCheckPolicyState);
-impl_policy_state!(CORSPolicyState);
-impl_policy_state!(TimeoutPolicyState);
 impl_policy_state!(BackendTLSPolicyState);
 impl_policy_state!(AIUsagePolicyState);
 
@@ -1458,17 +1505,14 @@ mod tests {
         assert!(store.udp_routes.is_empty());
         assert!(store.reference_grants.is_empty());
         assert!(store.endpoints.is_empty());
-        assert!(store.rate_limit_policies.is_empty());
+        assert!(store.traffic_policies.is_empty());
         assert!(store.circuit_breaker_policies.is_empty());
         assert!(store.connection_policies.is_empty());
         assert!(store.basic_auth_policies.is_empty());
         assert!(store.api_key_auth_policies.is_empty());
-        assert!(store.retry_policies.is_empty());
         assert!(store.ip_allowlist_policies.is_empty());
         assert!(store.request_body_size_limit_policies.is_empty());
         assert!(store.health_check_policies.is_empty());
-        assert!(store.cors_policies.is_empty());
-        assert!(store.timeout_policies.is_empty());
         assert!(store.backend_tls_policies.is_empty());
         assert!(store.secrets.is_empty());
         assert!(store.config_maps.is_empty());

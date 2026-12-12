@@ -128,19 +128,16 @@ These are the request routing and traffic management features defined in the Gat
 
 ## 2. Policy Support Matrix
 
-Policies are CRDs that attach to Gateways, routes and Services with a `targetRef`; the controller compiles them into the route config and the data plane enforces them on the request path. Field reference and examples: [`policies.md`](policies.md); the AI gateway policies: [`ai-gateway.md`](ai-gateway.md).
+Policies are CRDs that attach to Gateways, routes and Services (GEP-713: `status.ancestors` per Gateway, `TargetNotFound`); the controller compiles them into the route config and the data plane enforces them on the request path. Field reference and examples: [`policies.md`](policies.md); the AI gateway policies: [`ai-gateway.md`](ai-gateway.md).
 
 ### Implemented
 
 | Policy | Targets | Notes |
 |--------|---------|-------|
-| TimeoutPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Request, backend-request and connect deadlines |
-| RetryPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Connection-time replay (`connect-failure`); response-code retries via the rule's `retry.codes` |
-| RateLimitPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Token bucket, per route or per client IP; limiters survive reloads |
+| TrafficPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | `timeouts` (request, backendRequest, connect), `retry` (HTTPRouteRetry: attempts, codes; connection failures always), `cors` (HTTPCORSFilter), `rateLimit` (per route or per client IP; limiters survive reloads). A rule's own timeouts, retry and CORS filter take precedence. |
 | CircuitBreakerPolicy | HTTPRoute, GRPCRoute, Service | Closed/Open/HalfOpen on consecutive 5xx |
 | ConnectionPolicy | Service, HTTPRoute | Max in-flight requests |
 | HealthCheckPolicy | Service | Active `GET` probes with thresholds |
-| CORSPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Preflight and response headers |
 | IPAllowlistPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Allow/deny CIDRs, trusted proxies for `X-Forwarded-For` |
 | RequestBodySizeLimitPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | 413 on `Content-Length` and on streamed bodies |
 | BasicAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | bcrypt hashes in a Secret, cost ≥ 10 |
@@ -192,7 +189,7 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | HTTP redirects | Supported | Full control over scheme, host, port, path, status code (301/302/303/307/308). |
 | Request timeout | Supported | Per-rule request lifecycle timeout. |
 | Backend request timeout | Supported | Per-rule backend connection timeout. |
-| Max retries | Supported | `RetryPolicy` (connection-time) and the HTTPRoute rule's `retry` (response codes). |
+| Max retries | Supported | The HTTPRoute rule's `retry`, or a `TrafficPolicy` `retry` on the route or its Gateway. |
 
 ### Resilience and Security
 

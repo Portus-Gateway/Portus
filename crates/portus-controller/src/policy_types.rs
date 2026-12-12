@@ -1,7 +1,7 @@
 //! Policy CRD types for the portus gateway controller.
 //!
-//! Defines 5 policy attachment CRDs under the `portus-gateway.dev` API group,
-//! following the Gateway API Policy Attachment pattern (GEP-713).
+//! The policy attachment CRDs under the `portus-gateway.dev` API group,
+//! following Gateway API Policy Attachment (GEP-713).
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -32,6 +32,14 @@ pub struct PolicyStatus {
     pub conditions: Vec<Condition>,
 }
 
+/// GEP-713 policy status: one entry per Gateway the policy reaches, written
+/// by each controller that implements it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyAncestorsStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<crate::gateway_types::PolicyAncestorStatus>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SecretRef {
     pub name: String,
@@ -39,23 +47,59 @@ pub struct SecretRef {
     pub namespace: Option<String>,
 }
 
-// ---- RateLimitPolicy ----
+// ---- TrafficPolicy ----
 
+/// How requests to the targeted Gateways and routes are handled: timeouts,
+/// retries, CORS and a rate limit. Each member is optional; on a route, a
+/// member the route's TrafficPolicy leaves out is taken from its Gateway's.
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
-    version = "v1beta1",
-    kind = "RateLimitPolicy",
-    plural = "ratelimitpolicies",
+    version = "v1alpha1",
+    kind = "TrafficPolicy",
+    plural = "trafficpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
-pub struct RateLimitPolicySpec {
-    #[serde(rename = "targetRef")]
-    pub target_ref: PolicyTargetRef,
-    #[serde(rename = "rateLimit")]
-    pub rate_limit: RateLimitSpec,
+pub struct TrafficPolicySpec {
+    #[serde(rename = "targetRefs")]
+    pub target_refs: Vec<PolicyTargetRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<TrafficTimeouts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<TrafficRetry>,
+    /// The Gateway API HTTPCORSFilter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<crate::gateway_types::CORSFilterCRD>,
+    #[serde(rename = "rateLimit", default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitSpec>,
+}
+
+/// Gateway API Durations (`10s`, `500ms`, `1m30s`). An HTTPRoute rule's own
+/// `timeouts` take precedence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TrafficTimeouts {
+    /// The whole request, across every retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    /// Each attempt's wait for the backend's response.
+    #[serde(rename = "backendRequest", default, skip_serializing_if = "Option::is_none")]
+    pub backend_request: Option<String>,
+    /// Opening the connection to the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<String>,
+}
+
+/// The Gateway API HTTPRouteRetry shape. A failed connection is retried
+/// while attempts remain; `codes` also retry those response statuses. An
+/// HTTPRoute rule's own `retry` takes precedence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TrafficRetry {
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codes: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -75,7 +119,7 @@ pub struct RateLimitSpec {
     kind = "CircuitBreakerPolicy",
     plural = "circuitbreakerpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct CircuitBreakerPolicySpec {
@@ -104,7 +148,7 @@ pub struct CircuitBreakerSpec {
     kind = "ConnectionPolicy",
     plural = "connectionpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct ConnectionPolicySpec {
@@ -123,7 +167,7 @@ pub struct ConnectionPolicySpec {
     kind = "BasicAuthPolicy",
     plural = "basicauthpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct BasicAuthPolicySpec {
@@ -150,7 +194,7 @@ pub struct BasicAuthSpec {
     kind = "APIKeyAuthPolicy",
     plural = "apikeyauthpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct APIKeyAuthPolicySpec {
@@ -182,7 +226,7 @@ pub struct ApiKeySpec {
     kind = "JWTAuthPolicy",
     plural = "jwtauthpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct JWTAuthPolicySpec {
@@ -258,7 +302,7 @@ pub struct SetRequestHeaderSpec {
     kind = "ExtAuthPolicy",
     plural = "extauthpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct ExtAuthPolicySpec {
@@ -302,35 +346,6 @@ fn default_api_key_header() -> Option<String> {
     Some("X-API-Key".to_string())
 }
 
-// ---- RetryPolicy ----
-
-#[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[kube(
-    group = "portus-gateway.dev",
-    version = "v1beta1",
-    kind = "RetryPolicy",
-    plural = "retrypolicies",
-    namespaced,
-    status = "PolicyStatus",
-    derive = "Default"
-)]
-pub struct RetryPolicySpec {
-    #[serde(rename = "targetRef")]
-    pub target_ref: PolicyTargetRef,
-    pub retry: RetrySpec,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct RetrySpec {
-    #[serde(rename = "maxRetries", default)]
-    pub max_retries: u32,
-    /// Conditions that trigger a retry: `connect-failure`, `gateway-error`.
-    /// Both retry at upstream connection time only; responses already received
-    /// from a backend are never retried.
-    #[serde(rename = "retryOn", default)]
-    pub retry_on: Vec<String>,
-}
-
 // ---- IPAllowlistPolicy ----
 
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -340,7 +355,7 @@ pub struct RetrySpec {
     kind = "IPAllowlistPolicy",
     plural = "ipallowlistpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct IPAllowlistPolicySpec {
@@ -366,7 +381,7 @@ pub struct IPAllowlistPolicySpec {
     kind = "RequestBodySizeLimitPolicy",
     plural = "requestbodysizelimitpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct RequestBodySizeLimitPolicySpec {
@@ -386,7 +401,7 @@ pub struct RequestBodySizeLimitPolicySpec {
     kind = "HealthCheckPolicy",
     plural = "healthcheckpolicies",
     namespaced,
-    status = "PolicyStatus",
+    status = "PolicyAncestorsStatus",
     derive = "Default"
 )]
 pub struct HealthCheckPolicySpec {
@@ -419,71 +434,6 @@ fn default_hc_interval() -> u32 { 10 }
 fn default_hc_timeout() -> u32 { 5 }
 fn default_hc_healthy() -> u32 { 1 }
 fn default_hc_unhealthy() -> u32 { 3 }
-
-// ---- CORSPolicy ----
-
-#[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[kube(
-    group = "portus-gateway.dev",
-    version = "v1beta1",
-    kind = "CORSPolicy",
-    plural = "corspolicies",
-    namespaced,
-    status = "PolicyStatus",
-    derive = "Default"
-)]
-pub struct CORSPolicySpec {
-    #[serde(rename = "targetRef")]
-    pub target_ref: PolicyTargetRef,
-    pub cors: CORSSpec,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct CORSSpec {
-    #[serde(rename = "allowOrigins", default)]
-    pub allow_origins: Vec<String>,
-    #[serde(rename = "allowMethods", default)]
-    pub allow_methods: Vec<String>,
-    #[serde(rename = "allowHeaders", default)]
-    pub allow_headers: Vec<String>,
-    #[serde(rename = "exposeHeaders", default)]
-    pub expose_headers: Vec<String>,
-    #[serde(rename = "maxAge", default)]
-    pub max_age: u32,
-    #[serde(rename = "allowCredentials", default)]
-    pub allow_credentials: bool,
-}
-
-// ---- TimeoutPolicy ----
-
-#[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[kube(
-    group = "portus-gateway.dev",
-    version = "v1beta1",
-    kind = "TimeoutPolicy",
-    plural = "timeoutpolicies",
-    namespaced,
-    status = "PolicyStatus",
-    derive = "Default"
-)]
-pub struct TimeoutPolicySpec {
-    #[serde(rename = "targetRef")]
-    pub target_ref: PolicyTargetRef,
-    pub timeout: TimeoutSpec,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct TimeoutSpec {
-    /// Request timeout in milliseconds. 0 means no timeout.
-    #[serde(rename = "requestTimeoutMs", default)]
-    pub request_timeout_ms: u64,
-    /// Backend request timeout in milliseconds. 0 means no timeout.
-    #[serde(rename = "backendRequestTimeoutMs", default)]
-    pub backend_request_timeout_ms: u64,
-    /// Connect timeout in milliseconds. Default: 5000.
-    #[serde(rename = "connectTimeoutMs", default)]
-    pub connect_timeout_ms: u64,
-}
 
 // ---- Conflict resolution ----
 
@@ -521,9 +471,9 @@ mod crd_manifest_tests {
         macro_rules! of {
             ($($t:ty),*) => { vec![$((<$t as Resource>::kind(&()).to_string(), <$t as Resource>::version(&()).to_string())),*] };
         }
-        of!(RateLimitPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy,
-            ExtAuthPolicy, RetryPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy, CORSPolicy,
-            TimeoutPolicy, AIProvider, AIRoute, AIUsagePolicy, RequestFilter, IdentityProvider, OIDCClient, Agent)
+        of!(TrafficPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy,
+            ExtAuthPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy, AIProvider, AIRoute,
+            AIUsagePolicy, RequestFilter, IdentityProvider, OIDCClient, Agent)
     }
 
     /// The chart's CRD manifests with the `crds.install` guard stripped.
@@ -540,6 +490,34 @@ mod crd_manifest_tests {
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    /// The controller writes GEP-713 `status.ancestors` on every policy kind;
+    /// a schema that still described `conditions` would have the API server
+    /// prune it and the status would silently stay empty. Policies on a
+    /// Gateway reach the routes under it, so they are labelled Inherited.
+    #[test]
+    fn policy_crds_describe_ancestor_status_and_their_attachment() {
+        for (file, crd) in manifests() {
+            let kind = crd["spec"]["names"]["kind"].as_str().unwrap().to_string();
+            if !kind.ends_with("Policy") {
+                continue;
+            }
+            for version in crd["spec"]["versions"].as_array().unwrap() {
+                let status = &version["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"];
+                assert!(status.get("ancestors").is_some(), "{file}: status.ancestors");
+                assert!(status.get("conditions").is_none(), "{file}: no top-level status.conditions");
+                for column in version["additionalPrinterColumns"].as_array().into_iter().flatten() {
+                    let path = column["jsonPath"].as_str().unwrap();
+                    assert!(!path.starts_with(".status.conditions"), "{file}: printer column {path}");
+                }
+                let targets = &version["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"];
+                let kinds = targets.get("targetRefs").map(|t| &t["items"]).or(targets.get("targetRef")).unwrap()["properties"]["kind"]["enum"].clone();
+                let on_gateway = kinds.as_array().unwrap().iter().any(|k| k == "Gateway");
+                let label = &crd["metadata"]["labels"]["gateway.networking.k8s.io/policy"];
+                assert_eq!(label, if on_gateway { "Inherited" } else { "Direct" }, "{file}");
+            }
+        }
     }
 
     /// Every CRD stores the version the controller watches; a promoted one

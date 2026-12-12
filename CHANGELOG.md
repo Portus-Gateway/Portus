@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
+### Added
+- `TrafficPolicy` (`portus-gateway.dev/v1alpha1`): timeouts, retries, CORS and a rate limit in one policy, using the Gateway API shapes (`timeouts` as Durations: `request`, `backendRequest`, plus `connect`; `retry` as HTTPRouteRetry: `attempts`, `codes`; `cors` as HTTPCORSFilter; `rateLimit` as before). It names its targets in `targetRefs` (Gateway, HTTPRoute, GRPCRoute, AIRoute; up to 16). A route takes each member from its own TrafficPolicy and, where that leaves one out, from its Gateway's. Status-code retries (`retry.codes`) are new for GRPCRoutes, AIRoutes and whole Gateways. CEL rules in the CRD refuse an empty policy, a group that does not match the target kind, and a `backendRequest` longer than `request`.
+- Every policy kind reports GEP-713 `status.ancestors`: one entry per Gateway the policy takes effect on (a route's accepted parents; for a Service, the Gateways of the routes sending to it), with `Accepted` and a `Programmed` that follows that Gateway's own data planes. A target that does not exist is reported with `Accepted: False`, reason `TargetNotFound`. Policies re-evaluate when their target appears, changes or goes away. Other controllers' ancestor entries are kept.
+
+### Changed
+- **Breaking:** TimeoutPolicy, RetryPolicy, CORSPolicy and RateLimitPolicy are removed; their settings move to TrafficPolicy. Convert them before upgrading: see the upgrade notes in docs/deployment.md. The upgrade leaves the old CRDs installed; delete them afterwards.
+- **Breaking:** policy status moved from `status.conditions` to `status.ancestors[*].conditions` on CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, ExtAuthPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy and AIUsagePolicy. Printer columns follow.
+- An HTTPRoute rule's own `timeouts` take precedence over a policy's, field by field, as the policy docs said. A TimeoutPolicy used to override them.
+- A policy on a Gateway listener (`sectionName`) now always beats one on the whole Gateway; which applied used to depend on map order. Conflicts between TrafficPolicies are resolved oldest-first on every compile, so the winner no longer depends on map order either.
+- The policy CRDs' `gateway.networking.k8s.io/policy` label is `Inherited` for kinds that can target a Gateway and `Direct` for the rest (was `direct` for all).
+- Backends are named `namespace/name` in the compiled config, so the `service` label on data plane metrics and the access log read `apps/web` where they read `web`.
+
+### Fixed
+- Two Services with the same name and port in different namespaces shared one endpoint pool: a Gateway could send a route's traffic to the other namespace's pods. Backends are now keyed by namespace as well.
+- A refused OIDCClient or Agent never showed why: its status write sent `clientID: null` (or `agentID: null`), which the API server refused. The field is now left out until the object is registered.
+
 ## [0.7.6] - 2026-12-12
 
 ### Added

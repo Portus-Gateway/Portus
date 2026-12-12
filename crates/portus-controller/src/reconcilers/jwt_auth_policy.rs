@@ -21,7 +21,6 @@ use crate::store::{ConfigStore, IssuerKeysState, JwtAuthPolicyState, JwtProvider
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
-use serde_json::json;
 
 /// How often each policy re-runs to pick up rotated keys.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
@@ -133,17 +132,6 @@ fn record_fetch(store: &ConfigStore, p: &JwtProviderState, fetched: Result<Strin
     }
 }
 
-fn programmed_condition(store: &ConfigStore, generation: i64) -> Condition {
-    let programmed = store.is_programmed();
-    status::build_condition(
-        "Programmed",
-        programmed,
-        if programmed { "Programmed" } else { "NotProgrammed" },
-        if programmed { "Configuration programmed in data plane" } else { "Waiting for data plane to apply configuration" },
-        generation,
-    )
-}
-
 /// `ResolvedRefs`: whether every issuer has keys.
 pub(crate) fn keys_condition(store: &ConfigStore, providers: &[JwtProviderState], generation: i64) -> Condition {
     let mut missing = Vec::new();
@@ -204,7 +192,6 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
             store.notify_change();
             return Ok(vec![
                 status::build_condition("Accepted", false, "Invalid", &message, generation),
-                programmed_condition(store, generation),
             ]);
         }
     };
@@ -230,7 +217,7 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
         status::build_condition("Accepted", false, "Conflicted", &winner, generation)
     };
     store.notify_change();
-    Ok(vec![accepted_condition, keys_condition(store, &providers, generation), programmed_condition(store, generation)])
+    Ok(vec![accepted_condition, keys_condition(store, &providers, generation)])
 }
 
 /// Main reconcile function for JWTAuthPolicy resources.
@@ -248,22 +235,8 @@ pub async fn reconcile_jwt_auth_policy(policy: Arc<JWTAuthPolicy>, ctx: Arc<Reco
 
     let name = policy.metadata.name.as_deref().unwrap_or_default();
     let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
-    let current_conditions: Vec<Condition> = policy.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
-    let desired_status = json!({
-        "apiVersion": "portus-gateway.dev/v1beta1",
-        "kind": "JWTAuthPolicy",
-        "metadata": { "name": name, "namespace": namespace },
-        "status": { "conditions": desired_conditions.iter().map(|c| json!({
-            "type": c.type_,
-            "status": c.status,
-            "reason": c.reason,
-            "message": c.message,
-            "observedGeneration": c.observed_generation,
-            "lastTransitionTime": c.last_transition_time.0.to_string(),
-        })).collect::<Vec<_>>() }
-    });
     let api: Api<JWTAuthPolicy> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_status_if_changed(&api, name, desired_status, &current_conditions, &desired_conditions).await {
+    if let Err(e) = super::policy_status::write_single(&ctx.store, &api, policy.as_ref(), desired_conditions).await {
         log::warn!("failed to write JWTAuthPolicy status for {namespace}/{name}: {e}; retrying");
         return Err(e.into());
     }

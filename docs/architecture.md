@@ -333,7 +333,7 @@ v1.5.0 (see `benchmarks/`): peak 119k QPS at 256 connections (agentgateway 76k),
 30k QPS (1.90 ms), 3.2 cores for the three dataplane pods at 30k QPS (3.8). Control plane: 200 routes
 propagate at ~0.4 ms each with the controller at 64 m CPU; 500 pods and routes churning for ten minutes
 hold it at 50 m mean. A single blackholed endpoint out of four costs 0.03 % of requests with no policy
-(passive outlier ejection) and none with a Gateway `RetryPolicy`. Absolute numbers depend on the machine;
+(passive outlier ejection) and none with a Gateway retry policy. Absolute numbers depend on the machine;
 the method reproduces with `make bench-*`.
 
 ## Key Design Decisions

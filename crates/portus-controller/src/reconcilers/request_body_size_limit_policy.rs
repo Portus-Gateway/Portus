@@ -8,7 +8,6 @@ use crate::store::{ConfigStore, NamespacedName, PolicyTargetKey, RequestBodySize
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
-use serde_json::json;
 use std::sync::Arc;
 
 pub fn reconcile_inner(
@@ -59,7 +58,6 @@ pub fn reconcile_inner(
         .map(|s| s.accepted)
         .unwrap_or(false);
 
-    let programmed = store.is_programmed();
     store.notify_change();
 
     let mut conditions = Vec::new();
@@ -85,17 +83,6 @@ pub fn reconcile_inner(
         ));
     }
 
-    conditions.push(status::build_condition(
-        "Programmed",
-        programmed,
-        if programmed { "Programmed" } else { "NotProgrammed" },
-        if programmed {
-            "Configuration programmed in data plane"
-        } else {
-            "Waiting for data plane to apply configuration"
-        },
-        generation,
-    ));
 
     Ok(conditions)
 }
@@ -115,42 +102,9 @@ pub async fn reconcile_request_body_size_limit_policy(
     let name = policy.metadata.name.as_deref().unwrap_or_default();
     let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
 
-    let current_conditions: Vec<Condition> = policy
-        .status
-        .as_ref()
-        .map(|s| s.conditions.clone())
-        .unwrap_or_default();
-
-    let desired_status = json!({
-        "apiVersion": "portus-gateway.dev/v1beta1",
-        "kind": "RequestBodySizeLimitPolicy",
-        "metadata": { "name": name, "namespace": namespace },
-        "status": { "conditions": desired_conditions.iter().map(|c| json!({
-            "type": c.type_,
-            "status": c.status,
-            "reason": c.reason,
-            "message": c.message,
-            "observedGeneration": c.observed_generation,
-            "lastTransitionTime": c.last_transition_time.0.to_string(),
-        })).collect::<Vec<_>>() }
-    });
-
     let api: Api<RequestBodySizeLimitPolicy> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_status_if_changed(
-        &api,
-        name,
-        desired_status,
-        &current_conditions,
-        &desired_conditions,
-    )
-    .await
-    {
-        log::warn!(
-            "failed to write RequestBodySizeLimitPolicy status for {}/{}: {}; retrying",
-            namespace,
-            name,
-            e
-        );
+    if let Err(e) = super::policy_status::write_single(&ctx.store, &api, policy.as_ref(), desired_conditions).await {
+        log::warn!("failed to write RequestBodySizeLimitPolicy status for {namespace}/{name}: {e}; retrying");
         return Err(e.into());
     }
 
@@ -185,6 +139,38 @@ mod tests {
             },
             status: None,
         }
+    }
+
+    #[test]
+    fn reconcile_publishing_publishes_on_change_only() {
+        use crate::reconcilers::policy_common::reconcile_publishing;
+        use crate::store::Event;
+        let store = ConfigStore::new();
+        let mut events = store.events.subscribe();
+        let policy = make_policy("p1", "default", "my-route", 1024);
+        let run = |store: &ConfigStore, policy: &RequestBodySizeLimitPolicy| {
+            reconcile_publishing(store, &store.request_body_size_limit_policies, "RequestBodySizeLimitPolicy", &policy.metadata, || {
+                reconcile_inner(policy, store)
+            })
+            .unwrap()
+        };
+        run(&store, &policy);
+        match events.try_recv().unwrap() {
+            Event::Policy { kind: "RequestBodySizeLimitPolicy", key, target } => {
+                assert_eq!(key.name, "p1");
+                assert_eq!(target.name, "my-route");
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        // Same policy again: same state, no event (siblings would otherwise
+        // re-trigger each other without end).
+        run(&store, &policy);
+        assert!(events.try_recv().is_err());
+        // A sibling on the same target changes the conflict outcome: it publishes.
+        let mut newer = make_policy("p2", "default", "my-route", 2048);
+        newer.metadata.creation_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+        run(&store, &newer);
+        assert!(matches!(events.try_recv().unwrap(), Event::Policy { key, .. } if key.name == "p2"));
     }
 
     #[test]

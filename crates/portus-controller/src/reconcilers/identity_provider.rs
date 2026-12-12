@@ -642,6 +642,31 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
     Ok(Action::requeue(REFRESH_INTERVAL))
 }
 
+/// The status an OIDCClient or Agent is applied with. `id_field` is left out,
+/// never `null`, while the object is not registered: the schema types it as a
+/// string, so `null` fails the whole write (422) and the refusal never shows;
+/// server-side apply drops the field this manager no longer sets.
+pub fn registration_status(
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    id_field: &str,
+    id: Option<&str>,
+    conditions: &[Condition],
+) -> serde_json::Value {
+    let mut status = serde_json::Map::new();
+    if let Some(id) = id {
+        status.insert(id_field.to_string(), json!(id));
+    }
+    status.insert("conditions".to_string(), json!(conditions.iter().map(status_json).collect::<Vec<_>>()));
+    json!({
+        "apiVersion": "portus-gateway.dev/v1alpha1",
+        "kind": kind,
+        "metadata": { "name": name, "namespace": namespace },
+        "status": status,
+    })
+}
+
 pub fn status_json(c: &Condition) -> serde_json::Value {
     json!({
         "type": c.type_,
@@ -738,6 +763,21 @@ mod tests {
                 },
             },
             ..Default::default()
+        }
+    }
+
+    /// A refused OIDCClient or Agent wrote `"clientID": null`, which the CRD
+    /// schema (a string) rejects with 422: the refusal never reached status.
+    #[test]
+    fn an_unregistered_object_s_status_leaves_the_id_out_rather_than_null() {
+        let refused = vec![status::build_condition("Accepted", false, "NoIdentityProvider", "not found", 2)];
+        for (kind, field) in [("OIDCClient", "clientID"), ("Agent", "agentID")] {
+            let body = registration_status(kind, "apps", "web", field, None, &refused);
+            assert!(body["status"].get(field).is_none(), "{kind}: {body}");
+            assert_eq!(body["status"]["conditions"][0]["reason"], "NoIdentityProvider");
+            assert_eq!((body["kind"].as_str(), body["metadata"]["namespace"].as_str()), (Some(kind), Some("apps")));
+            let body = registration_status(kind, "apps", "web", field, Some("apps.web"), &refused);
+            assert_eq!(body["status"][field], "apps.web");
         }
     }
 

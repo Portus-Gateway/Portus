@@ -11,7 +11,6 @@ use crate::store::{ConfigStore, HealthCheckPolicyState, NamespacedName, PolicyTa
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
-use serde_json::json;
 use std::sync::Arc;
 
 pub fn reconcile_inner(
@@ -67,7 +66,6 @@ pub fn reconcile_inner(
         .map(|s| s.accepted)
         .unwrap_or(false);
 
-    let programmed = store.is_programmed();
     store.notify_change();
 
     let mut conditions = Vec::new();
@@ -93,17 +91,6 @@ pub fn reconcile_inner(
         ));
     }
 
-    conditions.push(status::build_condition(
-        "Programmed",
-        programmed,
-        if programmed { "Programmed" } else { "NotProgrammed" },
-        if programmed {
-            "Configuration programmed in data plane"
-        } else {
-            "Waiting for data plane to apply configuration"
-        },
-        generation,
-    ));
 
     Ok(conditions)
 }
@@ -123,42 +110,9 @@ pub async fn reconcile_health_check_policy(
     let name = policy.metadata.name.as_deref().unwrap_or_default();
     let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
 
-    let current_conditions: Vec<Condition> = policy
-        .status
-        .as_ref()
-        .map(|s| s.conditions.clone())
-        .unwrap_or_default();
-
-    let desired_status = json!({
-        "apiVersion": "portus-gateway.dev/v1beta1",
-        "kind": "HealthCheckPolicy",
-        "metadata": { "name": name, "namespace": namespace },
-        "status": { "conditions": desired_conditions.iter().map(|c| json!({
-            "type": c.type_,
-            "status": c.status,
-            "reason": c.reason,
-            "message": c.message,
-            "observedGeneration": c.observed_generation,
-            "lastTransitionTime": c.last_transition_time.0.to_string(),
-        })).collect::<Vec<_>>() }
-    });
-
     let api: Api<HealthCheckPolicy> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_status_if_changed(
-        &api,
-        name,
-        desired_status,
-        &current_conditions,
-        &desired_conditions,
-    )
-    .await
-    {
-        log::warn!(
-            "failed to write HealthCheckPolicy status for {}/{}: {}; retrying",
-            namespace,
-            name,
-            e
-        );
+    if let Err(e) = super::policy_status::write_single(&ctx.store, &api, policy.as_ref(), desired_conditions).await {
+        log::warn!("failed to write HealthCheckPolicy status for {namespace}/{name}: {e}; retrying");
         return Err(e.into());
     }
 

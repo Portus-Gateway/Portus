@@ -6,8 +6,9 @@
 //! detection via GEP-713 rules, and sets Accepted + ResolvedRefs conditions.
 
 use super::policy_common::{find_winner_key, resolve_conflicts};
+use super::policy_status::{merge_policy_ancestors, own_ancestor_conditions, MAX_POLICY_ANCESTORS};
 use super::{ReconcileContext, ReconcileError, CONTROLLER_NAME};
-use crate::gateway_types::{BackendTLSPolicy, PolicyAncestorStatus};
+use crate::gateway_types::BackendTLSPolicy;
 use crate::status;
 use crate::store::{
     BackendTLSPolicyState, ConfigStore, NamespacedName, PolicyTargetKey, SubjectAltNameState,
@@ -302,43 +303,6 @@ pub fn find_ancestor_gateways(
     ancestors
 }
 
-/// Gateway API `PolicyStatus.ancestors` `MaxItems`.
-pub const MAX_POLICY_ANCESTORS: usize = 16;
-
-/// The controller name BackendTLSPolicy status was written under before it
-/// used `CONTROLLER_NAME`. Entries carrying it are ours: they are replaced, not
-/// kept as another controller's.
-const LEGACY_CONTROLLER_NAME: &str = "portus-gateway.dev/controller";
-
-fn is_ours(controller_name: &str) -> bool {
-    controller_name == CONTROLLER_NAME || controller_name == LEGACY_CONTROLLER_NAME
-}
-
-/// `status.ancestors` entries belong to whichever controller wrote them: keep
-/// every other controller's entries as they are and replace ours. Foreign
-/// entries count against the 16-entry cap and are never evicted for ours.
-fn merge_policy_ancestors(
-    existing: &[PolicyAncestorStatus],
-    ours: Vec<serde_json::Value>,
-) -> Vec<serde_json::Value> {
-    let foreign: Vec<_> = existing
-        .iter()
-        .filter(|a| !is_ours(&a.controller_name))
-        .filter_map(|a| serde_json::to_value(a).ok())
-        .collect();
-    let room = MAX_POLICY_ANCESTORS.saturating_sub(foreign.len());
-    foreign.into_iter().chain(ours.into_iter().take(room)).collect()
-}
-
-/// The conditions this controller last wrote, for the diff-before-write.
-fn own_ancestor_conditions(existing: &[PolicyAncestorStatus]) -> Vec<Condition> {
-    existing
-        .iter()
-        .find(|a| a.controller_name == CONTROLLER_NAME)
-        .map(|a| a.conditions.clone())
-        .unwrap_or_default()
-}
-
 pub async fn reconcile_backend_tls_policy(
     policy: Arc<BackendTLSPolicy>,
     ctx: Arc<ReconcileContext>,
@@ -416,6 +380,7 @@ pub async fn reconcile_backend_tls_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reconcilers::policy_status::LEGACY_CONTROLLER_NAME;
 
     fn ancestor(controller: &str, gw: &str) -> crate::gateway_types::PolicyAncestorStatus {
         crate::gateway_types::PolicyAncestorStatus {

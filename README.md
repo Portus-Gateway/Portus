@@ -44,7 +44,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # Portus: controller, GatewayClass `portus-gateway`, policy CRDs, mTLS material for the config stream
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.7.6 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.8.0 \
   --namespace portus --create-namespace
 ```
 
@@ -121,18 +121,16 @@ by the request timeout), TCPRoute and UDPRoute. Full
 
 ### Policies
 
-Portus policies are CRDs that attach to a Gateway, route or Service with a `targetRef`; the
-controller compiles them into the route config and the data plane enforces them locally.
+Portus policies are CRDs that attach to a Gateway, route or Service (GEP-713 policy
+attachment); the controller compiles them into the route config and the data plane enforces
+them locally. Status reports each policy per Gateway it takes effect on.
 
 | Policy | What it does |
 |---|---|
-| `TimeoutPolicy` | Request, backend-request and connect deadlines |
-| `RetryPolicy` | Replay to another endpoint when the connection fails |
-| `RateLimitPolicy` | Token bucket per route or per client IP |
+| `TrafficPolicy` | Timeouts, retries, CORS and a token-bucket rate limit, for a Gateway or route |
 | `CircuitBreakerPolicy` | Stop sending to a backend after consecutive 5xx |
 | `ConnectionPolicy` | Cap in-flight requests to a backend |
 | `HealthCheckPolicy` | Active HTTP health checks on the endpoints |
-| `CORSPolicy` | Preflight answers and CORS response headers |
 | `IPAllowlistPolicy` | Allow and deny CIDRs, with trusted proxies for `X-Forwarded-For` |
 | `RequestBodySizeLimitPolicy` | 413 above `maxBytes`, streamed bodies included |
 | `BasicAuthPolicy`, `ApiKeyAuthPolicy` | HTTP Basic against bcrypt hashes; a header against keys in a Secret |
@@ -202,8 +200,8 @@ spec:
   client's session id, so no gateway pod holds state.
 - **Refusals in the provider's shape**: 401 `authentication_error`, 403 `permission_error`, 429
   with `Retry-After`. Every refusal is recorded with its reason and the rule behind it.
-- **Ordinary policies apply**: `TimeoutPolicy`, `RateLimitPolicy`, `RetryPolicy` and the rest
-  target an AIRoute like an HTTPRoute.
+- **Ordinary policies apply**: `TrafficPolicy`, `IPAllowlistPolicy` and the rest target an
+  AIRoute like an HTTPRoute.
 - **Claude Code** works unchanged: `ANTHROPIC_BASE_URL=https://llm.example.com ANTHROPIC_API_KEY=portus_sk_… claude`.
 
 ## MCP gateway
@@ -314,7 +312,7 @@ the bench catch-all route removed before the attached-routes and propagation tes
 | Route changes, 60 flips under load | 0 errors in 85,218 requests | 0 errors in 78,562 requests |
 | Route scale, 500 pods + routes over 10 min | controller 44 m mean, **21 Mi** | controller **16 m** mean, 172 Mi |
 | Backend failover, 1 of 4 endpoints blackholed, no policy | **0.025 % errors** (passive outlier ejection) | 2.0 % errors |
-| Backend failover with a Gateway `RetryPolicy` | **0 errors** | not applicable |
+| Backend failover with a Gateway retry policy | **0 errors** | not applicable |
 
 Details: [`benchmarks/head-to-head-aws-2026-12-09.md`](benchmarks/head-to-head-aws-2026-12-09.md) and
 [`benchmarks/head-to-head-0.2.2-2026-09-10-k3d.md`](benchmarks/head-to-head-0.2.2-2026-09-10-k3d.md). Reproduce with
@@ -388,7 +386,7 @@ budget syncs and usage records on the ledger stream.
 ### Helm Values
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.7.6 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.8.0 \
   --namespace portus --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```

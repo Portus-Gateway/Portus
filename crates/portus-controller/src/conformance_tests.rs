@@ -569,12 +569,12 @@ mod tests {
         // Positive: GET /one → v1
         let m = match_request(&config, "*", "/one", "GET", &[]);
         assert!(m.is_some(), "GET /one should match");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v1");
 
         // Positive: GET /two → v2
         let m = match_request(&config, "*", "/two", "GET", &[]);
         assert!(m.is_some(), "GET /two should match");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v2");
 
         // NEGATIVE: GET / → NO MATCH (this is the one that kept failing in conformance!)
         let m = match_request(&config, "*", "/", "GET", &[]);
@@ -737,7 +737,7 @@ mod tests {
         // Positive: GET / with version: one → v1
         let m = match_request(&config, "*", "/", "GET", &[("version", "one")]);
         assert!(m.is_some(), "GET / with version: one should match");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v1");
 
         // Positive: GET / with version: two AND color: orange → v2
         let m = match_request(
@@ -748,7 +748,7 @@ mod tests {
             &[("version", "two"), ("color", "orange")],
         );
         assert!(m.is_some(), "GET / with version:two + color:orange should match");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v2");
 
         // NEGATIVE: GET / with version: two alone → should NOT match v2 (needs both headers)
         // but should NOT match v1 either (wrong version value)
@@ -761,7 +761,7 @@ mod tests {
         // Positive: GET / with color: blue → v3
         let m = match_request(&config, "*", "/", "GET", &[("color", "blue")]);
         assert!(m.is_some(), "GET / with color: blue should match");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v3");
 
         // Verify: version: one with extra headers still matches v1
         // (extra headers beyond what's required don't prevent matching)
@@ -773,7 +773,7 @@ mod tests {
             &[("version", "one"), ("extra", "stuff")],
         );
         assert!(m.is_some(), "version: one with extra headers should still match v1");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v1");
     }
 
     // -----------------------------------------------------------------------
@@ -1069,7 +1069,7 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1, "should compile h2c route");
         assert_eq!(config.routes[0].protocol, "H2C", "protocol should be H2C for appProtocol: kubernetes.io/h2c");
-        assert_eq!(config.routes[0].service_name, "infra-backend-v1");
+        assert_eq!(config.routes[0].service_name, "gateway-conformance-infra/infra-backend-v1");
     }
 
     // -----------------------------------------------------------------------
@@ -1519,12 +1519,12 @@ mod tests {
         // Positive: /alpha matches
         let m = match_request(&config, "*", "/alpha", "GET", &[]);
         assert!(m.is_some(), "/alpha should match (OR entry 1)");
-        assert_eq!(m.unwrap().service_name(), "or-backend");
+        assert_eq!(m.unwrap().service_name(), "default/or-backend");
 
         // Positive: /beta matches
         let m = match_request(&config, "*", "/beta", "GET", &[]);
         assert!(m.is_some(), "/beta should match (OR entry 2)");
-        assert_eq!(m.unwrap().service_name(), "or-backend");
+        assert_eq!(m.unwrap().service_name(), "default/or-backend");
 
         // Negative: /gamma does not match
         let m = match_request(&config, "*", "/gamma", "GET", &[]);
@@ -1603,19 +1603,19 @@ mod tests {
         assert!(m.is_some(), "/specific should match");
         assert_eq!(
             m.unwrap().service_name(),
-            "specific-backend",
+            "default/specific-backend",
             "exact /specific should take precedence over prefix /"
         );
 
         // /other should fall through to prefix /
         let m = match_request(&config, "*", "/other", "GET", &[]);
         assert!(m.is_some(), "/other should match prefix /");
-        assert_eq!(m.unwrap().service_name(), "catch-all");
+        assert_eq!(m.unwrap().service_name(), "default/catch-all");
 
         // / itself should match prefix /
         let m = match_request(&config, "*", "/", "GET", &[]);
         assert!(m.is_some(), "/ should match prefix /");
-        assert_eq!(m.unwrap().service_name(), "catch-all");
+        assert_eq!(m.unwrap().service_name(), "default/catch-all");
     }
 
     // -----------------------------------------------------------------------
@@ -1708,17 +1708,17 @@ mod tests {
         // /api/v2/users → api-v2-svc (longest prefix /api/v2)
         let m = match_request(&config, "*", "/api/v2/users", "GET", &[]);
         assert!(m.is_some(), "/api/v2/users should match");
-        assert_eq!(m.unwrap().service_name(), "api-v2-svc");
+        assert_eq!(m.unwrap().service_name(), "default/api-v2-svc");
 
         // /api/v1/users → api-svc (prefix /api)
         let m = match_request(&config, "*", "/api/v1/users", "GET", &[]);
         assert!(m.is_some(), "/api/v1/users should match");
-        assert_eq!(m.unwrap().service_name(), "api-svc");
+        assert_eq!(m.unwrap().service_name(), "default/api-svc");
 
         // /other → default-svc (prefix /)
         let m = match_request(&config, "*", "/other", "GET", &[]);
         assert!(m.is_some(), "/other should match prefix /");
-        assert_eq!(m.unwrap().service_name(), "default-svc");
+        assert_eq!(m.unwrap().service_name(), "default/default-svc");
     }
 
     // -----------------------------------------------------------------------
@@ -1791,12 +1791,12 @@ mod tests {
         // GET / → get-backend
         let m = match_request(&config, "*", "/", "GET", &[]);
         assert!(m.is_some(), "GET / should match");
-        assert_eq!(m.unwrap().service_name(), "get-backend");
+        assert_eq!(m.unwrap().service_name(), "default/get-backend");
 
         // POST / → post-backend
         let m = match_request(&config, "*", "/", "POST", &[]);
         assert!(m.is_some(), "POST / should match");
-        assert_eq!(m.unwrap().service_name(), "post-backend");
+        assert_eq!(m.unwrap().service_name(), "default/post-backend");
 
         // DELETE / → no match (no rule for DELETE)
         let m = match_request(&config, "*", "/", "DELETE", &[]);
@@ -2017,12 +2017,12 @@ mod tests {
         // api.example.com + /data → api-backend
         let m = match_request(&config, "api.example.com", "/data", "GET", &[]);
         assert!(m.is_some(), "api.example.com /data should match");
-        assert_eq!(m.unwrap().service_name(), "api-backend");
+        assert_eq!(m.unwrap().service_name(), "default/api-backend");
 
         // web.example.com + /page → web-backend
         let m = match_request(&config, "web.example.com", "/page", "GET", &[]);
         assert!(m.is_some(), "web.example.com /page should match");
-        assert_eq!(m.unwrap().service_name(), "web-backend");
+        assert_eq!(m.unwrap().service_name(), "default/web-backend");
 
         // CROSS: api.example.com + /page → NO MATCH (wrong host)
         let m = match_request(&config, "api.example.com", "/page", "GET", &[]);
@@ -2083,11 +2083,11 @@ mod tests {
         // Should match ANY path
         let m = match_request(&config, "*", "/", "GET", &[]);
         assert!(m.is_some(), "/ should match catch-all");
-        assert_eq!(m.unwrap().service_name(), "catchall-svc");
+        assert_eq!(m.unwrap().service_name(), "default/catchall-svc");
 
         let m = match_request(&config, "*", "/anything/at/all", "POST", &[]);
         assert!(m.is_some(), "any path should match catch-all");
-        assert_eq!(m.unwrap().service_name(), "catchall-svc");
+        assert_eq!(m.unwrap().service_name(), "default/catchall-svc");
     }
 
     // -----------------------------------------------------------------------
@@ -2449,22 +2449,22 @@ mod tests {
         // foo.com on port 80 → v1
         let m = match_request_on_port(&config, "foo.com", "/", "GET", &[], 80);
         assert!(m.is_some(), "foo.com:80 should match v1");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v1");
 
         // foo.com on port 8080 → v2
         let m = match_request_on_port(&config, "foo.com", "/", "GET", &[], 8080);
         assert!(m.is_some(), "foo.com:8080 should match v2");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v2");
 
         // bar.com on port 8080 → v2
         let m = match_request_on_port(&config, "bar.com", "/", "GET", &[], 8080);
         assert!(m.is_some(), "bar.com:8080 should match v2");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v2");
 
         // foo.com on port 8090 → v3
         let m = match_request_on_port(&config, "foo.com", "/", "GET", &[], 8090);
         assert!(m.is_some(), "foo.com:8090 should match v3");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v3");
 
         // bar.com on port 8090 → None (no route binds bar.com to port 8090)
         let m = match_request_on_port(&config, "bar.com", "/", "GET", &[], 8090);
@@ -2663,32 +2663,32 @@ mod tests {
         // bar.com on port 80 → v1 (exact match)
         let m = match_request_on_port(&config, "bar.com", "/", "GET", &[], 80);
         assert!(m.is_some(), "bar.com:80 should match v1");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v1");
 
         // baz.bar.com on port 80 → v3 (wildcard *.bar.com)
         let m = match_request_on_port(&config, "baz.bar.com", "/", "GET", &[], 80);
         assert!(m.is_some(), "baz.bar.com:80 should match v3 via *.bar.com");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v3");
 
         // boo.bar.com on port 80 → v3 (wildcard *.bar.com)
         let m = match_request_on_port(&config, "boo.bar.com", "/", "GET", &[], 80);
         assert!(m.is_some(), "boo.bar.com:80 should match v3 via *.bar.com");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v3");
 
         // multiple.prefixes.bar.com on port 80 → v3 (wildcard *.bar.com)
         let m = match_request_on_port(&config, "multiple.prefixes.bar.com", "/", "GET", &[], 80);
         assert!(m.is_some(), "multiple.prefixes.bar.com:80 should match v3");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v3");
 
         // sub.foo.com on port 80 → v3 (wildcard *.foo.com)
         let m = match_request_on_port(&config, "sub.foo.com", "/", "GET", &[], 80);
         assert!(m.is_some(), "sub.foo.com:80 should match v3 via *.foo.com");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v3");
 
         // multiple.prefixes.foo.com on port 80 → v3 (wildcard *.foo.com)
         let m = match_request_on_port(&config, "multiple.prefixes.foo.com", "/", "GET", &[], 80);
         assert!(m.is_some(), "multiple.prefixes.foo.com:80 should match v3");
-        assert_eq!(m.unwrap().service_name(), "infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/infra-backend-v3");
     }
 
     // -----------------------------------------------------------------------
@@ -2776,12 +2776,12 @@ mod tests {
         // Positive: Echo → v1
         let m = match_request(&config, "*", &echo_path, "POST", &[]);
         assert!(m.is_some(), "gRPC Echo should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v1");
 
         // Positive: EchoTwo → v2
         let m = match_request(&config, "*", &echo_two_path, "POST", &[]);
         assert!(m.is_some(), "gRPC EchoTwo should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v2");
 
         // Negative: EchoThree → no match (no route for this method)
         let m = match_request(&config, "*", &echo_three_path, "POST", &[]);
@@ -2949,37 +2949,37 @@ mod tests {
         // Test case 1: version=one → v1
         let m = match_request(&config, "*", request_path, "POST", &[("version", "one")]);
         assert!(m.is_some(), "version=one should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v1");
 
         // Test case 2: version=two → v2
         let m = match_request(&config, "*", request_path, "POST", &[("version", "two")]);
         assert!(m.is_some(), "version=two should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v2");
 
         // Test case 3: version=two AND color=orange → v1 (Rule 3 more specific, wins over Rule 2)
         let m = match_request(&config, "*", request_path, "POST", &[("version", "two"), ("color", "orange")]);
         assert!(m.is_some(), "version=two + color=orange should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v1");
 
         // Test case 4: color=blue → v1 (Rule 4 first OR entry)
         let m = match_request(&config, "*", request_path, "POST", &[("color", "blue")]);
         assert!(m.is_some(), "color=blue should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v1");
 
         // Test case 5: color=green → v1 (Rule 4 second OR entry)
         let m = match_request(&config, "*", request_path, "POST", &[("color", "green")]);
         assert!(m.is_some(), "color=green should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v1");
 
         // Test case 6: color=red → v2 (Rule 5 first OR entry)
         let m = match_request(&config, "*", request_path, "POST", &[("color", "red")]);
         assert!(m.is_some(), "color=red should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v2");
 
         // Test case 7: color=yellow → v2 (Rule 5 second OR entry)
         let m = match_request(&config, "*", request_path, "POST", &[("color", "yellow")]);
         assert!(m.is_some(), "color=yellow should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v2");
 
         // Test case 8: no headers → no match (all rules require headers)
         let m = match_request(&config, "*", request_path, "POST", &[]);
@@ -3008,7 +3008,7 @@ mod tests {
         // Test case 11: version=one with extra headers still matches v1
         let m = match_request(&config, "*", request_path, "POST", &[("version", "one"), ("extra", "stuff")]);
         assert!(m.is_some(), "version=one with extra headers should match");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v1");
     }
 
     // -----------------------------------------------------------------------
@@ -3247,22 +3247,22 @@ mod tests {
         // bar.com on port 80 → v1 (exact match on listener-1)
         let m = match_request_on_port(&config, "bar.com", &request_path, "POST", &[], 80);
         assert!(m.is_some(), "bar.com:80 should match v1");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v1");
 
         // foo.bar.com on port 80 → v2 (exact match on listener-2)
         let m = match_request_on_port(&config, "foo.bar.com", &request_path, "POST", &[], 80);
         assert!(m.is_some(), "foo.bar.com:80 should match v2");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v2");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v2");
 
         // baz.bar.com on port 80 → v3 (wildcard *.bar.com from listener-3)
         let m = match_request_on_port(&config, "baz.bar.com", &request_path, "POST", &[], 80);
         assert!(m.is_some(), "baz.bar.com:80 should match v3 via *.bar.com");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v3");
 
         // sub.foo.com on port 80 → v3 (wildcard *.foo.com from listener-4)
         let m = match_request_on_port(&config, "sub.foo.com", &request_path, "POST", &[], 80);
         assert!(m.is_some(), "sub.foo.com:80 should match v3 via *.foo.com");
-        assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v3");
+        assert_eq!(m.unwrap().service_name(), "default/grpc-infra-backend-v3");
     }
 
     // -----------------------------------------------------------------------
@@ -3311,6 +3311,59 @@ mod tests {
             },
         );
         add_endpoints(store, ns, backend_name, 8080, &["10.0.0.1"]);
+    }
+
+    /// The endpoint addresses a Gateway's data plane would dial for the route
+    /// matching `path`: its slice, the route's backend name, that name's pool.
+    fn slice_endpoints(config: &CompiledConfig, ns: &str, gw: &str, path: &str) -> Vec<String> {
+        let slice = crate::compiler::scope_config(config, ns, gw);
+        let route = match_request(&slice, "*", path, "GET", &[]).expect("route").route;
+        let pools: Vec<_> = slice.backends.iter().filter(|b| b.service_name == route.service_name && b.port == route.port).collect();
+        assert_eq!(pools.len(), 1, "{ns}/{gw}: one pool named {:?}, got {pools:?}", route.service_name);
+        pools[0].endpoints.iter().map(|e| e.address.clone()).collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // REGRESSION: two namespaces with a Service of the same name and port.
+    // Backends were keyed by bare Service name, so a Gateway's slice carried
+    // both pools and its data plane could dial the other namespace's pods
+    // (seen live on k3d, 2026-12-12).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_e2e_same_service_name_in_two_namespaces_never_shares_endpoints() {
+        let store = empty_store();
+        for (ns, ip) in [("team-a", "10.1.0.1"), ("team-b", "10.2.0.1")] {
+            let parent = setup_gateway_no_hostname(&store, ns, "gw");
+            add_simple_http_route(&store, ns, "web", parent, "backend");
+            add_endpoints(&store, ns, "backend", 8080, &[ip]);
+        }
+        let config = compile_config(&store);
+        assert_eq!(slice_endpoints(&config, "team-a", "gw", "/"), vec!["10.1.0.1"]);
+        assert_eq!(slice_endpoints(&config, "team-b", "gw", "/"), vec!["10.2.0.1"]);
+    }
+
+    #[test]
+    fn test_e2e_same_service_name_behind_one_gateway_from_two_namespaces() {
+        // One shared Gateway (routes from All namespaces), two routes on
+        // different paths, each to its own namespace's `backend`.
+        let store = empty_store();
+        let parent = setup_gateway_no_hostname(&store, "infra", "shared");
+        store.gateways.alter(&NamespacedName { namespace: "infra".into(), name: "shared".into() }, |_, mut g| {
+            g.listeners[0].allowed_routes.namespaces_from = "All".to_string();
+            g
+        });
+        for (ns, path, ip) in [("team-a", "/a", "10.1.0.1"), ("team-b", "/b", "10.2.0.1")] {
+            add_simple_http_route(&store, ns, "web", parent.clone(), "backend");
+            store.http_routes.alter(&NamespacedName { namespace: ns.into(), name: "web".into() }, |_, mut r| {
+                r.rules[0].matches[0].path = Some((path.to_string(), "Prefix".to_string()));
+                r
+            });
+            add_endpoints(&store, ns, "backend", 8080, &[ip]);
+        }
+        let config = compile_config(&store);
+        assert_eq!(slice_endpoints(&config, "infra", "shared", "/a"), vec!["10.1.0.1"]);
+        assert_eq!(slice_endpoints(&config, "infra", "shared", "/b"), vec!["10.2.0.1"]);
     }
 
     /// Helper: create a PolicyTargetKey targeting an HTTPRoute.
@@ -3416,8 +3469,23 @@ mod tests {
         add_endpoints(store, ns, backend_name, backend_port, &["10.0.0.1"]);
     }
 
+    /// Store a TrafficPolicy `ns/name` on `targets`, created at `created`
+    /// (older wins), with the members `set` gives it.
+    fn put_traffic(
+        store: &ConfigStore,
+        ns: &str,
+        name: &str,
+        created: i64,
+        targets: Vec<PolicyTargetKey>,
+        set: impl FnOnce(&mut crate::store::TrafficPolicyState),
+    ) {
+        let mut policy = crate::store::TrafficPolicyState::on(targets, created);
+        set(&mut policy);
+        store.traffic_policies.insert(NamespacedName { namespace: ns.to_string(), name: name.to_string() }, policy);
+    }
+
     // -----------------------------------------------------------------------
-    // TEST: RetryPolicy targeting an HTTPRoute
+    // TEST: TrafficPolicy retry targeting an HTTPRoute
     // -----------------------------------------------------------------------
 
     #[test]
@@ -3480,7 +3548,7 @@ mod tests {
         // at all), and httproute-retry-connection-error.yaml gives a rule
         // `attempts: 100` with no codes, which must retry refused connections
         // (empty retry_on; the dataplane's should_retry_connect) and never a
-        // status. A RetryPolicy on the route must not fill in either rule.
+        // status. A TrafficPolicy retry on the route must not fill in either rule.
         let ns = "gateway-conformance-infra";
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
@@ -3518,29 +3586,15 @@ mod tests {
         );
         add_endpoints(&store, ns, "infra-backend-v3", 8080, &["10.0.0.3"]);
         add_endpoints(&store, ns, "infra-backend-connection-error", 8080, &["10.0.0.7", "10.0.0.8"]);
-        store.retry_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "policy".to_string() },
-            crate::store::RetryPolicyState {
-                target: crate::store::PolicyTargetKey {
-                    group: "gateway.networking.k8s.io".to_string(),
-                    kind: "HTTPRoute".to_string(),
-                    namespace: ns.to_string(),
-                    name: "retries".to_string(),
-                    section_name: None,
-                },
-                max_retries: 7,
-                retry_on: vec!["5xx".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, ns, "policy", 100, vec![PolicyTargetKey::of("HTTPRoute", ns, "retries")], |p| {
+            p.retry = Some(crate::store::TrafficRetryState { attempts: 7, codes: vec![429] })
+        });
 
         let config = compile_config(&store);
         let zero = match_request(&config, "*", "/retry/code-all-attempts-0", "GET", &[]).expect("attempts-0 rule").route;
         assert_eq!(zero.max_retries, 0, "attempts 0 never retries");
         assert_eq!(zero.retry_codes, vec![500, 502, 503, 504]);
-        assert!(zero.retry_on.is_empty(), "the RetryPolicy does not apply to a rule with its own retry");
+        assert_eq!(zero.retry_codes, vec![500, 502, 503, 504], "the TrafficPolicy does not apply to a rule with its own retry");
         let conn = match_request(&config, "*", "/retry-on-connection-errors", "GET", &[]).expect("connection-error rule").route;
         assert_eq!(conn.max_retries, 100);
         assert!(conn.retry_codes.is_empty(), "no status is retried");
@@ -3548,29 +3602,15 @@ mod tests {
     }
 
     #[test]
-    fn test_e2e_retry_policy_on_httproute() {
+    fn test_e2e_traffic_policy_retry_on_httproute() {
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, "default", "gw");
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
-        // Attach RetryPolicy targeting the HTTPRoute
-        store.retry_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "retry-pol".to_string(),
-            },
-            RetryPolicyState {
-                target: route_target("default", "my-route"),
-                max_retries: 3,
-                retry_on: vec![
-                    "5xx".to_string(),
-                    "connect-failure".to_string(),
-                ],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        // Attach a TrafficPolicy retry targeting the HTTPRoute
+        put_traffic(&store, "default", "retry-pol", 100, vec![route_target("default", "my-route")], |p| {
+            p.retry = Some(crate::store::TrafficRetryState { attempts: 3, codes: vec![503] })
+        });
 
         let config = compile_config(&store);
 
@@ -3578,9 +3618,8 @@ mod tests {
         assert!(m.is_some(), "route should match");
         let route = m.unwrap().route;
         assert_eq!(route.max_retries, 3, "max_retries should be 3");
-        assert_eq!(route.retry_on.len(), 2);
-        assert!(route.retry_on.contains(&"5xx".to_string()));
-        assert!(route.retry_on.contains(&"connect-failure".to_string()));
+        assert_eq!(route.retry_codes, vec![503]);
+        assert!(route.retry_on.is_empty(), "empty retry_on: connect failures are retried too");
     }
 
     // -----------------------------------------------------------------------
@@ -3655,33 +3694,25 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // TEST: CORSPolicy targeting an HTTPRoute
+    // TEST: TrafficPolicy cors targeting an HTTPRoute
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_e2e_cors_policy_on_httproute() {
+    fn test_e2e_traffic_policy_cors_on_httproute() {
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, "default", "gw");
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
-        store.cors_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "cors-pol".to_string(),
-            },
-            CORSPolicyState {
-                target: route_target("default", "my-route"),
+        put_traffic(&store, "default", "cors-pol", 100, vec![route_target("default", "my-route")], |p| {
+            p.cors = Some(crate::store::TrafficCorsState {
                 allow_origins: vec!["https://example.com".to_string()],
                 allow_methods: vec!["GET".to_string(), "POST".to_string()],
                 allow_headers: vec!["Content-Type".to_string()],
                 expose_headers: vec!["X-Custom".to_string()],
                 allow_credentials: true,
                 max_age: 3600,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+            })
+        });
 
         let config = compile_config(&store);
 
@@ -3698,7 +3729,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // TEST: Filter-level CORS takes precedence over CORSPolicy
+    // TEST: Filter-level CORS takes precedence over TrafficPolicy cors
     // -----------------------------------------------------------------------
 
     #[test]
@@ -3748,25 +3779,16 @@ mod tests {
         );
         add_endpoints(&store, "default", "backend-svc", 8080, &["10.0.0.1"]);
 
-        // Also attach a CORSPolicy targeting the same route
-        store.cors_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "cors-pol".to_string(),
-            },
-            CORSPolicyState {
-                target: route_target("default", "route-with-cors-filter"),
+        // Also attach a TrafficPolicy cors targeting the same route
+        put_traffic(&store, "default", "cors-pol", 100, vec![route_target("default", "route-with-cors-filter")], |p| {
+            p.cors = Some(crate::store::TrafficCorsState {
                 allow_origins: vec!["https://policy-origin.com".to_string()],
                 allow_methods: vec!["GET".to_string()],
-                allow_headers: vec![],
-                expose_headers: vec![],
                 allow_credentials: true,
                 max_age: 7200,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+                ..Default::default()
+            })
+        });
 
         let config = compile_config(&store);
 
@@ -3779,7 +3801,7 @@ mod tests {
         assert_eq!(
             cors.allow_origins,
             vec!["https://filter-origin.com"],
-            "filter-level CORS should take precedence over CORSPolicy"
+            "filter-level CORS should take precedence over the policy"
         );
         assert_eq!(cors.allow_methods, vec!["DELETE"]);
         assert!(!cors.allow_credentials, "filter says false, not policy's true");
@@ -3787,30 +3809,18 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // TEST: TimeoutPolicy targeting an HTTPRoute
+    // TEST: TrafficPolicy timeouts targeting an HTTPRoute
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_e2e_timeout_policy_on_httproute() {
+    fn test_e2e_traffic_policy_timeouts_on_httproute() {
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, "default", "gw");
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
-        store.timeout_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "timeout-pol".to_string(),
-            },
-            TimeoutPolicyState {
-                target: route_target("default", "my-route"),
-                request_timeout_ms: 30_000,
-                backend_request_timeout_ms: 10_000,
-                connect_timeout_ms: 5_000,
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        put_traffic(&store, "default", "timeout-pol", 100, vec![route_target("default", "my-route")], |p| {
+            p.timeouts = Some(crate::store::TrafficTimeoutsState { request_ms: 30_000, backend_request_ms: 10_000, connect_ms: 5_000 })
+        });
 
         let config = compile_config(&store);
 
@@ -3858,7 +3868,7 @@ mod tests {
         let backend = config
             .backends
             .iter()
-            .find(|b| b.service_name == "backend-svc")
+            .find(|b| b.service_name == "default/backend-svc")
             .expect("backend-svc should be in backends");
         let hc = backend
             .health_check
@@ -3881,69 +3891,30 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, "default", "gw");
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
-        // Insert two conflicting policies targeting the same route.
-        // Both are accepted; the compiler applies first-match from DashMap iteration.
-        store.retry_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "retry-alpha".to_string(),
-            },
-            RetryPolicyState {
-                target: route_target("default", "my-route"),
-                max_retries: 10,
-                retry_on: vec!["gateway-error".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
-
-        store.retry_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "retry-beta".to_string(),
-            },
-            RetryPolicyState {
-                target: route_target("default", "my-route"),
-                max_retries: 2,
-                retry_on: vec!["5xx".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        // Two conflicting TrafficPolicies on the same route: the older wins,
+        // whatever order the store holds them in (GEP-713).
+        put_traffic(&store, "default", "retry-alpha", 200, vec![route_target("default", "my-route")], |p| {
+            p.retry = Some(crate::store::TrafficRetryState { attempts: 10, codes: vec![] })
+        });
+        put_traffic(&store, "default", "retry-beta", 100, vec![route_target("default", "my-route")], |p| {
+            p.retry = Some(crate::store::TrafficRetryState { attempts: 2, codes: vec![503] })
+        });
 
         let config = compile_config(&store);
 
         let m = match_request(&config, "*", "/", "GET", &[]);
         assert!(m.is_some(), "route should match");
         let route = m.unwrap().route;
-
-        // The compiler iterates DashMap (unordered), so one of the two wins.
-        // Both are accepted and target the same route — first-match wins in the
-        // current implementation (DashMap iteration order is arbitrary).
-        // The key assertion: exactly one policy applied (max_retries > 0).
-        assert!(
-            route.max_retries > 0,
-            "at least one retry policy should have applied"
-        );
-        assert!(
-            !route.retry_on.is_empty(),
-            "retry_on should be populated from the winning policy"
-        );
-        // Note: true conflict resolution (oldest-wins) requires sorted iteration
-        // in apply_policies. This test documents current behavior: one policy wins.
-        // When conflict resolution is implemented, update assertions to:
-        //   assert_eq!(route.max_retries, 2);
-        //   assert_eq!(route.retry_on, vec!["5xx"]);
+        assert_eq!(route.max_retries, 2, "retry-beta is older");
+        assert_eq!(route.retry_codes, vec![503]);
     }
 
     // -----------------------------------------------------------------------
-    // TEST: Gateway-targeted RetryPolicy applies to all routes on that gateway
+    // TEST: Gateway-targeted TrafficPolicy applies to all routes on that gateway
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_e2e_gateway_targeted_retry_policy() {
+    fn test_e2e_gateway_targeted_traffic_policy() {
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, "default", "shared-gw");
 
@@ -3985,21 +3956,10 @@ mod tests {
         );
         add_endpoints(&store, "default", "svc-b", 8080, &["10.0.0.2"]);
 
-        // RetryPolicy targeting the Gateway (applies to ALL routes on this gateway)
-        store.retry_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "gw-retry-pol".to_string(),
-            },
-            RetryPolicyState {
-                target: gateway_target("default", "shared-gw"),
-                max_retries: 5,
-                retry_on: vec!["connect-failure".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
+        // A TrafficPolicy targeting the Gateway (applies to ALL routes on this gateway)
+        put_traffic(&store, "default", "gw-retry-pol", 100, vec![gateway_target("default", "shared-gw")], |p| {
+            p.retry = Some(crate::store::TrafficRetryState { attempts: 5, codes: vec![] })
+        });
 
         let config = compile_config(&store);
 
@@ -4011,7 +3971,7 @@ mod tests {
             route_a.max_retries, 5,
             "gateway-targeted policy should apply to route-a"
         );
-        assert_eq!(route_a.retry_on, vec!["connect-failure"]);
+        assert!(route_a.retry_on.is_empty() && route_a.retry_codes.is_empty(), "connection failures only");
 
         // Route B should also have the retry policy
         let m = match_request(&config, "b.example.com", "/b", "GET", &[]);
@@ -4021,7 +3981,7 @@ mod tests {
             route_b.max_retries, 5,
             "gateway-targeted policy should apply to route-b"
         );
-        assert_eq!(route_b.retry_on, vec!["connect-failure"]);
+        assert!(route_b.retry_on.is_empty() && route_b.retry_codes.is_empty(), "connection failures only");
     }
 
     // -----------------------------------------------------------------------
@@ -4029,40 +3989,27 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_e2e_unaccepted_policy_not_applied() {
+    fn test_e2e_losing_policy_not_applied() {
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, "default", "gw");
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
-        // RetryPolicy with accepted=false
-        store.retry_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "rejected-pol".to_string(),
-            },
-            RetryPolicyState {
-                target: route_target("default", "my-route"),
-                max_retries: 99,
-                retry_on: vec!["5xx".to_string()],
-                generation: 1,
-                creation_timestamp: None,
-                accepted: false, // NOT accepted
-            },
-        );
+        // Conflicted on its target: an older policy names the same route and
+        // sets only timeouts. The newer one contributes nothing there.
+        put_traffic(&store, "default", "older", 100, vec![route_target("default", "my-route")], |p| {
+            p.timeouts = Some(crate::store::TrafficTimeoutsState { request_ms: 1_000, ..Default::default() })
+        });
+        put_traffic(&store, "default", "rejected-pol", 200, vec![route_target("default", "my-route")], |p| {
+            p.retry = Some(crate::store::TrafficRetryState { attempts: 9, codes: vec![] })
+        });
 
         let config = compile_config(&store);
 
         let m = match_request(&config, "*", "/", "GET", &[]);
         assert!(m.is_some(), "route should match");
         let route = m.unwrap().route;
-        assert_eq!(
-            route.max_retries, 0,
-            "unaccepted policy should not set max_retries"
-        );
-        assert!(
-            route.retry_on.is_empty(),
-            "unaccepted policy should not set retry_on"
-        );
+        assert_eq!(route.max_retries, 0, "the losing policy should not set max_retries");
+        assert_eq!(route.request_timeout_ms, 1_000, "the winner applies");
     }
 
     // =======================================================================
@@ -4138,11 +4085,11 @@ mod tests {
         // Route should match on host abc.example.com (not wildcard)
         let m = match_request(&config, "abc.example.com", "/backendtlspolicy", "GET", &[]);
         assert!(m.is_some(), "request to abc.example.com /backendtlspolicy should match");
-        assert_eq!(m.unwrap().service_name(), "backendtlspolicy-test");
+        assert_eq!(m.unwrap().service_name(), "gateway-conformance-infra/backendtlspolicy-test");
 
         // BackendGroup should have backend_tls config
         let backend = config.backends.iter()
-            .find(|b| b.service_name == "backendtlspolicy-test" && b.port == 443)
+            .find(|b| b.service_name == "gateway-conformance-infra/backendtlspolicy-test" && b.port == 443)
             .expect("backendtlspolicy-test:443 should be in backends");
         let tls = backend.backend_tls.as_ref()
             .expect("backend_tls should be set on backend with valid BackendTLSPolicy");
@@ -4251,19 +4198,19 @@ mod tests {
         // All 4 paths should route correctly on host abc.example.com
         let m1 = match_request(&config, "abc.example.com", "/backendtlspolicy-conflicted-without-section-name", "GET", &[]);
         assert!(m1.is_some(), "path /backendtlspolicy-conflicted-without-section-name should match");
-        assert_eq!(m1.unwrap().service_name(), "backendtlspolicy-conflicted-without-section-name-test");
+        assert_eq!(m1.unwrap().service_name(), "gateway-conformance-infra/backendtlspolicy-conflicted-without-section-name-test");
 
         let m2 = match_request(&config, "abc.example.com", "/backendtlspolicy-conflicted-with-section-name", "GET", &[]);
         assert!(m2.is_some(), "path /backendtlspolicy-conflicted-with-section-name should match");
-        assert_eq!(m2.unwrap().service_name(), "backendtlspolicy-conflicted-with-section-name-test");
+        assert_eq!(m2.unwrap().service_name(), "gateway-conformance-infra/backendtlspolicy-conflicted-with-section-name-test");
 
         let m3 = match_request(&config, "abc.example.com", "/backendtlspolicy-not-conflicted-with-section-name", "GET", &[]);
         assert!(m3.is_some(), "path /backendtlspolicy-not-conflicted-with-section-name should match");
-        assert_eq!(m3.unwrap().service_name(), "backendtlspolicy-not-conflicted-test");
+        assert_eq!(m3.unwrap().service_name(), "gateway-conformance-infra/backendtlspolicy-not-conflicted-test");
 
         let m4 = match_request(&config, "abc.example.com", "/backendtlspolicy-not-conflicted-without-section-name", "GET", &[]);
         assert!(m4.is_some(), "path /backendtlspolicy-not-conflicted-without-section-name should match");
-        assert_eq!(m4.unwrap().service_name(), "backendtlspolicy-not-conflicted-test");
+        assert_eq!(m4.unwrap().service_name(), "gateway-conformance-infra/backendtlspolicy-not-conflicted-test");
 
         // Verify route count — should be 4 routes (one per rule)
         let abc_routes: Vec<_> = config.routes.iter().filter(|r| r.host == "abc.example.com").collect();
@@ -4311,7 +4258,7 @@ mod tests {
 
         // Backend should have the mismatched TLS config (proxy will fail at TLS handshake)
         let backend = config.backends.iter()
-            .find(|b| b.service_name == "backendtlspolicy-host-mismatch-test")
+            .find(|b| b.service_name == "gateway-conformance-infra/backendtlspolicy-host-mismatch-test")
             .expect("backend should exist");
         let tls = backend.backend_tls.as_ref()
             .expect("backend_tls should be set even for mismatch");
@@ -4493,7 +4440,7 @@ mod tests {
 
         // The oldest policy should win
         let backend = config.backends.iter()
-            .find(|b| b.service_name == svc)
+            .find(|b| b.service_name == format!("gateway-conformance-infra/{svc}"))
             .expect("backend should exist");
         let tls = backend.backend_tls.as_ref()
             .expect("winning policy should set backend_tls");
@@ -4558,7 +4505,7 @@ mod tests {
         let config = compile_config(&store);
 
         let backend = config.backends.iter()
-            .find(|b| b.service_name == svc && b.port == 443)
+            .find(|b| b.service_name == format!("gateway-conformance-infra/{svc}") && b.port == 443)
             .expect("backend should exist");
         let tls = backend.backend_tls.as_ref()
             .expect("winning policy should set backend_tls");
@@ -4632,7 +4579,7 @@ mod tests {
 
         // Port 443: sectionName policy should win (more specific)
         let backend_443 = config.backends.iter()
-            .find(|b| b.service_name == svc && b.port == 443)
+            .find(|b| b.service_name == format!("gateway-conformance-infra/{svc}") && b.port == 443)
             .expect("backend on port 443 should exist");
         let tls_443 = backend_443.backend_tls.as_ref()
             .expect("port 443 should have backend_tls from sectionName policy");
@@ -4643,7 +4590,7 @@ mod tests {
 
         // Port 8443: no-sectionName policy should apply (only one that covers this port)
         let backend_8443 = config.backends.iter()
-            .find(|b| b.service_name == svc && b.port == 8443)
+            .find(|b| b.service_name == format!("gateway-conformance-infra/{svc}") && b.port == 8443)
             .expect("backend on port 8443 should exist");
         let tls_8443 = backend_8443.backend_tls.as_ref()
             .expect("port 8443 should have backend_tls from no-sectionName policy");
@@ -4690,7 +4637,7 @@ mod tests {
         let config = compile_config(&store);
 
         let backend = config.backends.iter()
-            .find(|b| b.service_name == "backendtlspolicy-san-dns-test")
+            .find(|b| b.service_name == "gateway-conformance-infra/backendtlspolicy-san-dns-test")
             .expect("backend should exist");
         let tls = backend.backend_tls.as_ref()
             .expect("backend_tls should be set");
@@ -4737,7 +4684,7 @@ mod tests {
         let config = compile_config(&store);
 
         let backend = config.backends.iter()
-            .find(|b| b.service_name == "backendtlspolicy-san-uri-test")
+            .find(|b| b.service_name == "gateway-conformance-infra/backendtlspolicy-san-uri-test")
             .expect("backend should exist");
         let tls = backend.backend_tls.as_ref()
             .expect("backend_tls should be set");
@@ -4789,7 +4736,7 @@ mod tests {
         let config = compile_config(&store);
 
         let backend = config.backends.iter()
-            .find(|b| b.service_name == "backendtlspolicy-multiple-sans-test")
+            .find(|b| b.service_name == "gateway-conformance-infra/backendtlspolicy-multiple-sans-test")
             .expect("backend should exist");
         let tls = backend.backend_tls.as_ref()
             .expect("backend_tls should be set");
@@ -5027,7 +4974,7 @@ mod tests {
                 );
                 assert_eq!(
                     m.unwrap().service_name(),
-                    "infra-backend-v1",
+                    "gateway-conformance-infra/infra-backend-v1",
                     "host={} path={} matched wrong backend",
                     h, p
                 );
@@ -5152,7 +5099,7 @@ mod tests {
                 );
                 assert_eq!(
                     m.unwrap().service_name(),
-                    "infra-backend-v1",
+                    "gateway-conformance-infra/infra-backend-v1",
                     "host={} path={} matched wrong backend",
                     h, p
                 );
@@ -5427,7 +5374,7 @@ mod tests {
                     );
                     assert_eq!(
                         m.unwrap().service_name(),
-                        *backend,
+                        format!("gateway-conformance-infra/{backend}"),
                         "host={} path={} wrong backend",
                         h, p
                     );
@@ -5578,7 +5525,7 @@ mod tests {
         let config = compile_config(&store);
         let m = match_request_on_port(&config, host, "/route-in-listenerset-namespace", "GET", &[], 80)
             .expect("route in the ListenerSet namespace must be served");
-        assert_eq!(m.route.service_name, "infra-backend-v1");
+        assert_eq!(m.route.service_name, "gateway-api-ls-cross-ns/infra-backend-v1");
         assert!(
             match_request_on_port(&config, host, "/route-in-gateway-namespace", "GET", &[], 80).is_none(),
             "route in the Gateway namespace must not be served by a Same-namespace ListenerSet listener"
@@ -5803,7 +5750,7 @@ mod tests {
 
         let path = "/detect-misdirected-requests";
         type Case = (&'static str, &'static str, HttpsResult);
-        let matched = |svc: &str| HttpsResult::Matched(svc.to_string());
+        let matched = |svc: &str| HttpsResult::Matched(format!("gateway-conformance-infra/{svc}"));
         let cases: Vec<Case> = vec![
             // SNI=example.org → catch-all listener.
             ("example.org", "example.org", matched("infra-backend-v1")),
@@ -6055,9 +6002,9 @@ fn insert_http_route_multi_parent(
 
         // Routing is unchanged by mTLS: example.org:443 → v1, second-example.org:8443 → v2.
         let m = match_request_on_port(&config, "example.org", "/", "GET", &[], 443).expect("443 route");
-        assert_eq!(m.service_name(), "infra-backend-v1");
+        assert_eq!(m.service_name(), "gateway-conformance-infra/infra-backend-v1");
         let m = match_request_on_port(&config, "second-example.org", "/", "GET", &[], 8443).expect("8443 route");
-        assert_eq!(m.service_name(), "infra-backend-v2");
+        assert_eq!(m.service_name(), "gateway-conformance-infra/infra-backend-v2");
         assert!(match_request_on_port(&config, "example.org", "/", "GET", &[], 8443).is_none());
     }
 
@@ -6143,13 +6090,13 @@ fn insert_http_route_multi_parent(
 
         let config = compile_config(&store);
         let route = match_request(&config, "abc.example.com", "/", "GET", &[]).expect("route");
-        assert_eq!(route.service_name(), "tls-backend-with-client-cert-validation");
+        assert_eq!(route.service_name(), "gateway-conformance-infra/tls-backend-with-client-cert-validation");
         let rc = config.routes.iter().find(|r| r.host == "abc.example.com").unwrap();
         assert_eq!((rc.gateway_namespace.as_str(), rc.gateway_name.as_str()), (ns, gw));
         let backend = config
             .backends
             .iter()
-            .find(|b| b.service_name == "tls-backend-with-client-cert-validation" && b.port == 443)
+            .find(|b| b.service_name == "gateway-conformance-infra/tls-backend-with-client-cert-validation" && b.port == 443)
             .expect("backend group");
         assert_eq!(backend.backend_tls.as_ref().unwrap().ca_cert_pem, "BACKEND-CA");
         assert_eq!(config.gateway_backend_tls.len(), 1);

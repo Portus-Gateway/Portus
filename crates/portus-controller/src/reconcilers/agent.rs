@@ -15,9 +15,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
 use portus_types::idp::{Agent, Delegation};
-use serde_json::json;
 
-use super::identity_provider::{client_allowed, parse_gateway_duration, status_json};
+use super::identity_provider::{client_allowed, parse_gateway_duration, registration_status};
 use super::{ReconcileContext, ReconcileError};
 use crate::idp_types::{Agent as AgentResource, AgentSpec};
 use crate::status;
@@ -259,12 +258,7 @@ pub async fn reconcile_agent(a: Arc<AgentResource>, ctx: Arc<ReconcileContext>) 
     let current: Vec<Condition> = a.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
     let current_id = a.status.as_ref().and_then(|s| s.agent_id.clone());
     let desired_id = accepted.then(|| agent_id(&namespace, &name));
-    let desired_status = json!({
-        "apiVersion": "portus-gateway.dev/v1alpha1",
-        "kind": "Agent",
-        "metadata": { "name": name, "namespace": namespace },
-        "status": { "agentID": desired_id, "conditions": conditions.iter().map(status_json).collect::<Vec<_>>() }
-    });
+    let desired_status = registration_status("Agent", &namespace, &name, "agentID", desired_id.as_deref(), &conditions);
     let api: Api<AgentResource> = Api::namespaced(ctx.client.clone(), &namespace);
     if current_id != desired_id {
         status::with_write_timeout(
