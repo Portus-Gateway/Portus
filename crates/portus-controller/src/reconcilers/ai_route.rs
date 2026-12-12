@@ -315,6 +315,7 @@ pub async fn reconcile_ai_route(route: Arc<AIRoute>, ctx: Arc<ReconcileContext>)
     }
     let (state, desired_conditions) = reconcile_inner(&route, &ctx.store)?;
     let resolved = desired_conditions.iter().any(|c| c.type_ == "ResolvedRefs" && c.status == "True");
+    let programmed = desired_conditions.iter().any(|c| c.type_ == "Programmed" && c.status == "True");
     super::store_route(&ctx.store, &ctx.store.ai_routes, RouteKind::Ai, key, state);
 
     let current_conditions: Vec<Condition> = route.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
@@ -336,13 +337,30 @@ pub async fn reconcile_ai_route(route: Arc<AIRoute>, ctx: Arc<ReconcileContext>)
         log::warn!("failed to write AIRoute status for {namespace}/{name}: {e}; retrying");
         return Err(e.into());
     }
-    // Providers are not Services, so no store event announces one arriving;
-    // an unresolved route polls until its provider shows up.
-    Ok(if resolved { Action::await_change() } else { Action::requeue(std::time::Duration::from_secs(15)) })
+    Ok(next_check(resolved, programmed))
+}
+
+/// Providers are not Services, and route triggers do not follow data plane
+/// acks, so no store event announces a provider arriving or the config
+/// being applied: a route polls until it is resolved and programmed.
+fn next_check(resolved: bool, programmed: bool) -> Action {
+    if resolved && programmed {
+        Action::await_change()
+    } else {
+        Action::requeue(std::time::Duration::from_secs(15))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_route_is_looked_at_again_until_the_data_plane_has_applied_it() {
+        use kube::runtime::controller::Action;
+        assert_eq!(super::next_check(true, true), Action::await_change());
+        assert_ne!(super::next_check(true, false), Action::await_change(), "resolved but not yet programmed: Programmed would stay False");
+        assert_ne!(super::next_check(false, false), Action::await_change());
+    }
+
     use super::*;
     use crate::ai_types::{AIProviderRef, AIRouteRule, AIRouteSpec};
     use crate::gateway_types::{HTTPPathMatchCRD, ParentReference};

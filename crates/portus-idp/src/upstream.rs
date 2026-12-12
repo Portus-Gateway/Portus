@@ -24,6 +24,8 @@ pub struct Discovery {
     pub userinfo_endpoint: Option<String>,
     #[serde(default)]
     pub end_session_endpoint: Option<String>,
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
 }
 
 struct Cached {
@@ -125,6 +127,25 @@ impl Upstreams {
         Ok((status, body))
     }
 
+    /// Revoke an upstream refresh token at its revocation endpoint (RFC 7009)
+    /// as the upstream's client.
+    pub async fn revoke(&self, up: &Upstream, token: &str) -> Result<(), String> {
+        let cached = self.load(&up.issuer, false).await?;
+        let url = cached.discovery.revocation_endpoint.as_deref().ok_or("the upstream advertises no revocation_endpoint")?;
+        let resp = self
+            .http
+            .post(url)
+            .basic_auth(form_encode(&up.client_id), Some(form_encode(&up.client_secret)))
+            .form(&[("token", token), ("token_type_hint", "refresh_token")])
+            .send()
+            .await
+            .map_err(|e| format!("upstream revocation endpoint: {e}"))?;
+        match resp.status() {
+            s if s.is_success() => Ok(()),
+            s => Err(format!("upstream revocation endpoint answered HTTP {s}")),
+        }
+    }
+
     /// Verify an ID token, once more with refetched keys if they may have
     /// rotated since they were cached.
     async fn verified_id_token(&self, cached: &Cached, up: &Upstream, token: &str, nonce: Option<&str>, now: u64) -> Result<serde_json::Map<String, Value>, String> {
@@ -222,21 +243,7 @@ impl Upstreams {
             Some(at) => (self.access_token_claims(&cached, up, at, &sub, now).await, self.userinfo(&cached, at, &sub).await),
             None => (serde_json::Map::new(), None),
         };
-        let logout_hint = match &up.logout {
-            None => None,
-            Some(UpstreamLogout::EndSession) => Some(id_token.to_string()),
-            Some(UpstreamLogout::Redirect { session_id_claim, .. }) => {
-                let from_access = match body.get("access_token").and_then(Value::as_str) {
-                    Some(at) => self.verified_access_token(&cached, up, at, &sub, now).await,
-                    None => serde_json::Map::new(),
-                };
-                let sid = from_access.get(session_id_claim).or_else(|| claims.get(session_id_claim)).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-                if sid.is_none() {
-                    log::warn!("upstream {}: the login carries no {session_id_claim:?} claim; logout will not end the upstream session", up.issuer);
-                }
-                sid
-            }
-        };
+        let logout_hint = up.logout.as_ref().map(|UpstreamLogout::EndSession| id_token.to_string());
         merge_sources(up, &mut claims, from_access, info);
         let auth_time = claims.get("auth_time").and_then(Value::as_u64);
         let refresh_token = body.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
@@ -360,9 +367,6 @@ pub fn logout_url(d: &Discovery, up: &Upstream, hint: Option<&str>, return_to: &
             d.end_session_endpoint.as_deref()?,
             vec![("id_token_hint", hint), ("client_id", up.client_id.as_str()), ("post_logout_redirect_uri", return_to)],
         ),
-        UpstreamLogout::Redirect { url, session_id_param, return_to_param, .. } => {
-            (url.as_str(), vec![(session_id_param.as_str(), hint), (return_to_param.as_str(), return_to)])
-        }
     };
     let sep = if base.contains('?') { '&' } else { '?' };
     Some(format!("{base}{sep}{}", serde_urlencoded::to_string(params).ok()?))
@@ -408,6 +412,7 @@ mod tests {
             jwks_uri: "https://up/keys".into(),
             userinfo_endpoint: None,
             end_session_endpoint: None,
+            revocation_endpoint: None,
         };
         let mut up = Upstream { issuer: "https://up".into(), client_id: "c id".into(), client_secret: "s".into(), revalidate: true, scopes: Vec::new(), access_token_claims: Vec::new(), userinfo_claims: Vec::new(), access_token_audience: None, logout: None };
         let back = "https://login.example.com/logout/callback";
@@ -420,16 +425,6 @@ mod tests {
             Some("https://up/logout?tenant=a&id_token_hint=id.tok.en&client_id=c+id&post_logout_redirect_uri=https%3A%2F%2Flogin.example.com%2Flogout%2Fcallback")
         );
         assert_eq!(logout_url(&d, &up, None, back), None, "a session with nothing to end it with");
-        up.logout = Some(UpstreamLogout::Redirect {
-            url: "https://api.workos.com/user_management/sessions/logout".into(),
-            session_id_claim: "sid".into(),
-            session_id_param: "session_id".into(),
-            return_to_param: "return_to".into(),
-        });
-        assert_eq!(
-            logout_url(&d, &up, Some("session_01J&x"), back).as_deref(),
-            Some("https://api.workos.com/user_management/sessions/logout?session_id=session_01J%26x&return_to=https%3A%2F%2Flogin.example.com%2Flogout%2Fcallback")
-        );
         assert_eq!(logout_url(&d, &up, Some(""), back), None);
     }
 
@@ -442,6 +437,7 @@ mod tests {
             jwks_uri: "https://up/keys".into(),
             userinfo_endpoint: None,
             end_session_endpoint: None,
+            revocation_endpoint: None,
         };
         let up = Upstream { issuer: "https://up".into(), client_id: "c id".into(), client_secret: "s".into(), revalidate: true, scopes: vec!["openid".into(), "email".into()], access_token_claims: Vec::new(), userinfo_claims: Vec::new(), access_token_audience: None, logout: None };
         let url = authorize_url(&d, &up, "https://login/callback", "st", "no", "ch", true, Some(0), Some("a@b"));

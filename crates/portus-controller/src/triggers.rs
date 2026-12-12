@@ -434,6 +434,17 @@ pub fn policies_for<K: PolicyRefs>(event: &Event, policies: &[Arc<K>]) -> Vec<Ob
     policies.iter().filter(|p| affected(p)).map(|p| ObjectRef::from_obj(p.as_ref())).collect()
 }
 
+/// AIProviders report Programmed from data plane acks, so every one is
+/// looked at again when an ack moves it; a minted credential's change wakes
+/// only its own provider.
+pub fn ai_providers_for(event: &Event, providers: &[Arc<crate::ai_types::AIProvider>]) -> Vec<ObjectRef<crate::ai_types::AIProvider>> {
+    match event {
+        Event::Programmed(_) => providers.iter().map(|p| ObjectRef::from_obj(p.as_ref())).collect(),
+        Event::AIProviderCredential(key) => vec![ObjectRef::new(&key.name).within(&key.namespace)],
+        _ => Vec::new(),
+    }
+}
+
 /// BackendTLSPolicy targets Services and reports ancestors from the routes that
 /// use them, so it also follows route changes naming one of its targets.
 pub fn backend_tls_policies_for(event: &Event, policies: &[Arc<BackendTLSPolicy>]) -> Vec<ObjectRef<BackendTLSPolicy>> {
@@ -508,6 +519,17 @@ mod tests {
         let mut v: Vec<String> = refs.into_iter().map(|r| format!("{}/{}", r.namespace.unwrap_or_default(), r.name)).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn ai_providers_wake_on_every_data_plane_ack_and_on_their_own_credential() {
+        let provider = |ns: &str, name: &str| {
+            Arc::new(crate::ai_types::AIProvider { metadata: meta(ns, name), spec: Default::default(), status: None })
+        };
+        let providers = vec![provider("apps", "deepwiki"), provider("tools", "docs")];
+        assert_eq!(names(ai_providers_for(&Event::Programmed(nn("infra", "gw")), &providers)), vec!["apps/deepwiki", "tools/docs"], "an ack can move any provider's Programmed");
+        assert_eq!(names(ai_providers_for(&Event::AIProviderCredential(nn("tools", "docs")), &providers)), vec!["tools/docs"]);
+        assert!(ai_providers_for(&Event::IdentityProvider(nn("portus", "login")), &providers).is_empty());
     }
 
     #[test]

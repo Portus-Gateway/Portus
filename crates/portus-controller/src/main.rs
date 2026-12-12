@@ -67,7 +67,7 @@ use crate::reconcilers::ReconcileContext;
 use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
 use crate::registry::{cache_then, controller, gone_map, spawn, spec_controller};
 use crate::store::{ConfigStore, Event, RouteKind};
-use crate::triggers::{backend_tls_policies_for, gateways_for, listener_sets_for, on_events, policies_for, routes_for, PolicyRefs, RouteRefs};
+use crate::triggers::{ai_providers_for, backend_tls_policies_for, gateways_for, listener_sets_for, on_events, policies_for, routes_for, PolicyRefs, RouteRefs};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -228,14 +228,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let hr_reader = spawn("HTTPRoute", route_controller::<HTTPRoute>(&client, &ctx.store), reconcile_http_route, ctx.clone(), Some(gone_route(|s| &s.http_routes, RouteKind::Http)));
     // AI gateway: providers (with a resolver keeping their endpoints fresh) and routes.
-    // A minted credential that was fetched, failed or expired rewrites its
-    // provider's status.
+    // Data plane acks and a minted credential that was fetched, failed or
+    // expired rewrite provider status.
     let aip_ctrl = spec_controller::<AIProvider>(&client);
     let aip_event_reader = aip_ctrl.store();
-    let aip_ctrl = aip_ctrl.reconcile_on(on_events(&ctx.store, aip_event_reader, |event, _reader| match event {
-        Event::AIProviderCredential(key) => vec![kube::runtime::reflector::ObjectRef::new(&key.name).within(&key.namespace)],
-        _ => Vec::new(),
-    }));
+    let aip_ctrl = aip_ctrl.reconcile_on(on_events(&ctx.store, aip_event_reader, |event, reader| ai_providers_for(event, &reader.state())));
     let aip_reader = spawn(
         "AIProvider",
         aip_ctrl,

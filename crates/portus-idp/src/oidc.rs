@@ -812,7 +812,7 @@ fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_
         Ok(CodeUse::Reused { jtis, family }) => {
             METRICS.code_replays.inc();
             log::warn!("{}: authorization code replayed; revoking {} token(s) and the refresh family it produced", p.cfg.key, jtis.len());
-            let revoked = app.store.revoke(&jtis).and_then(|()| family.map_or(Ok(()), |f| app.store.revoke_family(&f)));
+            let revoked = app.store.revoke(&jtis).and_then(|()| family.map_or(Ok(()), |f| app.store.revoke_family(&f).map(drop)));
             if let Err(e) = revoked {
                 log::error!("{}: {e}", p.cfg.key);
             }
@@ -990,7 +990,15 @@ async fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> R
             Ok(Some((family, owner))) if owner == client_id => {
                 METRICS.revocations.with_label_values(&["refresh_token"]).inc();
                 log::info!("{}: client {} revoked a refresh family", p.cfg.key, client_id);
-                app.store.revoke_family(&family)
+                match app.store.revoke_family(&family) {
+                    Ok(upstream) => {
+                        if let Some(t) = upstream.as_deref().and_then(|s| p.open(s)) {
+                            revoke_upstream(app, p, &t).await;
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Ok(_) => Ok(()),
             Err(e) => Err(e),
@@ -999,6 +1007,18 @@ async fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> R
     match result {
         Ok(()) => json_response(StatusCode::OK, &json!({})),
         Err(e) => server_error(p, &e),
+    }
+}
+
+/// Revoke the upstream refresh token a revoked family held (RFC 7009), so the
+/// upstream's grant ends too. Best effort: the family is already revoked here.
+async fn revoke_upstream(app: &App, p: &ProviderRt, token: &str) {
+    match app.upstreams.revoke(&p.cfg.upstream, token).await {
+        Ok(()) => {
+            METRICS.revocations.with_label_values(&["upstream_refresh_token"]).inc();
+            log::info!("{}: revoked the upstream refresh token", p.cfg.key);
+        }
+        Err(e) => log::warn!("{}: upstream refresh token not revoked: {e}", p.cfg.key),
     }
 }
 
@@ -1225,6 +1245,8 @@ mod tests {
         /// Like WorkOS: the access token is a JWT for another audience
         /// carrying these claims (and `sub`, unless they name one).
         access_claims: Option<Value>,
+        /// Tokens revoked at the upstream's revocation endpoint.
+        revoked: Vec<String>,
     }
 
     /// An upstream OpenID provider on a real port. Its "code" is the claims
@@ -1240,7 +1262,7 @@ mod tests {
         let disc = json!({
             "issuer": base, "authorization_endpoint": format!("{base}/auth"), "token_endpoint": format!("{base}/token"),
             "jwks_uri": format!("{base}/keys"), "userinfo_endpoint": format!("{base}/userinfo"),
-            "end_session_endpoint": format!("{base}/end-session"),
+            "end_session_endpoint": format!("{base}/end-session"), "revocation_endpoint": format!("{base}/revoke"),
         });
         let jwks = signer.jwks_json.clone();
         let (s2, b2) = (signer.clone(), base.clone());
@@ -1248,6 +1270,22 @@ mod tests {
             .route("/.well-known/openid-configuration", get(move || { let d = disc.clone(); async move { axum::Json(d) } }))
             .route("/keys", get(move || { let j = jwks.clone(); async move { ([(header::CONTENT_TYPE, "application/json")], j) } }))
             .route("/userinfo", get(|| async { axum::Json(json!({ "sub": "alice", "phone_number": "+1 555 0100" })) }))
+            .route("/revoke", post({
+                let ctl = ctl.clone();
+                move |headers: HeaderMap, body: String| {
+                    let ctl = ctl.clone();
+                    async move {
+                        let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                        if auth != format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("up-client:up-secret")) {
+                            return StatusCode::UNAUTHORIZED;
+                        }
+                        let form = params(&body).unwrap();
+                        assert_eq!(form.get("token_type_hint").map(String::as_str), Some("refresh_token"));
+                        ctl.lock().unwrap().revoked.push(form["token"].clone());
+                        StatusCode::OK
+                    }
+                }
+            }))
             // Tests get ID-JAGs signed by the upstream here: the body is the claims.
             .route("/sign-jag", post({
                 let signer = signer.clone();
@@ -1787,10 +1825,17 @@ mod tests {
         let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), &format!("token={}&token_type_hint=access_token", tokens["access_token"].as_str().unwrap())).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(userinfo_status(&h, &tokens["access_token"]).await, StatusCode::UNAUTHORIZED);
+        assert!(h.ctl.lock().unwrap().revoked.is_empty(), "nothing goes upstream for an access token or another client's token");
         let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), &format!("token={}", rt(&tokens))).await;
         assert_eq!(status, StatusCode::OK);
         let (status, _) = refresh(&h, &rt(&tokens), "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let revoked = h.ctl.lock().unwrap().revoked.clone();
+        assert_eq!(revoked.len(), 1, "the upstream refresh token the family held is revoked there");
+        assert!(revoked[0].starts_with("rt1."), "{revoked:?}");
+        let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), &format!("token={}", rt(&tokens))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.ctl.lock().unwrap().revoked.len(), 1, "a second revocation sends nothing upstream");
 
         let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), "token=never-issued").await;
         assert_eq!(status, StatusCode::OK, "unknown tokens are not an error (RFC 7009 §2.2)");
@@ -1885,25 +1930,12 @@ mod tests {
         let (status, _, _) = h.get("/logout/callback", &format!("{returning}A")).await;
         assert_eq!(status, StatusCode::OK, "a cookie that does not open goes nowhere");
 
-        // A provider's own logout URL, given the session id from the access token (WorkOS).
-        let workos = || UpstreamLogout::Redirect {
-            url: "https://api.workos.example/user_management/sessions/logout".into(),
-            session_id_claim: "sid".into(),
-            session_id_param: "session_id".into(),
-            return_to_param: "return_to".into(),
-        };
-        let h = Harness::new(|p| p.upstream.logout = Some(workos())).await;
-        h.ctl.lock().unwrap().access_claims = Some(json!({ "sid": "session_01J&x" }));
+        // A session from before the setting holds no upstream ID token: only ours ends.
         let (_, session) = login(&h, &authorize_path(""), alice()).await;
-        let (status, headers, _) = h.get("/logout", &session).await;
-        assert_eq!(status, StatusCode::FOUND);
-        assert_eq!(location(&headers), format!("https://api.workos.example/user_management/sessions/logout?session_id=session_01J%26x&return_to={back_here}"));
-        let (status, _, body) = h.get("/logout/callback", &cookies(&headers)).await;
-        assert_eq!((status, body.contains("logged out")), (StatusCode::OK, true), "no application asked: the page");
-
-        // The login carried no session id: only our session ends, as before.
-        let h = Harness::new(|p| p.upstream.logout = Some(workos())).await;
-        let (_, session) = login(&h, &authorize_path(""), alice()).await;
+        let sid = session.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap();
+        let mut old = h.app.store.session(sid, "portus/corp", now()).unwrap().unwrap();
+        old.upstream_logout = None;
+        h.app.store.put_session(sid, &old).unwrap();
         let (status, headers, body) = h.get("/logout", &session).await;
         assert_eq!((status, body.contains("logged out")), (StatusCode::OK, true));
         assert!(!cookies(&headers).contains("pidp-logout-"));

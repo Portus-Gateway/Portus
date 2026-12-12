@@ -115,35 +115,9 @@ pub fn split_url(url: &str) -> Option<(String, String)> {
 
 /// `upstream.oidc.logout`, validated.
 fn upstream_logout(l: &crate::idp_types::UpstreamLogoutSpec) -> Result<portus_types::idp::UpstreamLogout, String> {
-    let set = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
     match l.type_.as_str() {
-        "EndSession" => {
-            if [&l.url, &l.session_id_claim, &l.session_id_param, &l.return_to_param].iter().any(|v| set(v).is_some()) {
-                return Err("upstream.oidc.logout: EndSession takes no url or parameters (the upstream's discovery names its end_session_endpoint)".into());
-            }
-            Ok(portus_types::idp::UpstreamLogout::EndSession)
-        }
-        "Redirect" => {
-            let url = set(&l.url).ok_or("upstream.oidc.logout: Redirect needs url")?;
-            if !url.starts_with("https://") || url.contains('#') {
-                return Err(format!("upstream.oidc.logout.url {url:?} must be an https URL without a fragment"));
-            }
-            let param = |v: &Option<String>, default: &str, field: &str| -> Result<String, String> {
-                let p = set(v).unwrap_or_else(|| default.to_string());
-                if p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
-                    Ok(p)
-                } else {
-                    Err(format!("upstream.oidc.logout.{field} {p:?} must be letters, digits, _, - or ."))
-                }
-            };
-            Ok(portus_types::idp::UpstreamLogout::Redirect {
-                url,
-                session_id_claim: param(&l.session_id_claim, "sid", "sessionIDClaim")?,
-                session_id_param: param(&l.session_id_param, "session_id", "sessionIDParam")?,
-                return_to_param: param(&l.return_to_param, "return_to", "returnToParam")?,
-            })
-        }
-        other => Err(format!("upstream.oidc.logout.type must be EndSession or Redirect, not {other:?}")),
+        "EndSession" => Ok(portus_types::idp::UpstreamLogout::EndSession),
+        other => Err(format!("upstream.oidc.logout.type must be EndSession, not {other:?}")),
     }
 }
 
@@ -768,36 +742,18 @@ mod tests {
     }
 
     #[test]
-    fn upstream_logout_takes_endsession_bare_and_redirect_with_https_and_defaults() {
+    fn upstream_logout_takes_endsession_only() {
         use crate::idp_types::UpstreamLogoutSpec;
         use portus_types::idp::UpstreamLogout;
-        let with = |l: UpstreamLogoutSpec| {
+        let with = |t: &str| {
             let mut s = spec();
-            s.upstream.oidc.logout = Some(l);
+            s.upstream.oidc.logout = Some(UpstreamLogoutSpec { type_: t.into() });
             validate(&s)
         };
         assert_eq!(validate(&spec()).unwrap().upstream_logout, None);
-        assert_eq!(with(UpstreamLogoutSpec { type_: "EndSession".into(), ..Default::default() }).unwrap().upstream_logout, Some(UpstreamLogout::EndSession));
-        let workos = UpstreamLogoutSpec { type_: "Redirect".into(), url: Some("https://api.workos.com/user_management/sessions/logout".into()), ..Default::default() };
-        assert_eq!(
-            with(workos.clone()).unwrap().upstream_logout,
-            Some(UpstreamLogout::Redirect {
-                url: "https://api.workos.com/user_management/sessions/logout".into(),
-                session_id_claim: "sid".into(),
-                session_id_param: "session_id".into(),
-                return_to_param: "return_to".into(),
-            })
-        );
-        for (bad, why) in [
-            (UpstreamLogoutSpec { type_: "EndSession".into(), url: Some("https://x".into()), ..Default::default() }, "EndSession takes no url"),
-            (UpstreamLogoutSpec { type_: "Redirect".into(), ..Default::default() }, "needs url"),
-            (UpstreamLogoutSpec { url: Some("http://api.workos.com/logout".into()), ..workos.clone() }, "https"),
-            (UpstreamLogoutSpec { session_id_param: Some("a&b".into()), ..workos.clone() }, "letters, digits"),
-            (UpstreamLogoutSpec { type_: "Saml".into(), ..Default::default() }, "EndSession or Redirect"),
-        ] {
-            let e = with(bad).unwrap_err();
-            assert!(e.contains(why), "{e}");
-        }
+        assert_eq!(with("EndSession").unwrap().upstream_logout, Some(UpstreamLogout::EndSession));
+        let e = with("Redirect").unwrap_err();
+        assert!(e.contains("must be EndSession"), "{e}");
     }
 
     #[test]

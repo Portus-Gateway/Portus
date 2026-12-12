@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-12
+
+### Added
+- `/revoke` of a refresh token also revokes the upstream refresh token its family held, at the upstream's `revocation_endpoint` (RFC 7009), so the upstream's grant ends too. Best effort: the family is revoked at the issuer whatever the upstream answers.
+
+### Fixed
+- AIProvider and AIRoute `Programmed` stayed `False` ("Waiting for data plane to apply configuration") while serving: they were evaluated before the data plane acknowledged and never again. Providers now follow data plane acknowledgements; routes are checked again until programmed.
+
+### Removed
+- `upstream.oidc.logout.type: Redirect` (0.7.4). For WorkOS Connect sign-ins the `sid` claim names a consent, not an AuthKit session, so the logout URL never returned to the issuer. `EndSession` remains. For providers without upstream logout, have the application send `prompt=login` on the next sign-in.
+
 ## [0.7.4] - 2026-12-11
 
 ### Added

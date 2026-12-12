@@ -295,12 +295,15 @@ impl Store {
     }
 
     /// End a family: its refresh tokens stop working, and so does userinfo
-    /// for the access tokens it produced.
-    pub fn revoke_family(&self, family: &str) -> R<()> {
+    /// for the access tokens it produced. Returns the upstream refresh token
+    /// it held (sealed), now forgotten here, so the caller can revoke it there.
+    pub fn revoke_family(&self, family: &str) -> R<Option<String>> {
         self.with(|db| {
+            let upstream: Option<String> =
+                db.query_row("SELECT upstream_refresh FROM families WHERE family = ?1", params![family], |r| r.get(0)).optional()?.flatten();
             db.execute("UPDATE families SET revoked = 1, upstream_refresh = NULL WHERE family = ?1", params![family])?;
             db.execute("UPDATE grants SET revoked = 1 WHERE family = ?1", params![family])?;
-            Ok(())
+            Ok(upstream)
         })
     }
 
@@ -500,11 +503,12 @@ mod tests {
     #[test]
     fn revoking_a_family_stops_its_refresh_tokens_and_access_tokens() {
         let s = Store::memory().unwrap();
-        s.put_family("fam", 100, None, "rt1", &rgrant()).unwrap();
+        s.put_family("fam", 100, Some("sealed-up"), "rt1", &rgrant()).unwrap();
         let g = Grant { provider: "p".into(), scope: "openid".into(), claims: serde_json::json!({"sub": "u"}), expires: 100 };
         s.put_grant("j1", &g, Some("fam")).unwrap();
         s.put_grant("j2", &g, None).unwrap();
-        s.revoke_family("fam").unwrap();
+        assert_eq!(s.revoke_family("fam").unwrap().as_deref(), Some("sealed-up"), "the upstream token is handed back once");
+        assert_eq!(s.revoke_family("fam").unwrap(), None);
         assert_eq!(s.peek_refresh("rt1", 10).unwrap(), RefreshState::Unknown);
         assert_eq!(s.grant("j1", 10).unwrap(), None);
         assert!(s.grant("j2", 10).unwrap().is_some(), "another family's token is untouched");
