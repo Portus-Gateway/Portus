@@ -171,7 +171,7 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
             _ => Arc::from(Vec::new()),
         },
     };
-    Some(Verified { info, exp, chain: crate::jwt::acting_chain(&claims), binding: Binding::of(&claims) })
+    Some(Verified { info, exp, chain: crate::jwt::acting_chain(&claims), iat: crate::jwt::issued_at(&claims), binding: Binding::of(&claims) })
 }
 
 /// A stable id for (issuer, subject) that fits the ledger's signed 64-bit
@@ -192,6 +192,7 @@ struct Verified {
     info: KeyInfo,
     exp: u64,
     chain: Vec<Arc<str>>,
+    iat: u64,
     binding: Binding,
 }
 
@@ -214,7 +215,7 @@ impl TokenCache {
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some(hit) = self.entries.get(&hash) {
             if hit.exp > now_unix_secs {
-                let usable = !jwks.denies(&policy.issuer, &hit.chain) && hit.binding.holds(client_cert);
+                let usable = !jwks.denies(&policy.issuer, &hit.chain, hit.iat) && hit.binding.holds(client_cert);
                 return usable.then(|| hit.info.clone());
             }
             drop(hit);

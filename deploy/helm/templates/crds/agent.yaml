@@ -59,6 +59,10 @@ spec:
                       spiffeID:
                         type: string
                         maxLength: 2048
+                      revokedBefore:
+                        type: string
+                        format: date-time
+                        description: "With spiffeID: certificates issued (NotBefore) before this RFC 3339 time no longer log in, and the Agent's tokens issued before it are refused at once. Set it to revoke a stolen or leaked workload key."
                 audiences:
                   type: array
                   description: Resources (absolute URIs) its tokens may be for; agent:<namespace>/<name> lets it hand a delegated token on to that agent.

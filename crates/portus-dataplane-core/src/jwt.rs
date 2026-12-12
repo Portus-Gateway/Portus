@@ -20,6 +20,16 @@ struct IssuerKeys {
     keys: Vec<(Option<String>, Algorithm, DecodingKey)>,
     /// Subjects refused before their tokens expire (disabled Agents).
     denied: Vec<Arc<str>>,
+    /// Subjects whose tokens issued before a cut-off (unix seconds) are
+    /// refused (Agents with a revoked workload certificate).
+    cutoffs: Vec<(Arc<str>, u64)>,
+}
+
+impl IssuerKeys {
+    /// Whether a token speaking for `chain`, issued at `iat`, is refused.
+    fn refuses(&self, chain: &[Arc<str>], iat: u64) -> bool {
+        chain.iter().any(|c| self.denied.contains(c) || self.cutoffs.iter().any(|(s, cut)| s == c && iat < *cut))
+    }
 }
 
 /// Every issuer's keys, as the config or key snapshot carried them.
@@ -36,8 +46,14 @@ impl Jwks {
 
     /// As [`Self::from_entries`], with each issuer's denied subjects.
     pub fn from_issuers<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>) -> Self {
+        Self::from_issuer_rules(entries.into_iter().map(|(i, j, d)| (i, j, d, &[][..])))
+    }
+
+    /// As [`Self::from_issuers`], with each issuer's subject cut-offs:
+    /// `(subject, unix seconds)`, tokens issued before it refused.
+    pub fn from_issuer_rules<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str, &'a [String], &'a [(String, u64)])>) -> Self {
         let mut issuers = HashMap::new();
-        for (issuer, json, denied) in entries {
+        for (issuer, json, denied, cutoffs) in entries {
             let Ok(set) = serde_json::from_str::<JwkSet>(json) else {
                 log::warn!("issuer {issuer}: JWKS is not valid JSON, its tokens will be refused");
                 continue;
@@ -62,7 +78,14 @@ impl Jwks {
                     Some((jwk.common.key_id.clone(), alg, key))
                 })
                 .collect();
-            issuers.insert(Arc::from(issuer), IssuerKeys { keys, denied: denied.iter().map(|d| Arc::from(d.as_str())).collect() });
+            issuers.insert(
+                Arc::from(issuer),
+                IssuerKeys {
+                    keys,
+                    denied: denied.iter().map(|d| Arc::from(d.as_str())).collect(),
+                    cutoffs: cutoffs.iter().map(|(s, c)| (Arc::from(s.as_str()), *c)).collect(),
+                },
+            );
         }
         Self { issuers }
     }
@@ -71,9 +94,10 @@ impl Jwks {
         self.issuers.len()
     }
 
-    /// Whether `issuer` refuses any subject in `chain` (see [`acting_chain`]).
-    pub fn denies(&self, issuer: &str, chain: &[Arc<str>]) -> bool {
-        self.issuers.get(issuer).is_some_and(|k| !k.denied.is_empty() && chain.iter().any(|c| k.denied.contains(c)))
+    /// Whether `issuer` refuses a token speaking for `chain` (see
+    /// [`acting_chain`]) issued at `iat`.
+    pub fn denies(&self, issuer: &str, chain: &[Arc<str>], iat: u64) -> bool {
+        self.issuers.get(issuer).is_some_and(|k| k.refuses(chain, iat))
     }
 
     /// Whether this set has keys for `issuer`.
@@ -128,10 +152,15 @@ pub fn verify_claims(token: &str, issuer: &str, audiences: &[impl ToString], jwk
     if exp <= now_unix_secs {
         return None;
     }
-    if !keys.denied.is_empty() && acting_chain(&claims).iter().any(|c| keys.denied.contains(c)) {
+    if keys.refuses(&acting_chain(&claims), issued_at(&claims)) {
         return None;
     }
     Some((claims, exp))
+}
+
+/// A token's `iat`; 0 (before any cut-off) when it has none.
+pub fn issued_at(claims: &Claims) -> u64 {
+    claims.get("iat").and_then(|v| v.as_u64()).unwrap_or(0)
 }
 
 /// Who a token speaks for: its `sub`, then each actor in its (nested)
@@ -255,6 +284,7 @@ struct CachedToken {
     exp: u64,
     issuer: Arc<str>,
     chain: Vec<Arc<str>>,
+    iat: u64,
     binding: Binding,
 }
 
@@ -290,7 +320,7 @@ impl JwtAuth {
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some(hit) = self.cache.get(&hash) {
             if hit.exp > now_unix_secs {
-                let usable = !jwks.denies(&hit.issuer, &hit.chain) && hit.binding.holds(client_cert);
+                let usable = !jwks.denies(&hit.issuer, &hit.chain, hit.iat) && hit.binding.holds(client_cert);
                 return if usable { Ok(Arc::clone(&hit.headers)) } else { Err(JwtRefusal::Invalid) };
             }
             drop(hit);
@@ -319,6 +349,7 @@ impl JwtAuth {
             exp,
             issuer: Arc::clone(&provider.issuer),
             chain: acting_chain(&claims),
+            iat: issued_at(&claims),
             binding,
         };
         self.cache.insert(hash, cached);
@@ -362,8 +393,29 @@ mod deny_tests {
         assert!(verify_claims(&own, iss, none, &set, now()).is_none());
         let nested = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60, "act": { "sub": "agent:apps/good", "act": { "sub": "agent:apps/rogue" } } }));
         assert!(verify_claims(&nested, iss, none, &set, now()).is_none());
-        assert!(set.denies(iss, &[Arc::from("agent:apps/rogue")]));
-        assert!(!set.denies("https://other", &[Arc::from("agent:apps/rogue")]));
+        assert!(set.denies(iss, &[Arc::from("agent:apps/rogue")], now()));
+        assert!(!set.denies("https://other", &[Arc::from("agent:apps/rogue")], now()));
+    }
+
+    #[test]
+    fn an_agent_s_tokens_issued_before_its_cut_off_are_refused_even_when_cached() {
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://login.example.com";
+        let none: &[String] = &[];
+        let cut = now() - 10;
+        let cutoffs = vec![("agent:apps/expert".to_string(), cut)];
+        let open = Jwks::from_issuers([(iss, jwks.as_str(), none)]);
+        let revoked = Jwks::from_issuer_rules([(iss, jwks.as_str(), none, cutoffs.as_slice())]);
+        let auth = auth_for(iss);
+        let old = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/expert", "iat": cut - 1, "exp": now() + 60 }));
+        let fresh = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/expert", "iat": cut, "exp": now() + 60 }));
+        let held = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "iat": cut - 1, "exp": now() + 60, "act": { "sub": "agent:apps/expert" } }));
+        let other = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/other", "iat": cut - 1, "exp": now() + 60 }));
+        assert!(auth.authenticate(Some(&bearer(&old)), None, &open, now()).is_ok(), "cached before the revocation");
+        assert_eq!(auth.authenticate(Some(&bearer(&old)), None, &revoked, now()).unwrap_err(), JwtRefusal::Invalid, "the cache hit is refused");
+        assert!(auth.authenticate(Some(&bearer(&fresh)), None, &revoked, now()).is_ok(), "issued at the cut-off: after the new certificate");
+        assert!(auth.authenticate(Some(&bearer(&held)), None, &revoked, now()).is_err(), "a user's token the agent held from before");
+        assert!(auth.authenticate(Some(&bearer(&other)), None, &revoked, now()).is_ok(), "another agent");
     }
 
     fn auth_for(iss: &str) -> JwtAuth {

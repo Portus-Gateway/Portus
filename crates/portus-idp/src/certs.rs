@@ -81,14 +81,22 @@ pub fn workload_roots(pems: &[String]) -> (Option<Arc<dyn ClientCertVerifier>>, 
     }
 }
 
-/// The SPIFFE ids of `cert`'s leaf, once its chain verifies under `roots`
-/// for client authentication now.
-pub fn spiffe_ids(roots: &dyn ClientCertVerifier, cert: &Presented) -> Result<Vec<String>, String> {
+/// What a verified workload certificate says.
+pub struct Leaf {
+    pub spiffe_ids: Vec<String>,
+    /// Its NotBefore, unix seconds.
+    pub not_before: i64,
+}
+
+/// The SPIFFE ids and NotBefore of `cert`'s leaf, once its chain verifies
+/// under `roots` for client authentication now.
+pub fn leaf(roots: &dyn ClientCertVerifier, cert: &Presented) -> Result<Leaf, String> {
     let (leaf, intermediates) = cert.chain.split_first().ok_or("no certificate")?;
     roots.verify_client_cert(leaf, intermediates, UnixTime::now()).map_err(|e| format!("certificate does not verify: {e}"))?;
     let (_, parsed) = x509_parser::parse_x509_certificate(leaf.as_ref()).map_err(|e| format!("certificate does not parse: {e}"))?;
+    let not_before = parsed.validity().not_before.timestamp();
     let san = parsed.subject_alternative_name().map_err(|e| format!("subjectAltName: {e}"))?;
-    Ok(san
+    let spiffe_ids = san
         .map(|s| {
             s.value
                 .general_names
@@ -99,7 +107,8 @@ pub fn spiffe_ids(roots: &dyn ClientCertVerifier, cert: &Presented) -> Result<Ve
                 })
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default();
+    Ok(Leaf { spiffe_ids, not_before })
 }
 
 #[cfg(test)]
@@ -126,7 +135,13 @@ pub(crate) mod tests {
         /// A client certificate for `spiffe_id`, as [`CLIENT_CERT_HEADER`]
         /// carries it.
         pub(crate) fn header_for(&self, spiffe_id: &str) -> String {
+            self.header_issued(spiffe_id, (2020, 1, 1))
+        }
+
+        /// As [`Self::header_for`], issued (NotBefore) on this date.
+        pub(crate) fn header_issued(&self, spiffe_id: &str, (y, m, d): (i32, u8, u8)) -> String {
             let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.not_before = rcgen::date_time_ymd(y, m, d);
             params.subject_alt_names = vec![SanType::URI(spiffe_id.try_into().unwrap())];
             params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
             let key = KeyPair::generate().unwrap();
@@ -148,10 +163,10 @@ pub(crate) mod tests {
         let roots = roots.unwrap();
         let cert = presented(&headers(&ca.header_for("spiffe://example.org/ns/apps/sa/helper"))).unwrap();
         assert_eq!(cert.thumbprint.len(), 43);
-        assert_eq!(spiffe_ids(roots.as_ref(), &cert).unwrap(), ["spiffe://example.org/ns/apps/sa/helper"]);
+        assert_eq!(leaf(roots.as_ref(), &cert).unwrap().spiffe_ids, ["spiffe://example.org/ns/apps/sa/helper"]);
         let stranger = Ca::new();
         let other = presented(&headers(&stranger.header_for("spiffe://example.org/ns/apps/sa/helper"))).unwrap();
-        assert!(spiffe_ids(roots.as_ref(), &other).is_err(), "issued by a CA this provider does not trust");
+        assert!(leaf(roots.as_ref(), &other).is_err(), "issued by a CA this provider does not trust");
     }
 
     #[test]

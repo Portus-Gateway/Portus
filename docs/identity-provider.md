@@ -373,7 +373,7 @@ kind: IdentityProvider
 spec:
   workloadCertificates:
     caCertificateRefs:
-      - {kind: ClusterTrustBundle, name: agentkit-workload-ca}
+      - {kind: ClusterTrustBundle, name: workload-ca}
       - {kind: ConfigMap, name: workload-ca}   # key ca.crt, in the IdentityProvider's namespace
 ```
 
@@ -393,6 +393,23 @@ certificate (see below). The CA references are re-read every 10 minutes; one
 that does not resolve sets `ResolvedRefs=False` and stops certificate logins
 until it does, without affecting anything else. The Gateway listener must ask
 for client certificates (see below).
+
+Workload certificates usually carry no revocation list. To revoke a stolen
+or leaked key, set `revokedBefore` on the workload. Its value is the time the
+key was revoked, and the workload then gets a new certificate:
+
+```yaml
+  workloads:
+    - spiffeID: spiffe://example.org/ns/support/sa/triage
+      revokedBefore: "2026-12-12T20:31:00Z"
+```
+
+A certificate issued (`NotBefore`) before that time no longer logs in, and
+the change takes effect as soon as the controller sees it.
+Tokens the Agent got before it are refused at once: by data planes (as its
+`sub` or anywhere in an `act` chain, including cached tokens) and by
+portus-idp when exchanged on. A token names the Agent, not the workload, so
+the cut-off ends the older tokens of all its workloads; they log in again.
 
 ### Acting for a user
 

@@ -285,6 +285,11 @@ pub struct AgentWorkload {
     /// IdentityProvider's `workloadCertificates`, logs in with it alone.
     #[serde(rename = "spiffeID", default, skip_serializing_if = "Option::is_none")]
     pub spiffe_id: Option<String>,
+    /// With spiffeID: certificates issued (NotBefore) before this RFC 3339
+    /// time no longer log in, and the Agent's tokens issued before it are
+    /// refused. Set it to revoke a stolen or leaked workload key.
+    #[serde(rename = "revokedBefore", default, skip_serializing_if = "Option::is_none")]
+    pub revoked_before: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

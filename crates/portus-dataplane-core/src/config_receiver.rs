@@ -896,6 +896,12 @@ fn jwt_auth_from_proto(jwt: &portus_types::JwtAuthConfig) -> crate::jwt::JwtAuth
     crate::jwt::JwtAuth::new(providers)
 }
 
+/// Every issuer's keys with its denied subjects and subject cut-offs.
+pub fn jwks_from_proto(issuer_keys: &[portus_types::IssuerKeys]) -> crate::jwt::Jwks {
+    let cutoffs: Vec<Vec<(String, u64)>> = issuer_keys.iter().map(|k| k.revoked_before.iter().map(|c| (c.subject.clone(), c.issued_before)).collect()).collect();
+    crate::jwt::Jwks::from_issuer_rules(issuer_keys.iter().zip(&cutoffs).map(|(k, c)| (k.issuer.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice(), c.as_slice())))
+}
+
 /// MCP federations as the stack fans out to them; members keep the pool key
 /// and the fixed headers, the pool itself comes from the snapshot's `lbs`.
 pub fn build_federations_from_proto(federations: &[portus_types::McpFederation]) -> HashMap<Arc<str>, Arc<crate::ai::federation::Federation>> {
@@ -1686,7 +1692,7 @@ pub fn apply_config(mut config: portus_types::CompiledConfig, state: &ProxyState
         lb_signatures: new_lb_signatures,
         federations: build_federations_from_proto(&config.mcp_federations),
         budget_policies: budget_policies_from_proto(&config.routes),
-        jwks: Arc::new(crate::jwt::Jwks::from_issuers(config.issuer_keys.iter().map(|k| (k.issuer.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice())))),
+        jwks: Arc::new(jwks_from_proto(&config.issuer_keys)),
     }));
     state.l4_config.store(Arc::new(new_l4));
 

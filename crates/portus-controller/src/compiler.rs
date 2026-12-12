@@ -1261,6 +1261,7 @@ fn compile_issuer_keys(store: &ConfigStore, routes: &[RouteConfig], listeners: &
             issuer: issuer.to_string(),
             jwks_json: store.issuer_keys.get(issuer).and_then(|k| k.jwks_json.clone()).unwrap_or_default(),
             denied_subjects: denied_agents(store, issuer),
+            revoked_before: revoked_agents(store, issuer),
         })
         .collect()
 }
@@ -1276,6 +1277,20 @@ fn denied_agents(store: &ConfigStore, issuer: &str) -> Vec<String> {
         .collect();
     denied.sort();
     denied
+}
+
+/// Enabled Agents of the IdentityProvider serving `issuer` with a revoked
+/// workload certificate: data planes refuse their tokens issued before the
+/// cut-off, sorted.
+fn revoked_agents(store: &ConfigStore, issuer: &str) -> Vec<portus_types::SubjectCutoff> {
+    let mut revoked: Vec<portus_types::SubjectCutoff> = store
+        .agents
+        .iter()
+        .filter(|a| a.enabled && store.identity_providers.get(&a.identity_provider).is_some_and(|i| i.issuer == issuer))
+        .filter_map(|a| a.agent.tokens_revoked_before().map(|issued_before| portus_types::SubjectCutoff { subject: a.agent.id.clone(), issued_before }))
+        .collect();
+    revoked.sort_by(|a, b| a.subject.cmp(&b.subject));
+    revoked
 }
 
 /// A listener's `filters.requests` as the data plane runs them: ExternalAuth
@@ -2698,6 +2713,29 @@ mod tests {
         store.agents.insert(NamespacedName { namespace: "apps".into(), name: "x".into() }, AgentState { identity_provider: other, ..agent("x", false) });
         assert_eq!(denied_agents(&store, "https://login.example.com"), vec!["agent:apps/off".to_string()]);
         assert!(denied_agents(&store, "https://elsewhere.example.com").is_empty());
+    }
+
+    #[test]
+    fn an_agent_with_a_revoked_workload_certificate_carries_its_cut_off_to_the_data_planes() {
+        use crate::store::{AgentState, IdentityProviderState};
+        let store = empty_store();
+        let idp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
+        store.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
+        let agent = |name: &str, enabled: bool, cutoffs: &[(&str, u64)]| AgentState {
+            identity_provider: idp.clone(),
+            agent: portus_types::idp::Agent {
+                id: format!("agent:apps/{name}"),
+                revoked_before: cutoffs.iter().map(|(id, t)| (id.to_string(), *t)).collect(),
+                ..Default::default()
+            },
+            enabled,
+        };
+        store.agents.insert(NamespacedName { namespace: "apps".into(), name: "expert".into() }, agent("expert", true, &[("spiffe://td/ns/apps/sa/a", 100), ("spiffe://td/ns/apps/sa/b", 200)]));
+        store.agents.insert(NamespacedName { namespace: "apps".into(), name: "clean".into() }, agent("clean", true, &[]));
+        store.agents.insert(NamespacedName { namespace: "apps".into(), name: "off".into() }, agent("off", false, &[("spiffe://td/ns/apps/sa/c", 300)]));
+        let cut = revoked_agents(&store, "https://login.example.com");
+        assert_eq!(cut.iter().map(|c| (c.subject.as_str(), c.issued_before)).collect::<Vec<_>>(), vec![("agent:apps/expert", 200)], "the latest cut-off; a disabled Agent is denied outright instead");
+        assert!(revoked_agents(&store, "https://other.example.com").is_empty());
     }
 
     #[test]

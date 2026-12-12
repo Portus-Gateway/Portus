@@ -2082,6 +2082,7 @@ mod tests {
             token_ttl_secs: 300,
             certificate_bound: false,
             spiffe_ids: Vec::new(),
+            revoked_before: Default::default(),
         }
     }
 
@@ -2257,6 +2258,34 @@ mod tests {
         let (status, v) = token_with_cert(&h, &mine, &body).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(claims_of(&v["access_token"])["act"], json!({ "sub": "agent:apps/helper" }), "it acts for users like any Agent");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_issued_before_its_revocation_cut_off_no_longer_logs_in() {
+        let ca = crate::certs::tests::Ca::new();
+        let id = "spiffe://example.org/ns/apps/sa/helper";
+        let cutoff = 1_700_000_000; // 2023-11-14
+        let mut helper = agent("helper", &[MCP], None);
+        helper.service_accounts.clear();
+        helper.spiffe_ids = vec![id.into()];
+        helper.revoked_before = [(id.to_string(), cutoff)].into();
+        let pem = ca.pem.clone();
+        let h = Harness::new(move |p| {
+            p.agents = vec![helper];
+            p.workload_cas = vec![pem];
+        })
+        .await;
+        let login = format!("grant_type=client_credentials&client_id={}", form_encode("agent:apps/helper"));
+        let (status, v) = token_with_cert(&h, &ca.header_issued(id, (2023, 1, 1)), &login).await;
+        assert_eq!((status, v["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_client")), "issued before the cut-off: {v}");
+        let (status, v) = token_with_cert(&h, &ca.header_issued(id, (2024, 1, 1)), &login).await;
+        assert_eq!(status, StatusCode::OK, "a certificate issued after it logs in: {v}");
+
+        let a = |cut: Option<u64>| Agent { id: "agent:apps/helper".into(), revoked_before: cut.map(|c| [(id.to_string(), c)].into()).unwrap_or_default(), ..agent("x", &[], None) };
+        let chain = vec!["agent:apps/helper".to_string()];
+        assert_eq!(crate::agents::revoked_in_chain(&[a(Some(100))], &chain, 99), Some("agent:apps/helper"), "a delegated token from before the cut-off is not exchanged on");
+        assert_eq!(crate::agents::revoked_in_chain(&[a(Some(100))], &chain, 100), None);
+        assert_eq!(crate::agents::revoked_in_chain(&[a(None)], &chain, 1), None);
     }
 
     #[tokio::test]

@@ -61,6 +61,14 @@ fn valid_audience(a: &str) -> Result<(), String> {
 /// `spiffe://<trust domain>/ns/<namespace>/<more>`. The namespace rule is
 /// the one service accounts follow: an Agent speaks only for workloads of
 /// its own namespace.
+/// `revokedBefore` as unix seconds, rounded up: a certificate whose
+/// NotBefore (whole seconds) is earlier is refused.
+fn cutoff_secs(v: &str) -> Result<u64, String> {
+    let t: k8s_openapi::jiff::Timestamp = v.parse().map_err(|_| format!("workloads: revokedBefore {v:?} is not an RFC 3339 time such as 2026-12-12T20:31:00Z"))?;
+    let secs = t.as_second() + i64::from(t.subsec_nanosecond() > 0);
+    u64::try_from(secs).map_err(|_| format!("workloads: revokedBefore {v:?} is before 1970"))
+}
+
 fn valid_spiffe_id(id: &str, namespace: &str) -> Result<String, String> {
     let bad = || format!("workloads: {id:?} is not a SPIFFE id under spiffe://<trust domain>/ns/{namespace}/");
     let rest = id.strip_prefix("spiffe://").ok_or_else(bad)?;
@@ -85,11 +93,23 @@ pub fn validate(spec: &AgentSpec, namespace: &str, name: &str) -> Result<(Namesp
     }
     let mut service_accounts = Vec::new();
     let mut spiffe_ids = Vec::new();
+    let mut revoked_before = std::collections::BTreeMap::new();
     for w in &spec.workloads {
         match (&w.service_account, &w.spiffe_id) {
+            (Some(_), None) if w.revoked_before.is_some() => {
+                return Err("workloads: revokedBefore applies to spiffeID workloads (service-account tokens are short-lived and bound to their pod)".into())
+            }
             (Some(sa), None) if dns_label(sa) => service_accounts.push(format!("{namespace}/{sa}")),
             (Some(sa), None) => return Err(format!("workloads: {sa:?} is not a service account name")),
-            (None, Some(id)) => spiffe_ids.push(valid_spiffe_id(id, namespace)?),
+            (None, Some(id)) => {
+                let id = valid_spiffe_id(id, namespace)?;
+                if let Some(t) = w.revoked_before.as_deref() {
+                    let cutoff = cutoff_secs(t)?;
+                    let at = revoked_before.entry(id.clone()).or_insert(cutoff);
+                    *at = (*at).max(cutoff);
+                }
+                spiffe_ids.push(id);
+            }
             _ => return Err("workloads: each entry names exactly one of serviceAccount and spiffeID".into()),
         }
     }
@@ -143,6 +163,7 @@ pub fn validate(spec: &AgentSpec, namespace: &str, name: &str) -> Result<(Namesp
             delegation,
             token_ttl_secs,
             certificate_bound: spec.certificate_bound.unwrap_or(false),
+            revoked_before,
         },
     ))
 }
@@ -267,7 +288,7 @@ mod tests {
     fn spec() -> AgentSpec {
         AgentSpec {
             identity_provider_ref: IdentityProviderRef { name: "corp".into(), namespace: Some("portus".into()) },
-            workloads: vec![AgentWorkload { service_account: Some("helper".into()), spiffe_id: None }],
+            workloads: vec![AgentWorkload { service_account: Some("helper".into()), spiffe_id: None, revoked_before: None }],
             audiences: vec!["https://mcp.example.com/mcp".into()],
             ..Default::default()
         }
@@ -291,7 +312,7 @@ mod tests {
         assert_eq!(a.token_ttl_secs, 300);
         assert!(a.delegation.is_none());
         assert!(!a.certificate_bound, "bearer tokens unless asked");
-        let spiffe = |id: &str| AgentWorkload { service_account: None, spiffe_id: Some(id.into()) };
+        let spiffe = |id: &str| AgentWorkload { service_account: None, spiffe_id: Some(id.into()), revoked_before: None };
         let with = AgentSpec { workloads: vec![spiffe("spiffe://example.org/ns/apps/sa/helper"), spiffe("spiffe://example.org/ns/apps/sa/helper")], ..spec() };
         let (_, a) = validate(&with, "apps", "helper").unwrap();
         assert_eq!((a.service_accounts.len(), a.spiffe_ids), (0, vec!["spiffe://example.org/ns/apps/sa/helper".to_string()]));
@@ -299,7 +320,7 @@ mod tests {
             let e = validate(&AgentSpec { workloads: vec![spiffe(wrong)], ..spec() }, "apps", "helper").unwrap_err();
             assert!(e.contains("SPIFFE"), "{wrong}: {e}");
         }
-        let both = AgentWorkload { service_account: Some("helper".into()), spiffe_id: Some("spiffe://example.org/ns/apps/sa/helper".into()) };
+        let both = AgentWorkload { service_account: Some("helper".into()), spiffe_id: Some("spiffe://example.org/ns/apps/sa/helper".into()), revoked_before: None };
         assert!(validate(&AgentSpec { workloads: vec![both], ..spec() }, "apps", "helper").unwrap_err().contains("exactly one"));
         assert!(validate(&AgentSpec { workloads: vec![AgentWorkload::default()], ..spec() }, "apps", "helper").unwrap_err().contains("exactly one"));
         let bound = AgentSpec { certificate_bound: Some(true), ..spec() };
@@ -309,6 +330,19 @@ mod tests {
         assert_eq!(validate(&s, "apps", "helper").unwrap().1.delegation.unwrap().max_depth, 1);
         s.delegation = Some(AgentDelegation { enabled: false, max_depth: Some(9), ..Default::default() });
         assert!(validate(&s, "apps", "helper").unwrap().1.delegation.is_none(), "a disabled delegation block is ignored");
+    }
+
+    #[test]
+    fn a_revoked_before_cut_off_is_kept_per_spiffe_id_rounded_up_to_the_second() {
+        let at = |t: &str| AgentWorkload { service_account: None, spiffe_id: Some("spiffe://example.org/ns/apps/sa/helper".into()), revoked_before: Some(t.into()) };
+        let (_, a) = validate(&AgentSpec { workloads: vec![at("2026-12-12T20:31:00Z")], ..spec() }, "apps", "helper").unwrap();
+        assert_eq!(a.revoked_before.get("spiffe://example.org/ns/apps/sa/helper"), Some(&1_797_107_460));
+        let (_, a) = validate(&AgentSpec { workloads: vec![at("2026-12-12T20:31:00.2Z"), at("2026-12-12T20:30:00Z")], ..spec() }, "apps", "helper").unwrap();
+        assert_eq!(a.tokens_revoked_before(), Some(1_797_107_461), "a fraction rounds up; the later of two entries for one id wins");
+        assert!(validate(&AgentSpec { workloads: vec![at("yesterday")], ..spec() }, "apps", "helper").unwrap_err().contains("RFC 3339"));
+        let sa = AgentWorkload { service_account: Some("helper".into()), spiffe_id: None, revoked_before: Some("2026-12-12T20:31:00Z".into()) };
+        assert!(validate(&AgentSpec { workloads: vec![sa], ..spec() }, "apps", "helper").unwrap_err().contains("spiffeID"));
+        assert!(validate(&spec(), "apps", "helper").unwrap().1.revoked_before.is_empty());
     }
 
     #[test]

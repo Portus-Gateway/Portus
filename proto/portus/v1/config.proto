@@ -488,6 +488,16 @@ message IssuerKeys {
   // or withdrawn Agents (`agent:<namespace>/<name>`), as `sub` or anywhere in
   // the `act` chain. Only for issuers the controller serves.
   repeated string denied_subjects = 3;
+  // Subjects whose tokens issued (`iat`) before a cut-off are refused: Agents
+  // with a revoked workload certificate, as `sub` or anywhere in the `act`
+  // chain. Only for issuers the controller serves.
+  repeated SubjectCutoff revoked_before = 4;
+}
+
+message SubjectCutoff {
+  string subject = 1;
+  // Unix seconds: tokens with an earlier `iat` are refused.
+  uint64 issued_before = 2;
 }
 
 message BasicAuthConfig {

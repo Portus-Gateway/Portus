@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-12
+
+### Added
+- `Agent.spec.workloads[].revokedBefore` (with `spiffeID`): revokes a workload certificate by cut-off, for certificates without a revocation list. A certificate issued before it no longer logs in at portus-idp. The Agent's tokens issued before it are refused at once: by data planes (as `sub` or anywhere in the `act` chain, cached tokens included) and by portus-idp when presented for exchange.
+
 ## [0.7.5] - 2026-12-12
 
 ### Added

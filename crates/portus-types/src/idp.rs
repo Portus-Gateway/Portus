@@ -87,6 +87,21 @@ pub struct Agent {
     /// it: RFC 8705 `cnf.x5t#S256`).
     #[serde(default)]
     pub certificate_bound: bool,
+    /// Per SPIFFE id, a revocation cut-off (unix seconds): a certificate
+    /// issued before it (`NotBefore`) no longer logs in, and the Agent's
+    /// tokens issued before it are refused.
+    #[serde(default)]
+    pub revoked_before: std::collections::BTreeMap<String, u64>,
+}
+
+impl Agent {
+    /// The latest revocation cut-off of any of its workloads: its tokens
+    /// issued (`iat`) before it are refused. A token names the Agent, not
+    /// the workload, so a cut-off for one workload ends every workload's
+    /// older tokens; they log in again.
+    pub fn tokens_revoked_before(&self) -> Option<u64> {
+        self.revoked_before.values().copied().max()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

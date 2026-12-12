@@ -123,10 +123,15 @@ pub fn authenticate_certificate(p: &ProviderRt, headers: &HeaderMap, form: &Hash
     }
     let Some(cert) = crate::certs::presented(headers) else { return Err(unauthorized(&format!("{id}: the connection presented no client certificate"))) };
     let Some(roots) = p.workload_roots.as_deref() else { return Err(unauthorized("the IdentityProvider trusts no workload CAs")) };
-    let ids = crate::certs::spiffe_ids(roots, &cert).map_err(|e| unauthorized(&format!("{id}: {e}")))?;
-    let Some(spiffe) = ids.into_iter().find(|s| agent.spiffe_ids.contains(s)) else {
+    let leaf = crate::certs::leaf(roots, &cert).map_err(|e| unauthorized(&format!("{id}: {e}")))?;
+    let Some(spiffe) = leaf.spiffe_ids.into_iter().find(|s| agent.spiffe_ids.contains(s)) else {
         return Err(unauthorized(&format!("{id}: the certificate names none of its SPIFFE ids")));
     };
+    if let Some(cutoff) = agent.revoked_before.get(&spiffe)
+        && leaf.not_before < i64::try_from(*cutoff).unwrap_or(i64::MAX)
+    {
+        return Err(unauthorized(&format!("{id}: the certificate for {spiffe} was issued before its revocation cut-off")));
+    }
     let workload = Workload { id: spiffe, pod: None, client_cert: Some(cert.thumbprint) };
     Ok(Caller::Agent { agent: agent.clone(), workload })
 }
@@ -211,6 +216,12 @@ fn issue(app: &App, p: &ProviderRt, i: Issue, now: u64) -> Response {
 }
 
 /// The actors in a token's (nested) `act` claim, outermost first.
+/// The first Agent in `chain` whose tokens issued at `iat` fall before its
+/// revocation cut-off.
+pub fn revoked_in_chain<'a>(agents: &[Agent], chain: &'a [String], iat: u64) -> Option<&'a str> {
+    chain.iter().map(String::as_str).find(|a| agents.iter().any(|x| x.id == *a && x.tokens_revoked_before().is_some_and(|c| iat < c)))
+}
+
 pub fn act_chain(claims: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut act = claims.get("act");
@@ -389,6 +400,9 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
     let chain = act_chain(&claims);
     if let Some(gone) = chain.iter().find(|a| !p.cfg.agents.iter().any(|x| &x.id == *a)) {
         return bad(&format!("{gone} in the subject_token's act chain is not an enabled Agent"));
+    }
+    if let Some(revoked) = revoked_in_chain(&p.cfg.agents, &chain, claims.get("iat").and_then(Value::as_u64).unwrap_or(0)) {
+        return bad(&format!("{revoked} in the subject_token's act chain had its certificate revoked after the token was issued"));
     }
     if chain.contains(&agent.id) {
         return bad(&format!("{} already acts in this chain", agent.id));
