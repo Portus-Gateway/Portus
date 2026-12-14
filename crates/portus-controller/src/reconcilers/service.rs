@@ -52,18 +52,12 @@ pub fn reconcile_service_inner(
             _ => continue,
         };
 
-        // Resolve target port: can be a number or a named port.
-        // For our purposes, we only handle numeric target ports.
-        // If targetPort is unset, it defaults to the service port.
+        // A numeric targetPort, or the Service port when it is unset. A named
+        // targetPort is resolved from the EndpointSlices instead (only the
+        // pods know it): see `ConfigStore::target_port`.
         let target_port = match &port.target_port {
             Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(p)) => *p as u16,
-            Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(_)) => {
-                // Named target port — we can't resolve this without pod spec.
-                // Skip; the EndpointSlice already uses the resolved numeric port.
-                // Fall back to assuming service_port == target_port.
-                service_port
-            }
-            None => service_port,
+            Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(_)) | None => service_port,
         };
 
         let key = ServiceKey {
@@ -145,6 +139,7 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     store.service_port_map.retain(|k, _| !mine(k));
     store.service_app_protocols.retain(|k, _| !mine(k));
     store.service_port_names.retain(|k, _| !mine(k));
+    store.endpoint_port_names.retain(|(svc, _), _| !(svc.namespace == namespace && svc.name == name));
     let removed = store.service_port_map.len() + store.service_app_protocols.len() + store.service_port_names.len() < before;
     if removed {
         store.notify_change();

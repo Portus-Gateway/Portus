@@ -82,6 +82,11 @@ pub struct ConfigStore {
     /// Populated by the Service reconciler. Used by the compiler to match
     /// BackendTLSPolicy sectionName to a specific service port.
     pub service_port_names: DashMap<ServiceKey, String>,
+    /// (Service, port name) → the port its endpoints listen on, from the
+    /// EndpointSlices (whose ports carry the Service port's name, `""` for a
+    /// Service's one unnamed port). It resolves a named `targetPort`, which
+    /// only the pods know.
+    pub endpoint_port_names: DashMap<(NamespacedName, String), u16>,
     /// Cache of Namespace labels keyed by namespace name. Populated lazily by
     /// route + listener-set reconcilers (they already fetch ns labels for
     /// `allowedRoutes.namespaces.Selector` matching). Read by the Gateway
@@ -193,6 +198,18 @@ impl Default for ConfigStore {
 }
 
 impl ConfigStore {
+    /// The port a Service port's endpoints listen on: the EndpointSlice port
+    /// of the same name (this resolves a named `targetPort`), else the
+    /// Service's numeric `targetPort`, else the port itself.
+    pub fn target_port(&self, key: &ServiceKey) -> u16 {
+        let Some(mapped) = self.service_port_map.get(key).map(|p| *p) else {
+            return key.port;
+        };
+        let name = self.service_port_names.get(key).map(|n| n.clone()).unwrap_or_default();
+        let service = NamespacedName { namespace: key.namespace.clone(), name: key.name.clone() };
+        self.endpoint_port_names.get(&(service, name)).map_or(mapped, |p| *p)
+    }
+
     pub fn new() -> Self {
         Self {
             gateway_classes: DashMap::new(),
@@ -235,6 +252,7 @@ impl ConfigStore {
             service_port_map: DashMap::new(),
             service_app_protocols: DashMap::new(),
             service_port_names: DashMap::new(),
+            endpoint_port_names: DashMap::new(),
             namespace_labels: DashMap::new(),
             compiled_version: AtomicU64::new(0),
             compiled_fingerprint: AtomicU64::new(0),

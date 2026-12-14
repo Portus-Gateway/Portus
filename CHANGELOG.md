@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-14
+
+### Added
+- Proxied requests carry `X-Forwarded-Proto` (`https` on a TLS-terminating listener, else `http`) and `X-Forwarded-Host` (the Host the client asked for), next to the existing `X-Forwarded-For` and `X-Real-IP`. Both come from the connection and replace a client's own values; a route's RequestHeaderModifier can still override them. Apps that build absolute URLs from the request now produce `https://` links for HTTPS clients (#7).
+
+### Fixed
+- A Service whose `targetPort` is a name (`port: 80, targetPort: http`) got an empty 500 for every request: the named port fell back to the Service port, which matched no endpoints. It is now resolved from the EndpointSlice port of the same name, for routes and for AIProviders backed by a cluster Service (#6).
+
 ## [0.8.0] - 2026-12-12
 
 ### Added

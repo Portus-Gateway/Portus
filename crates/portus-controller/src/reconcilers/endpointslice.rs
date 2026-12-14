@@ -7,7 +7,7 @@
 //! Uses the `kubernetes.io/service-name` label to identify the owning Service.
 
 use super::{ReconcileContext, ReconcileError};
-use crate::store::{ConfigStore, ServiceKey};
+use crate::store::{ConfigStore, NamespacedName, ServiceKey};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::controller::Action;
 use portus_types::BackendEndpoint;
@@ -47,6 +47,14 @@ pub fn reconcile_endpointslice_inner(
             Some(p) => p as u16,
             None => continue, // No port number, skip
         };
+        let named = (
+            NamespacedName { namespace: namespace.to_string(), name: service_name.clone() },
+            ep_port.name.clone().unwrap_or_default(),
+        );
+        if store.endpoint_port_names.get(&named).is_none_or(|p| *p != port_number) {
+            store.endpoint_port_names.insert(named, port_number);
+            changed = true;
+        }
 
         let service_key = ServiceKey {
             namespace: namespace.to_string(),
@@ -141,6 +149,69 @@ mod tests {
             ports: Some(ports),
             endpoints: Some(endpoints),
         }
+    }
+
+    fn service(name: &str, ports: Vec<(Option<&str>, u16, k8s_openapi::apimachinery::pkg::util::intstr::IntOrString)>) -> k8s_openapi::api::core::v1::Service {
+        use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
+        Service {
+            metadata: ObjectMeta { name: Some(name.into()), namespace: Some("apps".into()), ..Default::default() },
+            spec: Some(ServiceSpec {
+                ports: Some(
+                    ports
+                        .into_iter()
+                        .map(|(n, port, target)| ServicePort { name: n.map(String::from), port: i32::from(port), target_port: Some(target), ..Default::default() })
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn named_port(name: Option<&str>, port: i32) -> EndpointPort {
+        EndpointPort { name: name.map(String::from), port: Some(port), ..Default::default() }
+    }
+
+    /// Issue #6: `port: 80, targetPort: http` (container port 9292) dialled
+    /// port 80: a named targetPort fell back to the Service port. The slice's
+    /// port of the same name as the Service port carries the resolved number.
+    #[test]
+    fn a_named_target_port_resolves_through_the_slice_port_of_the_same_name() {
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+        let store = make_store();
+        super::super::service::reconcile_service_inner(
+            &service("app", vec![(Some("http"), 80, IntOrString::String("http".into())), (Some("admin"), 81, IntOrString::String("admin".into()))]),
+            &store,
+        )
+        .unwrap();
+        let slice = make_endpoint_slice("app-x1", "apps", "app", vec![named_port(Some("http"), 9292), named_port(Some("admin"), 9393)], vec![make_ready_endpoint(vec!["10.0.0.7"])]);
+        reconcile_endpointslice_inner(&slice, &store).unwrap();
+        let key = |port| ServiceKey { namespace: "apps".into(), name: "app".into(), port };
+        assert_eq!(store.target_port(&key(80)), 9292);
+        assert_eq!(store.target_port(&key(81)), 9393);
+        assert_eq!(store.endpoints.get(&key(9292)).unwrap()[0].port, 9292);
+    }
+
+    #[test]
+    fn an_unnamed_single_port_with_a_named_target_resolves_too() {
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+        let store = make_store();
+        super::super::service::reconcile_service_inner(&service("app", vec![(None, 80, IntOrString::String("http".into()))]), &store).unwrap();
+        let slice = make_endpoint_slice("app-x1", "apps", "app", vec![named_port(None, 9292)], vec![make_ready_endpoint(vec!["10.0.0.7"])]);
+        reconcile_endpointslice_inner(&slice, &store).unwrap();
+        assert_eq!(store.target_port(&ServiceKey { namespace: "apps".into(), name: "app".into(), port: 80 }), 9292);
+    }
+
+    #[test]
+    fn numeric_target_ports_and_unknown_services_keep_their_mapping() {
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+        let store = make_store();
+        super::super::service::reconcile_service_inner(&service("api", vec![(Some("http"), 8080, IntOrString::Int(3000))]), &store).unwrap();
+        let key = |name: &str, port| ServiceKey { namespace: "apps".into(), name: name.into(), port };
+        assert_eq!(store.target_port(&key("api", 8080)), 3000, "before any slice");
+        reconcile_endpointslice_inner(&make_endpoint_slice("api-x1", "apps", "api", vec![named_port(Some("http"), 3000)], vec![make_ready_endpoint(vec!["10.0.0.8"])]), &store).unwrap();
+        assert_eq!(store.target_port(&key("api", 8080)), 3000);
+        assert_eq!(store.target_port(&key("nothing", 5000)), 5000, "no Service: the port as given");
     }
 
     fn make_ready_endpoint(addresses: Vec<&str>) -> Endpoint {

@@ -3343,6 +3343,56 @@ mod tests {
         assert_eq!(slice_endpoints(&config, "team-b", "gw", "/"), vec!["10.2.0.1"]);
     }
 
+    // -----------------------------------------------------------------------
+    // REGRESSION (issue #6): Service `port: 80, targetPort: http` with the
+    // container port 9292 named http: the data plane dialled the pod on 80.
+    // Service and EndpointSlice go through their reconcilers, as in a cluster.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_e2e_named_target_port_dials_the_endpoint_port() {
+        use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
+        use k8s_openapi::api::discovery::v1::{Endpoint, EndpointPort, EndpointSlice};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+        let store = empty_store();
+        let parent = setup_gateway_no_hostname(&store, "apps", "gw");
+        add_simple_http_route(&store, "apps", "web", parent, "app");
+        store.http_routes.alter(&NamespacedName { namespace: "apps".into(), name: "web".into() }, |_, mut r| {
+            r.rules[0].backend_refs[0].port = 80;
+            r
+        });
+        store.endpoints.clear();
+        let svc = Service {
+            metadata: ObjectMeta { name: Some("app".into()), namespace: Some("apps".into()), ..Default::default() },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort { name: Some("http".into()), port: 80, target_port: Some(IntOrString::String("http".into())), ..Default::default() }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::reconcilers::service::reconcile_service_inner(&svc, &store).unwrap();
+        let slice = EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some("app-x1".into()),
+                namespace: Some("apps".into()),
+                labels: Some([("kubernetes.io/service-name".to_string(), "app".to_string())].into()),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort { name: Some("http".into()), port: Some(9292), ..Default::default() }]),
+            endpoints: Some(vec![Endpoint { addresses: vec!["10.0.0.7".into()], ..Default::default() }]),
+        };
+        crate::reconcilers::endpointslice::reconcile_endpointslice_inner(&slice, &store).unwrap();
+
+        let config = compile_config(&store);
+        let route = match_request(&config, "*", "/", "GET", &[]).expect("route").route;
+        assert_eq!((route.service_name.as_str(), route.port), ("apps/app", 80), "the route keeps the Service port");
+        let group = config.backends.iter().find(|b| b.service_name == "apps/app" && b.port == 80).expect("backend group");
+        let dialled: Vec<(&str, u32)> = group.endpoints.iter().map(|e| (e.address.as_str(), e.port)).collect();
+        assert_eq!(dialled, vec![("10.0.0.7", 9292)], "the pod is dialled on the container port, not 80");
+    }
+
     #[test]
     fn test_e2e_same_service_name_behind_one_gateway_from_two_namespaces() {
         // One shared Gateway (routes from All namespaces), two routes on

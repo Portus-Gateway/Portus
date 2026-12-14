@@ -1119,11 +1119,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     let mut backends = Vec::new();
     for key in &backend_keys {
         // Translate service port → target port for endpoint lookup
-        let target_port = store
-            .service_port_map
-            .get(key)
-            .map(|v| *v)
-            .unwrap_or(key.port);
+        let target_port = store.target_port(key);
         let endpoint_key = ServiceKey {
             namespace: key.namespace.clone(),
             name: key.name.clone(),

@@ -18,7 +18,7 @@ use rama::http::body::util::{BodyExt, Full};
 use rama::http::io::upgrade::handle_upgrade;
 use rama::http::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE,
-    X_FORWARDED_FOR, X_REAL_IP,
+    X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
 };
 use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, StreamingBody, Version};
 use rama::net::address::{Authority, Host};
@@ -549,7 +549,7 @@ impl ProxyService {
         });
         let mut response = match federation {
             Some((fed, snap)) => self.federate(req, &plan, &fed, &snap.lbs, body_fields.as_ref(), request_id).await,
-            None => self.forward(req, &plan, peer_ip, authority, start).await,
+            None => self.forward(req, &plan, peer_ip, socket_is_tls, authority, start).await,
         };
         if let Some((model, _)) = &fallback
             && let (Some(n), Ok(v)) = (rama_name_str(FALLBACK_HEADER), HeaderValue::from_str(model))
@@ -608,6 +608,7 @@ impl ProxyService {
         req: Request,
         plan: &Forward,
         peer_ip: Option<IpAddr>,
+        socket_is_tls: bool,
         authority: Option<String>,
         arrived: Instant,
     ) -> Response {
@@ -647,23 +648,9 @@ impl ProxyService {
             headers.insert(HOST, v);
         }
 
-        // Headers the backend sees: forwarded-for, host rewrite and the
+        // Headers the backend sees: the forwarded set, host rewrite and the
         // route's mutations, applied once; retries reuse the result.
-        if let Some(ip) = peer_ip
-            && let Ok(ip_value) = HeaderValue::from_str(&ip_text(ip))
-        {
-            let xff = match headers.get(X_FORWARDED_FOR) {
-                Some(existing) => {
-                    let mut merged = existing.as_bytes().to_vec();
-                    merged.extend_from_slice(b", ");
-                    merged.extend_from_slice(ip_value.as_bytes());
-                    HeaderValue::from_bytes(&merged).unwrap_or_else(|_| ip_value.clone())
-                }
-                None => ip_value.clone(),
-            };
-            headers.insert(X_FORWARDED_FOR, xff);
-            headers.insert(X_REAL_IP, ip_value);
-        }
+        set_forwarded_headers(&mut headers, peer_ip, socket_is_tls);
         set_client_cert_header(&mut headers, parts.extensions.get_ref::<ClientCert>().map(|c| c.header.as_ref()));
         if let Some(new_host) = &plan.rewrite_hostname
             && let Ok(v) = HeaderValue::from_str(new_host)
@@ -969,6 +956,39 @@ fn ip_text(ip: IpAddr) -> arrayvec::ArrayString<45> {
     buf
 }
 
+/// What the backend learns about the client: its address appended to
+/// `X-Forwarded-For` (and in `X-Real-IP`), and the scheme and Host it used in
+/// `X-Forwarded-Proto` and `X-Forwarded-Host`. Those two come only from the
+/// connection and replace a client's own values, so a client on plain HTTP
+/// cannot claim HTTPS. Call before any Host rewrite: it records the Host the
+/// client asked for.
+fn set_forwarded_headers(headers: &mut HeaderMap, peer_ip: Option<IpAddr>, socket_is_tls: bool) {
+    if let Some(ip) = peer_ip
+        && let Ok(ip_value) = HeaderValue::from_str(&ip_text(ip))
+    {
+        let xff = match headers.get(X_FORWARDED_FOR) {
+            Some(existing) => {
+                let mut merged = existing.as_bytes().to_vec();
+                merged.extend_from_slice(b", ");
+                merged.extend_from_slice(ip_value.as_bytes());
+                HeaderValue::from_bytes(&merged).unwrap_or_else(|_| ip_value.clone())
+            }
+            None => ip_value.clone(),
+        };
+        headers.insert(X_FORWARDED_FOR, xff);
+        headers.insert(X_REAL_IP, ip_value);
+    }
+    headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static(if socket_is_tls { "https" } else { "http" }));
+    match headers.get(HOST).cloned() {
+        Some(host) => {
+            headers.insert(X_FORWARDED_HOST, host);
+        }
+        None => {
+            headers.remove(X_FORWARDED_HOST);
+        }
+    }
+}
+
 /// The connection's client certificate chain, as the backend sees it. It
 /// comes only from the connection: a value the client sent is removed first.
 fn set_client_cert_header(headers: &mut HeaderMap, chain: Option<&str>) {
@@ -1040,6 +1060,44 @@ pub(super) fn status_response(status: StatusCode) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn forwarded(headers: &mut HeaderMap, peer: Option<&str>, tls: bool) {
+        set_forwarded_headers(headers, peer.map(|p| p.parse().unwrap()), tls);
+    }
+
+    /// Issue #7: on an HTTPS listener the backend saw no X-Forwarded-Proto,
+    /// so apps built `http://` links for HTTPS clients.
+    #[test]
+    fn the_backend_learns_the_client_s_scheme_host_and_address() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("broker.example.test"));
+        forwarded(&mut headers, Some("192.0.2.7"), true);
+        let get = |h: &HeaderMap, n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(String::from);
+        assert_eq!(get(&headers, "x-forwarded-proto").as_deref(), Some("https"));
+        assert_eq!(get(&headers, "x-forwarded-host").as_deref(), Some("broker.example.test"));
+        assert_eq!(get(&headers, "x-forwarded-for").as_deref(), Some("192.0.2.7"));
+        assert_eq!(get(&headers, "x-real-ip").as_deref(), Some("192.0.2.7"));
+
+        let mut plain = HeaderMap::new();
+        plain.insert(HOST, HeaderValue::from_static("web.test:8080"));
+        forwarded(&mut plain, None, false);
+        assert_eq!(get(&plain, "x-forwarded-proto").as_deref(), Some("http"));
+        assert_eq!(get(&plain, "x-forwarded-host").as_deref(), Some("web.test:8080"), "the port the client used stays");
+        assert!(plain.get("x-forwarded-for").is_none(), "no peer, no address");
+    }
+
+    #[test]
+    fn a_client_cannot_claim_https_or_another_host_but_its_forwarded_for_chain_is_kept() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("web.test"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("bank.example"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("10.9.9.9"));
+        forwarded(&mut headers, Some("192.0.2.7"), false);
+        assert_eq!(headers.get_all("x-forwarded-proto").iter().collect::<Vec<_>>(), [HeaderValue::from_static("http")]);
+        assert_eq!(headers.get_all("x-forwarded-host").iter().collect::<Vec<_>>(), [HeaderValue::from_static("web.test")]);
+        assert_eq!(headers.get("x-forwarded-for").unwrap(), "10.9.9.9, 192.0.2.7");
+    }
 
     #[test]
     fn the_client_certificate_header_comes_only_from_the_connection() {

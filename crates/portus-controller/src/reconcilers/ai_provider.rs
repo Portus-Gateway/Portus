@@ -404,7 +404,7 @@ pub fn cluster_local_service(host: &str, own_namespace: &str) -> Option<(String,
 pub fn sync_cluster_local(store: &ConfigStore, provider: &AIProviderState) -> bool {
     let Some((ns, name)) = cluster_local_service(&provider.host, &provider.namespace) else { return false };
     let service_port = ServiceKey { namespace: ns.clone(), name: name.clone(), port: provider.port };
-    let target_port = store.service_port_map.get(&service_port).map(|p| *p).unwrap_or(provider.port);
+    let target_port = store.target_port(&service_port);
     let endpoints = store
         .endpoints
         .get(&ServiceKey { namespace: ns.clone(), name: name.clone(), port: target_port })
