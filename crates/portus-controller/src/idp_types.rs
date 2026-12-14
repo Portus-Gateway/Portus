@@ -60,6 +60,19 @@ pub struct IdentityProviderSpec {
 pub struct WorkloadCertificatesSpec {
     #[serde(rename = "caCertificateRefs", default)]
     pub ca_certificate_refs: Vec<CaCertificateRef>,
+    /// SPIFFE ids outside `/ns/` that Agents in a namespace may claim, such
+    /// as certificates for remote sites. None by default: an Agent's
+    /// spiffeIDs sit under `/ns/<its namespace>/`.
+    #[serde(rename = "spiffeIDPrefixes", default, skip_serializing_if = "Vec::is_empty")]
+    pub spiffe_id_prefixes: Vec<SpiffeIdPrefix>,
+}
+
+/// Agents in `namespace` may claim SPIFFE ids starting with `prefix`
+/// (`spiffe://<trust domain>/<path>/`, not under `/ns/`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SpiffeIdPrefix {
+    pub namespace: String,
+    pub prefix: String,
 }
 
 /// A ConfigMap in the IdentityProvider's namespace (key `ca.crt`), or a
@@ -280,8 +293,10 @@ pub struct AgentWorkload {
     /// projected service-account token.
     #[serde(rename = "serviceAccount", default, skip_serializing_if = "Option::is_none")]
     pub service_account: Option<String>,
-    /// `spiffe://<trust domain>/ns/<the Agent's namespace>/...`: a workload
-    /// presenting a client certificate with this URI SAN, issued under the
+    /// `spiffe://<trust domain>/ns/<the Agent's namespace>/...`, or an id
+    /// under a prefix the IdentityProvider grants the namespace
+    /// (`workloadCertificates.spiffeIDPrefixes`): a workload presenting a
+    /// client certificate with this URI SAN, issued under the
     /// IdentityProvider's `workloadCertificates`, logs in with it alone.
     #[serde(rename = "spiffeID", default, skip_serializing_if = "Option::is_none")]
     pub spiffe_id: Option<String>,

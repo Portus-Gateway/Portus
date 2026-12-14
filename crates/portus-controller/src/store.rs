@@ -1284,6 +1284,9 @@ pub struct IdentityProviderState {
     pub allowed_clients: AllowedClientsState,
     pub allowed_agents: AllowedClientsState,
     pub allowed_delegation: AllowedClientsState,
+    /// `(namespace, prefix)`: SPIFFE ids outside `/ns/` that Agents in that
+    /// namespace may claim. Each prefix ends in `/`.
+    pub spiffe_id_prefixes: Vec<(String, String)>,
 }
 
 /// An Agent the controller knows. A disabled or no-longer-allowed one stays
