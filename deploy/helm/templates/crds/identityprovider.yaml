@@ -215,6 +215,22 @@ spec:
                           name:
                             type: string
                             maxLength: 253
+                    spiffeIDPrefixes:
+                      type: array
+                      maxItems: 32
+                      description: SPIFFE ids outside /ns/ that Agents in a namespace may claim, such as certificates for remote sites. None by default; an Agent's spiffeIDs sit under /ns/<its namespace>/.
+                      items:
+                        type: object
+                        required: [namespace, prefix]
+                        properties:
+                          namespace:
+                            type: string
+                            maxLength: 63
+                            description: Agents in this namespace may claim the ids.
+                          prefix:
+                            type: string
+                            maxLength: 2048
+                            description: spiffe://<trust domain>/<path>/, ending in / and not under /ns/.
                 clientIDMetadataDocuments:
                   type: object
                   description: Clients that identify themselves by an https URL serving their metadata (Client ID Metadata Documents, used by MCP clients). Off when unset.

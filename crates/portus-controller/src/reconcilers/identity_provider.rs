@@ -97,6 +97,8 @@ pub struct ValidSpec {
     pub client_metadata_hosts: Vec<String>,
     /// Workload CA references, (kind, name).
     pub workload_ca_refs: Vec<(String, String)>,
+    /// `(namespace, prefix)` SPIFFE id grants outside `/ns/`.
+    pub spiffe_id_prefixes: Vec<(String, String)>,
 }
 
 /// Split an http(s) URL into (host[:port], path without trailing slash).
@@ -239,6 +241,7 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
             })
             .collect::<Result<_, _>>()?,
     };
+    let spiffe_id_prefixes = spec.workload_certificates.iter().flat_map(|w| &w.spiffe_id_prefixes).map(spiffe_id_prefix).collect::<Result<_, _>>()?;
     Ok(ValidSpec {
         issuer,
         host,
@@ -260,7 +263,23 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
         allowed_delegation,
         client_metadata_hosts,
         workload_ca_refs,
+        spiffe_id_prefixes,
     })
+}
+
+/// A `spiffeIDPrefixes` entry: a namespace and a well-formed SPIFFE id path
+/// ending in `/`, outside `/ns/` (namespaced ids belong to their namespace).
+fn spiffe_id_prefix(g: &crate::idp_types::SpiffeIdPrefix) -> Result<(String, String), String> {
+    let field = "workloadCertificates.spiffeIDPrefixes";
+    if !super::agent::dns_label(&g.namespace) {
+        return Err(format!("{field}: namespace {:?} is not a namespace name", g.namespace));
+    }
+    let path = g.prefix.strip_suffix('/').and_then(super::agent::spiffe_path);
+    match path {
+        None => Err(format!("{field}: {:?} is not a SPIFFE id prefix such as spiffe://example.org/site/", g.prefix)),
+        Some(p) if p == "ns" || p.starts_with("ns/") => Err(format!("{field}: {:?} is under /ns/; those ids belong to their own namespace", g.prefix)),
+        Some(_) => Ok((g.namespace.clone(), g.prefix.clone())),
+    }
 }
 
 /// Which namespaces an `allowed*` field lets in; absent means none.
@@ -624,6 +643,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                     allowed_clients: valid.allowed_clients.clone(),
                     allowed_agents: valid.allowed_agents.clone(),
                     allowed_delegation: valid.allowed_delegation.clone(),
+                    spiffe_id_prefixes: valid.spiffe_id_prefixes.clone(),
                 },
             );
             conditions
@@ -866,13 +886,41 @@ mod tests {
     fn workload_cas_are_configmaps_or_cluster_trust_bundles() {
         use crate::idp_types::{CaCertificateRef, WorkloadCertificatesSpec};
         assert!(validate(&spec()).unwrap().workload_ca_refs.is_empty(), "off unless set");
-        let with = |refs: Vec<CaCertificateRef>| IdentityProviderSpec { workload_certificates: Some(WorkloadCertificatesSpec { ca_certificate_refs: refs }), ..spec() };
+        let with = |refs: Vec<CaCertificateRef>| IdentityProviderSpec { workload_certificates: Some(WorkloadCertificatesSpec { ca_certificate_refs: refs, ..Default::default() }), ..spec() };
         let r = |kind: &str, name: &str| CaCertificateRef { kind: kind.into(), name: name.into() };
         let v = validate(&with(vec![r("ConfigMap", "workload-ca"), r("ClusterTrustBundle", "agentkit-workload-ca")])).unwrap();
         assert_eq!(v.workload_ca_refs, vec![("ConfigMap".into(), "workload-ca".into()), ("ClusterTrustBundle".into(), "agentkit-workload-ca".into())]);
         assert!(validate(&with(vec![])).unwrap_err().contains("at least one"));
         assert!(validate(&with(vec![r("Secret", "x")])).unwrap_err().contains("kind"));
         assert!(validate(&with(vec![r("ConfigMap", "")])).unwrap_err().contains("name"));
+    }
+
+    #[test]
+    fn spiffe_id_prefixes_are_namespaced_grants_outside_ns() {
+        use crate::idp_types::{CaCertificateRef, SpiffeIdPrefix, WorkloadCertificatesSpec};
+        assert!(validate(&spec()).unwrap().spiffe_id_prefixes.is_empty(), "none unless set");
+        let with = |grants: Vec<(&str, &str)>| IdentityProviderSpec {
+            workload_certificates: Some(WorkloadCertificatesSpec {
+                ca_certificate_refs: vec![CaCertificateRef { kind: "ClusterTrustBundle".into(), name: "agentkit-workload-ca".into() }],
+                spiffe_id_prefixes: grants.into_iter().map(|(ns, p)| SpiffeIdPrefix { namespace: ns.into(), prefix: p.into() }).collect(),
+            }),
+            ..spec()
+        };
+        let v = validate(&with(vec![("agentkit", "spiffe://agentkit.qumulo.com/site/")])).unwrap();
+        assert_eq!(v.spiffe_id_prefixes, vec![("agentkit".to_string(), "spiffe://agentkit.qumulo.com/site/".to_string())]);
+        for (ns, prefix, why) in [
+            ("agentkit", "spiffe://agentkit.qumulo.com/site", "must end in /, or site would also grant sites-*"),
+            ("agentkit", "spiffe://agentkit.qumulo.com/", "the whole trust domain"),
+            ("agentkit", "spiffe://agentkit.qumulo.com/ns/other/", "another namespace's ids"),
+            ("agentkit", "spiffe://agentkit.qumulo.com/ns/", "every namespace's ids"),
+            ("agentkit", "spiffe://Agentkit.qumulo.com/site/", "not a SPIFFE trust domain"),
+            ("agentkit", "https://agentkit.qumulo.com/site/", "not SPIFFE"),
+            ("", "spiffe://agentkit.qumulo.com/site/", "no namespace"),
+            ("Agentkit", "spiffe://agentkit.qumulo.com/site/", "not a namespace name"),
+        ] {
+            let e = validate(&with(vec![(ns, prefix)])).unwrap_err();
+            assert!(e.contains("spiffeIDPrefixes"), "{prefix} ({why}): {e}");
+        }
     }
 
     #[test]

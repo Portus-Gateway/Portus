@@ -32,7 +32,7 @@ pub fn agent_id(namespace: &str, name: &str) -> String {
 }
 
 /// A DNS-1123 label, as Kubernetes names service accounts.
-fn dns_label(s: &str) -> bool {
+pub(crate) fn dns_label(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
@@ -55,11 +55,6 @@ fn valid_audience(a: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The spec, checked, as portus-idp will see it, with its IdentityProvider.
-/// A SPIFFE id an Agent in `namespace` may claim:
-/// `spiffe://<trust domain>/ns/<namespace>/<more>`. The namespace rule is
-/// the one service accounts follow: an Agent speaks only for workloads of
-/// its own namespace.
 /// `revokedBefore` as unix seconds, rounded up: a certificate whose
 /// NotBefore (whole seconds) is earlier is refused.
 fn cutoff_secs(v: &str) -> Result<u64, String> {
@@ -68,20 +63,37 @@ fn cutoff_secs(v: &str) -> Result<u64, String> {
     u64::try_from(secs).map_err(|_| format!("workloads: revokedBefore {v:?} is before 1970"))
 }
 
-fn valid_spiffe_id(id: &str, namespace: &str) -> Result<String, String> {
-    let bad = || format!("workloads: {id:?} is not a SPIFFE id under spiffe://<trust domain>/ns/{namespace}/");
-    let rest = id.strip_prefix("spiffe://").ok_or_else(bad)?;
-    let (domain, path) = rest.split_once('/').ok_or_else(bad)?;
+/// The path of a well-formed SPIFFE id (`spiffe://<trust domain>/<path>`):
+/// a lowercase trust domain and non-empty path segments, none `.` or `..`.
+pub(crate) fn spiffe_path(id: &str) -> Option<&str> {
+    let (domain, path) = id.strip_prefix("spiffe://")?.split_once('/')?;
     let domain_ok = !domain.is_empty() && domain.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._".contains(&b));
     let path_ok = path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
         && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b) || b == b'/');
-    let tail = path.strip_prefix(&format!("ns/{namespace}/")).filter(|t| !t.is_empty());
-    if !domain_ok || !path_ok || tail.is_none() || id.len() > 2048 {
+    (domain_ok && path_ok && id.len() <= 2048).then_some(path)
+}
+
+/// Whether a well-formed SPIFFE id is a workload of `namespace`:
+/// `spiffe://<trust domain>/ns/<namespace>/<more>`.
+fn in_namespace(id: &str, namespace: &str) -> bool {
+    spiffe_path(id).is_some_and(|p| p.strip_prefix("ns/").and_then(|p| p.strip_prefix(namespace)).is_some_and(|t| t.len() > 1 && t.starts_with('/')))
+}
+
+/// A SPIFFE id an Agent in `namespace` may list. Under `/ns/` it must be its
+/// own namespace's: the rule service accounts follow, an Agent speaks only for
+/// workloads of its own namespace. Any other path is admitted here and must
+/// then fall under a prefix its IdentityProvider grants the namespace
+/// (`workloadCertificates.spiffeIDPrefixes`, checked in `decide`).
+fn valid_spiffe_id(id: &str, namespace: &str) -> Result<String, String> {
+    let bad = || format!("workloads: {id:?} is not a SPIFFE id under spiffe://<trust domain>/ns/{namespace}/ or outside /ns/");
+    let path = spiffe_path(id).ok_or_else(bad)?;
+    if (path == "ns" || path.starts_with("ns/")) && !in_namespace(id, namespace) {
         return Err(bad());
     }
     Ok(id.to_string())
 }
 
+/// The spec, checked, as portus-idp will see it, with its IdentityProvider.
 pub fn validate(spec: &AgentSpec, namespace: &str, name: &str) -> Result<(NamespacedName, Agent), String> {
     let r = &spec.identity_provider_ref;
     if r.name.is_empty() {
@@ -202,6 +214,10 @@ pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str
     }
     if agent.delegation.is_some() && !client_allowed(&idp.allowed_delegation, &idp_key.namespace, namespace, labels) {
         return deny(agent, "NotAllowed", &format!("IdentityProvider {idp_key} does not let Agents in namespace {namespace} act for users (allowedDelegation)"));
+    }
+    let granted = |id: &str| idp.spiffe_id_prefixes.iter().any(|(ns, prefix)| ns == namespace && id.starts_with(prefix.as_str()));
+    if let Some(id) = agent.spiffe_ids.iter().find(|id| !in_namespace(id, namespace) && !granted(id)).cloned() {
+        return deny(agent, "NotAllowed", &format!("IdentityProvider {idp_key} does not let Agents in namespace {namespace} claim {id} (workloadCertificates.spiffeIDPrefixes)"));
     }
     let id = agent.id.clone();
     let shared = shared_workloads(store, &idp_key, &agent);
@@ -380,6 +396,39 @@ mod tests {
 
         let both = store_with(AllowedClientsState::All, AllowedClientsState::All);
         assert!(decide(&both, &delegating, "apps", "helper", &labels, 1).0.unwrap().enabled);
+    }
+
+    #[test]
+    fn spiffe_ids_outside_ns_need_a_prefix_the_identity_provider_grants_the_namespace() {
+        let labels = BTreeMap::new();
+        let site = |id: &str| AgentSpec { workloads: vec![AgentWorkload { service_account: None, spiffe_id: Some(id.into()), revoked_before: None }], ..spec() };
+        let site_a = site("spiffe://agentkit.qumulo.com/site/a");
+        assert!(validate(&site_a, "agentkit", "site-a").is_ok(), "well-formed outside /ns/: admitted, then checked against the grants");
+        for other_ns in ["spiffe://agentkit.qumulo.com/ns/other/sa/x", "spiffe://agentkit.qumulo.com/ns"] {
+            assert!(validate(&site(other_ns), "agentkit", "x").unwrap_err().contains("SPIFFE"), "{other_ns}: another namespace's ids are never claimable");
+        }
+
+        let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
+        let (state, conds) = decide(&store, &site_a, "agentkit", "site-a", &labels, 1);
+        assert!(!state.expect("remembered so its live tokens are refused").enabled, "no grant: denied");
+        assert_eq!((conds[0].status.as_str(), conds[0].reason.as_str()), ("False", "NotAllowed"));
+        assert!(conds[0].message.contains("spiffeIDPrefixes") && conds[0].message.contains("site/a"), "{}", conds[0].message);
+
+        let key = NamespacedName { namespace: "portus".into(), name: "corp".into() };
+        store.identity_providers.alter(&key, |_, mut idp| {
+            idp.spiffe_id_prefixes = vec![("agentkit".into(), "spiffe://agentkit.qumulo.com/site/".into())];
+            idp
+        });
+        let (state, conds) = decide(&store, &site_a, "agentkit", "site-a", &labels, 1);
+        assert!(state.unwrap().enabled, "granted to its namespace: {}", conds[0].message);
+        let mixed = AgentSpec { workloads: [site_a.workloads.clone(), site("spiffe://agentkit.qumulo.com/ns/agentkit/sa/expert").workloads].concat(), ..spec() };
+        assert!(decide(&store, &mixed, "agentkit", "both", &labels, 1).0.unwrap().enabled, "its own namespace's ids still need no grant");
+
+        assert!(!decide(&store, &site_a, "apps", "site-a", &labels, 1).0.unwrap().enabled, "the grant is for agentkit only");
+        for outside in ["spiffe://agentkit.qumulo.com/sites/a", "spiffe://other.example/site/a", "spiffe://agentkit.qumulo.com/hub"] {
+            let (state, _) = decide(&store, &site(outside), "agentkit", "x", &labels, 1);
+            assert!(!state.unwrap().enabled, "{outside}: not under the granted prefix");
+        }
     }
 
     #[test]

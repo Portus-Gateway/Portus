@@ -37,6 +37,14 @@ const MEMBER_REPLY_MAX: usize = 4 * 1024 * 1024;
 /// Request headers the client sent that members should see too.
 const PASSED_HEADERS: &[&str] = &["content-type", "accept", "mcp-protocol-version", "user-agent"];
 
+/// What every member request made for one client request shares.
+struct FanOut<'a> {
+    lbs: &'a hashbrown::HashMap<(Arc<str>, u16), Arc<Pool>>,
+    /// The client's headers that members see too (`PASSED_HEADERS`).
+    passed: Vec<(HeaderName, HeaderValue)>,
+    deadline: Option<Duration>,
+}
+
 /// One member's reply to a fan-out request.
 struct MemberReply {
     /// The session the member (or its endpoint tag) answered with, tagged.
@@ -67,10 +75,11 @@ impl ProxyService {
             .and_then(decode_sessions)
             .unwrap_or_default();
         let session_of = |member: &str| sessions.iter().find(|(m, _)| m == member).map(|(_, s)| s.as_str());
-        let passed: Vec<(HeaderName, HeaderValue)> = PASSED_HEADERS
+        let passed = PASSED_HEADERS
             .iter()
             .filter_map(|n| req.headers().get(*n).map(|v| (HeaderName::from_static(n), v.clone())))
             .collect();
+        let fan = FanOut { lbs, passed, deadline };
 
         match *req.method() {
             Method::GET => {
@@ -82,7 +91,7 @@ impl ProxyService {
             Method::DELETE => {
                 for m in &fed.members {
                     let Some(sid) = session_of(&m.name) else { continue };
-                    let _ = self.member_call(m, lbs, Method::DELETE, &passed, Some(sid), Bytes::new(), deadline).await;
+                    let _ = self.member_call(&fan, m, Method::DELETE, Some(sid), Bytes::new()).await;
                 }
                 return status_response(StatusCode::OK);
             }
@@ -99,7 +108,7 @@ impl ProxyService {
 
         if method.starts_with("notifications/") {
             for m in &fed.members {
-                let _ = self.member_call(m, lbs, Method::POST, &passed, session_of(&m.name), body.clone(), deadline).await;
+                let _ = self.member_call(&fan, m, Method::POST, session_of(&m.name), body.clone()).await;
             }
             return status_response(StatusCode::ACCEPTED);
         }
@@ -108,7 +117,7 @@ impl ProxyService {
                 let mut sessions_out: Vec<(String, String)> = Vec::with_capacity(fed.members.len());
                 let mut results: Vec<(String, Value)> = Vec::with_capacity(fed.members.len());
                 for m in &fed.members {
-                    match self.member_call(m, lbs, Method::POST, &passed, None, body.clone(), deadline).await {
+                    match self.member_call(&fan, m, Method::POST, None, body.clone()).await {
                         Ok(reply) if reply.message.as_ref().and_then(result_of).is_some() => {
                             if let Some(sid) = reply.session {
                                 sessions_out.push((m.name.to_string(), sid));
@@ -135,7 +144,7 @@ impl ProxyService {
             "tools/list" => {
                 let mut results: Vec<(String, Value)> = Vec::with_capacity(fed.members.len());
                 for m in &fed.members {
-                    match self.member_call(m, lbs, Method::POST, &passed, session_of(&m.name), body.clone(), deadline).await {
+                    match self.member_call(&fan, m, Method::POST, session_of(&m.name), body.clone()).await {
                         Ok(reply) => match reply.message.as_ref().and_then(result_of) {
                             Some(r) => results.push((m.name.to_string(), r.clone())),
                             None => warn!("federation {}: member {} answered tools/list with {} and no result; its tools are left out", fed.id, m.name, reply.status),
@@ -154,7 +163,7 @@ impl ProxyService {
                 let Some(rewritten) = rewrite_tool_call(&body, tool) else {
                     return reply_response(Reply::json(200, error_body(Some(id), CODE_INVALID_PARAMS, "tools/call params could not be read")));
                 };
-                match self.member_response(member, lbs, Method::POST, &passed, session_of(&member.name), Bytes::from(rewritten), deadline).await {
+                match self.member_response(&fan, member, Method::POST, session_of(&member.name), Bytes::from(rewritten)).await {
                     Ok((mut resp, _)) => {
                         // The client holds the envelope, never a member's own id.
                         resp.headers_mut().remove("mcp-session-id");
@@ -176,15 +185,13 @@ impl ProxyService {
     /// One request to a member, its reply read whole and parsed.
     async fn member_call(
         &self,
+        fan: &FanOut<'_>,
         member: &Member,
-        lbs: &hashbrown::HashMap<(Arc<str>, u16), Arc<Pool>>,
         method: Method,
-        passed: &[(HeaderName, HeaderValue)],
         session: Option<&str>,
         body: Bytes,
-        deadline: Option<Duration>,
     ) -> Result<MemberReply, String> {
-        let (resp, backend) = self.member_response(member, lbs, method, passed, session, body, deadline).await?;
+        let (resp, backend) = self.member_response(fan, member, method, session, body).await?;
         let status = resp.status().as_u16();
         let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         // The member's own session id, tagged with the endpoint that holds it.
@@ -204,19 +211,17 @@ impl ProxyService {
     /// with the endpoint that answered.
     async fn member_response(
         &self,
+        fan: &FanOut<'_>,
         member: &Member,
-        lbs: &hashbrown::HashMap<(Arc<str>, u16), Arc<Pool>>,
         method: Method,
-        passed: &[(HeaderName, HeaderValue)],
         session: Option<&str>,
         body: Bytes,
-        deadline: Option<Duration>,
     ) -> Result<(Response, SocketAddr), String> {
         // Never call a member without its credential.
         if let Some(why) = &member.unavailable {
             return Err(why.to_string());
         }
-        let pool = lbs.get(&(Arc::clone(&member.service_name), member.port)).ok_or_else(|| format!("no pool for {}:{}", member.service_name, member.port))?;
+        let pool = fan.lbs.get(&(Arc::clone(&member.service_name), member.port)).ok_or_else(|| format!("no pool for {}:{}", member.service_name, member.port))?;
         // A session pins its member endpoint by the tag in front of the id.
         let (tag, server_id) = match session {
             Some(s) => {
@@ -228,7 +233,7 @@ impl ProxyService {
         let backend = tag.and_then(|t| pool.endpoint_by_tag(t)).or_else(|| pool.select()).ok_or_else(|| format!("{} has no endpoints", member.service_name))?;
 
         let mut headers = HeaderMap::new();
-        for (n, v) in passed {
+        for (n, v) in &fan.passed {
             headers.insert(n.clone(), v.clone());
         }
         for (n, v) in &member.headers {
@@ -264,7 +269,7 @@ impl ProxyService {
         }
         let target = UpstreamTarget { addr: backend, tls: member.tls, tls_key, h2: false };
         let _ = Protocol::HTTP;
-        let resp = self.attempt(req, target, deadline).await.map_err(|e| format!("{e:?}"))?;
+        let resp = self.attempt(req, target, fan.deadline).await.map_err(|e| format!("{e:?}"))?;
         Ok((resp, backend))
     }
 }

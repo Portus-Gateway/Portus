@@ -378,7 +378,8 @@ spec:
 ```
 
 The Agent lists the SPIFFE ids that are it
-(`spiffe://<trust domain>/ns/<the Agent's namespace>/...`), and the pod asks
+(`spiffe://<trust domain>/ns/<the Agent's namespace>/...`, or under a granted
+prefix; see below), and the pod asks
 for a token over a connection that presents its certificate:
 
 ```sh
@@ -393,6 +394,29 @@ certificate (see below). The CA references are re-read every 10 minutes; one
 that does not resolve sets `ResolvedRefs=False` and stops certificate logins
 until it does, without affecting anything else. The Gateway listener must ask
 for client certificates (see below).
+
+An Agent may also list SPIFFE ids outside `/ns/`, such as certificates a
+hub issues to remote sites, when the IdentityProvider grants its namespace a
+prefix. Only the IdentityProvider can grant one, so an Agent's namespace
+cannot claim another workload's ids on its own:
+
+```yaml
+kind: IdentityProvider
+spec:
+  workloadCertificates:
+    caCertificateRefs:
+      - {kind: ClusterTrustBundle, name: workload-ca}
+    spiffeIDPrefixes:
+      - namespace: agentkit
+        prefix: spiffe://example.org/site/   # ends in /; never under /ns/
+```
+
+Agents in `agentkit` can then list `spiffe://example.org/site/<name>`. Any
+CA in `caCertificateRefs` can issue a certificate for any id, so grant a
+prefix only when those CAs are the ones that issue it. An Agent that lists an
+id outside `/ns/<its namespace>/` without a matching grant is
+`Accepted: False` with reason `NotAllowed`. These ids log in and bind
+tokens the same way namespaced ids do.
 
 Workload certificates usually carry no revocation list. To revoke a stolen
 or leaked key, set `revokedBefore` on the workload. Its value is the time the
