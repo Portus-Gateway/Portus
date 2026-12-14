@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-14
+
 ### Added
 - `IdentityProvider.spec.workloadCertificates.spiffeIDPrefixes`: lets Agents in a named namespace list SPIFFE ids outside `/ns/`, such as `spiffe://example.org/site/<name>` certificates for remote sites. Each entry is a `namespace` and a `prefix` that ends in `/` and is not under `/ns/`. None by default, and an Agent's own namespace cannot grant it. An Agent that lists an id outside `/ns/<its namespace>/` without a matching grant is `Accepted: False`, reason `NotAllowed`, and its live tokens are refused. Certificate login, the chain check against `caCertificateRefs`, `revokedBefore` and certificate-bound tokens work as for namespaced ids.
 
