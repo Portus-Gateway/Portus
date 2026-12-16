@@ -2220,6 +2220,64 @@ mod tests {
         assert!(claims_of(&v["access_token"]).get("cnf").is_none(), "without one, an Agent that is not certificateBound gets a bearer token");
     }
 
+    /// A CLI (public client, PKCE) logs a user in for an Agent, and the Agent,
+    /// a remote site known only by its certificate, acts for that user.
+    #[tokio::test]
+    async fn a_public_client_s_login_for_an_agent_is_exchanged_by_that_agent_alone() {
+        let ca = crate::certs::tests::Ca::new();
+        let site = |name: &str| {
+            let mut a = agent(name, &[MCP], delegating(1));
+            a.service_accounts.clear();
+            a.spiffe_ids = vec![format!("spiffe://example.org/site/{name}")];
+            a
+        };
+        let (laptop, other, pem) = (site("laptop"), site("other"), ca.pem.clone());
+        let h = Harness::new(move |p| {
+            p.agents = vec![laptop, other];
+            p.workload_cas = vec![pem];
+        })
+        .await;
+
+        let cli_token = async |resource: &str| {
+            let verifier = random_token();
+            let redirect = form_encode("http://127.0.0.1:9999/cb");
+            let path = format!("/authorize?client_id=cli.public&redirect_uri={redirect}&response_type=code&scope=openid&resource={}&code_challenge={}&code_challenge_method=S256", form_encode(resource), s256(&verifier));
+            let (back, _) = login(&h, &path, alice()).await;
+            let body = format!("grant_type=authorization_code&code={}&client_id=cli.public&redirect_uri={redirect}&code_verifier={verifier}", query_of(&back)["code"]);
+            let (status, _, body) = post_form(&h, "/token", None, &body).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()["access_token"].clone()
+        };
+        let trade = async |name: &str, cert: &str, subject: &Value| {
+            let body = format!(
+                "grant_type={}&client_id={}&subject_token={}&subject_token_type={}",
+                form_encode(TOKEN_EXCHANGE),
+                form_encode(&format!("agent:apps/{name}")),
+                subject.as_str().unwrap(),
+                form_encode(ACCESS_TOKEN_TYPE)
+            );
+            token_with_cert(&h, cert, &body).await
+        };
+        let laptop_cert = ca.header_for("spiffe://example.org/site/laptop");
+
+        let user = cli_token("agent:apps/laptop").await;
+        let c = claims_of(&user);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str(), c["client_id"].as_str()), (Some("alice"), Some("agent:apps/laptop"), Some("cli.public")));
+
+        let (status, v) = trade("laptop", &laptop_cert, &user).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str(), c["act"]["sub"].as_str()), (Some("alice"), Some(MCP), Some("agent:apps/laptop")));
+        assert_eq!(c["cnf"]["x5t#S256"], thumbprint(&laptop_cert), "bound to the site's certificate");
+        assert!(c.get("handoff_by").is_none(), "no app in between: {c}");
+
+        let (status, v) = trade("other", &ca.header_for("spiffe://example.org/site/other"), &user).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "a token meant for another Agent: {v}");
+        let hub = cli_token("https://hub.example.com/api").await;
+        let (status, v) = trade("laptop", &laptop_cert, &hub).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the CLI's token for an API is not the Agent's to exchange: {v}");
+    }
+
     #[tokio::test]
     async fn an_agent_logs_in_with_its_workload_certificate_alone() {
         let ca = crate::certs::tests::Ca::new();
