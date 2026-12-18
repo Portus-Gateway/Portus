@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-18
+
 ### Fixed
 - A Service whose pods span several EndpointSlices that carry the same port (over 100 pods, dual-stack, or a rollout that changes the pods' container ports) routed only to the last slice seen, and returned an empty 500 for every request once that slice's pods went not-ready. The trigger was adding a Service port that only the new pods expose. Ready endpoints are now kept per slice and merged per Service port, and a deleted slice's pods are dropped as soon as the delete is seen.
 
