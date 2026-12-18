@@ -42,6 +42,8 @@ pub struct KeyInfo {
     /// An Agent's tools (`agent_tools` claim of a Portus token): a ceiling
     /// on `allowed_tools`, whatever its scopes or groups grant. Empty: none.
     pub tool_ceiling: Arc<[String]>,
+    /// A JWT's tools and groups claims, for refusals to name. None for keys.
+    pub grants_seen: Option<Arc<super::jwt::GrantsSeen>>,
 }
 
 impl KeyInfo {
@@ -127,6 +129,7 @@ impl KeySet {
                     },
                     acting_for: None,
                     tool_ceiling: Arc::from(Vec::new()),
+                    grants_seen: None,
                 },
             );
         }
@@ -199,20 +202,30 @@ impl Refusal {
     /// an MCP refusal echoes.
     pub fn reply(self, dialect: Dialect, subject: Option<&str>, request_id: Option<&str>) -> Reply {
         let subject = subject.unwrap_or("(unspecified)");
-        let (status, kind, message) = match self {
-            Refusal::Unauthenticated => (401, "authentication_error", "invalid or missing Portus API key".to_string()),
-            Refusal::ModelNotAllowed => (403, "permission_error", format!("this API key may not use model {subject}")),
-            Refusal::ToolNotAllowed => (403, "permission_error", format!("this API key may not call tool {subject}")),
+        let message = match self {
+            Refusal::Unauthenticated => "invalid or missing Portus API key".to_string(),
+            Refusal::ModelNotAllowed => format!("this API key may not use model {subject}"),
+            Refusal::ToolNotAllowed => format!("this API key may not call tool {subject}"),
         };
+        self.reply_with(dialect, &message, request_id)
+    }
+
+    /// [`Refusal::reply`] with its own message.
+    pub fn reply_with(self, dialect: Dialect, message: &str, request_id: Option<&str>) -> Reply {
+        let (status, kind) = match self {
+            Refusal::Unauthenticated => (401, "authentication_error"),
+            Refusal::ModelNotAllowed | Refusal::ToolNotAllowed => (403, "permission_error"),
+        };
+        let quoted = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string());
         let (status, body) = match dialect {
-            Dialect::Anthropic => (status, format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"{message}"}}}}"#)),
-            Dialect::OpenAi => (status, format!(r#"{{"error":{{"message":"{message}","type":"{kind}","code":null}}}}"#)),
+            Dialect::Anthropic => (status, format!(r#"{{"type":"error","error":{{"type":"{kind}","message":{quoted}}}}}"#)),
+            Dialect::OpenAi => (status, format!(r#"{{"error":{{"message":{quoted},"type":"{kind}","code":null}}}}"#)),
             // Authentication is refused at the transport level (401, as the
             // MCP spec has it); a policy refusal inside a session is a
             // JSON-RPC error on 200 so the client keeps its session.
             Dialect::Mcp => match self {
-                Refusal::Unauthenticated => (401, super::mcp::error_body(request_id, super::mcp::CODE_UNAUTHENTICATED, &message)),
-                Refusal::ModelNotAllowed | Refusal::ToolNotAllowed => (200, super::mcp::error_body(request_id, super::mcp::CODE_NOT_ALLOWED, &message)),
+                Refusal::Unauthenticated => (401, super::mcp::error_body(request_id, super::mcp::CODE_UNAUTHENTICATED, message)),
+                Refusal::ModelNotAllowed | Refusal::ToolNotAllowed => (200, super::mcp::error_body(request_id, super::mcp::CODE_NOT_ALLOWED, message)),
             },
         };
         Reply::json(status, body)
@@ -231,7 +244,7 @@ pub fn upstream_unavailable_reply(dialect: Dialect, why: &str, request_id: Optio
 }
 
 /// `allowed` names `tool` exactly or by `prefix.*`.
-fn tool_allowed(allowed: &[String], tool: &str) -> bool {
+pub(crate) fn tool_allowed(allowed: &[String], tool: &str) -> bool {
     allowed.iter().any(|a| a == tool || a.strip_suffix('*').is_some_and(|p| tool.len() > p.len() && tool.starts_with(p)))
 }
 

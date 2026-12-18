@@ -166,6 +166,9 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
+/// The page for a `client_id` this issuer does not know.
+const NOT_REGISTERED: &str = "The client is not registered with this issuer: client_id must be <namespace>.<name> of an OIDCClient whose identityProviderRef names this IdentityProvider (its Secret's client_id key), or a metadata document URL on a host in the IdentityProvider's clientIDMetadataDocuments.allowedHosts.";
+
 /// An error the user sees: used when the redirect URI cannot be trusted.
 fn error_page(status: StatusCode, message: &str) -> Response {
     METRICS.denials.with_label_values(&["error_page"]).inc();
@@ -378,10 +381,11 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
         Err(e) => return error_page(StatusCode::BAD_REQUEST, &e),
     };
     let Some(client_id) = q.get("client_id") else { return error_page(StatusCode::BAD_REQUEST, "The request names no client_id.") };
-    let Some(Known { client, .. }) = app.client(p, client_id).await else { return error_page(StatusCode::BAD_REQUEST, "The client is not registered with this issuer.") };
+    let Some(Known { client, .. }) = app.client(p, client_id).await else { return error_page(StatusCode::BAD_REQUEST, NOT_REGISTERED) };
     let Some(redirect_uri) = q.get("redirect_uri") else { return error_page(StatusCode::BAD_REQUEST, "The request names no redirect_uri.") };
     if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
-        return error_page(StatusCode::BAD_REQUEST, "The redirect_uri is not registered for this client.");
+        // Not echoed: this page is on the issuer's origin and the URI is the requester's text.
+        return error_page(StatusCode::BAD_REQUEST, "The redirect_uri is not registered for this client: add it, exactly, to its OIDCClient's redirectURIs.");
     }
     let state = q.get("state").map(String::as_str);
     let fail = |error: &str, description: &str| client_error(p, redirect_uri, state, error, description, &[]);
@@ -406,7 +410,7 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
         (Some(_), Some("S256")) => return fail("invalid_request", "code_challenge is malformed"),
         (Some(_), _) => return fail("invalid_request", "code_challenge_method must be S256"),
         (None, Some(_)) => return fail("invalid_request", "code_challenge_method without code_challenge"),
-        (None, None) if client.require_pkce => return fail("invalid_request", "this client must use PKCE (S256)"),
+        (None, None) if client.require_pkce => return fail("invalid_request", "this client must use PKCE (S256): send code_challenge, or set requirePKCE: false on its OIDCClient (Confidential clients only)"),
         (None, None) => {}
     }
     let prompts: Vec<&str> = q.get("prompt").map(|p| p.split(' ').filter(|s| !s.is_empty()).collect()).unwrap_or_default();
@@ -548,7 +552,7 @@ async fn grant(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, 
     let Some(known) = app.client(p, &req.client_id).await else { return error_page(StatusCode::BAD_REQUEST, "The client is no longer registered.") };
     if !in_allowed_groups(&known.client, &session.claims) {
         log::info!("{}: sub={} is in none of client {}'s allowedGroups", p.cfg.key, session.sub, req.client_id);
-        return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application", &cookies);
+        return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application (its OIDCClient's allowedGroups)", &cookies);
     }
     let Some(meta) = &known.metadata else { return issue_code(app, p, req, session, cookies) };
     let consented = match app.store.consented(&p.cfg.key, &session.sub, &req.client_id, now()) {
@@ -1064,7 +1068,7 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
             let Some(client_id) = hint_client else { return refuse("A logout that returns to the application needs its id_token_hint.") };
             match app.client(p, client_id).await {
                 Some(c) if c.client.post_logout_redirect_uris.iter().any(|u| u == uri) => Some(uri),
-                _ => return refuse("The post_logout_redirect_uri is not registered for this client."),
+                _ => return refuse("The post_logout_redirect_uri is not registered for this client: add it, exactly, to its OIDCClient's postLogoutRedirectURIs."),
             }
         }
     };
@@ -1594,6 +1598,26 @@ mod tests {
         let (status, headers, _) = h.get(&authorize_path("&display=page&ui_locales=fr&acr_values=x&claims_locales=de&unknown=1"), "").await;
         assert_eq!(status, StatusCode::FOUND);
         assert!(location(&headers).starts_with(&h.upstream));
+    }
+
+    #[tokio::test]
+    async fn login_refusals_a_misconfigured_client_causes_name_the_setting() {
+        let h = Harness::new(|p| p.clients[0].allowed_groups = vec!["admins".into()]).await;
+        let page = |msg: &str| format!("<p>{}</p>", html_escape(msg));
+        let (_, _, body) = h.get("/authorize?client_id=nobody&redirect_uri=https%3A%2F%2Fx&response_type=code", "").await;
+        assert!(body.contains(&page("The client is not registered with this issuer: client_id must be <namespace>.<name> of an OIDCClient whose identityProviderRef names this IdentityProvider (its Secret's client_id key), or a metadata document URL on a host in the IdentityProvider's clientIDMetadataDocuments.allowedHosts.")), "{body}");
+        let (_, _, body) = h.get(&authorize_path("").replace("notes.example.com", "evil.example.com"), "").await;
+        assert!(body.contains(&page("The redirect_uri is not registered for this client: add it, exactly, to its OIDCClient's redirectURIs.")), "{body}");
+        let (_, headers, _) = h.get("/authorize?client_id=cli.public&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&response_type=code&scope=openid", "").await;
+        assert_eq!(query_of(&location(&headers))["error_description"], "this client must use PKCE (S256): send code_challenge, or set requirePKCE: false on its OIDCClient (Confidential clients only)");
+        let (back, _) = login(&h, &authorize_path(""), alice()).await;
+        assert_eq!(query_of(&back)["error_description"], "you are not in a group allowed to use this application (its OIDCClient's allowedGroups)");
+        let h = Harness::new(|_| {}).await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        let hint = tokens["id_token"].as_str().unwrap();
+        let (_, _, body) = h.get(&format!("/logout?id_token_hint={hint}&post_logout_redirect_uri={}", form_encode("https://evil.example.com/bye")), &session).await;
+        assert!(body.contains(&page("The post_logout_redirect_uri is not registered for this client: add it, exactly, to its OIDCClient's postLogoutRedirectURIs.")), "{body}");
     }
 
     #[tokio::test]
@@ -2594,6 +2618,59 @@ mod tests {
         assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "past maxDepth");
     }
 
+    #[tokio::test]
+    async fn exchange_refusals_name_what_was_expected_what_was_found_and_the_setting() {
+        let mut helper = agent("helper", &[MCP, "agent:apps/second"], delegating(1));
+        if let Some(d) = helper.delegation.as_mut() {
+            d.max_scopes = vec!["github.read".into()];
+        }
+        let mut grouped = agent("shared", &[MCP], delegating(1));
+        if let Some(d) = grouped.delegation.as_mut() {
+            d.groups = vec!["agents-ok".into()];
+        }
+        let h = Harness::new(move |p| {
+            p.agents = vec![helper, agent("second", &[MCP], delegating(2)), agent("stranger", &[MCP], None), grouped];
+            p.clients[0].exchange_agents = vec!["agent:apps/stranger".into()];
+        })
+        .await;
+        let why = |r: (StatusCode, Value)| r.1["error_description"].as_str().unwrap_or_default().to_string();
+        let user = user_token(&h, "agent:apps/helper", "openid github.read github.write", &["staff"]).await;
+        let resource = |r: &str| format!("&resource={}", form_encode(r));
+
+        // E-3: the first hop asked for the MCP server, not the next Agent.
+        let (status, for_mcp) = exchange_as(&h, "sa-helper", &user, &resource(MCP)).await;
+        assert_eq!(status, StatusCode::OK, "{for_mcp}");
+        assert_eq!(
+            why(exchange_as(&h, "sa-second", for_mcp["access_token"].as_str().unwrap(), "").await),
+            "subject_token's aud is https://mcp.example.com/mcp, not agent:apps/second: the token passed to agent:apps/second must be requested with resource=agent:apps/second, which the Agent or client requesting it must list in its audiences"
+        );
+        assert_eq!(why(exchange_as(&h, "sa-helper", &user, "").await), "resource is required: agent:apps/helper has several audiences (https://mcp.example.com/mcp, agent:apps/second); name one");
+        assert_eq!(
+            why(exchange_as(&h, "sa-helper", &user, &resource("https://other.example.com/mcp")).await),
+            "resource https://other.example.com/mcp is not one of agent:apps/helper's audiences (https://mcp.example.com/mcp, agent:apps/second): request one of them, or add it to the Agent's spec.audiences"
+        );
+        assert_eq!(
+            why(exchange_as(&h, "sa-helper", &user, &format!("{}&scope=github.write", resource(MCP))).await),
+            "scope github.write is beyond what this token may carry: the subject token grants [openid, github.read, github.write] and the Agent's delegation.maxScopes allows [github.read]"
+        );
+        assert_eq!(why(exchange_as(&h, "sa-helper", &user, &format!("{}&scope=openid", resource(MCP))).await), "scope openid is for a user's own login, never a token acting for them");
+        let for_stranger = user_token(&h, "agent:apps/stranger", "openid", &["staff"]).await;
+        assert_eq!(
+            why(exchange_as(&h, "sa-stranger", &for_stranger, "").await),
+            "agent:apps/stranger may not act for users: set delegation.enabled on the Agent (its IdentityProvider's allowedDelegation must admit its namespace)"
+        );
+        let for_grouped = user_token(&h, "agent:apps/shared", "openid", &["staff", "eng"]).await;
+        assert_eq!(why(exchange_as(&h, "sa-shared", &for_grouped, "").await), "agent:apps/shared may not act for this user: the user's groups (staff, eng) include none of the Agent's delegation.groups (agents-ok)");
+
+        let own = user_token(&h, MCP, "openid", &["staff"]).await;
+        let (_, _, body) = post_form(&h, "/token", Some("notes.notes:s3cret"), &format!("grant_type={}&subject_token={own}&subject_token_type={}{}", form_encode(TOKEN_EXCHANGE), form_encode(ACCESS_TOKEN_TYPE), resource("agent:apps/stranger"))).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error_description"], "resource agent:apps/stranger is not an Agent this client may hand users to: it must be an enabled Agent with delegation.enabled, named in this OIDCClient's tokenExchange.agents");
+        let (_, _, body) = post_form(&h, "/token", None, "grant_type=client_credentials&client_id=cli.public").await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error_description"], "client_credentials needs a Confidential client: this OIDCClient's clientType is Public");
+    }
+
     async fn jag(h: &Harness, claims: Value) -> String {
         let resp = reqwest::Client::new().post(format!("{}/sign-jag", h.upstream)).body(claims.to_string()).send().await.unwrap();
         resp.text().await.unwrap()
@@ -2632,6 +2709,10 @@ mod tests {
         let c = claims_of(&serde_json::from_str::<Value>(&body).unwrap()["access_token"]);
         assert_eq!((c["sub"].as_str(), c["aud"].as_str()), (Some("alice"), Some("notes.notes")));
         assert!(c.get("act").is_none(), "a client's own user token");
+        let for_public = jag(&h, jag_claims(&h, "cli.public", "j6")).await;
+        let (status, _, body) = post_form(&h, "/token", None, &format!("grant_type={}&client_id=cli.public&assertion={for_public}", form_encode(JWT_BEARER))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error_description"], "an ID-JAG needs a Confidential client or an Agent: this OIDCClient's clientType is Public");
     }
 
     #[test]

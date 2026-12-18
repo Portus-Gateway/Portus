@@ -33,7 +33,8 @@ spec:
   parentRefs:
     - name: gateway
   hostnames: [llm.example.com]
-  requireApiKey: true
+  auth:
+    apiKeys: {}
   rules:
     - matches:
         - model:

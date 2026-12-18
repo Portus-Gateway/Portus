@@ -37,7 +37,7 @@ use portus_dataplane_core::plan::{
     apply_cors_response_headers, plan_request, should_retry_connect, Forward, HeaderSink, Plan, Reply,
     RequestFacts,
 };
-use portus_dataplane_core::router::{access_log_enabled, attempt_budget, should_retry_status, BodyFields, RequestHeaders, SnapshotSlot};
+use portus_dataplane_core::router::{access_log_enabled, attempt_budget, should_retry_status, BodyFields, Credential, RequestHeaders, SnapshotSlot};
 use portus_dataplane_core::types::BackendProtocol;
 
 use super::body::scan_body;
@@ -46,7 +46,7 @@ use super::usage::{observe, record_refusal, RequestSide};
 use portus_dataplane_core::ai::usage::RefusalKind;
 use portus_dataplane_core::ai::budget::{cost, exhausted_reply, now_micros, remaining_header, rewrite_model, BudgetPolicy, Scope, Verdict, FALLBACK_HEADER};
 use portus_dataplane_core::ai::keys::{authorize, check_access, presented_key, upstream_unavailable_reply, Access, KeyInfo, Refusal};
-use portus_dataplane_core::ai::jwt::{challenge_header, looks_like_jwt, step_up_header};
+use portus_dataplane_core::ai::jwt::{challenge_header, step_up_header, tool_refusal};
 use portus_dataplane_core::readiness::unix_now;
 use portus_dataplane_core::ai::usage::Dialect;
 use portus_dataplane_core::ai::mcp::{split_session, tag_session};
@@ -316,7 +316,8 @@ impl ProxyService {
             Access::ToolCall(t) => t,
             _ => model,
         };
-        if let Some(ai) = plan.ai.as_ref().filter(|ai| ai.key_required) {
+        let credential = plan.ai.as_ref().map_or(Credential::Open, |ai| ai.credential(presented_key(&Headers(req.headers()))));
+        if let Some(ai) = plan.ai.as_ref().filter(|_| credential != Credential::Open) {
             // Who is calling: a Portus key from the snapshot, or, on a route
             // with auth.jwt, a bearer JWT verified against the issuer's keys
             // (cached by hash once verified). Then what they may do.
@@ -325,8 +326,8 @@ impl ProxyService {
                     let keys = ledger.keys.load();
                     let request_headers = Headers(req.headers());
                     let bearer = presented_key(&request_headers);
-                    match (ai.jwt.as_ref(), bearer) {
-                        (Some(policy), Some(token)) if looks_like_jwt(token) => {
+                    match (credential, ai.jwt.as_ref(), bearer) {
+                        (Credential::Jwt, Some(policy), Some(token)) => {
                             via_jwt = true;
                             // A Portus IdentityProvider's keys (and its denied agents)
                             // come with the config; other issuers' with the ledger's
@@ -335,7 +336,8 @@ impl ProxyService {
                             let jwks = if config.jwks.has(&policy.issuer) { config.jwks.as_ref() } else { &keys.jwks };
                             ledger.tokens.get_or_verify(token, client_cert.as_deref(), policy, jwks, unix_now()).ok_or(Refusal::Unauthenticated)
                         }
-                        _ => authorize(&keys, &request_headers, Access::Other, unix_now()).cloned(),
+                        (Credential::ApiKey, _, _) => authorize(&keys, &request_headers, Access::Other, unix_now()).cloned(),
+                        _ => Err(Refusal::Unauthenticated),
                     }
                 }
                 None => Err(Refusal::Unauthenticated),
@@ -364,7 +366,10 @@ impl ProxyService {
                     }
                 }
                 Err(refusal) => {
-                    let mut reply = refusal.reply(ai.dialect, subject, request_id);
+                    let mut reply = match (refusal, ai.jwt.as_ref(), known.as_ref(), subject) {
+                        (Refusal::ToolNotAllowed, Some(policy), Some(info), Some(tool)) if via_jwt => refusal.reply_with(ai.dialect, &tool_refusal(policy, info, tool), request_id),
+                        _ => refusal.reply(ai.dialect, subject, request_id),
+                    };
                     // A route that accepts OAuth tokens tells the client where
                     // its metadata is, so the login flow can start from here.
                     if refusal == Refusal::Unauthenticated

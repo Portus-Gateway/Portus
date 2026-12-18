@@ -278,12 +278,12 @@ fn agent_audience<'a>(agent: &'a Agent, form: &'a HashMap<String, String>) -> Re
     let target = match form.get("resource") {
         Some(r) => r.as_str(),
         None if agent.audiences.len() == 1 => agent.audiences[0].as_str(),
-        None => return Err(token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource is required: this Agent has several audiences")),
+        None => return Err(token_error(StatusCode::BAD_REQUEST, "invalid_target", &format!("resource is required: {} has several audiences ({}); name one", agent.id, agent.audiences.join(", ")))),
     };
     if agent.audiences.iter().any(|a| a == target) {
         Ok(target)
     } else {
-        Err(token_error(StatusCode::BAD_REQUEST, "invalid_target", &format!("{target} is not one of {}'s audiences", agent.id)))
+        Err(token_error(StatusCode::BAD_REQUEST, "invalid_target", &format!("resource {target} is not one of {}'s audiences ({}): request one of them, or add it to the Agent's spec.audiences", agent.id, agent.audiences.join(", "))))
     }
 }
 
@@ -305,8 +305,13 @@ fn delegated_scope(requested: Option<&str>, granted: Option<&str>, max: &[String
     let user_only = |s: &str| s == "openid" || s == "offline_access";
     match requested {
         Some(r) => {
-            if let Some(bad) = r.split(' ').find(|s| !within(s) || user_only(s)) {
-                return Err(token_error(StatusCode::BAD_REQUEST, "invalid_scope", &format!("scope {bad} is beyond what this token may carry")));
+            if let Some(bad) = r.split(' ').find(|s| user_only(s)) {
+                return Err(token_error(StatusCode::BAD_REQUEST, "invalid_scope", &format!("scope {bad} is for a user's own login, never a token acting for them")));
+            }
+            if let Some(bad) = r.split(' ').find(|s| !within(s)) {
+                let held = granted.map_or("any scope".to_string(), |g| format!("[{}]", g.split(' ').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")));
+                let ceiling = if max.is_empty() { "no limit".to_string() } else { format!("[{}]", max.join(", ")) };
+                return Err(token_error(StatusCode::BAD_REQUEST, "invalid_scope", &format!("scope {bad} is beyond what this token may carry: the subject token grants {held} and the Agent's delegation.maxScopes allows {ceiling}")));
             }
             Ok(r.to_string())
         }
@@ -314,13 +319,19 @@ fn delegated_scope(requested: Option<&str>, granted: Option<&str>, max: &[String
     }
 }
 
+fn not_delegating(agent: &Agent) -> String {
+    format!("{} may not act for users: set delegation.enabled on the Agent (its IdentityProvider's allowedDelegation must admit its namespace)", agent.id)
+}
+
 /// The Agent may act for this user.
 fn may_delegate<'a>(agent: &'a Agent, user: &Value) -> Result<&'a portus_types::idp::Delegation, Response> {
     let Some(d) = agent.delegation.as_ref() else {
-        return Err(token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &format!("{} may not act for users", agent.id)));
+        return Err(token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &not_delegating(agent)));
     };
-    if !d.groups.is_empty() && !groups(user).iter().any(|g| d.groups.iter().any(|a| a == g)) {
-        return Err(token_error(StatusCode::BAD_REQUEST, "invalid_grant", &format!("{} may not act for this user (delegation.groups)", agent.id)));
+    let user_groups = groups(user);
+    if !d.groups.is_empty() && !user_groups.iter().any(|g| d.groups.iter().any(|a| a == g)) {
+        let msg = format!("{} may not act for this user: the user's groups ({}) include none of the Agent's delegation.groups ({})", agent.id, user_groups.join(", "), d.groups.join(", "));
+        return Err(token_error(StatusCode::BAD_REQUEST, "invalid_grant", &msg));
     }
     Ok(d)
 }
@@ -332,7 +343,7 @@ pub async fn client_credentials(app: &App, p: &ProviderRt, form: &HashMap<String
     };
     let now = now();
     match caller {
-        Caller::Client(c) if c.secret_sha256.is_none() => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "client_credentials needs a Confidential client"),
+        Caller::Client(c) if c.secret_sha256.is_none() => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "client_credentials needs a Confidential client: this OIDCClient's clientType is Public"),
         Caller::Client(c) => {
             let audience = form.get("resource").map_or(c.client_id.as_str(), String::as_str);
             let user = json!({ "sub": c.client_id });
@@ -361,7 +372,7 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
         Caller::Client(c) => return handoff(app, p, form, c),
     };
     if agent.delegation.is_none() {
-        return token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &format!("{} may not act for users", agent.id));
+        return token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &not_delegating(agent));
     }
     let bad = |why: &str| {
         log::info!("{}: exchange by {} refused: {why}", p.cfg.key, agent.id);
@@ -387,7 +398,15 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
         _ => false,
     };
     if !aud_is_agent {
-        return bad(&format!("subject_token is not for {}", agent.id));
+        let aud = match claims.get("aud") {
+            Some(Value::String(a)) => a.clone(),
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+            _ => "(none)".to_string(),
+        };
+        return bad(&format!(
+            "subject_token's aud is {aud}, not {id}: the token passed to {id} must be requested with resource={id}, which the Agent or client requesting it must list in its audiences",
+            id = agent.id
+        ));
     }
     let sub = claims.get("sub").and_then(Value::as_str).unwrap_or_default();
     if sub.starts_with("agent:") {
@@ -482,7 +501,7 @@ fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client
         Some(a) if named && a.delegation.is_some() => a,
         _ => {
             log::info!("{}: exchange by {} refused: {target} is not an enabled, delegating Agent in its tokenExchange.agents", p.cfg.key, c.client_id);
-            return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource is not an Agent this client may hand users to");
+            return token_error(StatusCode::BAD_REQUEST, "invalid_target", &format!("resource {target} is not an Agent this client may hand users to: it must be an enabled Agent with delegation.enabled, named in this OIDCClient's tokenExchange.agents"));
         }
     };
     let scope = match delegated_scope(form.get("scope").map(String::as_str), Some(claims.get("scope").and_then(Value::as_str).unwrap_or_default()), &[]) {
@@ -538,7 +557,7 @@ pub async fn id_jag(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
     let user = with_sub(&Value::Object(user_claims(&jag, &p.cfg.groups_claim)), &sub);
     let granted = jag.get("scope").and_then(Value::as_str);
     match caller {
-        Caller::Client(c) if c.secret_sha256.is_none() => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "an ID-JAG needs a Confidential client or an Agent"),
+        Caller::Client(c) if c.secret_sha256.is_none() => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "an ID-JAG needs a Confidential client or an Agent: this OIDCClient's clientType is Public"),
         Caller::Client(c) => {
             if !in_allowed_groups(c, &user) {
                 return bad("the user is not in the client's allowedGroups");

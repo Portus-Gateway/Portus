@@ -20,7 +20,8 @@ spec:
   parentRefs:
     - name: gateway
   hostnames: [mcp.example.com]
-  requireApiKey: true
+  auth:
+    apiKeys: {}
   rules:
     - matches:
         - method: {type: Exact, value: tools/call}

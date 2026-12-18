@@ -1011,10 +1011,10 @@ mod tests {
         route.ai = Some(crate::router::AiBackend {
             dialect: crate::ai::usage::Dialect::Mcp,
             provider: Arc::from("tools"),
-            key_required: true,
+            api_keys: true,
             budget: None,
             session_affinity: true,
-            jwt: Some(crate::ai::jwt::JwtPolicy { issuer: Arc::from("https://dex.example.com"), audience: None, tenant_claim: Arc::from("groups"), tools_claim: Arc::from("scope"), scopes: Arc::from("openid profile email groups"), groups_claim: Arc::from("groups"), tools_by_group: Arc::from(Vec::new()) }),
+            jwt: Some(crate::ai::jwt::JwtPolicy { issuer: Arc::from("https://dex.example.com"), audience: None, tenant_claim: Arc::from("groups"), tools_claim: Some(Arc::from("scope")), tools_any: false, scopes: Arc::from("openid profile email groups"), groups_claim: Arc::from("groups"), tools_by_group: Arc::from(Vec::new()) }),
             on_behalf_of: None,
             federation: None,
             upstream_unavailable: None,

@@ -228,7 +228,10 @@ pub async fn reconcile_oidc_client(c: Arc<OIDCClient>, ctx: Arc<ReconcileContext
         Ok(valid) => {
             let idp = ctx.store.identity_providers.get(&valid.identity_provider).map(|s| s.clone());
             match idp {
-                None => refuse("IdentityProviderNotFound", &format!("IdentityProvider {} not found or not accepted", valid.identity_provider)),
+                None => {
+                    forget(&ctx.store, &namespace, &name);
+                    super::identity_provider::not_found_conditions(&ctx.store, &valid.identity_provider, generation)
+                }
                 Some(idp) => {
                     let labels = namespace_labels(&ctx, &namespace).await;
                     if !client_allowed(&idp.allowed_clients, &valid.identity_provider.namespace, &namespace, &labels) {
@@ -305,6 +308,38 @@ mod tests {
         let mut same_ns = spec();
         same_ns.identity_provider_ref.namespace = None;
         assert_eq!(validate(&same_ns, "notes", "n").unwrap().identity_provider.namespace, "notes");
+    }
+
+    #[tokio::test]
+    async fn a_client_naming_a_missing_identity_provider_reports_resolved_refs_false() {
+        use kube::client::Body;
+        let patches = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = patches.clone();
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let seen = seen.clone();
+            async move {
+                let body = req.into_body().collect_bytes().await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                seen.lock().unwrap().push(body);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(br#"{"apiVersion":"portus-gateway.dev/v1alpha1","kind":"OIDCClient","metadata":{"name":"notes","namespace":"notes"},"spec":{"identityProviderRef":{"name":"x"},"redirectURIs":[]}}"#.to_vec()))
+                        .unwrap(),
+                )
+            }
+        });
+        let store = Arc::new(ConfigStore::new());
+        store.identity_providers.insert(NamespacedName { namespace: "portus".into(), name: "corp".into() }, Default::default());
+        let ctx = Arc::new(ReconcileContext { store, client: kube::Client::new(svc, "default") });
+        let mut sp = spec();
+        sp.identity_provider_ref.name = "portus-idp".into();
+        let c = OIDCClient { metadata: kube::api::ObjectMeta { name: Some("notes".into()), namespace: Some("notes".into()), generation: Some(1), ..Default::default() }, spec: sp, status: None };
+        reconcile_oidc_client(Arc::new(c), ctx).await.unwrap();
+        let status: serde_json::Value = serde_json::from_str(patches.lock().unwrap().last().expect("a status patch")).unwrap();
+        let resolved = status["status"]["conditions"].as_array().unwrap().iter().find(|c| c["type"] == "ResolvedRefs").expect("ResolvedRefs").clone();
+        assert_eq!((resolved["status"].as_str(), resolved["reason"].as_str()), (Some("False"), Some("IdentityProviderNotFound")));
+        assert_eq!(resolved["message"], "identityProviderRef names IdentityProvider portus/portus-idp, which does not exist or is not accepted; accepted IdentityProviders: portus/corp. The ref names an IdentityProvider object (kubectl get identityproviders -A), not the portus-idp Deployment");
     }
 
     #[test]
