@@ -7,7 +7,7 @@
 //! Uses the `kubernetes.io/service-name` label to identify the owning Service.
 
 use super::{ReconcileContext, ReconcileError};
-use crate::store::{ConfigStore, NamespacedName, ServiceKey};
+use crate::store::{ConfigStore, NamespacedName, ServiceKey, SlicePorts};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::controller::Action;
 use portus_types::BackendEndpoint;
@@ -39,62 +39,35 @@ pub fn reconcile_endpointslice_inner(
         None => return Ok(()), // Not service-backed, skip
     };
 
-    // Process each port in the EndpointSlice
+    let slice_name = eps
+        .metadata
+        .name
+        .as_deref()
+        .ok_or_else(|| ReconcileError::MissingField("metadata.name".to_string()))?;
+    let service = NamespacedName { namespace: namespace.to_string(), name: service_name.clone() };
+
     let mut changed = false;
-    let ports = eps.ports.as_deref().unwrap_or(&[]);
-    for ep_port in ports {
-        let port_number = match ep_port.port {
-            Some(p) => p as u16,
-            None => continue, // No port number, skip
-        };
-        let named = (
-            NamespacedName { namespace: namespace.to_string(), name: service_name.clone() },
-            ep_port.name.clone().unwrap_or_default(),
-        );
+    let mut ports = Vec::new();
+    for ep_port in eps.ports.as_deref().unwrap_or(&[]) {
+        let Some(port_number) = ep_port.port.map(|p| p as u16) else { continue };
+        let named = (service.clone(), ep_port.name.clone().unwrap_or_default());
         if store.endpoint_port_names.get(&named).is_none_or(|p| *p != port_number) {
             store.endpoint_port_names.insert(named, port_number);
             changed = true;
         }
 
-        let service_key = ServiceKey {
-            namespace: namespace.to_string(),
-            name: service_name.clone(),
-            port: port_number,
-        };
-
-        // Collect ready endpoint addresses
-        let mut endpoints = Vec::new();
-        for endpoint in eps.endpoints.iter().flatten() {
-            // Check readiness: ready if conditions.ready is true or conditions is absent
-            let is_ready = endpoint
-                .conditions
-                .as_ref()
-                .and_then(|c| c.ready)
-                .unwrap_or(true); // Default to ready when conditions absent
-
-            if !is_ready {
-                continue;
-            }
-
-            for address in &endpoint.addresses {
-                endpoints.push(BackendEndpoint {
-                    address: address.clone(),
-                    port: port_number as u32,
-                });
-            }
-        }
-
-        // Insert or remove based on whether we have endpoints. Only a change
-        // wakes the compiler: pod churn re-lists slices whose ready set is the
-        // same, and each wake is a full recompile.
-        endpoints.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
-        if endpoints.is_empty() {
-            changed |= store.endpoints.remove(&service_key).is_some();
-        } else if store.endpoints.get(&service_key).is_none_or(|existing| *existing != endpoints) {
-            store.endpoints.insert(service_key, endpoints);
-            changed = true;
-        }
+        // Ready if conditions.ready is true or absent.
+        let endpoints = eps
+            .endpoints
+            .iter()
+            .flatten()
+            .filter(|e| e.conditions.as_ref().and_then(|c| c.ready).unwrap_or(true))
+            .flat_map(|e| &e.addresses)
+            .map(|address| BackendEndpoint { address: address.clone(), port: u32::from(port_number) })
+            .collect();
+        ports.push((port_number, endpoints));
     }
+    changed |= set_slice(store, &service, slice_name, Some(ports));
 
     if changed {
         store.notify_change();
@@ -102,6 +75,68 @@ pub fn reconcile_endpointslice_inner(
     // AI providers fronting this Service follow its pods.
     super::ai_provider::refresh_for_service(store, namespace, &service_name);
     Ok(())
+}
+
+/// Replace (`Some`) or drop (`None`) one slice's ready endpoints and rewrite
+/// `store.endpoints` for every port it had or has, as the union over all the
+/// Service's slices. Returns whether `store.endpoints` changed.
+fn set_slice(store: &ConfigStore, service: &NamespacedName, slice: &str, ports: Option<SlicePorts>) -> bool {
+    let mut slices = store.endpoint_slices.entry(service.clone()).or_default();
+    let old = match ports {
+        Some(p) => slices.insert(slice.to_string(), p),
+        None => slices.remove(slice),
+    };
+    let mut touched: Vec<u16> = old.iter().chain(slices.get(slice)).flatten().map(|(p, _)| *p).collect();
+    touched.sort_unstable();
+    touched.dedup();
+
+    // Written while the Service's entry is held: two slices of one Service
+    // reconciled at once must not land their merged views out of order.
+    let mut changed = false;
+    for port in touched {
+        let mut merged: Vec<BackendEndpoint> =
+            slices.values().flatten().filter(|(p, _)| *p == port).flat_map(|(_, e)| e.iter().cloned()).collect();
+        merged.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
+        merged.dedup();
+        let key = ServiceKey { namespace: service.namespace.clone(), name: service.name.clone(), port };
+        // Only a change wakes the compiler: pod churn re-lists slices whose
+        // ready set is the same, and each wake is a full recompile.
+        if merged.is_empty() {
+            changed |= store.endpoints.remove(&key).is_some();
+        } else if store.endpoints.get(&key).is_none_or(|existing| *existing != merged) {
+            store.endpoints.insert(key, merged);
+            changed = true;
+        }
+    }
+    let empty = slices.is_empty();
+    drop(slices);
+    if empty {
+        store.endpoint_slices.remove_if(service, |_, s| s.is_empty());
+    }
+    changed
+}
+
+/// Drop a deleted slice's endpoints (the [`crate::registry::Gone`] hook: it
+/// knows only the slice's name, so the Service is found by scanning the
+/// namespace's Services).
+pub fn forget(store: &ConfigStore, namespace: &str, slice: &str) -> bool {
+    let services: Vec<NamespacedName> = store
+        .endpoint_slices
+        .iter()
+        .filter(|e| e.key().namespace == namespace && e.value().contains_key(slice))
+        .map(|e| e.key().clone())
+        .collect();
+    let mut changed = false;
+    for service in &services {
+        changed |= set_slice(store, service, slice, None);
+    }
+    if changed {
+        store.notify_change();
+    }
+    for service in &services {
+        super::ai_provider::refresh_for_service(store, namespace, &service.name);
+    }
+    !services.is_empty()
 }
 
 /// Main reconcile function for EndpointSlice resources.
@@ -212,6 +247,39 @@ mod tests {
         reconcile_endpointslice_inner(&make_endpoint_slice("api-x1", "apps", "api", vec![named_port(Some("http"), 3000)], vec![make_ready_endpoint(vec!["10.0.0.8"])]), &store).unwrap();
         assert_eq!(store.target_port(&key("api", 8080)), 3000);
         assert_eq!(store.target_port(&key("nothing", 5000)), 5000, "no Service: the port as given");
+    }
+
+    /// agentkit-hub on dev-euw2, 2026-12-18: a Service port added mid-rollout
+    /// whose named targetPort only the new pods expose splits the pods into two
+    /// slices by port set, both carrying `http: 8080`. Each slice's reconcile
+    /// replaced the one `(svc, 8080)` entry with its own pods, and the old
+    /// slice draining removed it: every route got an empty 500 for ~75 s.
+    #[test]
+    fn slices_sharing_a_port_are_merged_not_replaced() {
+        let store = make_store();
+        let key = |port| ServiceKey { namespace: "apps".into(), name: "hub".into(), port };
+        let addrs = |port| store.endpoints.get(&key(port)).map(|e| e.iter().map(|e| e.address.clone()).collect::<Vec<_>>());
+        let old_ports = || vec![named_port(Some("http"), 8080), named_port(Some("mtls"), 8443)];
+        let new_ports = vec![named_port(Some("http"), 8080), named_port(Some("mtls"), 8443), named_port(Some("gateway-tls"), 8444)];
+        let old = |ready| make_endpoint_slice("hub-l5vxr", "apps", "hub", old_ports(), vec![if ready { make_ready_endpoint(vec!["10.0.0.1"]) } else { make_not_ready_endpoint(vec!["10.0.0.1"]) }]);
+        let new = make_endpoint_slice("hub-684rp", "apps", "hub", new_ports, vec![make_ready_endpoint(vec!["10.0.0.2"])]);
+
+        reconcile_endpointslice_inner(&old(true), &store).unwrap();
+        reconcile_endpointslice_inner(&new, &store).unwrap();
+        assert_eq!(addrs(8080), Some(vec!["10.0.0.1".into(), "10.0.0.2".into()]), "both slices' pods");
+        assert_eq!(addrs(8444), Some(vec!["10.0.0.2".into()]), "a port only one slice has");
+
+        reconcile_endpointslice_inner(&old(false), &store).unwrap();
+        assert_eq!(addrs(8080), Some(vec!["10.0.0.2".into()]), "the old slice draining keeps the new pod");
+
+        reconcile_endpointslice_inner(&old(true), &store).unwrap();
+        assert!(forget(&store, "apps", "hub-l5vxr"), "the deleted slice was known");
+        assert_eq!(addrs(8080), Some(vec!["10.0.0.2".into()]), "deleting the old slice drops only its pod");
+        assert!(!forget(&store, "apps", "hub-l5vxr"), "a second delete is a no-op");
+
+        assert!(forget(&store, "apps", "hub-684rp"));
+        assert_eq!((addrs(8080), addrs(8444)), (None, None), "no slices, no endpoints");
+        assert!(store.endpoint_slices.is_empty(), "no empty Service entry left behind");
     }
 
     fn make_ready_endpoint(addresses: Vec<&str>) -> Endpoint {

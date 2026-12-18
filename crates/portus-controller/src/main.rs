@@ -270,16 +270,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             removed
         })),
     );
-    // EndpointSlices are keyed by their Service; the eviction hook only knows the
-    // slice name, so deleted slices are reconciled away by the periodic prune of
-    // `store.endpoints` against live Services (below) and by the reconciler
-    // storing an empty set when the slice reports none.
-    spawn(
+    // The Gateway controller's EndpointSlice watch (above) also caches every
+    // slice it sees, a deleted one included, which can put it back after this
+    // hook dropped it; the periodic prune (below) removes it again.
+    let eps_reader = spawn(
         "EndpointSlice",
         controller::<EndpointSlice>(&client),
         reconcile_endpointslice,
         ctx.clone(),
-        None,
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::endpointslice::forget(store, ns.unwrap_or_default(), name))),
     );
     spawn(
         "Service",
@@ -458,6 +457,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             secrets: secret_reader,
             config_maps: cm_reader,
             gateway_classes: gc_reader,
+            endpoint_slices: eps_reader,
         };
         tokio::spawn(async move {
             // Never prune against a cache that has not finished its initial
@@ -646,6 +646,7 @@ struct PruneReaders {
     secrets: kube::runtime::reflector::Store<Secret>,
     config_maps: kube::runtime::reflector::Store<k8s_openapi::api::core::v1::ConfigMap>,
     gateway_classes: kube::runtime::reflector::Store<GatewayClass>,
+    endpoint_slices: kube::runtime::reflector::Store<EndpointSlice>,
 }
 
 /// Live (namespace, name) pairs from a reflector store.
@@ -682,6 +683,22 @@ fn prune_map<V>(
     stale.len()
 }
 
+/// Drop slices no longer in the cluster from `store.endpoint_slices` (and so
+/// their pods from `store.endpoints`).
+fn prune_endpoint_slices(store: &ConfigStore, live: &std::collections::HashSet<(String, String)>) -> usize {
+    let stale: Vec<(String, String)> = store
+        .endpoint_slices
+        .iter()
+        .flat_map(|e| e.value().keys().map(|slice| (e.key().namespace.clone(), slice.clone())).collect::<Vec<_>>())
+        .filter(|key| !live.contains(key))
+        .collect();
+    for (namespace, slice) in &stale {
+        reconcilers::endpointslice::forget(store, namespace, slice);
+        log::info!("pruned stale EndpointSlice {namespace}/{slice} from store");
+    }
+    stale.len()
+}
+
 impl PruneReaders {
     async fn wait_until_ready(&self) -> Result<(), kube::runtime::reflector::store::WriterDropped> {
         self.http_routes.wait_until_ready().await?;
@@ -713,6 +730,7 @@ impl PruneReaders {
         self.secrets.wait_until_ready().await?;
         self.config_maps.wait_until_ready().await?;
         self.gateway_classes.wait_until_ready().await?;
+        self.endpoint_slices.wait_until_ready().await?;
         Ok(())
     }
 
@@ -765,6 +783,7 @@ impl PruneReaders {
         // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory.
         pruned += prune_map(&store.secrets, &live_names(&self.secrets), "Secret");
         pruned += prune_map(&store.config_maps, &live_names(&self.config_maps), "ConfigMap");
+        pruned += prune_endpoint_slices(store, &live_names(&self.endpoint_slices));
 
         // GatewayClass is cluster-scoped and keyed by name.
         let live_gc: std::collections::HashSet<String> = {
