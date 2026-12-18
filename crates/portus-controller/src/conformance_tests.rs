@@ -3349,6 +3349,53 @@ mod tests {
     // Service and EndpointSlice go through their reconcilers, as in a cluster.
     // -----------------------------------------------------------------------
 
+    /// Two slices of one Service both carrying the routed port (pods with
+    /// different port sets mid-rollout): the backend group holds both slices'
+    /// pods, and keeps the new one when the old slice drains.
+    #[test]
+    fn test_e2e_backend_group_spans_every_slice_of_the_service() {
+        use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        let store = empty_store();
+        let parent = setup_gateway_no_hostname(&store, "apps", "gw");
+        add_simple_http_route(&store, "apps", "web", parent, "hub");
+        store.endpoints.clear();
+        let slice = |name: &str, extra_port: bool, addr: &str, ready: bool| {
+            let mut ports = vec![EndpointPort { name: Some("http".into()), port: Some(8080), ..Default::default() }];
+            if extra_port {
+                ports.push(EndpointPort { name: Some("gateway-tls".into()), port: Some(8444), ..Default::default() });
+            }
+            EndpointSlice {
+                metadata: ObjectMeta {
+                    name: Some(name.into()),
+                    namespace: Some("apps".into()),
+                    labels: Some([("kubernetes.io/service-name".to_string(), "hub".to_string())].into()),
+                    ..Default::default()
+                },
+                address_type: "IPv4".into(),
+                ports: Some(ports),
+                endpoints: Some(vec![Endpoint {
+                    addresses: vec![addr.into()],
+                    conditions: Some(EndpointConditions { ready: Some(ready), ..Default::default() }),
+                    ..Default::default()
+                }]),
+            }
+        };
+        let dialled = |store: &ConfigStore| {
+            let config = compile_config(store);
+            let route = match_request(&config, "*", "/", "GET", &[]).expect("route").route;
+            let group = config.backends.iter().find(|b| b.service_name == route.service_name && b.port == route.port).expect("backend group");
+            group.endpoints.iter().map(|e| e.address.clone()).collect::<Vec<_>>()
+        };
+        let apply = |s: &EndpointSlice| crate::reconcilers::endpointslice::reconcile_endpointslice_inner(s, &store).unwrap();
+
+        apply(&slice("hub-old", false, "10.0.0.1", true));
+        apply(&slice("hub-new", true, "10.0.0.2", true));
+        assert_eq!(dialled(&store), vec!["10.0.0.1", "10.0.0.2"]);
+        apply(&slice("hub-old", false, "10.0.0.1", false));
+        assert_eq!(dialled(&store), vec!["10.0.0.2"], "the old slice draining must not empty the group");
+    }
+
     #[test]
     fn test_e2e_named_target_port_dials_the_endpoint_port() {
         use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};

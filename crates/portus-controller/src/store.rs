@@ -21,7 +21,14 @@ pub struct ConfigStore {
     pub tcp_routes: DashMap<NamespacedName, L4RouteState>,
     pub udp_routes: DashMap<NamespacedName, L4RouteState>,
     pub reference_grants: DashMap<NamespacedName, ReferenceGrantState>,
+    /// Ready endpoints per Service port, merged across the Service's
+    /// EndpointSlices (see `endpoint_slices`).
     pub endpoints: DashMap<ServiceKey, Vec<BackendEndpoint>>,
+    /// Service → slice name → that slice's ready endpoints per port. A Service
+    /// has several slices (over 100 pods, or pods exposing different port
+    /// sets mid-rollout) and each can carry the same port, so `endpoints` is
+    /// the union of these, never one slice's view.
+    pub endpoint_slices: DashMap<NamespacedName, std::collections::BTreeMap<String, SlicePorts>>,
     /// TrafficPolicies that passed validation; conflicts are resolved per
     /// target by [`ConfigStore::traffic_policy_winners`].
     pub traffic_policies: DashMap<NamespacedName, TrafficPolicyState>,
@@ -182,6 +189,9 @@ pub enum RouteKind {
     Ai,
 }
 
+/// One EndpointSlice's ready endpoints, per endpoint port.
+pub type SlicePorts = Vec<(u16, Vec<BackendEndpoint>)>;
+
 /// What one data plane node reported it is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedState {
@@ -253,6 +263,7 @@ impl ConfigStore {
             service_app_protocols: DashMap::new(),
             service_port_names: DashMap::new(),
             endpoint_port_names: DashMap::new(),
+            endpoint_slices: DashMap::new(),
             namespace_labels: DashMap::new(),
             compiled_version: AtomicU64::new(0),
             compiled_fingerprint: AtomicU64::new(0),
