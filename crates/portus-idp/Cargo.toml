@@ -33,6 +33,12 @@ subtle = "2"
 serde_urlencoded = "0.7"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 x509-parser = { workspace = true }
+# Store methods are async (Postgres) and the store is a `dyn Store`; native async trait fns are not dyn-compatible.
+async-trait = { workspace = true }
+# The Postgres store for several replicas: tokio-postgres behind a bounded pool that reconnects after a database restart.
+deadpool-postgres = "0.15"
+# TLS to Postgres with rustls (already our TLS stack), so the server certificate is verified against the chart's CA.
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
 
 [dev-dependencies]
 rcgen = "0.14"

@@ -6,7 +6,13 @@
 //! - `IDP_HTTP_ADDR` (default `0.0.0.0:8080`): the issuer endpoints, reached
 //!   through the Gateway (the controller writes an HTTPRoute per issuer).
 //! - `IDP_OPS_ADDR` (default `0.0.0.0:8081`): `/healthz`, `/readyz`, `/metrics`.
-//! - `IDP_DB_PATH` (default `/data/idp.db`): sessions, codes, issued tokens.
+//! - `IDP_DB_PATH` (default `/data/idp.db`): sessions, codes, issued tokens,
+//!   in SQLite, for one replica.
+//! - `IDP_POSTGRES_URL` (`postgres://user@host:5432/database`) and
+//!   `IDP_POSTGRES_PASSWORD`: keep them in Postgres instead, which two or more
+//!   replicas can share. `IDP_DB_PATH` is then unused. With it, either
+//!   `IDP_POSTGRES_CA_FILE` (PEM: TLS required, the server's certificate
+//!   verified against it) or `IDP_POSTGRES_PLAINTEXT=true`.
 //! - `IDP_CONFIG_SECRET` (default `portus-idp-config`) in `IDP_NAMESPACE`:
 //!   the Secret the controller writes; watched. Or `IDP_CONFIG_FILE`: a file
 //!   with the same JSON, re-read every few seconds (local runs and tests).
@@ -97,10 +103,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let db_path = PathBuf::from(env_or("IDP_DB_PATH", "/data/idp.db"));
-    if let Some(dir) = db_path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let http = portus_types::jwks::client_builder().timeout(Duration::from_secs(10)).build()?;
     // Workload logins ask the API server (TokenReview); local runs have none.
     let workloads = match kube::Client::try_default().await {
@@ -110,8 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             workload::Workloads::Off
         }
     };
-    let app = Arc::new(App::new(store::Store::open(&db_path)?, upstream::Upstreams::new(http), workloads));
-    log::info!("portus-idp store at {}", db_path.display());
+    let app = Arc::new(App::new(open_store().await?, upstream::Upstreams::new(http), workloads));
 
     match std::env::var("IDP_CONFIG_FILE").ok().filter(|v| !v.is_empty()) {
         Some(path) => {
@@ -135,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
-            if let Err(e) = purger.store.purge(oidc::now(), 86_400) {
+            if let Err(e) = purger.store.purge(oidc::now(), 86_400).await {
                 log::warn!("{e}");
             }
         }
@@ -143,7 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ops = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/readyz", get(|| async { if READY.load(Ordering::Acquire) { (StatusCode::OK, "ready") } else { (StatusCode::SERVICE_UNAVAILABLE, "no configuration yet") } }))
+        .route("/readyz", get(ready).with_state(Arc::clone(&app)))
         .route(
             "/metrics",
             get(|| async {
@@ -160,6 +161,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_addr = env_or("IDP_HTTP_ADDR", "0.0.0.0:8080");
     let listener = tokio::net::TcpListener::bind(&http_addr).await?;
     log::info!("portus-idp listening on {http_addr} (ops {ops_addr})");
-    axum::serve(listener, Router::new().fallback(oidc::handle).with_state(app)).await?;
+    axum::serve(listener, Router::new().fallback(oidc::handle).with_state(app)).with_graceful_shutdown(terminated()).await?;
     Ok(())
+}
+
+async fn open_store() -> Result<Box<dyn store::Store>, Box<dyn std::error::Error>> {
+    if let Some(url) = std::env::var("IDP_POSTGRES_URL").ok().filter(|v| !v.is_empty()) {
+        let password = std::env::var("IDP_POSTGRES_PASSWORD").ok().filter(|v| !v.is_empty()).ok_or("IDP_POSTGRES_PASSWORD is empty: set idp.storage.postgres.passwordSecret")?;
+        let transport = match (std::env::var("IDP_POSTGRES_CA_FILE").ok().filter(|v| !v.is_empty()), env_or("IDP_POSTGRES_PLAINTEXT", "false").as_str()) {
+            (Some(path), _) => store::postgres::Transport::Tls { ca_pem: std::fs::read(&path).map_err(|e| format!("reading the Postgres CA file {path}: {e}"))? },
+            (None, "true") => store::postgres::Transport::Plaintext,
+            (None, _) => return Err("IDP_POSTGRES_URL is set without IDP_POSTGRES_CA_FILE: set idp.storage.postgres.tls.caSecret, or idp.storage.postgres.tls.plaintext: true for a test database".into()),
+        };
+        let pg = store::postgres::Postgres::connect(&url, &password, transport).await?;
+        log::info!("portus-idp store in Postgres");
+        return Ok(Box::new(pg));
+    }
+    let db_path = PathBuf::from(env_or("IDP_DB_PATH", "/data/idp.db"));
+    if let Some(dir) = db_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let sqlite = store::Sqlite::open(&db_path)?;
+    log::info!("portus-idp store at {}", db_path.display());
+    Ok(Box::new(sqlite))
+}
+
+/// Ready once configured, and only while the store answers: a replica that
+/// cannot reach its store takes no logins.
+async fn ready(axum::extract::State(app): axum::extract::State<Arc<App>>) -> (StatusCode, String) {
+    if !READY.load(Ordering::Acquire) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no configuration yet".into());
+    }
+    match app.store.ping().await {
+        Ok(()) => (StatusCode::OK, "ready".into()),
+        Err(e) => {
+            log::warn!("not ready: {e}");
+            (StatusCode::SERVICE_UNAVAILABLE, "the store cannot be reached".into())
+        }
+    }
+}
+
+/// Resolves a while after SIGTERM. A deleted pod goes on serving for
+/// `DRAIN` while the Service stops sending it requests, then finishes the
+/// ones in flight (within the pod's termination grace period), so a login or
+/// refresh in progress completes here or lands on another replica.
+async fn terminated() {
+    const DRAIN: Duration = Duration::from_secs(5);
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut sigterm) => {
+            sigterm.recv().await;
+        }
+        Err(e) => {
+            log::error!("cannot watch for SIGTERM ({e}); shutting down abruptly when killed");
+            std::future::pending::<()>().await;
+        }
+    }
+    log::info!("SIGTERM: serving {} s more while the Service drains, then finishing requests in flight", DRAIN.as_secs());
+    tokio::time::sleep(DRAIN).await;
 }

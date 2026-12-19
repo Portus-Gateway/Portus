@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- portus-idp can run as two or more replicas sharing Postgres: `idp.replicas` and `idp.storage.postgres` (`url` without a password, `passwordSecret`). Any replica finishes a login, consent or refresh another started; codes, refresh tokens and pending logins stay single-use across replicas, and refreshes of one family take turns through a Postgres advisory lock, so the upstream sees each refresh token once. The connection to Postgres uses TLS, verified against `idp.storage.postgres.tls.caSecret` (plain text only with `tls.plaintext: true`). The chart refuses `idp.replicas` above 1 without Postgres, and with two or more adds a PodDisruptionBudget and a preferred anti-affinity that spreads the replicas across nodes. One replica on SQLite stays the default and behaves as before. Moving from SQLite to Postgres copies nothing: users log in again and refresh tokens issued before stop working.
+
+### Changed
+- portus-idp's `/readyz` also fails while its store cannot be reached, and on SIGTERM it keeps serving for 5 s, then finishes the requests in flight.
+- portus-idp's `/token` answers `503 temporarily_unavailable` with `Retry-After: 1`, not `500 server_error`, when its store is busy or unreachable (no connection or lock in time, Postgres down). A refresh that could not get its connection or lock has used nothing up and can be retried.
+
 ## [0.8.3] - 2026-12-18
 
 ### Fixed

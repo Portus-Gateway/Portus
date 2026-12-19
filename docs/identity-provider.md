@@ -22,7 +22,8 @@ idp:
 ```
 
 This deploys `portus-idp` (one replica, SQLite on a 1 Gi volume for sessions,
-codes and issued tokens) in the release namespace.
+codes and issued tokens) in the release namespace. For more than one replica,
+see [Storage](#storage).
 
 ## Supported
 
@@ -244,6 +245,12 @@ again. This fails closed:
 
 Turn it off and refresh tokens live their `refreshTTL` regardless of the
 upstream.
+
+A refresh token presented a second time ends its whole family, including the
+token the first presentation got: two presentations of one token cannot be
+told apart from theft. That holds for two requests at the same moment too, so
+a client must send one refresh at a time per family (one in flight, then use
+the token it returns), even across its own tabs or workers.
 
 ## Revocation and logout
 
@@ -627,10 +634,91 @@ The keys come from the IdentityProvider, not from a fetch of `/keys`.
   upstream's refresh tokens, which must be sent back to it, are stored
   encrypted (AES-256-GCM, bound to the issuer).
 
+## Storage
+
+One replica keeps sessions, codes and issued tokens in SQLite on a volume. If
+its pod is lost, nobody can log in or refresh until the volume is attached
+somewhere else. To survive losing a pod or its node, run two or more replicas
+sharing Postgres:
+
+```yaml
+idp:
+  enabled: true
+  replicas: 2
+  storage:
+    postgres:
+      url: postgres://portus@postgres.db:5432/portus   # no password here
+      passwordSecret:
+        name: idp-postgres    # in the release namespace
+        key: password
+      tls:
+        caSecret:
+          name: postgres-ca   # the CA that signed the server's certificate
+          key: ca.crt
+```
+
+- `helm install` refuses `idp.replicas` above 1 without
+  `idp.storage.postgres.url`, a `url` without `passwordSecret.name`, and a
+  `url` without exactly one of `tls.caSecret.name` and `tls.plaintext: true`.
+- The database must exist and the user must be able to create tables in it:
+  `portus-idp` creates its tables on start. A URL that carries a password is
+  refused; the password comes only from the Secret.
+- TLS is required and the server's certificate is verified, chain and host
+  name, against `tls.caSecret` only (a Secret, because cert-manager and
+  Postgres operators such as CloudNativePG publish their CA as `ca.crt` in
+  one). A server without TLS, or with a certificate that does not verify, is
+  refused and the replica does not start; the log says why. `tls.plaintext:
+  true` turns TLS off, for a test database on a network you trust.
+- With two or more replicas, the pods prefer different nodes
+  (`podAntiAffinity` on `kubernetes.io/hostname`, preferred, so a one-node
+  cluster still runs them all).
+- With two or more replicas the chart adds a PodDisruptionBudget
+  (`minAvailable: 1`) and drops the volume.
+- Any replica can finish a login, consent or refresh another one started:
+  everything a request leaves behind is in the database. Codes, refresh
+  tokens and pending logins stay single-use across replicas, and refreshes of
+  one family take turns across replicas (a Postgres advisory lock), so the
+  upstream never sees its refresh token twice.
+- A deleted pod goes on serving for 5 s while the Service stops sending it
+  requests, then finishes the requests in flight.
+- A request waits at most 5 s for a connection, a statement runs at most
+  10 s, and a refresh waits at most 30 s for another replica's refresh of the
+  same family. A token request that runs out of any of these, or finds
+  Postgres unreachable, gets `503 temporarily_unavailable` with
+  `Retry-After: 1`. A refresh that could not get its connection or lock has
+  used nothing up, so retrying the same request works. A request that fails
+  after it used its code or refresh token gets `invalid_grant` on retry, as
+  any second use does, and the user logs in again. `/readyz` reports not ready while Postgres cannot be reached.
+
+Capacity per replica:
+
+| | Per replica |
+|---|---|
+| Refreshes in flight at once | 8 (each holds a lock connection across its upstream call; the 9th waits up to 5 s, then gets the 503) |
+| Postgres connections | up to 24: 16 for statements, 8 for refresh locks |
+
+A replica's refresh rate is therefore about 8 divided by the upstream's
+refresh latency (8/s at 1 s, 16/s at 0.5 s); add replicas for more. Size
+Postgres for `max_connections >= 24 × N + R`. N is the most portus-idp pods
+alive at once: during a rollout, the new pods (up to 25 % more, rounded up)
+start while old ones still finish their requests, so take N as twice
+`idp.replicas` to be safe. R is what Postgres's other clients and its
+`superuser_reserved_connections` (3 by default) need. Two replicas:
+`24 × 4 + 3 = 99`, just under Postgres's default of 100; raise
+`max_connections` for three or more.
+
+Moving from SQLite to Postgres copies nothing: users log in again, and refresh
+tokens issued before stop working.
+
+`portus-idp` reads the CA file at start only. After rotating the CA in
+`tls.caSecret`, restart it (`kubectl rollout restart deployment -n <release
+namespace> -l app.kubernetes.io/component=idp`); until then its new
+connections fail and `/readyz` reports not ready.
+
 ## Operating
 
 `portus-idp` serves `/healthz`, `/readyz` (ready once it has read its
-configuration) and `/metrics` on port 8081:
+configuration, and only while its store answers) and `/metrics` on port 8081:
 
 | Metric | |
 |---|---|

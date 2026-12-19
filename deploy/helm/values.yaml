@@ -161,11 +161,34 @@ idp:
     pullPolicy: IfNotPresent
   httpPort: 8080
   opsPort: 8081
-  # Sessions, authorization codes and issued tokens (SQLite). Empty
-  # storageClassName uses the cluster default.
+  # One replica keeps its state in SQLite on a volume. Two or more share it
+  # in Postgres (idp.storage.postgres, required), and a PodDisruptionBudget
+  # keeps one of them up.
+  replicas: 1
+  # Sessions, authorization codes and issued tokens. Without postgres.url,
+  # SQLite on a volume of `size` (empty storageClassName uses the cluster
+  # default).
   storage:
     size: 1Gi
     storageClassName: ""
+    postgres:
+      # postgres://USER@HOST:5432/DATABASE, without the password. portus-idp
+      # creates its tables on start.
+      url: ""
+      # The Secret (in the release namespace) holding USER's password.
+      passwordSecret:
+        name: ""
+        key: password
+      # TLS is required: set caSecret to the CA that signed the server's
+      # certificate (verified with its host name). A Secret, because that is
+      # where cert-manager and Postgres operators such as CloudNativePG put
+      # their CA (`ca.crt`), so it can be named as is. plaintext: true is
+      # only for a test database on a network you trust.
+      tls:
+        caSecret:
+          name: ""
+          key: ca.crt
+        plaintext: false
   resources:
     requests:
       cpu: 50m
