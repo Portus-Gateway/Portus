@@ -34,6 +34,47 @@ pub const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Batches kept while the ledger is unreachable; older ones are dropped.
 pub const RETAINED_BATCHES: usize = 8;
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// The key watch retries sooner: until it is back, keys issued or revoked
+/// on the ledger do not reach this pod.
+const KEYS_RETRY_MAX: Duration = Duration::from_secs(5);
+/// How long a call to the ledger (usage report, budget sync, policy
+/// declaration) may take. A frozen replica (paused node, half-open
+/// connection) costs at most this before the pod reconnects through the
+/// Service, likely to another replica.
+pub const RPC_DEADLINE: Duration = Duration::from_secs(2);
+/// One connection try: a TCP, TLS and HTTP/2 handshake on the cluster
+/// network, milliseconds when the replica is alive.
+const CONNECT_TRY: Duration = Duration::from_millis(400);
+/// Tries per connect. Each new connection through the Service may land on
+/// a frozen replica (a paused node stays in the Service until it is marked
+/// NotReady, about 40 s); trying again soon likely reaches a live one
+/// before budgets go stale.
+const CONNECT_TRIES: usize = 3;
+/// Keepalive on ledger connections: one to a replica that stops answering
+/// pings within this is dropped, which ends a key stream held open to it.
+const KEEPALIVE: Duration = Duration::from_secs(5);
+
+/// A connection to the ledger at `addr`: up to [`CONNECT_TRIES`] tries of
+/// [`CONNECT_TRY`] each.
+pub(crate) async fn connect(endpoint: tonic::transport::Endpoint, addr: &str) -> Result<tonic::transport::Channel, String> {
+    let endpoint = endpoint.keep_alive_while_idle(true).http2_keep_alive_interval(KEEPALIVE).keep_alive_timeout(KEEPALIVE);
+    let mut last = String::new();
+    for _ in 0..CONNECT_TRIES {
+        match tokio::time::timeout(CONNECT_TRY, endpoint.connect()).await {
+            Ok(Ok(channel)) => return Ok(channel),
+            Ok(Err(e)) => last = format!("unreachable: {e}"),
+            Err(_) => last = format!("did not complete a connection within {CONNECT_TRY:?}"),
+        }
+    }
+    Err(format!("ledger at {addr} {last} ({CONNECT_TRIES} tries)"))
+}
+
+/// `call`, or DEADLINE_EXCEEDED after [`RPC_DEADLINE`].
+pub(crate) async fn within<T>(call: impl std::future::Future<Output = Result<T, tonic::Status>>) -> Result<T, tonic::Status> {
+    tokio::time::timeout(RPC_DEADLINE, call)
+        .await
+        .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded(format!("no answer from the ledger within {RPC_DEADLINE:?}"))))
+}
 
 /// How the pod's link to the ledger stands, on the data plane's `/metrics`.
 /// A ledger outage does not fail requests (usage is buffered), so these are
@@ -157,10 +198,10 @@ impl LedgerReporter {
                 }
                 if client.is_none() {
                     match crate::config_receiver::grpc_client_endpoint(&addr) {
-                        Ok(endpoint) => match endpoint.connect().await {
+                        Ok(endpoint) => match connect(endpoint, &addr).await {
                             Ok(channel) => client = Some(BudgetClient::new(channel)),
                             Err(e) => {
-                                log::warn!("ledger at {addr} unreachable for policy declaration: {e}");
+                                log::warn!("{e}; budget policies not declared yet");
                                 continue;
                             }
                         },
@@ -171,7 +212,7 @@ impl LedgerReporter {
                     }
                 }
                 let Some(c) = client.as_mut() else { continue };
-                match c.declare(PolicyDeclaration { node: node.clone(), policies: policies.clone() }).await {
+                match within(c.declare(PolicyDeclaration { node: node.clone(), policies: policies.clone() })).await {
                     Ok(_) => sent = Some((policies, tokio::time::Instant::now())),
                     Err(e) => {
                         log::warn!("declaring budget policies to the ledger failed: {e}");
@@ -223,7 +264,11 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, endpoint_f
     let m = &*METRICS;
     m.connected.with_label_values(&["usage"]).set(0);
     let mut client: Option<LedgerIngestClient<tonic::transport::Channel>> = None;
-    let mut pending: std::collections::VecDeque<Vec<WireRecord>> = std::collections::VecDeque::new();
+    // Each batch keeps its id through every resend; the random part keeps a
+    // restarted pod (same name, sequence from 0) from repeating an id.
+    let run: u64 = rand::random();
+    let mut next_batch: u64 = 0;
+    let mut pending: std::collections::VecDeque<(String, Vec<WireRecord>)> = std::collections::VecDeque::new();
     let mut backoff = Duration::from_secs(1);
     let mut scratch: Vec<UsageRecord> = Vec::with_capacity(BATCH_SIZE);
     loop {
@@ -234,23 +279,22 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, endpoint_f
         }
         scratch.clear();
         if ring.drain_into(&mut scratch, BATCH_SIZE) > 0 {
-            pending.push_back(scratch.iter().map(to_wire).collect());
+            pending.push_back((format!("{run:016x}-{next_batch}"), scratch.iter().map(to_wire).collect()));
+            next_batch += 1;
         }
         while pending.len() > RETAINED_BATCHES {
-            if let Some(dropped) = pending.pop_front() {
+            if let Some((_, dropped)) = pending.pop_front() {
                 m.records_discarded.inc_by(dropped.len() as u64);
             }
         }
-        m.pending_records.set((pending.iter().map(Vec::len).sum::<usize>() + ring.len()) as i64);
-        let Some(batch) = pending.front() else { continue };
+        m.pending_records.set((pending.iter().map(|(_, b)| b.len()).sum::<usize>() + ring.len()) as i64);
+        let Some((batch_id, batch)) = pending.front() else { continue };
 
         if client.is_none() {
             match endpoint_for(&addr) {
-                Ok(endpoint) => match endpoint.connect().await {
+                Ok(endpoint) => match connect(endpoint, &addr).await {
                     Ok(channel) => client = Some(LedgerIngestClient::new(channel)),
-                    Err(e) => {
-                        log::warn!("ledger at {addr} unreachable: {e}; retrying in {backoff:?}");
-                    }
+                    Err(e) => log::warn!("{e}; retrying in {backoff:?}"),
                 },
                 Err(e) => {
                     log::error!("ledger endpoint {addr} is invalid: {e}; usage records will be discarded");
@@ -267,14 +311,14 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, endpoint_f
             backoff = (backoff * 2).min(RETRY_MAX);
             continue;
         };
-        let request = UsageBatch { node: node.clone(), records: batch.clone(), dropped_total: ring.dropped() };
-        match c.report(request).await {
+        let request = UsageBatch { node: node.clone(), records: batch.clone(), dropped_total: ring.dropped(), batch_id: batch_id.clone() };
+        match within(c.report(request)).await {
             Ok(_) => {
                 let sent = batch.len() as u64;
                 pending.pop_front();
                 m.records_sent.inc_by(sent);
                 m.connected.with_label_values(&["usage"]).set(1);
-                m.pending_records.set((pending.iter().map(Vec::len).sum::<usize>() + ring.len()) as i64);
+                m.pending_records.set((pending.iter().map(|(_, b)| b.len()).sum::<usize>() + ring.len()) as i64);
                 backoff = Duration::from_secs(1);
             }
             Err(e) => {
@@ -304,9 +348,9 @@ async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>,
                 continue;
             }
         };
-        let stream = match endpoint.connect().await {
-            Ok(channel) => KeyDistributionClient::new(channel).watch_keys(KeyWatchRequest { node: node.clone() }).await,
-            Err(e) => Err(tonic::Status::unavailable(e.to_string())),
+        let stream = match connect(endpoint, &addr).await {
+            Ok(channel) => within(KeyDistributionClient::new(channel).watch_keys(KeyWatchRequest { node: node.clone() })).await,
+            Err(e) => Err(tonic::Status::unavailable(e)),
         };
         match stream {
             Ok(response) => {
@@ -343,7 +387,7 @@ async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>,
             ),
         }
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(RETRY_MAX);
+        backoff = (backoff * 2).min(KEYS_RETRY_MAX);
     }
 }
 
@@ -363,6 +407,165 @@ mod tests {
 
     fn plain_text(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
         Ok(tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?)
+    }
+
+    #[tokio::test]
+    async fn a_frozen_ledger_holds_neither_usage_reports_nor_the_key_watch() {
+        // Takes connections and never speaks.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                held.push(socket);
+            }
+        });
+        let ring = Arc::new(UsageRing::new(16));
+        ring.push(record());
+        let (drain, keys) = (
+            tokio::spawn(drain_loop(addr.clone(), "n".into(), Arc::clone(&ring), plain_text)),
+            tokio::spawn(watch_keys_loop(addr, "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), plain_text)),
+        );
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        drain.abort();
+        keys.abort();
+        // The handshake completes and the call hangs: each loop gives up
+        // within the deadline and tries again (keys at 0 and 3 s, usage at 1
+        // and 5 s). Held forever, it would be one connection each.
+        let attempts = taken.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(attempts >= 4, "{attempts} connections in 7 s");
+    }
+
+    /// An ingest server that loses the acknowledgement of the first report
+    /// (stores nothing, answers an error) and records every batch id sent.
+    #[derive(Clone, Default)]
+    struct LosesFirstAck {
+        ids: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[tonic::async_trait]
+    impl portus_types::proto::portus::ledger::v1::ledger_ingest_server::LedgerIngest for LosesFirstAck {
+        async fn report(&self, request: tonic::Request<UsageBatch>) -> Result<tonic::Response<portus_types::proto::portus::ledger::v1::ReportAck>, tonic::Status> {
+            let mut ids = self.ids.lock().unwrap();
+            ids.push(request.into_inner().batch_id);
+            if ids.len() == 1 {
+                return Err(tonic::Status::unavailable("acknowledgement lost"));
+            }
+            Ok(tonic::Response::new(Default::default()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resent_usage_batch_carries_the_id_it_was_first_sent_with() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let ledger = LosesFirstAck::default();
+        let server = portus_types::proto::portus::ledger::v1::ledger_ingest_server::LedgerIngestServer::new(ledger.clone());
+        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+        let ring = Arc::new(UsageRing::new(16));
+        ring.push(record());
+        let drain = tokio::spawn(drain_loop(addr, "n".into(), Arc::clone(&ring), plain_text));
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        ring.push(record());
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        drain.abort();
+        let ids = ledger.ids.lock().unwrap().clone();
+        assert!(ids.len() >= 3, "sent, resent, then the next batch: {ids:?}");
+        assert!(!ids[0].is_empty() && ids[0] == ids[1], "the resend is the same batch: {ids:?}");
+        assert_ne!(ids[1], ids[2], "the next batch is a new one: {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_stalls_is_tried_again_within_the_call() {
+        // Behind a Service, a new connection may land on a frozen replica;
+        // the next try likely lands on a live one. This one takes TCP
+        // connections and never answers the TLS hello, as a frozen replica.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                held.push(socket);
+            }
+        });
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+            .unwrap()
+            .tls_config(tonic::transport::ClientTlsConfig::new().domain_name("ledger"))
+            .unwrap();
+        let t = std::time::Instant::now();
+        assert!(connect(endpoint, "ledger").await.is_err());
+        let tries = taken.load(std::sync::atomic::Ordering::Relaxed);
+        // Three tries in at most 1.5 s, so about seven reach the Service
+        // before a Closed budget goes stale (5 s; the call that found the
+        // replica frozen took 2 s).
+        assert!(tries >= 3 && t.elapsed() < Duration::from_millis(1_500), "{tries} tries in {:?}", t.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_completes_is_given_up_within_its_bound() {
+        // TEST-NET-1: routed nowhere, so the handshake never completes.
+        let t = std::time::Instant::now();
+        let got = connect(plain_text("192.0.2.1:9444").unwrap(), "192.0.2.1:9444").await;
+        assert!(got.is_err() && t.elapsed() < Duration::from_millis(1_500), "{:?} after {:?}", got.err(), t.elapsed());
+    }
+
+    #[tokio::test]
+    async fn the_key_watch_retries_at_least_every_five_seconds() {
+        // Takes each connection and closes it at once: every watch fails fast.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                log.lock().unwrap().push(std::time::Instant::now());
+                drop(socket);
+            }
+        });
+        let keys = tokio::spawn(watch_keys_loop(addr, "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), plain_text));
+        // Backoff 1, 2, 4, 5, 5: attempts at 0, 1, 3, 7, 12 and 17 s; with a
+        // longer cap the gap after 7 s would be 8 s.
+        tokio::time::sleep(Duration::from_millis(18_500)).await;
+        keys.abort();
+        let accepted = accepted.lock().unwrap().clone();
+        // One attempt may open more than one connection.
+        let attempts: Vec<_> = accepted.iter().enumerate().filter(|(i, t)| *i == 0 || t.duration_since(accepted[i - 1]) > Duration::from_millis(500)).map(|(_, t)| *t).collect();
+        let gaps: Vec<_> = attempts.windows(2).map(|w| w[1].duration_since(w[0])).collect();
+        assert!(attempts.len() >= 6, "{} key-watch attempts in 18.5 s, gaps {gaps:?}", attempts.len());
+        assert!(gaps.iter().all(|g| *g < KEYS_RETRY_MAX + Duration::from_secs(1)), "a gap over 6 s: {gaps:?}");
+    }
+
+    fn record() -> UsageRecord {
+        UsageRecord {
+            ts_unix_micros: 0,
+            duration_micros: 0,
+            status: 200,
+            dialect: Dialect::Anthropic,
+            stream: false,
+            provider: UsageRecord::name("anthropic"),
+            route_host: UsageRecord::name("llm.example.com"),
+            requested_model: ArrayString::new(),
+            served_model: ArrayString::new(),
+            tokens: None,
+            tenant: ArrayString::new(),
+            subject: ArrayString::new(),
+            request_bytes: 0,
+            response_bytes: 0,
+            key_id: 0,
+            request_id: 1,
+            refusal: None,
+            rule: ArrayString::new(),
+            client_request_id: ArrayString::new(),
+            first_byte_micros: 0,
+            on_behalf_of: ArrayString::new(),
+            upstream_client: ArrayString::new(),
+        }
     }
 
     #[tokio::test]

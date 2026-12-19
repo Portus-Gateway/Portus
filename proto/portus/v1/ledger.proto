@@ -15,6 +15,10 @@ message UsageBatch {
   repeated UsageRecord records = 2;
   // Records the data plane dropped because its ring was full, since start.
   uint64 dropped_total = 3;
+  // Unique per node and batch, the same on every resend: the ledger stores a
+  // batch once, so a resend after a lost acknowledgement is not counted
+  // twice. Empty: not de-duplicated (older data planes).
+  string batch_id = 4;
 }
 
 message UsageRecord {

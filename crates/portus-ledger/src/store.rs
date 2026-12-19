@@ -57,7 +57,12 @@ pub const PRUNE_CHUNK: usize = 10_000;
 #[async_trait]
 pub trait Store: Send + Sync {
     /// Append a batch atomically; how many rows were written.
-    async fn insert_batch(&self, node: String, records: Vec<UsageRecord>) -> R<usize>;
+    /// Store a data plane's usage batch once: a batch whose (node, batch
+    /// id) was already stored (a resend after a lost acknowledgement) adds
+    /// nothing and returns 0. An empty id is not de-duplicated.
+    async fn insert_report(&self, node: String, batch_id: String, records: Vec<UsageRecord>) -> R<usize>;
+    /// Forget the batch ids stored before `before_micros`.
+    async fn forget_batches(&self, before_micros: u64) -> R<usize>;
     /// Rows oldest first, at most `limit`: with `after_id`, the rows stored
     /// after that row id (a cursor that never repeats or skips a row);
     /// otherwise rows with `ts_unix_micros >= since`.
@@ -300,6 +305,13 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS usage_batches (
+    node TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    stored_unix_micros INTEGER NOT NULL,
+    PRIMARY KEY (node, batch_id)
+);
+CREATE INDEX IF NOT EXISTS usage_batches_stored ON usage_batches (stored_unix_micros);
 ";
 
 
@@ -430,6 +442,8 @@ pub struct Sqlite {
 /// had when one thread owned the file (1024 writes).
 const WRITE_QUEUE: usize = 1024;
 const USAGE_READ_QUEUE: usize = 64;
+/// Short reads (keys, limits, readiness) waiting for their connection.
+const LIGHT_QUEUE: usize = 256;
 
 struct SqliteInner {
     writer: Mutex<Connection>,
@@ -439,6 +453,7 @@ struct SqliteInner {
     light: Mutex<Connection>,
     writes: Arc<tokio::sync::Semaphore>,
     usage_reads: Arc<tokio::sync::Semaphore>,
+    light_reads: Arc<tokio::sync::Semaphore>,
     /// Set when a webhook is configured: which crossings and refusals
     /// become outbox events.
     events: Option<EventConfig>,
@@ -490,6 +505,7 @@ impl Sqlite {
                 light: Mutex::new(read_only()?),
                 writes: Arc::new(tokio::sync::Semaphore::new(WRITE_QUEUE)),
                 usage_reads: Arc::new(tokio::sync::Semaphore::new(USAGE_READ_QUEUE)),
+                light_reads: Arc::new(tokio::sync::Semaphore::new(LIGHT_QUEUE)),
                 events,
                 #[cfg(test)]
                 temp: None,
@@ -535,8 +551,10 @@ impl Sqlite {
 
     /// A short read on its own connection.
     async fn light<T: Send + 'static>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> R<T> {
+        let permit = busy(&self.inner.light_reads, "short reads", LIGHT_QUEUE)?;
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let conn = inner.light.lock().map_err(|_| failed("the light reader connection lock is poisoned"))?;
             f(&conn).map_err(sqlite_err)
         })
@@ -646,8 +664,13 @@ fn sqlite_key_version(conn: &Connection) -> rusqlite::Result<u64> {
     Ok(v.unwrap_or(1) as u64)
 }
 
-fn sqlite_insert(conn: &mut Connection, events: Option<&EventConfig>, node: &str, records: &[UsageRecord]) -> rusqlite::Result<usize> {
+fn sqlite_insert(conn: &mut Connection, events: Option<&EventConfig>, node: &str, batch_id: &str, records: &[UsageRecord]) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
+    if !batch_id.is_empty()
+        && tx.execute("INSERT INTO usage_batches (node, batch_id, stored_unix_micros) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![node, batch_id, keys::now_micros() as i64])? == 0
+    {
+        return Ok(0);
+    }
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO usage (node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host,
@@ -769,8 +792,12 @@ fn sqlite_aggregate(conn: &Connection, since: u64, bucket_micros: u64, by: Group
 
 #[async_trait]
 impl Store for Sqlite {
-    async fn insert_batch(&self, node: String, records: Vec<UsageRecord>) -> R<usize> {
-        self.write(move |c, events| sqlite_insert(c, events, &node, &records)).await
+    async fn insert_report(&self, node: String, batch_id: String, records: Vec<UsageRecord>) -> R<usize> {
+        self.write(move |c, events| sqlite_insert(c, events, &node, &batch_id, &records)).await
+    }
+
+    async fn forget_batches(&self, before_micros: u64) -> R<usize> {
+        self.write(move |c, _| c.execute("DELETE FROM usage_batches WHERE stored_unix_micros < ?1", params![before_micros.min(i64::MAX as u64) as i64])).await
     }
 
     async fn export(&self, since: u64, after_id: Option<i64>, limit: usize) -> R<Vec<Row>> {
@@ -991,6 +1018,7 @@ mod tests {
         usage_older_than_the_retention_is_deleted_in_chunks,
         a_long_summary_does_not_hold_up_budget_syncs,
         a_batch_naming_a_subject_twice_adds_both_deltas,
+        a_resent_usage_batch_is_stored_once,
     );
 
     const NOW: u64 = 1_789_673_548_000_000; // 2026-09-17T19:32:28Z
@@ -1001,6 +1029,20 @@ mod tests {
 
     fn total(s: &Option<Synced>) -> u64 {
         s.as_ref().map(|s| s.spent_total).expect("a known window")
+    }
+
+    async fn a_resent_usage_batch_is_stored_once(b: Backend) {
+        let store = b.open(None).await;
+        let rows = |n: u64| (0..n).map(|i| record(NOW + i, "m", None)).collect::<Vec<_>>();
+        // (node, batch id, rows sent, rows stored)
+        let cases = [("pod-a", "b1", 2, 2), ("pod-a", "b1", 2, 0), ("pod-b", "b1", 1, 1), ("pod-a", "", 1, 1), ("pod-a", "", 1, 1)];
+        for (node, id, sent, stored) in cases {
+            assert_eq!(store.insert_report(node.into(), id.into(), rows(sent)).await.unwrap(), stored, "{node} {id:?}");
+        }
+        assert_eq!(store.count().await.unwrap(), 5);
+        // Ids are remembered for a bounded time, then forgotten.
+        store.forget_batches(u64::MAX).await.unwrap();
+        assert_eq!(store.insert_report("pod-a".into(), "b1".into(), rows(1)).await.unwrap(), 1);
     }
 
     async fn a_batch_naming_a_subject_twice_adds_both_deltas(b: Backend) {
@@ -1103,9 +1145,9 @@ mod tests {
         let old = PRUNE_CHUNK * 2 + 5;
         let rows: Vec<UsageRecord> = (0..old as u64).map(|i| record(1_000 + i % 1_000, "m", None)).collect();
         for chunk in rows.chunks(5_000) {
-            store.insert_batch("pod".into(), chunk.to_vec()).await.unwrap();
+            store.insert_report("pod".into(), String::new(), chunk.to_vec()).await.unwrap();
         }
-        store.insert_batch("pod".into(), vec![record(5_000, "m", None), record(9_000, "m", None)]).await.unwrap();
+        store.insert_report("pod".into(), String::new(), vec![record(5_000, "m", None), record(9_000, "m", None)]).await.unwrap();
         assert_eq!(store.prune_usage(5_000).await.unwrap(), old, "every old row, over several chunks");
         assert_eq!(store.export(0, None, 10).await.unwrap().iter().map(|r| r.ts_unix_micros).collect::<Vec<_>>(), vec![5_000, 9_000], "rows at or after the cutoff stay");
         assert_eq!(store.prune_usage(5_000).await.unwrap(), 0);
@@ -1123,7 +1165,7 @@ mod tests {
             })
             .collect();
         for chunk in rows.chunks(10_000) {
-            store.insert_batch("pod".into(), chunk.to_vec()).await.unwrap();
+            store.insert_report("pod".into(), String::new(), chunk.to_vec()).await.unwrap();
         }
         // More long summaries than Postgres has pooled connections (16).
         let summaries: Vec<_> = (0..20)
@@ -1138,7 +1180,7 @@ mod tests {
         let shape = crate::budget::Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
         for i in 0..20u64 {
             store.sync_spend(vec![spend("llm/daily", &i.to_string(), "DAILY", 10, Some(&shape))], NOW).await.unwrap();
-            store.insert_batch("pod".into(), vec![record(400_000 + i, "m", None)]).await.unwrap();
+            store.insert_report("pod".into(), String::new(), vec![record(400_000 + i, "m", None)]).await.unwrap();
         }
         store.ping().await.unwrap();
         let version = store.key_version().await.unwrap();
@@ -1196,7 +1238,7 @@ mod tests {
         refused.provider = "tools".into();
         refused.status = 503;
         refused.refusal = "upstream_credential_unavailable".into();
-        store.insert_batch("pod".into(), vec![ok, refused]).await.unwrap();
+        store.insert_report("pod".into(), String::new(), vec![ok, refused]).await.unwrap();
         let route = store.summary(0, GroupBy::Route).await.unwrap();
         assert_eq!(route.len(), 1);
         assert_eq!((route[0].requests, route[0].refusals, route[0].refused_upstream_credential_unavailable, route[0].upstream_errors), (1, 1, 1, 0));
@@ -1225,7 +1267,7 @@ mod tests {
             r.first_byte_micros = if refusal.is_empty() { 700 } else { 0 };
             rows.push(r);
         }
-        store.insert_batch("pod".into(), rows.clone()).await.unwrap();
+        store.insert_report("pod".into(), String::new(), rows.clone()).await.unwrap();
 
         let by_key = store.summary(0, GroupBy::Key).await.unwrap();
         assert_eq!(by_key.len(), 1);
@@ -1264,7 +1306,7 @@ mod tests {
             r.key_id = 9;
             rows.push(r);
         }
-        store.insert_batch("pod".into(), rows.clone()).await.unwrap();
+        store.insert_report("pod".into(), String::new(), rows.clone()).await.unwrap();
         let s = store.series(0, 1_000, GroupBy::Key).await.unwrap();
         assert_eq!(s.iter().map(|b| (b.bucket_start_unix_micros, b.requests, b.input_tokens)).collect::<Vec<_>>(), vec![(1_000, 2, 3), (2_000, 1, 4), (3_000, 1, 0)]);
         let s = store.series(0, 1_000, GroupBy::Model).await.unwrap();
@@ -1280,7 +1322,7 @@ mod tests {
         r.first_byte_micros = 321;
         r.on_behalf_of = "alice@example.com".into();
         r.upstream_client = "tools-client".into();
-        store.insert_batch("pod".into(), vec![r]).await.unwrap();
+        store.insert_report("pod".into(), String::new(), vec![r]).await.unwrap();
         let rows = store.export(0, None, 10).await.unwrap();
         assert_eq!((rows[0].rule.as_str(), rows[0].client_request_id.as_str(), rows[0].first_byte_micros, rows[0].on_behalf_of.as_str()), ("llm/daily", "turn-12", 321, "alice@example.com"));
         let line = serde_json::to_string(&rows[0]).unwrap();
@@ -1299,7 +1341,7 @@ mod tests {
         b.key_id = 4242;
         b.tenant = "team-oauth".into();
         b.subject = "alice@example.com".into();
-        store.insert_batch("pod".into(), vec![a, b]).await.unwrap();
+        store.insert_report("pod".into(), String::new(), vec![a, b]).await.unwrap();
         let rows = store.export(0, None, 10).await.unwrap();
         assert_eq!((rows[0].tenant.as_str(), rows[0].subject.as_str()), ("team-oauth", "alice@example.com"));
         let s = store.summary(0, GroupBy::Key).await.unwrap();
@@ -1313,7 +1355,7 @@ mod tests {
         r.status = 429;
         r.key_id = 77;
         r.refusal = "budget_exhausted".into();
-        store.insert_batch("pod".into(), vec![r]).await.unwrap();
+        store.insert_report("pod".into(), String::new(), vec![r]).await.unwrap();
         let rows = store.export(0, None, 10).await.unwrap();
         assert_eq!((rows[0].status, rows[0].key_id, rows[0].refusal.as_str(), rows[0].has_usage), (429, 77, "budget_exhausted", false));
     }
@@ -1331,7 +1373,7 @@ mod tests {
         refused.status = 429;
         refused.refusal = "budget_exhausted".into();
         let anon = record(40, "gpt-5", None);
-        store.insert_batch("pod".into(), vec![ok1, ok2, refused, anon]).await.unwrap();
+        store.insert_report("pod".into(), String::new(), vec![ok1, ok2, refused, anon]).await.unwrap();
 
         let s = store.summary(0, GroupBy::Key).await.unwrap();
         assert_eq!(s.len(), 2);
@@ -1379,8 +1421,8 @@ mod tests {
 
     async fn batches_round_trip_through_export_in_time_order(b: Backend) {
         let store = b.open(None).await;
-        assert_eq!(store.insert_batch("pod-a".into(), vec![record(30, "claude-opus-5", Some((10, 4))), record(10, "claude-haiku-4-5", None)]).await.unwrap(), 2);
-        assert_eq!(store.insert_batch("pod-b".into(), vec![record(20, "claude-opus-5", Some((7, 1)))]).await.unwrap(), 1);
+        assert_eq!(store.insert_report("pod-a".into(), String::new(), vec![record(30, "claude-opus-5", Some((10, 4))), record(10, "claude-haiku-4-5", None)]).await.unwrap(), 2);
+        assert_eq!(store.insert_report("pod-b".into(), String::new(), vec![record(20, "claude-opus-5", Some((7, 1)))]).await.unwrap(), 1);
         assert_eq!(store.count().await.unwrap(), 3);
 
         let all = store.export(0, None, 100).await.unwrap();
@@ -1425,6 +1467,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn short_reads_queued_past_the_bound_are_refused_as_busy() {
+        let store = Arc::new(Sqlite::temp(None).unwrap());
+        let held = Arc::clone(&store);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _light = held.inner.light.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let queued: Vec<_> = (0..LIGHT_QUEUE)
+            .map(|_| {
+                let s = Arc::clone(&store);
+                tokio::spawn(async move { s.ping().await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let refused = tokio::time::timeout(Duration::from_secs(5), store.ping()).await.expect("refused at once, not queued");
+        assert!(matches!(refused, Err(StoreError::Unavailable(_))), "the {}th queued read: {refused:?}", LIGHT_QUEUE + 1);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        for q in queued {
+            q.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn writes_queued_past_the_bound_are_refused_as_busy() {
         let store = Arc::new(Sqlite::temp(None).unwrap());
         let held = Arc::clone(&store);
@@ -1440,11 +1510,11 @@ mod tests {
         let queued: Vec<_> = (0..WRITE_QUEUE)
             .map(|i| {
                 let s = Arc::clone(&store);
-                tokio::spawn(async move { s.insert_batch("pod".into(), vec![record(i as u64, "m", None)]).await })
+                tokio::spawn(async move { s.insert_report("pod".into(), String::new(), vec![record(i as u64, "m", None)]).await })
             })
             .collect();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let refused = tokio::time::timeout(Duration::from_secs(5), store.insert_batch("pod".into(), vec![record(1, "m", None)])).await.expect("refused at once, not queued");
+        let refused = tokio::time::timeout(Duration::from_secs(5), store.insert_report("pod".into(), String::new(), vec![record(1, "m", None)])).await.expect("refused at once, not queued");
         assert!(matches!(refused, Err(StoreError::Unavailable(_))), "the {}th queued write: {refused:?}", WRITE_QUEUE + 1);
         release_tx.send(()).unwrap();
         holder.join().unwrap();
@@ -1459,7 +1529,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("portus-ledger-close-{}-{:016x}", std::process::id(), rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Sqlite::open(&dir.join("ledger.db"), None).unwrap();
-        store.insert_batch("pod".into(), (0..500).map(|i| record(i, "m", None)).collect()).await.unwrap();
+        store.insert_report("pod".into(), String::new(), (0..500).map(|i| record(i, "m", None)).collect()).await.unwrap();
         store.issue_key(keys::new_key("t", "k")).await.unwrap();
         store.close().await.unwrap();
         // A backup that copies the database file alone, as a careless one would.
@@ -1491,7 +1561,7 @@ mod tests {
         let store = b.open(None).await;
         // Five rows, three sharing one timestamp: a since_us page boundary repeats them.
         let rows: Vec<UsageRecord> = [10, 20, 20, 20, 30].iter().map(|ts| record(*ts, "m", None)).collect();
-        store.insert_batch("pod".into(), rows.clone()).await.unwrap();
+        store.insert_report("pod".into(), String::new(), rows.clone()).await.unwrap();
         let mut seen = Vec::new();
         let mut cursor = Some(0);
         loop {
@@ -1532,7 +1602,7 @@ mod tests {
         refused.key_id = key.id;
         let mut unauth = record(2_001, "tools/call", None);
         unauth.refusal = "unauthenticated".into();
-        store.insert_batch("pod".into(), vec![refused, unauth, record(2_002, "m", Some((1, 1)))]).await.unwrap();
+        store.insert_report("pod".into(), String::new(), vec![refused, unauth, record(2_002, "m", Some((1, 1)))]).await.unwrap();
         let due = store.due_events(3_000, 10).await.unwrap();
         assert_eq!(due.len(), 1, "only configured refusal kinds");
         let e: serde_json::Value = serde_json::from_str(&due[0].body).unwrap();
@@ -1542,7 +1612,7 @@ mod tests {
         quiet.sync_spend(vec![spend("mcp/calls", "7", "DAILY", 500, Some(&shape))], 1_000).await.unwrap();
         let mut r = record(1, "m", None);
         r.refusal = "budget_exhausted".into();
-        quiet.insert_batch("pod".into(), vec![r]).await.unwrap();
+        quiet.insert_report("pod".into(), String::new(), vec![r]).await.unwrap();
         assert_eq!(quiet.events_pending().await.unwrap(), 0);
     }
 
@@ -1551,7 +1621,7 @@ mod tests {
         let (key, _) = store.issue_key(NewKey { labels: [("owner".to_string(), "alice".to_string())].into_iter().collect(), ..keys::new_key("t", "k") }).await.unwrap();
         let mut r = record(5, "m", Some((1, 1)));
         r.key_id = key.id;
-        store.insert_batch("pod".into(), vec![r, record(6, "m", None)]).await.unwrap();
+        store.insert_report("pod".into(), String::new(), vec![r, record(6, "m", None)]).await.unwrap();
         let rows = store.export(0, None, 10).await.unwrap();
         assert_eq!(rows[0].key_labels.get("owner").map(String::as_str), Some("alice"));
         assert!(rows[1].key_labels.is_empty());
@@ -1587,7 +1657,7 @@ mod tests {
 
     async fn an_empty_batch_is_a_no_op(b: Backend) {
         let store = b.open(None).await;
-        assert_eq!(store.insert_batch("pod".into(), vec![]).await.unwrap(), 0);
+        assert_eq!(store.insert_report("pod".into(), String::new(), vec![]).await.unwrap(), 0);
         assert_eq!(store.count().await.unwrap(), 0);
     }
 
@@ -1595,6 +1665,54 @@ mod tests {
     mod replicas {
         use super::*;
         use crate::store::postgres::tests::shared;
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
+        async fn usage_writes_stuck_in_a_queue_leave_connections_for_syncs_and_readiness() {
+            let db = shared(1, None).await;
+            let store = &db.stores[0];
+            // Hold the usage-insert lock from outside, as a slow write would:
+            // every usage write waits for it.
+            let url = std::env::var("LEDGER_TEST_POSTGRES_URL").unwrap();
+            let (locker, conn) = url.parse::<deadpool_postgres::tokio_postgres::Config>().unwrap().connect(deadpool_postgres::tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(conn);
+            locker.batch_execute("SELECT pg_advisory_lock(hashtext('portus-ledger/usage-insert'))").await.unwrap();
+            let writes = futures::future::join_all((0..24u64).map(|i| store.insert_report("pod".into(), String::new(), vec![record(NOW + i, "m", None)])));
+            let others = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let shape = Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
+                let answered = tokio::time::timeout(Duration::from_secs(3), async {
+                    store.ping().await.unwrap();
+                    store.sync_spend(vec![spend("llm/daily", "7", "DAILY", 10, Some(&shape))], NOW).await.unwrap();
+                    store.key_version().await.unwrap();
+                })
+                .await;
+                locker.batch_execute("SELECT pg_advisory_unlock(hashtext('portus-ledger/usage-insert'))").await.unwrap();
+                answered
+            };
+            let (written, answered) = futures::future::join(writes, others).await;
+            assert!(answered.is_ok(), "readiness, a sync and the key version waited behind queued usage writes");
+            assert!(written.iter().all(|w| matches!(w, Ok(1) | Err(StoreError::Unavailable(_)))), "{written:?}");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
+        async fn migrate_only_reads_its_source_and_names_the_step_an_old_file_needs() {
+            let dir = std::env::temp_dir().join(format!("portus-ledger-migrate-ro-{:016x}", rand::random::<u64>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("ledger.db");
+            // A ledger from before 0.7.3: no upstream_client column.
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(&SCHEMA.replace(",\n    upstream_client TEXT NOT NULL DEFAULT ''", "")).unwrap();
+            drop(old);
+            let columns = || Connection::open(&path).unwrap().prepare("SELECT name FROM pragma_table_info('usage')").unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().count();
+            let before = columns();
+            let db = shared(1, None).await;
+            let refused = db.stores[0].migrate_from_sqlite(&path).await;
+            assert!(matches!(&refused, Err(StoreError::Failed(m)) if m.contains("start the ledger once")), "{refused:?}");
+            assert_eq!(columns(), before, "the source was not changed");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
@@ -1608,7 +1726,7 @@ mod tests {
             src.revoke_key(gone.id).await.unwrap();
             let shape = Shape { limit: 100, unit: "TOKENS".into(), per: "KEY".into(), fail_open: true, subject_limit: 0 };
             src.sync_spend(vec![spend("llm/daily", &kept.id.to_string(), "DAILY", 60, Some(&shape))], NOW).await.unwrap();
-            src.insert_batch("pod".into(), (0..1_234).map(|i| record(NOW + i, "m", Some((1, 2)))).collect()).await.unwrap();
+            src.insert_report("pod".into(), String::new(), (0..1_234).map(|i| record(NOW + i, "m", Some((1, 2)))).collect()).await.unwrap();
             let version = src.key_version().await.unwrap();
             let want = (src.key_snapshot(version).await.unwrap().keys, src.list_keys().await.unwrap(), src.limits(NOW).await.unwrap(), src.export(0, None, 5_000).await.unwrap(), src.events_pending().await.unwrap());
             src.close().await.unwrap();
@@ -1622,7 +1740,7 @@ mod tests {
             assert!(moved > version, "data planes must take the new snapshot: {moved} after {version}");
             let got = (pg.key_snapshot(moved).await.unwrap().keys, pg.list_keys().await.unwrap(), pg.limits(NOW).await.unwrap(), pg.export(0, None, 5_000).await.unwrap(), pg.events_pending().await.unwrap());
             assert_eq!(got, want);
-            pg.insert_batch("pod".into(), vec![record(NOW + 10_000, "m", None)]).await.unwrap();
+            pg.insert_report("pod".into(), String::new(), vec![record(NOW + 10_000, "m", None)]).await.unwrap();
             let last = pg.export(0, None, 5_000).await.unwrap().last().unwrap().id;
             assert!(last > 1_234, "new rows number after the copied ones: {last}");
             let again = pg.migrate_from_sqlite(&path).await;
@@ -1708,7 +1826,7 @@ mod tests {
                         let mut batches = 0u64;
                         while std::time::Instant::now() < deadline {
                             let rows = (0..batch).map(|i| record(NOW + (w * 1_000_000_000 + batches as usize * batch + i) as u64, "m", Some((1, 1)))).collect();
-                            store.insert_batch(format!("pod-{w}"), rows).await.unwrap();
+                            store.insert_report(format!("pod-{w}"), String::new(), rows).await.unwrap();
                             batches += 1;
                         }
                         batches

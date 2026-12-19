@@ -201,11 +201,12 @@ impl BudgetPolicy {
 /// How often a subject's unsynced spend is shipped to the ledger.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 /// Under `onLedgerUnavailable: Closed`, how long a counter may go without an
-/// answer from the ledger and still decide locally. Three sync intervals ride
-/// out one or two slow or failed syncs (a ledger replica restarting, a
-/// reconnect) without refusing anyone, and cap what an outage lets through
-/// to about three seconds of each pod's spend, not the whole outage.
-const CLOSED_STALE: Duration = Duration::from_secs(3 * SYNC_INTERVAL.as_secs());
+/// answer from the ledger and still decide locally. It covers losing a
+/// ledger replica mid-sync: the next tick (1 s), the call to the lost
+/// replica timing out (2 s) and reconnects through the Service (400 ms a try, three per tick), so a
+/// replica failover refuses no one; and it caps what an outage lets through
+/// to about five seconds of each pod's spend, not the whole outage.
+const CLOSED_STALE: Duration = Duration::from_secs(5);
 /// A counter the ledger has never answered (it refused the policy, or has
 /// been unreachable since the counter was made) is dropped after this long
 /// with no request holding it, so such counters cannot pile up.
@@ -305,9 +306,16 @@ impl Counter {
         self.settled.notify_waiters();
     }
 
-    fn sync_failed(&self, reported: u64) {
-        // Put the delta back; it goes with the next attempt.
-        self.unsynced_spent.fetch_add(reported, Ordering::Relaxed);
+    /// A sync that did not get through. Its delta, spent in the window
+    /// ending at `window_end`, goes with the next attempt while that window
+    /// is open; once it has closed the ledger would count it in the new one,
+    /// so it is dropped.
+    fn sync_failed(&self, reported: u64, window_end: u64, now_micros: u64) {
+        if now_micros < window_end {
+            self.unsynced_spent.fetch_add(reported, Ordering::Relaxed);
+        } else if reported > 0 {
+            log::warn!("dropping {reported} unsynced budget spend: its window closed before the ledger took it");
+        }
         self.syncing.store(false, Ordering::Relaxed);
         self.settled.notify_waiters();
     }
@@ -622,21 +630,23 @@ async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<Vec<Sync
         let batch: Vec<SyncAsk> = pending.drain(..pending.len().min(MAX_SYNC_SUBJECTS)).collect();
         if client.is_none() {
             match endpoint_for(&addr) {
-                Ok(endpoint) => match endpoint.connect().await {
+                Ok(endpoint) => match super::ledger::connect(endpoint, &addr).await {
                     Ok(channel) => client = Some(BudgetClient::new(channel)),
-                    Err(e) => log::warn!("ledger at {addr} unreachable for budget sync: {e}"),
+                    Err(e) => log::warn!("{e}; budgets not synced this tick"),
                 },
                 Err(e) => log::error!("ledger endpoint {addr} is invalid: {e}; budgets cannot sync"),
             }
         }
         let Some(c) = client.as_mut() else {
             for ask in &batch {
-                ask.counter.sync_failed(0);
+                ask.counter.sync_failed(0, u64::MAX, 0);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };
         let deltas: Vec<u64> = batch.iter().map(|ask| ask.counter.unsynced_spent.swap(0, Ordering::Relaxed)).collect();
+        let sent_at = now_micros();
+        let window_ends: Vec<u64> = batch.iter().map(|ask| ask.counter.window().end_of(sent_at)).collect();
         let subjects = batch
             .iter()
             .zip(&deltas)
@@ -652,15 +662,17 @@ async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<Vec<Sync
                 subject_limit: ask.counter.budget.load(Ordering::Relaxed),
             })
             .collect();
-        match c.sync_all(SyncBatch { node: node.clone(), subjects }).await {
+        let result = super::ledger::within(c.sync_all(SyncBatch { node: node.clone(), subjects })).await;
+        let now = now_micros();
+        match result {
             Ok(resp) => {
                 let totals = resp.into_inner().totals;
-                for (i, (ask, delta)) in batch.iter().zip(deltas).enumerate() {
+                for (i, ((ask, delta), end)) in batch.iter().zip(deltas).zip(window_ends).enumerate() {
                     match totals.get(i).filter(|t| t.window_end_unix_micros > 0) {
                         Some(t) => ask.counter.apply_sync(t.spent_total, t.window_end_unix_micros),
                         None => {
                             log::warn!("the ledger did not take the budget sync for {}/{}", ask.policy_id, ask.subject);
-                            ask.counter.sync_failed(delta);
+                            ask.counter.sync_failed(delta, end, now);
                         }
                     }
                 }
@@ -668,8 +680,8 @@ async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<Vec<Sync
             Err(e) => {
                 log::warn!("budget sync of {} subjects failed: {e}", batch.len());
                 client = None;
-                for (ask, delta) in batch.iter().zip(deltas) {
-                    ask.counter.sync_failed(delta);
+                for ((ask, delta), end) in batch.iter().zip(deltas).zip(window_ends) {
+                    ask.counter.sync_failed(delta, end, now);
                 }
             }
         }
@@ -904,7 +916,7 @@ mod tests {
         budgets.sync_all(NOW);
         let ask = asks.try_recv().unwrap().remove(0);
         let delta = ask.counter.unsynced_spent.swap(0, Ordering::Relaxed);
-        ask.counter.sync_failed(delta);
+        ask.counter.sync_failed(delta, Window::Hourly.end_of(NOW), NOW);
         assert_eq!(counter.unsynced_spent.load(Ordering::Relaxed), 100);
         assert_eq!(counter.remaining(), 974_900);
     }
@@ -978,6 +990,75 @@ mod tests {
         Ok(tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?)
     }
 
+    /// A ledger that takes connections and never speaks (a frozen replica):
+    /// its address and the connections it has taken.
+    async fn black_hole() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::Relaxed);
+                held.push(socket);
+            }
+        });
+        (addr, taken)
+    }
+
+    /// A ledger that completes the handshake and never answers a call.
+    struct Silent;
+
+    #[tonic::async_trait]
+    impl portus_types::proto::portus::ledger::v1::budget_server::Budget for Silent {
+        async fn sync_all(&self, _: tonic::Request<SyncBatch>) -> Result<tonic::Response<portus_types::proto::portus::ledger::v1::SyncBatchResponse>, tonic::Status> {
+            std::future::pending().await
+        }
+
+        async fn declare(
+            &self,
+            _: tonic::Request<portus_types::proto::portus::ledger::v1::PolicyDeclaration>,
+        ) -> Result<tonic::Response<portus_types::proto::portus::ledger::v1::DeclareAck>, tonic::Status> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frozen_ledger_holds_a_budget_sync_no_longer_than_the_deadline() {
+        let silent = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(Silent);
+            tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+            addr
+        };
+        for (case, addr) in [("no handshake", black_hole().await.0), ("no answer", silent)] {
+            let budgets = Budgets::start_with(addr, "pod".into(), plain_text);
+            let p = policy(1_000);
+            let subject: Arc<str> = Arc::from("key-1");
+            assert_eq!(budgets.check(&p, &subject, 10, now_micros()), Verdict::Unknown);
+            let counter = budgets.counter(&p, &subject);
+            let t = std::time::Instant::now();
+            counter.wait_for_sync(Duration::from_secs(10)).await;
+            let held = t.elapsed();
+            assert!(held < super::super::ledger::RPC_DEADLINE + Duration::from_millis(500), "{case}: the sync loop was held {held:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_delta_is_put_back_only_while_its_window_is_open() {
+        let (budgets, _asks) = Budgets::detached();
+        let p = policy(1_000);
+        let end = Window::Hourly.end_of(NOW);
+        // (now, the delta is put back)
+        for (now, kept) in [(end - 1, true), (end, false), (end + 3_600_000_000, false)] {
+            let counter = budgets.counter(&p, &Arc::from(format!("key-{now}")));
+            counter.sync_failed(10, end, now);
+            assert_eq!(counter.unsynced_spent.load(Ordering::Relaxed), if kept { 10 } else { 0 }, "now {now}, window end {end}");
+        }
+    }
+
     #[tokio::test]
     async fn every_subject_due_on_a_tick_is_synced_in_one_call() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1002,9 +1083,9 @@ mod tests {
     }
 
     #[test]
-    fn under_closed_a_counter_the_ledger_has_not_answered_for_three_sync_intervals_stops_deciding_locally() {
+    fn under_closed_a_counter_the_ledger_has_not_answered_for_five_seconds_stops_deciding_locally() {
         // (fail_open, seconds since the last answer, verdict is Allow)
-        let cases = [(false, 2, true), (false, 4, false), (true, 4, true), (true, 600, true)];
+        let cases = [(false, 4, true), (false, 6, false), (true, 6, true), (true, 600, true)];
         for (fail_open, since, allowed) in cases {
             let (budgets, mut asks) = Budgets::detached();
             let p = BudgetPolicy { fail_open, ..policy(1_000) };

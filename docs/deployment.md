@@ -217,6 +217,22 @@ your database's tools (`pg_dump -Fc`, `pg_restore --clean`, or your operator's b
 the ledger's tables are in the user's default schema (`public` unless you changed it), so
 give the ledger a database of its own.
 
+Requirements for more than one replica:
+- **Synchronous replication if Postgres fails over.** The ledger trusts what Postgres
+  acknowledged. A failover to an asynchronous standby loses the writes it had not received:
+  a revoke there makes a revoked key live again, and budget spend and usage rows go missing.
+  The ledger logs an error and counts `ledger_key_version_regressions_total` when the stored
+  key version goes backwards, and keeps serving the newer snapshot it holds until a key
+  changes; revoke the affected keys again after such a failover.
+- **Synchronised clocks (NTP) on every node.** Budget windows end at the replica's clock, so
+  replicas that disagree split spend near a window boundary between two windows, and the key
+  version is taken from the clock.
+
+A replica that cannot reach Postgres for three key refreshes (3 s) ends its key streams and
+refuses new ones, so data planes move to a replica that sees revokes made elsewhere; it fails
+`/readyz` meanwhile. A revoke made through another replica then reaches every data plane
+within about 6 s (three refreshes, the reconnect and the next refresh).
+
 Restore with the ledger scaled to 0, then scale it back:
 
 ```bash
@@ -236,7 +252,8 @@ stream whatever its version; the next key change moves the version past the cloc
 empty Postgres database in one transaction: API keys (by hash, so issued keys keep
 working), budget policies and counters, usage rows and undelivered webhook events. It
 refuses a database that already holds ledger data, and a failure leaves Postgres as it
-was. Stop the ledger, run it once in a pod that mounts the SQLite PVC and has the
+was. It opens the SQLite file read-only; a file from an older ledger is refused with the
+step it needs (start this version's ledger on it once, which brings it up to date). Stop the ledger, run it once in a pod that mounts the SQLite PVC and has the
 Postgres settings, then upgrade the release to Postgres:
 
 ```bash

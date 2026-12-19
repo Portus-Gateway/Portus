@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS usage_ts ON usage (ts_unix_micros);
 CREATE INDEX IF NOT EXISTS usage_key_ts ON usage (key_id, ts_unix_micros);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS usage_batches (node TEXT NOT NULL, batch_id TEXT NOT NULL, stored_unix_micros BIGINT NOT NULL, PRIMARY KEY (node, batch_id));
+CREATE INDEX IF NOT EXISTS usage_batches_stored ON usage_batches (stored_unix_micros);
 CREATE TABLE IF NOT EXISTS api_keys (
     id BIGINT PRIMARY KEY,
     hash BYTEA NOT NULL UNIQUE,
@@ -121,9 +123,15 @@ COMMIT;
 /// ingest, keys and readiness however many reads arrive.
 const USAGE_READS: usize = 4;
 
+/// Usage writes holding a connection at once. They take turns on one lock
+/// (ordered ids), so more would only hold connections while waiting; the
+/// pool's other connections stay for syncs, keys and readiness.
+const USAGE_WRITES: usize = 4;
+
 pub struct Postgres {
     pool: Pool,
     usage_reads: tokio::sync::Semaphore,
+    usage_writes: tokio::sync::Semaphore,
     /// Set when a webhook is configured: which crossings and refusals
     /// become outbox events.
     events: Option<EventConfig>,
@@ -146,7 +154,7 @@ impl Postgres {
 
     async fn with_manager(manager: Manager, events: Option<EventConfig>) -> R<Self> {
         let pool = portus_pg::pool(manager, POOL_SIZE, POOL_WAIT).map_err(failed)?;
-        let store = Self { pool, usage_reads: tokio::sync::Semaphore::new(USAGE_READS), events };
+        let store = Self { pool, usage_reads: tokio::sync::Semaphore::new(USAGE_READS), usage_writes: tokio::sync::Semaphore::new(USAGE_WRITES), events };
         store.conn().await?.batch_execute(SCHEMA).await.map_err(pe)?;
         Ok(store)
     }
@@ -155,12 +163,17 @@ impl Postgres {
         self.pool.get().await.map_err(pe)
     }
 
-    /// A connection for a usage read, one of at most [`USAGE_READS`]; waits
-    /// up to [`POOL_WAIT`] for a turn, then reports the store busy.
+    /// A connection for a usage read, one of at most [`USAGE_READS`].
     async fn usage_conn(&self) -> R<(tokio::sync::SemaphorePermit<'_>, Object)> {
-        let permit = tokio::time::timeout(POOL_WAIT, self.usage_reads.acquire())
+        self.capped(&self.usage_reads, "usage reads", USAGE_READS).await
+    }
+
+    /// A connection from the pool's share for `what` (at most `cap` at once);
+    /// waits up to [`POOL_WAIT`] for a turn, then reports the store busy.
+    async fn capped<'s>(&'s self, share: &'s tokio::sync::Semaphore, what: &str, cap: usize) -> R<(tokio::sync::SemaphorePermit<'s>, Object)> {
+        let permit = tokio::time::timeout(POOL_WAIT, share.acquire())
             .await
-            .map_err(|_| StoreError::Unavailable(format!("store: {USAGE_READS} usage reads are running and none finished within {} s; retry shortly", POOL_WAIT.as_secs())))?
+            .map_err(|_| StoreError::Unavailable(format!("store: {cap} {what} are running and none finished within {} s; retry shortly", POOL_WAIT.as_secs())))?
             .map_err(failed)?;
         Ok((permit, self.conn().await?))
     }
@@ -190,10 +203,21 @@ impl Postgres {
     /// The key version moves past both stores' so data planes take the new
     /// snapshot.
     pub async fn migrate_from_sqlite(&self, path: &std::path::Path) -> R<Vec<(&'static str, u64)>> {
-        // Opening it as the ledger does brings an older file's schema up to date.
-        drop(super::Sqlite::open(path, None)?);
         use rusqlite::OptionalExtension as _;
+        // Read-only: the source stays as it was whatever happens here.
         let src = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(failed)?;
+        for (table, columns, _) in MIGRATED {
+            let has: Vec<String> = src
+                .prepare("SELECT name FROM pragma_table_info(?1)")
+                .and_then(|mut q| q.query_map([table], |r| r.get(0))?.collect())
+                .map_err(failed)?;
+            if let Some(missing) = columns.split(", ").map(|c| c.trim_matches('"')).find(|c| !has.iter().any(|h| h == c)) {
+                return Err(failed(format!(
+                    "migrate: {} predates this ledger ({table}.{missing} is missing); start the ledger once on it with this version (that brings the file up to date), stop it, then migrate",
+                    path.display()
+                )));
+            }
+        }
         let mut c = self.conn().await?;
         let tx = c.transaction().await.map_err(pe)?;
         for (table, _, _) in MIGRATED {
@@ -390,12 +414,27 @@ async fn upsert_policy(c: &impl GenericClient, policy: &str, window: &str, s: &S
 
 #[async_trait]
 impl Store for Postgres {
-    async fn insert_batch(&self, node: String, records: Vec<UsageRecord>) -> R<usize> {
+    async fn forget_batches(&self, before_micros: u64) -> R<usize> {
+        let c = self.conn().await?;
+        let n = c.execute("DELETE FROM usage_batches WHERE stored_unix_micros < $1", &[&(before_micros.min(i64::MAX as u64) as i64)]).await.map_err(pe)?;
+        Ok(n as usize)
+    }
+
+    async fn insert_report(&self, node: String, batch_id: String, records: Vec<UsageRecord>) -> R<usize> {
         if records.is_empty() {
             return Ok(0);
         }
-        let mut c = self.conn().await?;
+        let (_turn, mut c) = self.capped(&self.usage_writes, "usage writes", USAGE_WRITES).await?;
         let tx = c.transaction().await.map_err(pe)?;
+        if !batch_id.is_empty()
+            && tx
+                .execute("INSERT INTO usage_batches (node, batch_id, stored_unix_micros) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", &[&node, &batch_id, &n(keys::now_micros())])
+                .await
+                .map_err(pe)?
+                == 0
+        {
+            return Ok(0);
+        }
         tx.batch_execute(USAGE_INSERT_LOCK).await.map_err(pe)?;
         let stmt = tx
             .prepare_cached(

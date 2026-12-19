@@ -72,6 +72,8 @@ struct Stats {
     /// Usage rows and undelivered events at the last count, or [`UNCOUNTED`].
     stored: AtomicU64,
     pending: AtomicU64,
+    /// Times the stored key version was found below the one held.
+    key_version_regressions: AtomicU64,
 }
 
 /// A count not taken yet, or whose last attempt failed: left out of
@@ -95,6 +97,7 @@ impl Default for Stats {
             dataplane_dropped: std::sync::Mutex::default(),
             stored: AtomicU64::new(UNCOUNTED),
             pending: AtomicU64::new(UNCOUNTED),
+            key_version_regressions: AtomicU64::new(0),
         }
     }
 }
@@ -118,9 +121,17 @@ struct Shared {
     open_reads: bool,
     /// OAuth issuers' JWKS as last fetched, attached to every key snapshot.
     jwks: std::sync::Mutex<Vec<portus_types::proto::portus::ledger::v1::JwksEntry>>,
-    /// Where shutdown has got to: readiness fails from `Draining`, servers
-    /// and key streams end at `Closing`.
+    /// Where shutdown has got to: key streams end and readiness fails from
+    /// `Draining`, servers stop at `Closing`.
     phase: watch::Sender<Phase>,
+    /// Key refreshes failed in a row.
+    key_refresh_failures: std::sync::atomic::AtomicU32,
+    /// Set after [`KEY_REFRESH_TRIES`] failed refreshes: this replica cannot
+    /// see key changes, so it ends its key streams and refuses new ones.
+    keys_cut: watch::Sender<bool>,
+    /// The last stored key version seen below the one held, so a regression
+    /// is logged and counted once, not every refresh.
+    regressed_to: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,10 +141,20 @@ enum Phase {
     Closing,
 }
 
-/// After SIGTERM: how long the ledger keeps serving, unready, while the
-/// Service stops sending it new calls; then it finishes the calls in flight,
-/// ends the key streams (data planes reconnect to another replica) and
-/// closes the store. Well inside the default 30 s grace period.
+/// A key refresh, failed if it takes longer than [`KEY_REFRESH`]: one
+/// blocked on an unreachable store (a pool wait is 5 s) still counts toward
+/// [`KEY_REFRESH_TRIES`], so a cut-off replica ends its streams in about
+/// three refresh intervals.
+async fn within_refresh(refresh: impl std::future::Future<Output = Result<(), StoreError>>) -> Result<(), StoreError> {
+    tokio::time::timeout(KEY_REFRESH, refresh)
+        .await
+        .unwrap_or_else(|_| Err(StoreError::Unavailable(format!("the key store did not answer within {KEY_REFRESH:?}"))))
+}
+
+/// After SIGTERM the ledger ends its key streams at once (data planes
+/// reconnect to another replica before this one goes), then keeps serving
+/// syncs and ingest, unready, for this long while the Service stops sending
+/// it new calls; then it finishes the calls in flight and closes the store.
 const DRAIN: Duration = Duration::from_secs(5);
 /// How long calls in flight get to finish after the drain.
 const FINISH: Duration = Duration::from_secs(15);
@@ -141,6 +162,10 @@ const FINISH: Duration = Duration::from_secs(15);
 /// How often a replica checks the stored key version, so a change made on
 /// another replica reaches the data planes this one serves.
 const KEY_REFRESH: Duration = Duration::from_secs(1);
+/// Failed refreshes in a row before a replica ends its key streams: three
+/// seconds, so a revoke reaches every data plane within about that plus a
+/// reconnect, while one slow query does not move every data plane.
+const KEY_REFRESH_TRIES: u32 = 3;
 /// Subjects one budget sync call may carry.
 const MAX_SYNC_SUBJECTS: usize = 4096;
 
@@ -154,6 +179,45 @@ impl Shared {
             open_reads,
             jwks: std::sync::Mutex::new(Vec::new()),
             phase: watch::channel(Phase::Serving).0,
+            key_refresh_failures: std::sync::atomic::AtomicU32::new(0),
+            keys_cut: watch::channel(false).0,
+            regressed_to: AtomicU64::new(0),
+        }
+    }
+
+    /// Resolves when this replica's key streams must end: shutdown has
+    /// begun, or the store has been out of reach for [`KEY_REFRESH_TRIES`]
+    /// refreshes.
+    async fn key_streams_end(&self) {
+        let (mut phase, mut cut) = (self.phase.subscribe(), self.keys_cut.subscribe());
+        // An error means the sender is gone: the process is ending anyway.
+        tokio::select! {
+            _ = phase.wait_for(|p| *p >= Phase::Draining) => {}
+            _ = cut.wait_for(|c| *c) => {}
+        }
+    }
+
+    /// Record how a periodic key refresh went. A replica cut off from the
+    /// store would keep serving its last snapshot, missing revokes made on
+    /// other replicas; after [`KEY_REFRESH_TRIES`] failures in a row it ends
+    /// its key streams so data planes reconnect to a replica that can see
+    /// the store.
+    fn note_key_refresh(&self, outcome: Result<(), StoreError>) {
+        match outcome {
+            Ok(()) => {
+                self.key_refresh_failures.store(0, Ordering::Relaxed);
+                if self.keys_cut.send_replace(false) {
+                    log::info!("the key store answers again; serving key streams");
+                }
+            }
+            Err(e) => {
+                let failures = self.key_refresh_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                log::warn!("refreshing the key snapshot ({failures} in a row): {e}");
+                if failures == KEY_REFRESH_TRIES {
+                    log::error!("the key store has not answered for {failures} refreshes: ending key streams so data planes reconnect to another replica");
+                    self.keys_cut.send_replace(true);
+                }
+            }
         }
     }
 
@@ -174,7 +238,15 @@ impl Shared {
     /// publish is only late: the next refresh (each [`KEY_REFRESH`]) sends it.
     async fn refresh_keys(&self) -> Result<(), StoreError> {
         let version = self.store.key_version().await?;
-        if version <= self.keys.borrow().version {
+        let held = self.keys.borrow().version;
+        if version < held && self.regressed_to.swap(version, Ordering::Relaxed) != version {
+            self.stats.key_version_regressions.fetch_add(1, Ordering::Relaxed);
+            log::error!(
+                "the stored key version {version} is older than the {held} this replica serves: the database was restored or failed over to a standby that missed writes, \
+                 and keys revoked since may be live in it again. Data planes keep v{held} until a key changes"
+            );
+        }
+        if version <= held {
             return Ok(());
         }
         let mut snapshot = self.store.key_snapshot(version).await?;
@@ -224,7 +296,7 @@ impl LedgerIngest for Ingest {
         if let Ok(mut m) = self.0.stats.dataplane_dropped.lock() {
             m.insert(batch.node.clone(), batch.dropped_total);
         }
-        match self.0.store.insert_batch(batch.node, batch.records).await {
+        match self.0.store.insert_report(batch.node, batch.batch_id, batch.records).await {
             Ok(written) => {
                 self.0.stats.batches.fetch_add(1, Ordering::Relaxed);
                 self.0.stats.records.fetch_add(written as u64, Ordering::Relaxed);
@@ -302,13 +374,16 @@ impl KeyDistribution for Keys {
         // A data plane takes the first snapshot of a stream as the truth, so
         // it must be the store's latest, not one this replica has not
         // refreshed yet.
+        if *self.0.phase.borrow() != Phase::Serving || *self.0.keys_cut.borrow() {
+            return Err(Status::unavailable("this ledger replica is shutting down or cannot read its store; reconnect to another"));
+        }
         self.0.refresh_keys().await.map_err(|e| status("reading the key snapshot", &e))?;
         // WatchStream yields the current value first, then every change. The
-        // stream ends when this replica shuts down, so the data plane
-        // reconnects (to another replica) instead of holding the shutdown up.
+        // stream ends as soon as this replica starts shutting down or loses
+        // its store, so the data plane reconnects to another replica.
         let shared = Arc::clone(&self.0);
-        let closing = Box::pin(async move { shared.reached(Phase::Closing).await });
-        let stream = futures::StreamExt::take_until(tokio_stream::wrappers::WatchStream::new(self.0.keys.subscribe()), closing).map(|s| Ok(s.as_ref().clone()));
+        let ended = Box::pin(async move { shared.key_streams_end().await });
+        let stream = futures::StreamExt::take_until(tokio_stream::wrappers::WatchStream::new(self.0.keys.subscribe()), ended).map(|s| Ok(s.as_ref().clone()));
         Ok(tonic::Response::new(Box::pin(stream)))
     }
 }
@@ -395,6 +470,7 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
     put("gauge", "ledger_dataplane_dropped_total", dropped);
     put("gauge", "ledger_api_keys_live", live_keys as u64);
     put("gauge", "ledger_key_snapshot_version", key_version);
+    put("counter", "ledger_key_version_regressions_total", st.key_version_regressions.load(Ordering::Relaxed));
     put("counter", "ledger_budget_syncs_total", st.syncs.load(Ordering::Relaxed));
     put("counter", "ledger_budget_tokens_total", st.synced_tokens.load(Ordering::Relaxed));
     put("gauge", "ledger_events_pending", st.pending.load(Ordering::Relaxed));
@@ -812,7 +888,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&http_addr).await?;
     log::info!("ledger HTTP endpoint listening on {http_addr}");
     let http_closing = Arc::clone(&shared);
-    let http = tokio::spawn(axum::serve(listener, router(Arc::clone(&shared))).with_graceful_shutdown(async move { http_closing.reached(Phase::Closing).await }).into_future());
+    let http_server = axum::serve(listener, router(Arc::clone(&shared))).with_graceful_shutdown(async move { http_closing.reached(Phase::Closing).await });
+    let http = tokio::spawn(async move { http_server.await.map_err(|e| e.to_string()) });
     tokio::spawn(shut_down_on_sigterm(Arc::clone(&shared)));
     // Keys expire on their own: every minute, revoke the ones whose time has
     // passed and push a snapshot without them.
@@ -862,6 +939,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tick.tick().await;
             let cutoff = now_micros().saturating_sub(retention_days * 86_400_000_000);
+            // A data plane resends a batch within minutes; a day covers that.
+            if let Err(e) = pruner.store.forget_batches(now_micros().saturating_sub(86_400_000_000)).await {
+                log::warn!("forgetting stored usage batch ids: {e}");
+            }
             match pruner.store.prune_usage(cutoff).await {
                 Ok(n) => log::info!("deleted {n} usage rows older than {retention_days} days"),
                 Err(e) => log::warn!("deleting usage rows older than {retention_days} days: {e}"),
@@ -874,9 +955,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut tick = tokio::time::interval(KEY_REFRESH);
         loop {
             tick.tick().await;
-            if let Err(e) = refresher.refresh_keys().await {
-                log::warn!("refreshing the key snapshot: {e}");
-            }
+            refresher.note_key_refresh(within_refresh(refresher.refresh_keys()).await);
         }
     });
 
@@ -892,24 +971,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     log::info!("ledger gRPC listening on {grpc_addr}");
     let grpc_closing = Arc::clone(&shared);
-    let grpc = builder
+    let grpc_server = builder
         .add_service(LedgerIngestServer::new(Ingest(Arc::clone(&shared))).max_decoding_message_size(16 * 1024 * 1024))
         .add_service(KeyDistributionServer::new(Keys(Arc::clone(&shared))))
         .add_service(BudgetServer::new(Spend(Arc::clone(&shared))))
         .serve_with_shutdown(grpc_addr, async move { grpc_closing.reached(Phase::Closing).await });
-    grpc.await?;
-    // gRPC returns once its calls in flight are done; give HTTP the rest of FINISH.
-    match tokio::time::timeout(FINISH, http).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(e))) => log::warn!("HTTP server: {e}"),
-        Ok(Err(e)) => log::warn!("HTTP server task: {e}"),
-        Err(_) => log::warn!("HTTP calls still running after {} s; closing the store anyway", FINISH.as_secs()),
+    let mut grpc = tokio::spawn(async move { grpc_server.await.map_err(|e| e.to_string()) });
+    tokio::select! {
+        // The gRPC server stopping on its own (it could not bind) is fatal.
+        ended = &mut grpc => {
+            let e = match ended {
+                Ok(Ok(())) => "stopped".to_string(),
+                Ok(Err(e)) => e,
+                Err(e) => e.to_string(),
+            };
+            return Err(format!("ledger gRPC server on {grpc_addr}: {e}").into());
+        }
+        _ = shared.reached(Phase::Closing) => {}
+    }
+    finish_and_close(&shared, [("gRPC", grpc), ("HTTP", http)]).await;
+    Ok(())
+}
+
+/// Give the servers' calls in flight [`FINISH`] in all, then close the
+/// store whatever is still running, so shutdown ends within the pod's grace
+/// period (DRAIN + FINISH, inside the default 30 s).
+async fn finish_and_close(shared: &Shared, servers: [(&str, tokio::task::JoinHandle<Result<(), String>>); 2]) {
+    let deadline = tokio::time::Instant::now() + FINISH;
+    for (name, server) in servers {
+        match tokio::time::timeout_at(deadline, server).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => log::warn!("{name} server: {e}"),
+            Ok(Err(e)) => log::warn!("{name} server task: {e}"),
+            Err(_) => log::warn!("{name} calls still running after {} s; closing the store anyway", FINISH.as_secs()),
+        }
     }
     match shared.store.close().await {
         Ok(()) => log::info!("store closed; exiting"),
         Err(e) => log::error!("closing the store: {e}"),
     }
-    Ok(())
 }
 
 /// On SIGTERM: report unready for [`DRAIN`] while still serving, then stop
@@ -924,10 +1024,10 @@ async fn shut_down_on_sigterm(shared: Arc<Shared>) {
             return;
         }
     }
-    log::info!("SIGTERM: unready, serving {} s more while the Service drains", DRAIN.as_secs());
+    log::info!("SIGTERM: key streams ended, unready, serving {} s more while the Service drains", DRAIN.as_secs());
     shared.phase.send_replace(Phase::Draining);
     tokio::time::sleep(DRAIN).await;
-    log::info!("finishing calls in flight and closing key streams");
+    log::info!("finishing calls in flight");
     shared.phase.send_replace(Phase::Closing);
 }
 
@@ -951,7 +1051,7 @@ mod tests {
         let (app, shared) = app().await;
         let rows: Vec<portus_types::proto::portus::ledger::v1::UsageRecord> =
             (0..3).map(|i| portus_types::proto::portus::ledger::v1::UsageRecord { ts_unix_micros: 5, dialect: "anthropic".into(), request_id: i, ..Default::default() }).collect();
-        shared.store.insert_batch("pod".into(), rows).await.unwrap();
+        shared.store.insert_report("pod".into(), String::new(), rows).await.unwrap();
         let page = |after: i64| {
             let app = app.clone();
             async move {
@@ -1073,21 +1173,62 @@ mod tests {
         a.store.issue_key(keys::new_key("t", "k2")).await.unwrap();
         b.refresh_keys().await.unwrap();
         assert_eq!(b.keys.borrow().version, u64::MAX - 1, "an older stored version never replaces a newer snapshot");
+        assert_eq!(b.stats.key_version_regressions.load(Ordering::Relaxed), 1, "and the regression is counted");
     }
 
     #[tokio::test]
-    async fn on_shutdown_readiness_fails_first_then_key_streams_end() {
+    async fn on_shutdown_key_streams_end_first_and_readiness_fails() {
         let (app, shared) = app().await;
         assert_eq!(call(&app, "GET", "/readyz", None, None).await.0, StatusCode::OK);
         let mut stream = Keys(Arc::clone(&shared)).watch_keys(Request::new(KeyWatchRequest { node: "pod".into() })).await.unwrap().into_inner();
         assert!(stream.next().await.is_some(), "the current snapshot first");
         shared.phase.send_replace(Phase::Draining);
-        assert_eq!(call(&app, "GET", "/readyz", None, None).await.0, StatusCode::SERVICE_UNAVAILABLE, "unready while draining");
-        let still_open = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
-        assert!(still_open.is_err(), "the key stream stays open while draining");
-        shared.phase.send_replace(Phase::Closing);
-        let ended = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("the stream ends at Closing");
+        let ended = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("the key stream ends when draining starts");
         assert!(ended.is_none());
+        assert_eq!(call(&app, "GET", "/readyz", None, None).await.0, StatusCode::SERVICE_UNAVAILABLE, "unready while draining");
+        let refused = Keys(Arc::clone(&shared)).watch_keys(Request::new(KeyWatchRequest { node: "pod".into() })).await.err().map(|s| s.code());
+        assert_eq!(refused, Some(tonic::Code::Unavailable), "a data plane reconnecting is sent elsewhere");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_closes_the_store_within_its_bound_even_with_a_call_that_never_ends() {
+        let (_, shared) = app().await;
+        let stuck = || tokio::spawn(std::future::pending::<Result<(), String>>());
+        let t = tokio::time::Instant::now();
+        finish_and_close(&shared, [("gRPC", stuck()), ("HTTP", stuck())]).await;
+        assert!(t.elapsed() <= FINISH + Duration::from_millis(100), "shutdown took {:?}", t.elapsed());
+        assert!(DRAIN + FINISH < Duration::from_secs(30), "inside the default grace period");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_refresh_that_hangs_counts_as_failed_within_the_interval() {
+        let t = tokio::time::Instant::now();
+        let got = within_refresh(std::future::pending()).await;
+        assert!(matches!(got, Err(StoreError::Unavailable(_))), "{got:?}");
+        assert_eq!(t.elapsed(), KEY_REFRESH);
+    }
+
+    #[tokio::test]
+    async fn a_replica_that_cannot_read_its_keys_ends_its_key_streams_until_it_can() {
+        let (_, shared) = app().await;
+        let watch = || {
+            let keys = Keys(Arc::clone(&shared));
+            async move { keys.watch_keys(Request::new(KeyWatchRequest { node: "pod".into() })).await }
+        };
+        let mut stream = watch().await.unwrap().into_inner();
+        assert!(stream.next().await.is_some());
+        let down = || Err(StoreError::Unavailable("store: connection refused".into()));
+        for _ in 1..KEY_REFRESH_TRIES {
+            shared.note_key_refresh(down());
+        }
+        let open = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
+        assert!(open.is_err(), "a failed refresh or two keeps the streams");
+        shared.note_key_refresh(down());
+        let ended = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("ended after the last allowed try");
+        assert!(ended.is_none());
+        assert_eq!(watch().await.err().map(|s| s.code()), Some(tonic::Code::Unavailable), "refused while the store is out of reach");
+        shared.note_key_refresh(Ok(()));
+        assert!(watch().await.is_ok(), "served again once a refresh succeeds");
     }
 
     #[tokio::test]
@@ -1095,10 +1236,10 @@ mod tests {
         let (app, shared) = app().await;
         let scrape = || async { call(&app, "GET", "/metrics", None, None).await.1 };
         assert!(!scrape().await.contains("ledger_records_stored"), "not counted yet, so not 0");
-        shared.store.insert_batch("pod".into(), vec![portus_types::proto::portus::ledger::v1::UsageRecord { ts_unix_micros: 5, dialect: "anthropic".into(), ..Default::default() }]).await.unwrap();
+        shared.store.insert_report("pod".into(), String::new(), vec![portus_types::proto::portus::ledger::v1::UsageRecord { ts_unix_micros: 5, dialect: "anthropic".into(), ..Default::default() }]).await.unwrap();
         count_rows(&shared).await;
         assert!(scrape().await.contains("ledger_records_stored 1\n"));
-        shared.store.insert_batch("pod".into(), vec![portus_types::proto::portus::ledger::v1::UsageRecord { ts_unix_micros: 5, dialect: "anthropic".into(), ..Default::default() }]).await.unwrap();
+        shared.store.insert_report("pod".into(), String::new(), vec![portus_types::proto::portus::ledger::v1::UsageRecord { ts_unix_micros: 5, dialect: "anthropic".into(), ..Default::default() }]).await.unwrap();
         assert!(scrape().await.contains("ledger_records_stored 1\n"), "a scrape does not count");
         shared.stats.stored.store(UNCOUNTED, Ordering::Relaxed);
         let body = scrape().await;

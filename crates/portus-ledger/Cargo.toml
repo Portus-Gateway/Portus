@@ -36,3 +36,5 @@ portus-pg = { path = "../portus-pg" }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# Paused time, so the shutdown-bound test checks a 15 s bound without waiting 15 s.
+tokio = { workspace = true, features = ["test-util"] }
