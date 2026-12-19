@@ -403,6 +403,8 @@ mod tests {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let drain = L4Drain::default();
         let loop_task = tokio::spawn(udp_listener_loop(socket, 5300, slot, lbs_for(&[]), drain.clone()));
+        // Past the reap interval's immediate first tick.
+        tokio::time::sleep(Duration::from_millis(10)).await;
         drain.stop_accepting();
         // Not on the next 1 s reap tick: at once.
         tokio::time::timeout(Duration::from_millis(50), loop_task).await.expect("closes at once").expect("no panic");
