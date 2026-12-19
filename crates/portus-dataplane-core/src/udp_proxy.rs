@@ -404,7 +404,8 @@ mod tests {
         let drain = L4Drain::default();
         let loop_task = tokio::spawn(udp_listener_loop(socket, 5300, slot, lbs_for(&[]), drain.clone()));
         drain.stop_accepting();
-        tokio::time::timeout(Duration::from_secs(1), loop_task).await.expect("closes at once").expect("no panic");
+        // Not on the next 1 s reap tick: at once.
+        tokio::time::timeout(Duration::from_millis(50), loop_task).await.expect("closes at once").expect("no panic");
     }
 
     #[tokio::test]
