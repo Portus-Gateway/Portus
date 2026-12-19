@@ -21,7 +21,7 @@ use aws_lc_rs::rsa::{KeyPair, KeySize};
 use aws_lc_rs::signature::KeyPair as _;
 use base64::Engine as _;
 use k8s_openapi::api::core::v1::Secret;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference, Time};
 use k8s_openapi::ByteString;
 use kube::api::{Api, Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
@@ -529,7 +529,7 @@ pub fn publish(store: &ConfigStore, key: &NamespacedName, state: IdentityProvide
     let keys_changed = store.issuer_keys.get(&set).map(|k| k.jwks_json.clone()) != Some(jwks.clone());
     if keys_changed {
         let error = if jwks.is_none() { Some(format!("IdentityProvider {key} is not serving")) } else { None };
-        store.issuer_keys.insert(set, IssuerKeysState { issuer: state.issuer.clone(), jwks_json: jwks, error, fetched_at: std::time::Instant::now() });
+        store.issuer_keys.insert(set, IssuerKeysState { issuer: state.issuer.clone(), jwks_json: jwks, error, fetched_at: std::time::Instant::now(), failures: 0 });
         store.notify_change();
     }
     if store.insert_and_notify(&store.identity_providers, key.clone(), state) {
@@ -559,6 +559,20 @@ pub fn not_found_conditions(store: &ConfigStore, missing: &NamespacedName, gener
     ]
 }
 
+/// Whether `me` (created at `created`) may serve `issuer`. The oldest
+/// IdentityProvider naming an issuer serves it, ties going to the name:
+/// `Err` is the older one `me` yields to, `Ok` the younger ones it displaces.
+pub fn claim_issuer(store: &ConfigStore, me: &NamespacedName, created: &Option<Time>, issuer: &str) -> Result<Vec<NamespacedName>, NamespacedName> {
+    let mut younger = Vec::new();
+    for e in store.identity_providers.iter().filter(|e| e.key() != me && e.issuer == issuer) {
+        if crate::policy_types::is_policy_winner(&e.creation_timestamp, e.key(), created, me) {
+            return Err(e.key().clone());
+        }
+        younger.push(e.key().clone());
+    }
+    Ok(younger)
+}
+
 /// Eviction hook: the IdentityProvider is gone.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
@@ -577,6 +591,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
     let key = NamespacedName { namespace: namespace.clone(), name: name.clone() };
     let cond = |t: &str, ok: bool, reason: &str, msg: &str| status::build_condition(t, ok, reason, msg, generation);
 
+    let claim = validate(&idp.spec).map(|v| claim_issuer(&ctx.store, &key, &idp.metadata.creation_timestamp, &v.issuer));
     let conditions: Vec<Condition> = match validate(&idp.spec) {
         Err(why) => {
             forget(&ctx.store, &namespace, &name);
@@ -587,7 +602,17 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
             let msg = format!("IdentityProviders must live in the {} namespace, where portus-idp runs", portus_namespace());
             vec![cond("Accepted", false, "WrongNamespace", &msg)]
         }
+        Ok(valid) if matches!(claim, Ok(Err(_))) => {
+            forget(&ctx.store, &namespace, &name);
+            let older = claim.as_ref().ok().and_then(|c| c.as_ref().err()).map(ToString::to_string).unwrap_or_default();
+            let msg = format!("IdentityProvider {older} already serves issuer {}; the oldest IdentityProvider naming an issuer serves it", valid.issuer);
+            vec![cond("Accepted", false, "Conflicted", &msg)]
+        }
         Ok(valid) => {
+            // This one is older than those serving the issuer now: they yield.
+            for younger in claim.ok().and_then(Result::ok).unwrap_or_default() {
+                forget(&ctx.store, &younger.namespace, &younger.name);
+            }
             let secrets: Api<Secret> = Api::namespaced(ctx.client.clone(), &namespace);
             let up = &idp.spec.upstream.oidc;
             let upstream_secret = match secrets.get_opt(&up.client_secret_ref.name).await {
@@ -662,6 +687,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
             }
             publish(&ctx.store, &key, IdentityProviderState {
                     issuer: valid.issuer.clone(),
+                    creation_timestamp: idp.metadata.creation_timestamp.clone(),
                     provider,
                     allowed_clients: valid.allowed_clients.clone(),
                     allowed_agents: valid.allowed_agents.clone(),
@@ -1101,6 +1127,25 @@ mod tests {
         assert!(forget(&store, "portus", "corp"));
         assert!(store.issuer_keys.get(&idp_key_set("https://login.example.com")).is_none());
         assert!(store.idp_issuers.is_empty());
+    }
+
+    /// The review of S-3: two IdentityProviders naming one issuer: the
+    /// oldest serves it (ties to the name), the other is refused or yields.
+    #[test]
+    fn the_oldest_identity_provider_naming_an_issuer_serves_it() {
+        let at = |s: i64| Some(Time(k8s_openapi::jiff::Timestamp::from_second(s).unwrap()));
+        let key = |n: &str| NamespacedName { namespace: "portus".into(), name: n.into() };
+        let store = ConfigStore::new();
+        let mut held = state("https://login.example.com", Vec::new());
+        held.creation_timestamp = at(2_000);
+        publish(&store, &key("b"), held);
+        let issuer = "https://login.example.com";
+        assert_eq!(claim_issuer(&store, &key("c"), &at(3_000), issuer), Err(key("b")), "younger: refused");
+        assert_eq!(claim_issuer(&store, &key("c"), &at(2_000), issuer), Err(key("b")), "same age: the name decides");
+        assert_eq!(claim_issuer(&store, &key("a"), &at(2_000), issuer), Ok(vec![key("b")]), "same age, earlier name: b yields");
+        assert_eq!(claim_issuer(&store, &key("a"), &at(1_000), issuer), Ok(vec![key("b")]), "older: b yields");
+        assert_eq!(claim_issuer(&store, &key("b"), &at(2_000), issuer), Ok(vec![]), "itself is no rival");
+        assert_eq!(claim_issuer(&store, &key("c"), &at(3_000), "https://other.example.com"), Ok(vec![]));
     }
 
     #[test]

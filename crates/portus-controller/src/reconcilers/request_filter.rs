@@ -14,7 +14,7 @@ use kube::api::Api;
 use kube::runtime::controller::Action;
 use serde_json::json;
 
-use super::jwt_auth_policy::{keys_condition, refresh_key_sets, sources, validate_jwt, REFRESH_INTERVAL};
+use super::jwt_auth_policy::{keys_condition, next_refresh, refresh_key_sets, sources, validate_jwt, REFRESH_INTERVAL};
 use super::policy_common::{is_header_name, RESERVED_HEADERS};
 use super::{ReconcileContext, ReconcileError};
 use crate::policy_types::{RequestFilter, RequestFilterSpec};
@@ -76,8 +76,10 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
 }
 
 pub async fn reconcile_request_filter(filter: Arc<RequestFilter>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
+    let mut requeue = REFRESH_INTERVAL;
     if let (Some(Ok(providers)), Some(namespace)) = (filter.spec.jwt.as_ref().map(validate_jwt), filter.metadata.namespace.as_deref()) {
         refresh_key_sets(&ctx.store, namespace, &sources(&providers)).await;
+        requeue = next_refresh(&ctx.store, namespace, &sources(&providers));
     }
     let desired_conditions = reconcile_inner(&filter, &ctx.store)?;
     let name = filter.metadata.name.as_deref().unwrap_or_default();
@@ -101,7 +103,7 @@ pub async fn reconcile_request_filter(filter: Arc<RequestFilter>, ctx: Arc<Recon
         log::warn!("failed to write RequestFilter status for {namespace}/{name}: {e}; retrying");
         return Err(e.into());
     }
-    Ok(if filter.spec.jwt.is_some() { Action::requeue(REFRESH_INTERVAL) } else { Action::await_change() })
+    Ok(if filter.spec.jwt.is_some() { Action::requeue(requeue) } else { Action::await_change() })
 }
 
 #[cfg(test)]

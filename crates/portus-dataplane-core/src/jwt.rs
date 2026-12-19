@@ -68,6 +68,10 @@ impl Jwks {
                 .keys
                 .iter()
                 .filter_map(|jwk| {
+                    // A key published for encryption never verifies a signature.
+                    if jwk.common.public_key_use.as_ref().is_some_and(|u| *u != jsonwebtoken::jwk::PublicKeyUse::Signature) {
+                        return None;
+                    }
                     let alg = match (&jwk.algorithm, jwk.common.key_algorithm) {
                         (_, Some(a)) => algorithm(a)?,
                         (AlgorithmParameters::RSA(_), None) => Algorithm::RS256,
@@ -95,10 +99,6 @@ impl Jwks {
             );
         }
         Self { issuers }
-    }
-
-    pub fn issuer_count(&self) -> usize {
-        self.issuers.len()
     }
 
     /// Whether `key_set` refuses a token speaking for `chain` (see
@@ -134,9 +134,6 @@ fn algorithm(a: jsonwebtoken::jwk::KeyAlgorithm) -> Option<Algorithm> {
 /// subject, and carries one of `audiences`. No audiences refuses every
 /// token: an audience is required on every JWT surface.
 pub fn verify_claims(token: &str, issuer: &str, key_set: &str, audiences: &[impl ToString], jwks: &Jwks, now_unix_secs: u64) -> Option<(Claims, u64)> {
-    if audiences.is_empty() {
-        return None;
-    }
     let header = jsonwebtoken::decode_header(token).ok()?;
     let keys = jwks.issuers.get(key_set)?;
     let mut validation = Validation::new(header.alg);
@@ -599,6 +596,11 @@ pub(crate) mod tests {
         let valid = token(&key, "k1", claims("api", DEX, now() + 60));
         assert_eq!(no_audiences.authenticate(Some(&bearer(&valid)), None, &set, now()).unwrap_err(), JwtRefusal::Invalid, "a provider naming no audience accepts nothing");
         assert!(check(&token(&key, "k1", claims("api", DEX, now() + 60))).is_ok());
+        // A key published for encryption (`use: enc`) verifies nothing; no `use` is fine.
+        for (published, ok) in [(jwks.replace(r#""use":"sig""#, r#""use":"enc""#), false), (jwks.replace(r#","use":"sig""#, ""), true)] {
+            let set = Jwks::from_entries([(DEX, published.as_str())]);
+            assert_eq!(auth.authenticate(Some(&bearer(&token(&key, "k1", claims("api", DEX, now() + 60)))), None, &set, now()).is_ok(), ok, "{published}");
+        }
         // No keys for the issuer (the controller could not fetch them): closed.
         assert_eq!(auth.authenticate(Some(&bearer(&token(&key, "k1", claims("api", DEX, now() + 60)))), None, &Jwks::default(), now()).unwrap_err(), JwtRefusal::Invalid);
     }

@@ -8,13 +8,17 @@
 //!
 //! Keys are held per key set: (namespace of the object naming the issuer,
 //! issuer, JWKS URI). An object in another namespace that names the same
-//! issuer with another JWKS URI fetches into its own set and cannot change
-//! the keys this namespace's routes trust. Issuers a Portus IdentityProvider
-//! serves have one set, the IdentityProvider's, never fetched.
+//! issuer, with any JWKS URI, fetches into its own set and cannot change
+//! the keys this namespace's routes trust. An IdentityProvider's keys serve
+//! only objects in its own namespace (and AIRoutes that name it by
+//! `identityProviderRef`); elsewhere its issuer is fetched like any other.
+//! Each namespace holds at most [`MAX_KEY_SETS_PER_NAMESPACE`] sets and the
+//! controller [`MAX_KEY_SETS`], so one namespace cannot starve the rest.
 //!
 //! A JWKS that cannot be fetched does not un-accept the policy: the route
 //! stays protected and refuses every token until keys arrive (fail closed),
-//! and `ResolvedRefs=False` says why.
+//! and `ResolvedRefs=False` says why, by class only (the detail is logged).
+//! A failed fetch is retried after 10 s, doubling to five minutes.
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
@@ -28,16 +32,21 @@ use crate::store::{ConfigStore, IssuerKeysState, JwtAuthPolicyState, JwtProvider
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
-use portus_types::jwks::JwksClient;
+use portus_types::jwks::{FetchError, JwksClient};
 
 /// How often each policy re-runs to pick up rotated keys.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// A key set fetched more recently than this is not fetched again, however
 /// many objects or reconciles name it.
 const MIN_REFETCH: Duration = Duration::from_secs(60);
+/// The first retry after a failed fetch; each failure in a row doubles it,
+/// up to [`REFRESH_INTERVAL`].
+const RETRY_FIRST: Duration = Duration::from_secs(10);
 /// The most key sets the controller holds (each JWKS is at most 1 MiB).
 /// When full, sets no object names any more are dropped first.
 pub const MAX_KEY_SETS: usize = 256;
+/// The most fetched key sets objects in one namespace may hold.
+pub const MAX_KEY_SETS_PER_NAMESPACE: usize = 32;
 
 /// The providers as the store keeps them, or what is wrong with the spec.
 pub fn validate(spec: &JWTAuthPolicySpec) -> Result<Vec<JwtProviderState>, String> {
@@ -106,15 +115,43 @@ pub fn idp_key_set(issuer: &str) -> String {
     format!("IdentityProvider {issuer}")
 }
 
+/// Whether an IdentityProvider in `namespace` serves `issuer`: only then do
+/// its keys serve objects in `namespace` that name the issuer.
+fn served_here(store: &ConfigStore, namespace: &str, issuer: &str) -> bool {
+    store.idp_issuers.get(issuer).is_some_and(|k| k.namespace == namespace)
+}
+
 /// The key set an object in `namespace` naming `source` verifies tokens
-/// with: the IdentityProvider's when Portus serves the issuer, else the keys
-/// fetched for exactly this (namespace, issuer, JWKS URI).
+/// with: the IdentityProvider's when one in the same namespace serves the
+/// issuer, else the keys fetched for exactly this (namespace, issuer, JWKS
+/// URI).
 pub fn key_set(store: &ConfigStore, namespace: &str, (issuer, jwks_uri): KeySource) -> String {
-    if store.idp_issuers.contains_key(issuer) {
+    if served_here(store, namespace, issuer) {
         idp_key_set(issuer)
     } else {
         format!("{namespace} {issuer} {}", jwks_uri.unwrap_or_default())
     }
+}
+
+/// How long after a fetch the set is due again: a minute after a success,
+/// 10 s after a first failure, doubling to five minutes.
+fn retry_after(failures: u32) -> Duration {
+    match failures {
+        0 => MIN_REFETCH,
+        n => RETRY_FIRST.saturating_mul(1 << (n - 1).min(16)).min(REFRESH_INTERVAL),
+    }
+}
+
+/// When the object naming `sources` in `namespace` should run again: as
+/// soon as a failed set is due, else at [`REFRESH_INTERVAL`].
+pub fn next_refresh(store: &ConfigStore, namespace: &str, sources: &[KeySource<'_>]) -> Duration {
+    sources
+        .iter()
+        .filter_map(|&source| {
+            let k = store.issuer_keys.get(&key_set(store, namespace, source))?;
+            (k.failures > 0).then(|| retry_after(k.failures).saturating_sub(k.fetched_at.elapsed()).max(Duration::from_secs(1)))
+        })
+        .fold(REFRESH_INTERVAL, Duration::min)
 }
 
 /// Every fetched key set some object in the store names.
@@ -153,34 +190,43 @@ pub async fn refresh_key_sets(store: &ConfigStore, namespace: &str, sources: &[K
 
 async fn refresh_with(store: &ConfigStore, namespace: &str, sources: &[KeySource<'_>], client: &JwksClient) {
     for &(issuer, jwks_uri) in sources {
-        if store.idp_issuers.contains_key(issuer) {
+        if served_here(store, namespace, issuer) {
             continue;
         }
         let id = key_set(store, namespace, (issuer, jwks_uri));
-        if store.issuer_keys.get(&id).is_some_and(|k| k.fetched_at.elapsed() < MIN_REFETCH) {
+        if store.issuer_keys.get(&id).is_some_and(|k| k.fetched_at.elapsed() < retry_after(k.failures)) {
             continue;
         }
         let fetched = portus_types::jwks::fetch(client, issuer, jwks_uri).await;
-        record_fetch(store, &id, issuer, jwks_uri, fetched);
+        record_fetch(store, namespace, &id, issuer, fetched);
     }
 }
 
-/// Keep what a fetch found for key set `id`. An IdentityProvider that took
-/// the issuer while the fetch was in flight wins: nothing is stored.
-fn record_fetch(store: &ConfigStore, id: &str, issuer: &str, jwks_uri: Option<&str>, fetched: Result<String, String>) {
-    if store.idp_issuers.contains_key(issuer) {
+/// Keep what a fetch found for key set `id`, named in `namespace`. An
+/// IdentityProvider in `namespace` that took the issuer while the fetch was
+/// in flight wins: nothing is stored.
+fn record_fetch(store: &ConfigStore, namespace: &str, id: &str, issuer: &str, fetched: Result<String, FetchError>) {
+    if served_here(store, namespace, issuer) {
         return;
     }
     let previous = store.issuer_keys.get(id).map(|e| e.clone());
-    if previous.is_none() && !make_room(store) {
-        log::warn!("key set {id:?}: the controller already holds {MAX_KEY_SETS} key sets that objects name; not stored, its tokens are refused");
+    if previous.is_none()
+        && let Err(cap) = make_room(store, namespace)
+    {
+        log::warn!("key set {id:?}: {cap}; not stored, its tokens are refused");
         return;
     }
     let state = match fetched {
-        Ok(json) => IssuerKeysState { issuer: issuer.to_string(), jwks_json: Some(json), error: None, fetched_at: Instant::now() },
+        Ok(json) => IssuerKeysState { issuer: issuer.to_string(), jwks_json: Some(json), error: None, fetched_at: Instant::now(), failures: 0 },
         Err(e) => {
-            log::warn!("issuer {issuer} (key set {id:?}, jwksUri {jwks_uri:?}): {e}");
-            IssuerKeysState { issuer: issuer.to_string(), jwks_json: previous.as_ref().and_then(|prev| prev.jwks_json.clone()), error: Some(e), fetched_at: Instant::now() }
+            log::warn!("issuer {issuer} (key set {id:?}): {e}");
+            IssuerKeysState {
+                issuer: issuer.to_string(),
+                jwks_json: previous.as_ref().and_then(|prev| prev.jwks_json.clone()),
+                error: Some(format!("JWKS fetch failed ({})", e.class())),
+                fetched_at: Instant::now(),
+                failures: previous.as_ref().map_or(0, |prev| prev.failures).saturating_add(1),
+            }
         }
     };
     let changed = previous.as_ref().map(|prev| &prev.jwks_json) != Some(&state.jwks_json);
@@ -190,15 +236,28 @@ fn record_fetch(store: &ConfigStore, id: &str, issuer: &str, jwks_uri: Option<&s
     }
 }
 
-/// Whether one more key set fits, dropping fetched sets no object names
-/// when the store is full. IdentityProviders' sets are never dropped here.
-fn make_room(store: &ConfigStore) -> bool {
-    if store.issuer_keys.len() < MAX_KEY_SETS {
-        return true;
+/// Which cap stops `namespace` from holding one more key set, if one does.
+fn cap_reached(store: &ConfigStore, namespace: &str) -> Option<String> {
+    let mine = store.issuer_keys.iter().filter(|e| e.key().strip_prefix(namespace).is_some_and(|rest| rest.starts_with(' '))).count();
+    if mine >= MAX_KEY_SETS_PER_NAMESPACE {
+        Some(format!("namespace {namespace} already holds {MAX_KEY_SETS_PER_NAMESPACE} key sets (the per-namespace cap)"))
+    } else if store.issuer_keys.len() >= MAX_KEY_SETS {
+        Some(format!("the controller already holds {MAX_KEY_SETS} key sets (the global cap)"))
+    } else {
+        None
+    }
+}
+
+/// Whether one more key set named in `namespace` fits, dropping fetched
+/// sets no object names when a cap is reached; else the cap that stops it.
+/// IdentityProviders' sets are never dropped here.
+fn make_room(store: &ConfigStore, namespace: &str) -> Result<(), String> {
+    if cap_reached(store, namespace).is_none() {
+        return Ok(());
     }
     let wanted = referenced_key_sets(store);
     store.issuer_keys.retain(|id, _| id.starts_with("IdentityProvider ") || wanted.contains(id));
-    store.issuer_keys.len() < MAX_KEY_SETS
+    cap_reached(store, namespace).map_or(Ok(()), Err)
 }
 
 /// `ResolvedRefs`: whether every source an object in `namespace` names has keys.
@@ -213,7 +272,7 @@ pub(crate) fn keys_condition(store: &ConfigStore, namespace: &str, sources: &[Ke
                 }
             }
             Some(k) => missing.push(format!("{issuer}: {}", k.error.as_deref().unwrap_or("not fetched yet"))),
-            None => missing.push(format!("{issuer}: not fetched yet")),
+            None => missing.push(format!("{issuer}: {}", cap_reached(store, namespace).unwrap_or_else(|| "not fetched yet".to_string()))),
         }
     }
     if !missing.is_empty() {
@@ -291,8 +350,10 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
 
 /// Main reconcile function for JWTAuthPolicy resources.
 pub async fn reconcile_jwt_auth_policy(policy: Arc<JWTAuthPolicy>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
+    let mut requeue = REFRESH_INTERVAL;
     if let (Ok(providers), Some(namespace)) = (validate(&policy.spec), policy.metadata.namespace.as_deref()) {
         refresh_key_sets(&ctx.store, namespace, &sources(&providers)).await;
+        requeue = next_refresh(&ctx.store, namespace, &sources(&providers));
     }
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
@@ -310,8 +371,8 @@ pub async fn reconcile_jwt_auth_policy(policy: Arc<JWTAuthPolicy>, ctx: Arc<Reco
         return Err(e.into());
     }
     // Siblings and data plane acks re-run this policy through store events;
-    // the requeue refreshes the keys.
-    Ok(Action::requeue(REFRESH_INTERVAL))
+    // the requeue refreshes the keys, sooner while a fetch is failing.
+    Ok(Action::requeue(requeue))
 }
 
 #[cfg(test)]
@@ -356,7 +417,8 @@ mod tests {
 
     /// A minimal issuer: answers `path → (status, body)` from `routes`
     /// (which a test may change) and counts requests. It is reached as
-    /// `http://iss-<port>.test.svc:<port>` through [`client_for`].
+    /// `http://iss-<port>.test.svc:<port>` (test builds resolve `*.test.svc`
+    /// to loopback).
     async fn issuer(routes: Vec<(&'static str, u16, String)>) -> (String, Routes, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -388,17 +450,13 @@ mod tests {
         (base, routes, hits)
     }
 
-    /// A JWKS client that reaches the [`issuer`]s at `bases` on loopback.
-    fn client_for(bases: &[&str]) -> JwksClient {
-        let names: Vec<(String, std::net::SocketAddr)> = bases
-            .iter()
-            .map(|b| {
-                let host = b.trim_start_matches("http://").split(':').next().unwrap().to_string();
-                let port: u16 = b.rsplit(':').next().unwrap().parse().unwrap();
-                (host, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
-            })
-            .collect();
-        JwksClient::resolving(&names.iter().map(|(h, a)| (h.as_str(), *a)).collect::<Vec<_>>()).unwrap()
+    fn client() -> JwksClient {
+        JwksClient::new().unwrap()
+    }
+
+    /// A failed fetch: a URL outside the rules.
+    async fn refused() -> FetchError {
+        portus_types::jwks::fetch(&client(), "https://login.example.com", Some("http://keys.example.com/keys")).await.unwrap_err()
     }
 
     /// Pretend the last fetch of key set `id` was a minute ago.
@@ -414,7 +472,7 @@ mod tests {
     }
 
     fn held(json: Option<&str>, error: Option<&str>) -> IssuerKeysState {
-        IssuerKeysState { issuer: String::new(), jwks_json: json.map(str::to_string), error: error.map(str::to_string), fetched_at: Instant::now() }
+        IssuerKeysState { issuer: String::new(), jwks_json: json.map(str::to_string), error: error.map(str::to_string), fetched_at: Instant::now(), failures: 0 }
     }
 
     #[test]
@@ -489,7 +547,7 @@ mod tests {
     async fn keys_are_fetched_once_a_minute_and_kept_when_the_issuer_fails() {
         let (base, routes, hits) = issuer(vec![("/keys", 200, JWKS.to_string())]).await;
         let store = ConfigStore::new();
-        let client = client_for(&[&base]);
+        let client = client();
         let id = format!("default {base} ");
 
         refresh_with(&store, "default", &[(&base, None)], &client).await;
@@ -506,7 +564,7 @@ mod tests {
         refresh_with(&store, "default", &[(&base, None)], &client).await;
         let held = store.issuer_keys.get(&id).unwrap().clone();
         assert_eq!(held.jwks_json.as_deref(), Some(JWKS), "a failed refresh keeps the previous keys");
-        assert!(held.error.as_deref().is_some_and(|e| e.contains("404")), "{:?}", held.error);
+        assert_eq!((held.error.as_deref(), held.failures), (Some("JWKS fetch failed (HTTP 4xx)"), 1), "status shows the class, not the URL");
 
         // A new jwksUri is its own key set: when it fails it has no keys.
         let elsewhere = format!("{base}/elsewhere");
@@ -521,7 +579,7 @@ mod tests {
     async fn each_namespace_holds_its_own_key_set_for_an_issuer() {
         const OTHER: &str = r#"{"keys":[{"kty":"EC","crv":"P-256","kid":"evil","x":"x","y":"y"}]}"#;
         let (base, routes, _) = issuer(vec![("/a", 200, JWKS.to_string()), ("/b", 200, OTHER.to_string())]).await;
-        let client = client_for(&[&base]);
+        let client = client();
         let store = ConfigStore::new();
         let (a_uri, b_uri) = (format!("{base}/a"), format!("{base}/b"));
         refresh_with(&store, "team-a", &[(&base, Some(&a_uri))], &client).await;
@@ -537,54 +595,127 @@ mod tests {
         assert_eq!(store.issuer_keys.get(&a_set).unwrap().jwks_json.as_deref(), Some(JWKS), "team-c's fetch leaves team-a's keys alone");
     }
 
+    fn name(store: &ConfigStore, namespace: &str, policy: &str, issuer: &str) {
+        let state = JwtAuthPolicyState { target: target(), providers: validate(&make_policy("p", vec![provider(issuer)]).spec).unwrap(), generation: 1, creation_timestamp: None, accepted: true };
+        store.jwt_auth_policies.insert(NamespacedName { namespace: namespace.into(), name: policy.into() }, state);
+    }
+
     #[test]
     fn the_key_store_is_bounded_and_drops_sets_nobody_names_first() {
         let store = ConfigStore::new();
         for i in 0..MAX_KEY_SETS {
             store.issuer_keys.insert(format!("old https://gone-{i}.example.com "), held(Some(JWKS), None));
         }
-        let named = JwtAuthPolicyState { target: target(), providers: validate(&make_policy("p", vec![provider("https://dex.example.com")]).spec).unwrap(), generation: 1, creation_timestamp: None, accepted: true };
-        store.jwt_auth_policies.insert(NamespacedName { namespace: "default".into(), name: "p".into() }, named);
+        name(&store, "default", "p", "https://dex.example.com");
         store.issuer_keys.insert(idp_key_set("https://login.example.com"), held(Some(JWKS), None));
-        record_fetch(&store, "default https://dex.example.com ", "https://dex.example.com", None, Ok(JWKS.into()));
+        record_fetch(&store, "default", "default https://dex.example.com ", "https://dex.example.com", Ok(JWKS.into()));
         assert_eq!(store.issuer_keys.len(), 2, "unnamed sets dropped, the IdentityProvider's kept, the new one stored");
         assert!(store.issuer_keys.contains_key("default https://dex.example.com "));
 
+        // Full of sets objects name, spread so no namespace is at its own cap.
         for i in 0..MAX_KEY_SETS {
-            let issuer = format!("https://named-{i}.example.com");
-            let state = JwtAuthPolicyState { target: target(), providers: validate(&make_policy("p", vec![provider(&issuer)]).spec).unwrap(), generation: 1, creation_timestamp: None, accepted: true };
-            store.jwt_auth_policies.insert(NamespacedName { namespace: "default".into(), name: format!("p{i}") }, state);
-            store.issuer_keys.insert(format!("default {issuer} "), held(Some(JWKS), None));
+            let (namespace, issuer) = (format!("ns-{}", i % 16), format!("https://named-{i}.example.com"));
+            name(&store, &namespace, &format!("p{i}"), &issuer);
+            store.issuer_keys.insert(format!("{namespace} {issuer} "), held(Some(JWKS), None));
         }
-        record_fetch(&store, "default https://one-too-many.example.com ", "https://one-too-many.example.com", None, Ok(JWKS.into()));
+        name(&store, "default", "late", "https://one-too-many.example.com");
+        record_fetch(&store, "default", "default https://one-too-many.example.com ", "https://one-too-many.example.com", Ok(JWKS.into()));
         assert!(!store.issuer_keys.contains_key("default https://one-too-many.example.com "), "full of named sets: refused");
         assert!(store.issuer_keys.len() <= MAX_KEY_SETS + 2);
+        let missing = keys_condition(&store, "default", &[("https://one-too-many.example.com", None)], 1);
+        assert!(missing.message.contains("the global cap"), "{}", missing.message);
+    }
+
+    /// The review of S-3: one namespace at its own cap cannot take the
+    /// slots other namespaces need, and its status says which cap it hit.
+    #[test]
+    fn one_namespace_cannot_starve_the_others() {
+        let store = ConfigStore::new();
+        for i in 0..MAX_KEY_SETS_PER_NAMESPACE {
+            let issuer = format!("https://greedy-{i}.example.com");
+            name(&store, "greedy", &format!("p{i}"), &issuer);
+            record_fetch(&store, "greedy", &format!("greedy {issuer} "), &issuer, Ok(JWKS.into()));
+        }
+        name(&store, "greedy", "more", "https://more.example.com");
+        record_fetch(&store, "greedy", "greedy https://more.example.com ", "https://more.example.com", Ok(JWKS.into()));
+        assert!(!store.issuer_keys.contains_key("greedy https://more.example.com "));
+        let refused = keys_condition(&store, "greedy", &[("https://more.example.com", None)], 1);
+        assert!(refused.message.contains("namespace greedy already holds 32 key sets (the per-namespace cap)"), "{}", refused.message);
+
+        name(&store, "modest", "p", "https://dex.example.com");
+        record_fetch(&store, "modest", "modest https://dex.example.com ", "https://dex.example.com", Ok(JWKS.into()));
+        assert!(store.issuer_keys.contains_key("modest https://dex.example.com "), "another namespace still gets its keys");
+    }
+
+    /// R-6 (review): an IdentityProvider's keys serve only its own
+    /// namespace. One in `portus` serving A's issuer changes nothing for A:
+    /// A's set is still fetched from A's jwksUri.
+    #[tokio::test]
+    async fn an_identity_provider_serves_its_issuer_only_in_its_own_namespace() {
+        const IDP: &str = r#"{"keys":[{"kty":"EC","crv":"P-256","kid":"idp","x":"x","y":"y"}]}"#;
+        let (base, _, hits) = issuer(vec![("/a", 200, JWKS.to_string())]).await;
+        let a_uri = format!("{base}/a");
+        let store = ConfigStore::new();
+        store.idp_issuers.insert(base.clone(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        store.issuer_keys.insert(idp_key_set(&base), held(Some(IDP), None));
+
+        refresh_with(&store, "team-a", &[(&base, Some(&a_uri))], &client()).await;
+        let a_set = key_set(&store, "team-a", (&base, Some(&a_uri)));
+        assert_eq!(a_set, format!("team-a {base} {a_uri}"), "not the IdentityProvider's set");
+        assert_eq!(store.issuer_keys.get(&a_set).unwrap().jwks_json.as_deref(), Some(JWKS), "A's own keys");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // In its own namespace the IdentityProvider's keys serve, unfetched.
+        refresh_with(&store, "portus", &[(&base, None)], &client()).await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(key_set(&store, "portus", (&base, None)), idp_key_set(&base));
     }
 
     #[tokio::test]
-    async fn an_issuer_served_by_an_identity_provider_is_never_fetched() {
-        let (base, _, hits) = issuer(vec![("/keys", 200, JWKS.to_string())]).await;
-        let store = ConfigStore::new();
-        store.idp_issuers.insert(base.clone(), crate::store::NamespacedName { namespace: "portus".into(), name: "corp".into() });
-        refresh_with(&store, "default", &[(&base, None)], &client_for(&[&base])).await;
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(store.issuer_keys.is_empty(), "the IdentityProvider supplies the keys");
-        assert_eq!(key_set(&store, "default", (&base, None)), idp_key_set(&base));
-    }
-
-    #[test]
-    fn a_fetch_that_fails_after_an_identity_provider_took_the_issuer_keeps_its_keys() {
+    async fn a_fetch_that_fails_after_an_identity_provider_took_the_issuer_keeps_its_keys() {
         // The policy saw no IdentityProvider and fetched; while the fetch was in
         // flight the IdentityProvider published its keys. The failed fetch
         // must not replace them with nothing (every token would be refused).
         let store = ConfigStore::new();
         let issuer = "https://login.example.com";
-        store.idp_issuers.insert(issuer.into(), crate::store::NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        store.idp_issuers.insert(issuer.into(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
         store.issuer_keys.insert(idp_key_set(issuer), held(Some(JWKS), None));
-        record_fetch(&store, "default https://login.example.com ", issuer, None, Err("GET https://login.example.com/keys: error sending request".into()));
+        record_fetch(&store, "portus", "portus https://login.example.com ", issuer, Err(refused().await));
         let held = store.issuer_keys.get(&idp_key_set(issuer)).unwrap().clone();
         assert_eq!((held.jwks_json.as_deref(), held.error), (Some(JWKS), None));
         assert_eq!(store.issuer_keys.len(), 1);
+    }
+
+    /// The review of S-3: a failed fetch is retried after 10 s, doubling to
+    /// five minutes; a success after a minute at the earliest.
+    #[tokio::test]
+    async fn a_failed_fetch_backs_off_from_ten_seconds_to_five_minutes() {
+        let waits: Vec<u64> = (0..8).map(|n| retry_after(n).as_secs()).collect();
+        assert_eq!(waits, vec![60, 10, 20, 40, 80, 160, 300, 300]);
+        let store = ConfigStore::new();
+        let id = "default https://dex.example.com ";
+        let sources = [("https://dex.example.com", None)];
+        assert_eq!(next_refresh(&store, "default", &sources), REFRESH_INTERVAL, "nothing failed: the regular refresh");
+        record_fetch(&store, "default", id, "https://dex.example.com", Err(refused().await));
+        assert!(next_refresh(&store, "default", &sources) <= Duration::from_secs(10), "first failure: again within 10 s");
+        record_fetch(&store, "default", id, "https://dex.example.com", Err(refused().await));
+        let k = store.issuer_keys.get(id).unwrap().clone();
+        assert_eq!((k.failures, k.error.as_deref()), (2, Some("JWKS fetch failed (refused: https only (http only to *.svc), no link-local or metadata address, at most 3 https redirects)")));
+        assert!(next_refresh(&store, "default", &sources) > Duration::from_secs(10));
+        record_fetch(&store, "default", id, "https://dex.example.com", Ok(JWKS.into()));
+        assert_eq!(store.issuer_keys.get(id).unwrap().failures, 0);
+    }
+
+    /// The review of S-3: `ResolvedRefs` names the failure's class, never the
+    /// address, port or connect error, so status cannot probe internal ports.
+    #[tokio::test]
+    async fn status_names_the_failure_class_only() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let issuer = format!("http://iss-{closed}.test.svc:{closed}");
+        let store = ConfigStore::new();
+        refresh_with(&store, "default", &[(&issuer, None)], &client()).await;
+        let c = keys_condition(&store, "default", &[(&issuer, None)], 1);
+        assert_eq!(c.message, format!("No keys, tokens from these issuers are refused: {issuer}: JWKS fetch failed (unreachable)"));
     }
 
     #[tokio::test]
@@ -592,7 +723,7 @@ mod tests {
         let (keys_base, _, _) = issuer(vec![("/certs", 200, JWKS.to_string())]).await;
         let (base, _, _) = issuer(vec![("/.well-known/openid-configuration", 200, format!(r#"{{"jwks_uri":"{keys_base}/certs"}}"#))]).await;
         let store = ConfigStore::new();
-        refresh_with(&store, "default", &[(&base, None)], &client_for(&[&base, &keys_base])).await;
+        refresh_with(&store, "default", &[(&base, None)], &client()).await;
         assert_eq!(store.issuer_keys.get(&format!("default {base} ")).unwrap().jwks_json.as_deref(), Some(JWKS));
     }
 }

@@ -76,7 +76,7 @@ spec:
 
 | Field | Notes |
 |---|---|
-| `tokenURL` / `issuer` | Exactly one. `issuer` reads `token_endpoint` from `/.well-known/openid-configuration`. https, or http to a Service in the cluster |
+| `tokenURL` / `issuer` | Exactly one. `issuer` reads `token_endpoint` from `/.well-known/openid-configuration`. https, or http to a Service in the cluster. Fetched under the same rules as JWKS ([policies](policies.md#jwtauthpolicy)): no link-local or metadata address, no redirect followed, at most 64 KiB read |
 | `clientSecretRef` | `name`, `idKey` (default `client_id`), `secretKey` (default `client_secret`), in the provider's namespace |
 | `authMethod` | `ClientSecretBasic` (default) or `ClientSecretPost` |
 | `scopes`, `audience`, `resource` | Sent with the token request when set |
@@ -98,7 +98,8 @@ How it behaves:
 - **Status.** Condition `CredentialReady`: `Minted`, `RefreshFailing` (the old token
   still serves), `FetchFailed` or `Pending`. `status.credential` shows `clientID`,
   `lastFetchTime`, `expiresAt`, `lastError` (the OAuth `error` code, an HTTP status or a
-  transport error) and `consecutiveFailures`. The token and the secret are never logged
+  transport failure's class, such as `refused` or `timed out`; the detail is in the
+  controller's log) and `consecutiveFailures`. The token and the secret are never logged
   or shown.
 - **Metrics.** The controller's `/metrics` has
   `portus_controller_ai_credential_fetches_total` and
@@ -273,7 +274,9 @@ Routes with `auth.jwt` accept bearer JWTs without any call-out on the request pa
   rules in [policies: JWTAuthPolicy](policies.md#jwtauthpolicy) (https, at most 1 MiB, at most
   3 redirects, never link-local or metadata addresses). The route's `ResolvedRefs` is
   `False` with reason `JWKSUnavailable` until keys arrive; meanwhile every token is refused.
-  An `identityProviderRef` issuer's keys come from the controller without a fetch.
+  An `identityProviderRef` issuer's keys come from the controller without a fetch;
+  an `issuer` that a Portus IdentityProvider serves is fetched like any other unless
+  the route lives in the IdentityProvider's namespace.
 - The data plane verifies signature, `exp`, `iss` and `aud` against those keys (RS*, PS*,
   ES*, EdDSA), then caches the verified token by hash until it expires; a cached token costs
   the same hash lookup as a Portus key.

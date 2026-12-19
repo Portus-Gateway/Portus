@@ -1,5 +1,7 @@
 pub mod panic;
 
+#[cfg(feature = "https-client")]
+pub mod https;
 #[cfg(feature = "jwks")]
 pub mod jwks;
 #[cfg(feature = "idp")]

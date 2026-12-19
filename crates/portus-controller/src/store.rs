@@ -1296,6 +1296,8 @@ pub struct ExtAuthPolicyState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdentityProviderState {
     pub issuer: String,
+    /// Decides which of two IdentityProviders naming one issuer serves it.
+    pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
     /// What portus-idp serves for it, without clients; None while it cannot
     /// serve (upstream secret missing), so it fails closed.
     pub provider: Option<portus_types::idp::Provider>,
@@ -1341,9 +1343,11 @@ pub struct IssuerKeysState {
     pub issuer: String,
     /// The last JWKS document fetched; kept when a later fetch fails.
     pub jwks_json: Option<String>,
-    /// Why the last fetch failed, if it did.
+    /// Why the last fetch failed, if it did: the failure's class only.
     pub error: Option<String>,
     pub fetched_at: std::time::Instant,
+    /// Fetches failed in a row; sets the retry backoff.
+    pub failures: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

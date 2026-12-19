@@ -413,18 +413,20 @@ pub async fn reconcile_ai_route(route: Arc<AIRoute>, ctx: Arc<ReconcileContext>)
         log::warn!("failed to write AIRoute status for {namespace}/{name}: {e}; retrying");
         return Err(e.into());
     }
-    Ok(next_check(resolved, programmed, issuer.is_some()))
+    let keys_due = issuer.as_deref().map(|i| super::jwt_auth_policy::next_refresh(&ctx.store, &namespace, &[(i, None)]));
+    Ok(next_check(resolved, programmed, keys_due))
 }
 
 /// Providers are not Services, and route triggers do not follow data plane
 /// acks, so no store event announces a provider arriving or the config
 /// being applied: a route polls until it is resolved and programmed. A
-/// route whose keys the controller fetches re-runs to pick up rotated keys.
-fn next_check(resolved: bool, programmed: bool, fetches_keys: bool) -> Action {
-    match (resolved && programmed, fetches_keys) {
+/// route whose keys the controller fetches re-runs when they are due
+/// (`keys_due`), to pick up rotated keys or retry a failed fetch.
+fn next_check(resolved: bool, programmed: bool, keys_due: Option<std::time::Duration>) -> Action {
+    match (resolved && programmed, keys_due) {
         (false, _) => Action::requeue(std::time::Duration::from_secs(15)),
-        (true, true) => Action::requeue(super::jwt_auth_policy::REFRESH_INTERVAL),
-        (true, false) => Action::await_change(),
+        (true, Some(due)) => Action::requeue(due),
+        (true, None) => Action::await_change(),
     }
 }
 
@@ -433,10 +435,11 @@ mod tests {
     #[test]
     fn a_route_is_looked_at_again_until_the_data_plane_has_applied_it() {
         use kube::runtime::controller::Action;
-        assert_eq!(super::next_check(true, true, false), Action::await_change());
-        assert_eq!(super::next_check(true, true, true), Action::requeue(crate::reconcilers::jwt_auth_policy::REFRESH_INTERVAL), "fetched keys are refreshed");
-        assert_ne!(super::next_check(true, false, false), Action::await_change(), "resolved but not yet programmed: Programmed would stay False");
-        assert_ne!(super::next_check(false, false, false), Action::await_change());
+        let due = crate::reconcilers::jwt_auth_policy::REFRESH_INTERVAL;
+        assert_eq!(super::next_check(true, true, None), Action::await_change());
+        assert_eq!(super::next_check(true, true, Some(due)), Action::requeue(due), "fetched keys are refreshed when due");
+        assert_ne!(super::next_check(true, false, None), Action::await_change(), "resolved but not yet programmed: Programmed would stay False");
+        assert_ne!(super::next_check(false, false, None), Action::await_change());
     }
 
     use super::*;
@@ -515,7 +518,7 @@ mod tests {
         provider(&store, "anthropic");
         store.issuer_keys.insert(
             "llm https://dex.example.com ".into(),
-            crate::store::IssuerKeysState { issuer: "https://dex.example.com".into(), jwks_json: Some(r#"{"keys":[]}"#.into()), error: None, fetched_at: std::time::Instant::now() },
+            crate::store::IssuerKeysState { issuer: "https://dex.example.com".into(), jwks_json: Some(r#"{"keys":[]}"#.into()), error: None, fetched_at: std::time::Instant::now(), failures: 0 },
         );
         let mut r = route(vec![rule(None, None, &["anthropic"])]);
         r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: Some(AIJwtSpec { issuer: "https://dex.example.com/".into(), identity_provider_ref: None, audience: "portus".into(), tenant_claim: None, tools_claim: Some("tools".into()), scopes: None, groups_claim: None, tools_by_group: None, tools: None }), on_behalf_of: None, none: None });

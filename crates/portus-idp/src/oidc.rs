@@ -1469,7 +1469,7 @@ mod tests {
                     .map(|(t, sa)| (t.to_string(), crate::workload::Workload { id: sa.into(), pod: Some(format!("{t}-pod")), client_cert: None }))
                     .collect(),
             );
-            let mut app = App::new(store, Upstreams::new(portus_types::jwks::client()), workloads, backchannel());
+            let mut app = App::new(store, Upstreams::new(portus_types::https::client().unwrap()), workloads, backchannel());
             app.cimd = crate::cimd::Fetcher::allowing_private();
             let app = Arc::new(app);
             app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
@@ -1479,7 +1479,7 @@ mod tests {
 
         /// Another replica: same configuration and upstream, its own store.
         fn replica(&self, store: Box<dyn Store>) -> Self {
-            let app = Arc::new(App::new(store, Upstreams::new(portus_types::jwks::client()), crate::workload::Workloads::Off, backchannel()));
+            let app = Arc::new(App::new(store, Upstreams::new(portus_types::https::client().unwrap()), crate::workload::Workloads::Off, backchannel()));
             app.runtime.store(self.app.runtime.load_full());
             let router = Router::new().fallback(handle).with_state(app.clone());
             Self { app, router, upstream: self.upstream.clone(), ctl: self.ctl.clone() }
@@ -1777,7 +1777,7 @@ mod tests {
         assert_eq!((d["revocation_endpoint"].as_str(), d["end_session_endpoint"].as_str()), (Some("https://login.example.com/revoke"), Some("https://login.example.com/logout")));
         assert!(d["scopes_supported"].as_array().unwrap().contains(&json!("offline_access")));
         let (_, _, keys) = h.get("/keys", "").await;
-        assert!(portus_types::jwks::looks_like_jwks(&keys));
+        assert!(serde_json::from_str::<serde_json::Value>(&keys).unwrap()["keys"].as_array().is_some_and(|k| !k.is_empty()), "{keys}");
         let (status, _, _) = h.send(Method::POST, "/keys", &[], "").await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         let (status, _, _) = h.get("/nothing", "").await;

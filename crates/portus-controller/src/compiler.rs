@@ -931,7 +931,12 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 Some(idp) => store.identity_providers.get(idp).map(|s| s.issuer.clone()).unwrap_or_default(),
                 None => j.issuer.clone(),
             };
-            let key_set = if issuer.is_empty() { String::new() } else { crate::reconcilers::jwt_auth_policy::key_set(store, &e.key().namespace, (&issuer, None)) };
+            let key_set = match &j.identity_provider {
+                _ if issuer.is_empty() => String::new(),
+                // Named by reference: that IdentityProvider's keys, wherever the route lives.
+                Some(idp) if store.idp_issuers.get(&issuer).is_some_and(|k| *k == *idp) => crate::reconcilers::jwt_auth_policy::idp_key_set(&issuer),
+                _ => crate::reconcilers::jwt_auth_policy::key_set(store, &e.key().namespace, (&issuer, None)),
+            };
             Some((
                 (e.key().namespace.clone(), e.key().name.clone()),
                 portus_types::AiJwt {
@@ -8582,7 +8587,7 @@ mod tests {
     fn keys_in(store: &ConfigStore, key_set: &str, issuer: &str, json: Option<&str>) {
         store.issuer_keys.insert(
             key_set.to_string(),
-            crate::store::IssuerKeysState { issuer: issuer.to_string(), jwks_json: json.map(str::to_string), error: None, fetched_at: std::time::Instant::now() },
+            crate::store::IssuerKeysState { issuer: issuer.to_string(), jwks_json: json.map(str::to_string), error: None, fetched_at: std::time::Instant::now(), failures: 0 },
         );
     }
 

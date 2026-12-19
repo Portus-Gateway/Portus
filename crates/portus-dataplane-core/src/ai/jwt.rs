@@ -439,7 +439,6 @@ mod tests {
     fn a_valid_token_yields_the_subject_with_tenant_and_tools_from_its_claims() {
         let (key, jwks) = issuer_keys("k1");
         let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
-        assert_eq!(set.issuer_count(), 1);
         let expires = now() + 600;
         let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":"alice@example.com","aud":"portus","exp":expires,"groups":["team-a","eng"],"scope":"echo github.*"}));
         assert!(looks_like_jwt(&t));

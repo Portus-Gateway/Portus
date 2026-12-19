@@ -6828,7 +6828,7 @@ mod tests {
         };
         apply_config(config, &state);
         let snap = state.snapshot.load();
-        assert_eq!(snap.jwks.issuer_count(), 1, "an issuer the controller could not fetch has no keys");
+        assert!(snap.jwks.fingerprint("default https://down.example.com ").is_none(), "an issuer the controller could not fetch has no keys");
         assert!(snap.jwks.fingerprint("default https://dex.example.com ").is_some(), "keys are found by key set");
         let routes: Vec<&PathRoute> = snap
             .listeners_by_port

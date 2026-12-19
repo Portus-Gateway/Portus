@@ -10,7 +10,7 @@ keywords = ["oidc", "gateway-api", "oauth"]
 categories = ["network-programming", "authentication"]
 
 [dependencies]
-portus-types = { path = "../portus-types", features = ["jwks", "idp"] }
+portus-types = { path = "../portus-types", features = ["https-client", "idp"] }
 tokio = { workspace = true, features = ["fs"] }
 log = { workspace = true }
 env_logger = { workspace = true }

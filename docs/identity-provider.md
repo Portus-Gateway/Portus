@@ -681,7 +681,17 @@ spec:
           - {claim: sub, header: X-User}
 ```
 
-The keys come from the IdentityProvider, not from a fetch of `/keys`.
+In the IdentityProvider's own namespace the keys come from the
+IdentityProvider, not from a fetch of `/keys`. In any other namespace (as
+here) the controller fetches them from the issuer like any other issuer's
+(OpenID discovery, or `jwksUri`), into a key set of that namespace's own, so
+the controller must reach the issuer's URL. An IdentityProvider never changes
+the keys another namespace's routes trust. AIRoutes that name the
+IdentityProvider with `auth.jwt.identityProviderRef` get its keys directly,
+wherever they live.
+
+Two IdentityProviders naming one issuer: the oldest serves it; the other is
+`Accepted: False` with reason `Conflicted`.
 
 ## Security
 

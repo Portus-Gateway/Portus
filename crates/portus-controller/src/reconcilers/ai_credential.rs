@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::ai_types::AICredentialStatus;
+use portus_types::jwks::JwksClient;
 use crate::store::{AICredentialSource, ConfigStore, Event, MintedToken, NamespacedName, OAuth2Settings};
 
 /// How often the refresh loop looks at every minted credential.
@@ -33,7 +34,6 @@ const BACKOFF_FIRST_SECS: u64 = 5;
 const BACKOFF_MAX_SECS: u64 = 300;
 /// Lifetime assumed for a token that states none (no `expires_in`, not a JWT).
 const DEFAULT_LIFETIME_SECS: u64 = 3600;
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Token responses larger than this are refused.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// A minter nobody has asked for in this long, whose provider no longer
@@ -251,25 +251,21 @@ fn client_of(store: &ConfigStore, namespace: &str, s: &OAuth2Settings) -> Result
     Ok(ClientCredentials { id, secret })
 }
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        portus_types::jwks::client_builder()
-            .timeout(FETCH_TIMEOUT)
-            // A redirect would carry the client credentials somewhere else.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default()
-    });
-    &CLIENT
+/// The client for user-named URLs (https, no metadata addresses, capped
+/// reads), following no redirect: one would carry the client credentials
+/// somewhere else.
+fn http_client() -> Result<&'static JwksClient, FetchError> {
+    static CLIENT: LazyLock<Result<JwksClient, String>> = LazyLock::new(JwksClient::without_redirects);
+    CLIENT.as_ref().map_err(|e| FetchError::Transport(e.clone()))
 }
 
-async fn read_capped(resp: reqwest::Response) -> Result<(u16, Vec<u8>), FetchError> {
-    let status = resp.status().as_u16();
-    let bytes = resp.bytes().await.map_err(|e| FetchError::Transport(e.to_string()))?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(FetchError::Malformed(format!("response of {} bytes", bytes.len())));
-    }
-    Ok((status, bytes.to_vec()))
+/// Send `request`; the status and at most [`MAX_RESPONSE_BYTES`] of body.
+/// Status shows the failure's class; the detail goes to the log.
+async fn send(client: &JwksClient, request: reqwest::RequestBuilder, error: fn(String) -> FetchError) -> Result<(u16, Vec<u8>), FetchError> {
+    client.execute(request, MAX_RESPONSE_BYTES).await.map_err(|e| {
+        log::warn!("AIProvider credential fetch: {e}");
+        error(e.class().to_string())
+    })
 }
 
 /// The token endpoint: configured, or from the issuer's discovery document.
@@ -279,8 +275,8 @@ async fn token_endpoint(s: &OAuth2Settings) -> Result<String, FetchError> {
     }
     let issuer = s.issuer.as_deref().unwrap_or_default().trim_end_matches('/');
     let url = format!("{issuer}/.well-known/openid-configuration");
-    let resp = http_client().get(&url).send().await.map_err(|e| FetchError::Discovery(e.to_string()))?;
-    let (status, body) = read_capped(resp).await?;
+    let http = http_client()?;
+    let (status, body) = send(http, http.request(reqwest::Method::GET, &url), FetchError::Discovery).await?;
     if !(200..300).contains(&status) {
         return Err(FetchError::Discovery(format!("{url} answered HTTP {status}")));
     }
@@ -296,16 +292,16 @@ async fn token_endpoint(s: &OAuth2Settings) -> Result<String, FetchError> {
 }
 
 async fn request_token(endpoint: &str, s: &OAuth2Settings, client: &ClientCredentials, refresh: Option<&str>) -> Result<Fetched, FetchError> {
-    let mut req = http_client()
-        .post(endpoint)
+    let http = http_client()?;
+    let mut req = http
+        .request(reqwest::Method::POST, endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(reqwest::header::ACCEPT, "application/json")
         .body(form_body(s, client, refresh));
     if !s.post {
         req = req.header(reqwest::header::AUTHORIZATION, basic_auth(client));
     }
-    let resp = req.send().await.map_err(|e| FetchError::Transport(e.to_string()))?;
-    let (status, body) = read_capped(resp).await?;
+    let (status, body) = send(http, req, FetchError::Transport).await?;
     parse_token_response(status, &body)
 }
 
@@ -551,7 +547,7 @@ mod tests {
 
     async fn mock_as(answer: impl Fn(&str, usize) -> (u16, String) + Send + Sync + 'static) -> MockAs {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("http://as.test.svc:{}", listener.local_addr().unwrap().port());
         let requests: Arc<StdMutex<Vec<String>>> = Arc::default();
         let seen = requests.clone();
         let answer = Arc::new(answer);
@@ -607,6 +603,22 @@ mod tests {
             audience: None,
             resource: None,
         }
+    }
+
+    /// The review of S-3: token fetches follow the R-7 rules (https or
+    /// `*.svc`, no metadata address, a capped read), and status shows only
+    /// the failure's class.
+    #[tokio::test]
+    async fn token_fetches_stay_within_the_fetch_rules() {
+        let creds = ClientCredentials { id: "c".into(), secret: "s".into() };
+        for url in ["http://as.example.com", "https://169.254.169.254", "https://[fd20:ce::254]"] {
+            let err = request_token(&format!("{url}/token"), &settings(url), &creds, None).await.unwrap_err();
+            assert!(matches!(&err, FetchError::Transport(m) if m.starts_with("refused")), "{url}: {err}");
+        }
+        let big = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let server = mock_as(move |_, _| (200, big.clone())).await;
+        let err = request_token(&format!("{}/token", server.url), &settings(&server.url), &creds, None).await.unwrap_err();
+        assert_eq!(err, FetchError::Transport("answer too large".into()));
     }
 
     fn store_with_client(id: &str, secret: &str) -> ConfigStore {
