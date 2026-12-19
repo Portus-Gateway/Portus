@@ -401,7 +401,7 @@ mod tests {
         );
         crate::rama::proxy::ProxyService::new(
             std::sync::Arc::clone(&state.snapshot),
-            std::sync::Arc::new(portus_dataplane_core::metrics::ProxyMetrics::new()),
+            crate::rama::proxy::test_metrics(),
             std::sync::Arc::new(portus_dataplane_core::outlier::Outliers::new(Default::default())),
             crate::rama::client::Upstream::new(exec),
             None,

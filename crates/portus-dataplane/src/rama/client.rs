@@ -210,7 +210,7 @@ impl Pool {
             left.extend(shard.iter().map(|idle| (idle.since, *target)));
             !shard.is_empty()
         });
-        left.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        left.sort_unstable_by_key(|(since, _)| std::cmp::Reverse(*since));
         left.truncate(MAX_IDLE_TOTAL);
         *self.oldest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = left;
         if evicted > 0 {

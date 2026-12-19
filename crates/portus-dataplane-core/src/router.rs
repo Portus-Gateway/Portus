@@ -1600,7 +1600,7 @@ mod tests {
             rules.insert(1, post);
             rules.push(make_path_route("/exact", PathMatchType::Exact));
             // Longest path first, as the config receiver orders them.
-            rules.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+            rules.sort_by_key(|r| std::cmp::Reverse(r.path.len()));
             for (i, rule) in rules.iter_mut().enumerate() {
                 rule.service_name = Arc::from(format!("r{i}"));
             }
