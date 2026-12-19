@@ -443,8 +443,10 @@ fn default_hc_unhealthy() -> u32 { 3 }
 /// to the next level: Gateway, then GatewayClass, then the chart's values.
 /// Placement and exposure (`nodeSelector`, `tolerations`,
 /// `service.annotations`, `service.loadBalancerClass`,
-/// `allowStaticAddresses`) are the operator's: only GatewayClass parameters
-/// may set them.
+/// `service.externalTrafficPolicy`, `allowStaticAddresses`,
+/// `allowGatewayExposureAnnotations`) are the operator's: only GatewayClass
+/// parameters may set them. A Gateway's `service.type` may only narrow the
+/// class's (LoadBalancer, then NodePort, then ClusterIP).
 #[derive(CustomResource, Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
@@ -475,6 +477,11 @@ pub struct GatewayParametersSpec {
     /// another tenant's address.
     #[serde(rename = "allowStaticAddresses", default, skip_serializing_if = "Option::is_none")]
     pub allow_static_addresses: Option<bool>,
+    /// Let a Gateway's `infrastructure.annotations` under load balancer and
+    /// IP prefixes (MetalLB, cloud LB, external-dns, ...) reach its Service.
+    /// Off unless set: they would let a Gateway owner pick its exposure.
+    #[serde(rename = "allowGatewayExposureAnnotations", default, skip_serializing_if = "Option::is_none")]
+    pub allow_gateway_exposure_annotations: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

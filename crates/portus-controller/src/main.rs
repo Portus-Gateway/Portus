@@ -342,7 +342,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::gateway_parameters::forget(store, ns.unwrap_or_default(), name))),
     );
-    tokio::spawn(reconcilers::gateway_parameters::mark_synced(ctx.store.clone(), gp_reader.clone()));
+    tokio::spawn(reconcilers::gateway_parameters::mark_synced(
+        ctx.store.clone(),
+        gp_reader.clone(),
+        reconcilers::gateway_parameters::SYNC_DEADLINE,
+    ));
     // Portus as an OpenID provider: IdentityProviders (keys, issuer route)
     // and the OIDCClients registered with them; OIDCClients re-run when
     // their IdentityProvider changes. bundle_loop hands portus-idp the result.
@@ -730,7 +734,6 @@ impl PruneReaders {
         self.jwt_auth_policies.wait_until_ready().await?;
         self.ext_auth_policies.wait_until_ready().await?;
         self.request_filters.wait_until_ready().await?;
-        self.gateway_parameters.wait_until_ready().await?;
         self.identity_providers.wait_until_ready().await?;
         self.oidc_clients.wait_until_ready().await?;
         self.agents.wait_until_ready().await?;
@@ -771,10 +774,14 @@ impl PruneReaders {
         pruned += prune_map(&store.jwt_auth_policies, &live_names(&self.jwt_auth_policies), "JWTAuthPolicy");
         pruned += prune_map(&store.ext_auth_policies, &live_names(&self.ext_auth_policies), "ExtAuthPolicy");
         pruned += prune_map(&store.request_filters, &live_names(&self.request_filters), "RequestFilter");
-        let live_params = live_names(&self.gateway_parameters);
-        let stale_params: Vec<_> = store.gateway_parameters.iter().map(|e| e.key().clone()).filter(|k| !live_params.contains(&(k.namespace.clone(), k.name.clone()))).collect();
-        for k in stale_params {
-            pruned += usize::from(reconcilers::gateway_parameters::forget(store, &k.namespace, &k.name));
+        // Not awaited with the rest: the kind may be unlistable (see
+        // `gateway_parameters::mark_synced`), which must not stop pruning.
+        if reconcilers::gateway_parameters::sync_state(store) == reconcilers::gateway_parameters::SyncState::Synced {
+            let live_params = live_names(&self.gateway_parameters);
+            let stale_params: Vec<_> = store.gateway_parameters.iter().map(|e| e.key().clone()).filter(|k| !live_params.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+            for k in stale_params {
+                pruned += usize::from(reconcilers::gateway_parameters::forget(store, &k.namespace, &k.name));
+            }
         }
         // These two clean up after themselves (issuer keys, portus-idp's config).
         let live_idps = live_names(&self.identity_providers);

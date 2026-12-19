@@ -22,9 +22,11 @@ spec:
             (override, same namespace), with group portus-gateway.dev and kind
             GatewayParameters. A field left out falls through: Gateway, then
             GatewayClass, then the chart's dataplane values. nodeSelector,
-            tolerations, service.annotations, service.loadBalancerClass and
-            allowStaticAddresses are the operator's: only GatewayClass
-            parameters may set them.
+            tolerations, service.annotations, service.loadBalancerClass,
+            service.externalTrafficPolicy, allowStaticAddresses and
+            allowGatewayExposureAnnotations are the operator's: only
+            GatewayClass parameters may set them. A Gateway's service.type
+            may only narrow the class's (LoadBalancer, NodePort, ClusterIP).
           properties:
             spec:
               type: object
@@ -130,6 +132,15 @@ spec:
                     Honour a Gateway's static spec.addresses as its Service's
                     load balancer IP. Off unless set: any Gateway owner could
                     otherwise claim another tenant's address.
+                allowGatewayExposureAnnotations:
+                  type: boolean
+                  description: >-
+                    Let a Gateway's spec.infrastructure.annotations under load
+                    balancer and IP prefixes (service.beta.kubernetes.io/,
+                    service.kubernetes.io/, metallb.universe.tf/,
+                    external-dns.alpha.kubernetes.io/, cloud.google.com/,
+                    networking.gke.io/, kube-vip.io/, lbipam.cilium.io/,
+                    io.cilium/) reach its Service. Off unless set.
   scope: Namespaced
   names:
     plural: gatewayparameters

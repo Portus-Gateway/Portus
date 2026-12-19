@@ -64,7 +64,9 @@ fn class_only_fields(spec: &GatewayParametersSpec) -> Vec<&'static str> {
         ("tolerations", spec.tolerations.is_some()),
         ("service.annotations", svc.is_some_and(|s| s.annotations.is_some())),
         ("service.loadBalancerClass", svc.is_some_and(|s| s.load_balancer_class.is_some())),
+        ("service.externalTrafficPolicy", svc.is_some_and(|s| s.external_traffic_policy.is_some())),
         ("allowStaticAddresses", spec.allow_static_addresses.is_some()),
+        ("allowGatewayExposureAnnotations", spec.allow_gateway_exposure_annotations.is_some()),
     ]
     .into_iter()
     .filter_map(|(field, set)| set.then_some(field))
@@ -99,6 +101,9 @@ pub fn merge(lower: GatewayParametersSpec, upper: &GatewayParametersSpec) -> Gat
         node_selector: upper.node_selector.clone().or(lower.node_selector),
         tolerations: upper.tolerations.clone().or(lower.tolerations),
         allow_static_addresses: upper.allow_static_addresses.or(lower.allow_static_addresses),
+        allow_gateway_exposure_annotations: upper
+            .allow_gateway_exposure_annotations
+            .or(lower.allow_gateway_exposure_annotations),
     }
 }
 
@@ -129,6 +134,9 @@ fn lookup(store: &ConfigStore, key: &NamespacedName) -> Result<GatewayParameters
     match store.gateway_parameters.get(key).map(|e| e.value().clone()) {
         Some(Ok(spec)) => Ok(spec),
         Some(Err(why)) => Err(format!("{KIND} {key} is invalid: {why}")),
+        None if sync_state(store) == SyncState::Unlisted => Err(format!(
+            "{KIND} {key} cannot be read: the controller cannot list {KIND} (is the gatewayparameters.portus-gateway.dev CRD installed, and may the controller list it?)"
+        )),
         None => Err(format!("{KIND} {key} not found")),
     }
 }
@@ -163,6 +171,14 @@ pub fn resolve(store: &ConfigStore, gw: &Gateway, tpl: &DataplaneTemplate) -> Re
         if let Some(field) = class_only_fields(&own).first() {
             return Err(format!("{KIND} {key} sets {field}, which only the GatewayClass's parameters may set"));
         }
+        let class_type = params.service.as_ref().and_then(|s| s.type_.clone()).unwrap_or_else(|| tpl.service_type.clone());
+        if let Some(own_type) = own.service.as_ref().and_then(|s| s.type_.as_deref())
+            && exposure_rank(own_type) > exposure_rank(&class_type)
+        {
+            return Err(format!(
+                "{KIND} {key} sets service.type {own_type}, wider than the GatewayClass's {class_type}; a Gateway may only narrow it (LoadBalancer, NodePort, ClusterIP)"
+            ));
+        }
         params = merge(params, &own);
     }
     let svc = params.service.clone().unwrap_or_default();
@@ -181,6 +197,16 @@ pub fn resolve(store: &ConfigStore, gw: &Gateway, tpl: &DataplaneTemplate) -> Re
         return Err("autoscaling needs resources.requests.cpu: the HPA's target is a share of it".into());
     }
     Ok(params)
+}
+
+/// How widely a Service type exposes the Gateway: ClusterIP < NodePort <
+/// LoadBalancer. An unknown type ranks widest, so it is never a narrowing.
+fn exposure_rank(service_type: &str) -> u8 {
+    match service_type {
+        "ClusterIP" => 0,
+        "NodePort" => 1,
+        _ => 2,
+    }
 }
 
 /// Whether the Gateway's parameters (its own or its class's) come from `key`.
@@ -216,20 +242,63 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     gone
 }
 
+/// How long Gateway status waits for the first GatewayParameters list
+/// before going ahead without it.
+pub const SYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SyncState {
+    /// No full list yet: a missing object may only be unlisted.
+    Waiting = 0,
+    Synced = 1,
+    /// No full list within [`SYNC_DEADLINE`] (CRD missing, RBAC): a
+    /// reference cannot resolve, Gateways without one go ahead.
+    Unlisted = 2,
+}
+
+pub fn sync_state(store: &ConfigStore) -> SyncState {
+    match store.gateway_parameters_sync.load(std::sync::atomic::Ordering::Acquire) {
+        0 => SyncState::Waiting,
+        1 => SyncState::Synced,
+        _ => SyncState::Unlisted,
+    }
+}
+
+fn set_sync_state(store: &ConfigStore, state: SyncState) {
+    store.gateway_parameters_sync.store(state as u8, std::sync::atomic::Ordering::Release);
+}
+
 /// Until the GatewayParameters cache has its first full list, a missing
 /// object may only be unlisted yet: Gateway and GatewayClass status that
 /// depends on it waits, so a controller restart cannot flip them all to
 /// `InvalidParameters`.
 pub fn wait_for_sync(store: &ConfigStore) -> Option<Action> {
-    (!store.gateway_parameters_synced.load(std::sync::atomic::Ordering::Acquire))
-        .then(|| Action::requeue(std::time::Duration::from_secs(1)))
+    (sync_state(store) == SyncState::Waiting).then(|| Action::requeue(std::time::Duration::from_secs(1)))
 }
 
 /// Load every listed GatewayParameters into the store once the cache has
-/// its first full list, then let [`wait_for_sync`] callers through.
-pub async fn mark_synced(store: Arc<ConfigStore>, reader: kube::runtime::reflector::Store<GatewayParameters>) {
-    if let Err(e) = reader.wait_until_ready().await {
-        log::error!("GatewayParameters cache never synced: {e}; Gateway status stays unwritten");
+/// its first full list, then let [`wait_for_sync`] callers through. Past
+/// `deadline` without one, they go ahead as [`SyncState::Unlisted`] until
+/// the list arrives.
+pub async fn mark_synced(
+    store: Arc<ConfigStore>,
+    reader: kube::runtime::reflector::Store<GatewayParameters>,
+    deadline: std::time::Duration,
+) {
+    let ready = match tokio::time::timeout(deadline, reader.wait_until_ready()).await {
+        Ok(ready) => ready,
+        Err(_) => {
+            log::error!(
+                "GatewayParameters not listed after {deadline:?}: check that the gatewayparameters.portus-gateway.dev CRD is installed and that the controller's ClusterRole may list and watch gatewayparameters. Gateways without a parametersRef go ahead; those with one are InvalidParameters until it can be listed"
+            );
+            // Waiting Gateways requeue every second, so they see this.
+            set_sync_state(&store, SyncState::Unlisted);
+            reader.wait_until_ready().await
+        }
+    };
+    if let Err(e) = ready {
+        log::error!("GatewayParameters cache stopped before its first list: {e}");
         return;
     }
     for obj in reader.state() {
@@ -237,7 +306,7 @@ pub async fn mark_synced(store: Arc<ConfigStore>, reader: kube::runtime::reflect
             log::error!("GatewayParameters {:?}: {e}", obj.metadata.name);
         }
     }
-    store.gateway_parameters_synced.store(true, std::sync::atomic::Ordering::Release);
+    set_sync_state(&store, SyncState::Synced);
     log::info!("GatewayParameters cache synced");
 }
 
@@ -305,11 +374,7 @@ mod tests {
             service: service(Some("LoadBalancer"), Some("class-lb")),
             ..Default::default()
         };
-        let own = GatewayParametersSpec {
-            replicas: Some(3),
-            service: Some(GatewayServiceParameters { external_traffic_policy: Some("Local".into()), ..Default::default() }),
-            ..Default::default()
-        };
+        let own = GatewayParametersSpec { replicas: Some(3), ..Default::default() };
         store.gateway_parameters.insert(nn("defaults", "class"), Ok(class));
         store.gateway_parameters.insert(nn("infra", "own"), Ok(own));
 
@@ -321,7 +386,6 @@ mod tests {
         assert_eq!(both.replicas, Some(3), "the Gateway's replicas win");
         assert_eq!(both.autoscaling, None, "and switch off the class's autoscaling");
         let svc = both.service.unwrap();
-        assert_eq!(svc.external_traffic_policy.as_deref(), Some("Local"));
         assert_eq!(svc.load_balancer_class.as_deref(), Some("class-lb"));
         assert_eq!(svc.type_.as_deref(), Some("LoadBalancer"), "a field the Gateway leaves out comes from the class");
         assert_eq!(both.node_selector.unwrap()["pool"], "edge");
@@ -411,6 +475,32 @@ mod tests {
         }
     }
 
+    /// A Gateway may narrow the class's (or the chart's) Service type, never
+    /// widen it.
+    #[test]
+    fn a_gateway_may_only_narrow_the_service_type() {
+        let cases = [
+            (Some("ClusterIP"), "LoadBalancer", "NodePort", false),
+            (Some("ClusterIP"), "LoadBalancer", "LoadBalancer", false),
+            (Some("NodePort"), "LoadBalancer", "LoadBalancer", false),
+            (None, "ClusterIP", "NodePort", false),
+            (Some("LoadBalancer"), "ClusterIP", "NodePort", true),
+            (Some("NodePort"), "LoadBalancer", "ClusterIP", true),
+            (Some("ClusterIP"), "LoadBalancer", "ClusterIP", true),
+            (None, "LoadBalancer", "ClusterIP", true),
+        ];
+        for (class_type, chart_type, own_type, ok) in cases {
+            let store = store_with_class(Some(Ok(nn("defaults", "class"))));
+            store.gateway_parameters.insert(nn("defaults", "class"), Ok(GatewayParametersSpec { service: service(class_type, None), ..Default::default() }));
+            store.gateway_parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { service: service(Some(own_type), None), ..Default::default() }));
+            let got = resolve(&store, &gateway(Some((GROUP, KIND, "own"))), &chart(chart_type));
+            assert_eq!(got.is_ok(), ok, "class {class_type:?} chart {chart_type} own {own_type}: {got:?}");
+            if let Err(e) = got {
+                assert!(e.contains("may only narrow"), "{e}");
+            }
+        }
+    }
+
     /// Placement and exposure are the operator's: a Gateway's own
     /// parameters setting them are refused, naming the field.
     #[test]
@@ -426,7 +516,9 @@ mod tests {
             (GatewayParametersSpec { tolerations: Some(vec![Default::default()]), ..Default::default() }, "tolerations"),
             (GatewayParametersSpec { service: svc(|s| s.annotations = Some(Default::default())), ..Default::default() }, "service.annotations"),
             (GatewayParametersSpec { service: svc(|s| s.load_balancer_class = Some("x".into())), ..Default::default() }, "service.loadBalancerClass"),
+            (GatewayParametersSpec { service: svc(|s| s.external_traffic_policy = Some("Local".into())), ..Default::default() }, "service.externalTrafficPolicy"),
             (GatewayParametersSpec { allow_static_addresses: Some(true), ..Default::default() }, "allowStaticAddresses"),
+            (GatewayParametersSpec { allow_gateway_exposure_annotations: Some(true), ..Default::default() }, "allowGatewayExposureAnnotations"),
         ];
         let gw = gateway(Some((GROUP, KIND, "own")));
         for (spec, field) in cases {
@@ -472,8 +564,25 @@ mod tests {
     fn status_waits_for_the_first_full_list() {
         let store = store_with_class(None);
         assert!(wait_for_sync(&store).is_some());
-        store.gateway_parameters_synced.store(true, std::sync::atomic::Ordering::Release);
+        set_sync_state(&store, SyncState::Synced);
         assert!(wait_for_sync(&store).is_none());
+    }
+
+    /// A list that never completes (CRD missing, RBAC) stops holding
+    /// Gateways back at the deadline: one without a reference resolves,
+    /// one with a reference says the kind cannot be listed.
+    #[tokio::test]
+    async fn an_unlistable_kind_stops_blocking_at_the_deadline() {
+        let store = Arc::new(store_with_class(None));
+        let (reader, _writer) = kube::runtime::reflector::store::<GatewayParameters>();
+        let task = tokio::spawn(mark_synced(store.clone(), reader, std::time::Duration::from_millis(20)));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(sync_state(&store), SyncState::Unlisted);
+        assert!(wait_for_sync(&store).is_none());
+        assert!(resolve(&store, &gateway(None), &chart("LoadBalancer")).is_ok());
+        let err = resolve(&store, &gateway(Some((GROUP, KIND, "p"))), &chart("LoadBalancer")).unwrap_err();
+        assert!(err.contains("cannot list GatewayParameters"), "{err}");
+        task.abort();
     }
 
     #[test]

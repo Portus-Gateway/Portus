@@ -160,6 +160,20 @@ fn honoured_static_address(
     }
 }
 
+/// The Accepted message, naming the `infrastructure.annotations` keys the
+/// Service does not get (see `provisioner::gateway_service_annotations`).
+fn with_dropped_annotations(message: String, gw: &Gateway, params: &crate::policy_types::GatewayParametersSpec) -> String {
+    let infra = gw.spec.infrastructure.as_ref().and_then(|i| i.annotations.clone()).unwrap_or_default();
+    let (_, dropped) = super::provisioner::gateway_service_annotations(&infra, params);
+    if dropped.is_empty() {
+        return message;
+    }
+    format!(
+        "{message}; infrastructure.annotations not applied to the Service: {} (the GatewayClass's GatewayParameters must set allowGatewayExposureAnnotations: true)",
+        dropped.join(", ")
+    )
+}
+
 /// What the API server said about a failed write, without the client's
 /// debug dump of its response.
 fn provision_failure(e: &super::provisioner::ProvisionError) -> String {
@@ -1137,6 +1151,10 @@ pub async fn reconcile_gateway(
             per_listener_conditions.len(),
             accepted_listeners,
         );
+    let gw_message = match &params {
+        Ok(p) if gw_accepted => with_dropped_annotations(gw_message, &gw, p),
+        _ => gw_message,
+    };
     let mut gateway_conditions = vec![status::build_condition(
             "Accepted",
             gw_accepted,
@@ -1529,6 +1547,27 @@ mod tests {
         let msg = "Service \"x\" is invalid: spec.loadBalancerClass: may not change once set";
         let e = ProvisionError::Kube(kube::Error::Api(Box::new(kube::core::Status::failure(msg, "Invalid"))));
         assert_eq!(provision_failure(&e), msg);
+    }
+
+    #[test]
+    fn accepted_names_the_dropped_exposure_annotations() {
+        use crate::gateway_types::{GatewayInfrastructure, GatewaySpec};
+        use crate::policy_types::GatewayParametersSpec;
+        let gw = Gateway::new(
+            "gw",
+            GatewaySpec {
+                infrastructure: Some(GatewayInfrastructure {
+                    annotations: Some([("metallb.universe.tf/loadBalancerIPs".to_string(), "10.0.0.9".to_string())].into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let msg = with_dropped_annotations("Gateway accepted".into(), &gw, &GatewayParametersSpec::default());
+        assert!(msg.starts_with("Gateway accepted; "), "{msg}");
+        assert!(msg.contains("not applied to the Service: metallb.universe.tf/loadBalancerIPs"), "{msg}");
+        let allow = GatewayParametersSpec { allow_gateway_exposure_annotations: Some(true), ..Default::default() };
+        assert_eq!(with_dropped_annotations("Gateway accepted".into(), &gw, &allow), "Gateway accepted");
     }
 
     #[test]

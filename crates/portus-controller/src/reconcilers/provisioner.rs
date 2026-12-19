@@ -350,7 +350,7 @@ fn port_name(p: ListenerPort) -> String {
 /// The per-Gateway Service: one port per listener port, selecting the
 /// Gateway's dataplane pods.
 pub fn desired_service(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Service {
-    let mut annotations = gw.infra_annotations.clone();
+    let (mut annotations, _) = gateway_service_annotations(&gw.infra_annotations, &gw.params);
     annotations.extend(service_annotations(gw, tpl));
     let ports = service_ports(gw)
         .into_iter()
@@ -399,7 +399,38 @@ fn service_exposure(gw: &GatewayRef, tpl: &DataplaneTemplate) -> ServiceSpec {
     }
 }
 
-/// GatewayParameters' Service annotations replace the chart's.
+/// Annotation prefixes that steer a load balancer or the address a Service
+/// gets (MetalLB, cloud LBs, external-dns, kube-vip, Cilium LB IPAM).
+const EXPOSURE_ANNOTATION_PREFIXES: &[&str] = &[
+    "service.beta.kubernetes.io/",
+    "service.kubernetes.io/",
+    "metallb.universe.tf/",
+    "external-dns.alpha.kubernetes.io/",
+    "cloud.google.com/",
+    "networking.gke.io/",
+    "kube-vip.io/",
+    "lbipam.cilium.io/",
+    "io.cilium/",
+];
+
+/// The Gateway's `infrastructure.annotations` its Service carries, and the
+/// keys held back: exposure keys need the class parameters'
+/// `allowGatewayExposureAnnotations`, since they would let a Gateway owner
+/// pick its load balancer or address.
+pub fn gateway_service_annotations(
+    infra: &BTreeMap<String, String>,
+    params: &GatewayParametersSpec,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    if params.allow_gateway_exposure_annotations == Some(true) {
+        return (infra.clone(), Vec::new());
+    }
+    let (dropped, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = infra
+        .clone()
+        .into_iter()
+        .partition(|(k, _)| EXPOSURE_ANNOTATION_PREFIXES.iter().any(|p| k.starts_with(p)));
+    (kept, dropped.into_keys().collect())
+}
+
 /// GatewayParameters annotations with the chart's laid over them: the
 /// chart's (an internal load balancer scheme, say) cannot be dropped.
 fn service_annotations(gw: &GatewayRef, tpl: &DataplaneTemplate) -> BTreeMap<String, String> {
@@ -812,7 +843,7 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     }
     with_write_timeout(
         "dataplane Deployment apply",
-        deployments.patch(&name, &pp, &Patch::Apply(desired_deployment(gw, tpl))),
+        deployments.patch(&name, &pp, &Patch::Apply(deployment_to_apply(gw, tpl, live.as_ref()))),
     )
     .await?;
     let pdbs: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), ns);
@@ -825,6 +856,19 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
         services.patch(&name, &pp, &Patch::Apply(desired_service(gw, tpl))),
     )
     .await?)
+}
+
+/// The Deployment to apply. Created for an autoscaled Gateway, it starts at
+/// the HPA's floor instead of the API default of 1; the next apply hands the
+/// count over to the HPA ([`replica_handover`]).
+fn deployment_to_apply(gw: &GatewayRef, tpl: &DataplaneTemplate, live: Option<&Deployment>) -> Deployment {
+    let mut dep = desired_deployment(gw, tpl);
+    if live.is_none()
+        && let Some(a) = &gw.params.autoscaling
+    {
+        dep.spec.replicas = Some(a.min_replicas);
+    }
+    dep
 }
 
 /// Field manager that holds the live replica count while an HPA takes it
@@ -1231,6 +1275,43 @@ pub(crate) mod tests {
         let mut one = gw();
         one.params.replicas = Some(1);
         assert_eq!(desired_pdb(&one, &tpl()).spec.unwrap().min_available, Some(IntOrString::Int(0)));
+    }
+
+    #[test]
+    fn exposure_annotations_from_the_gateway_need_the_class_to_allow_them() {
+        let infra = BTreeMap::from([
+            ("metallb.universe.tf/loadBalancerIPs".to_string(), "10.0.0.9".to_string()),
+            ("service.beta.kubernetes.io/aws-load-balancer-scheme".to_string(), "internet-facing".to_string()),
+            ("io.cilium/lb-ipam-ips".to_string(), "10.0.0.8".to_string()),
+            ("team".to_string(), "edge".to_string()),
+        ]);
+        let (kept, dropped) = gateway_service_annotations(&infra, &GatewayParametersSpec::default());
+        assert_eq!(kept, BTreeMap::from([("team".to_string(), "edge".to_string())]));
+        assert_eq!(
+            dropped,
+            ["io.cilium/lb-ipam-ips", "metallb.universe.tf/loadBalancerIPs", "service.beta.kubernetes.io/aws-load-balancer-scheme"]
+        );
+        let allow = GatewayParametersSpec { allow_gateway_exposure_annotations: Some(true), ..Default::default() };
+        assert_eq!(gateway_service_annotations(&infra, &allow), (infra.clone(), Vec::new()));
+
+        let mut g = gw();
+        g.infra_annotations = infra;
+        let ann = desired_service(&g, &tpl()).metadata.annotations.unwrap();
+        assert!(!ann.contains_key("metallb.universe.tf/loadBalancerIPs"), "{ann:?}");
+        assert_eq!(ann["team"], "edge");
+        let pod_ann = desired_deployment(&g, &tpl()).spec.template.metadata.unwrap().annotations.unwrap_or_default();
+        assert_eq!(pod_ann.get("team").map(String::as_str), Some("edge"), "other objects keep every key");
+    }
+
+    #[test]
+    fn an_autoscaled_gateway_starts_at_the_hpa_floor() {
+        use crate::policy_types::GatewayAutoscaling;
+        let mut g = gw();
+        g.params.autoscaling = Some(GatewayAutoscaling { min_replicas: 3, max_replicas: 6, target_cpu_utilization_percentage: 75 });
+        assert_eq!(deployment_to_apply(&g, &tpl(), None).spec.replicas, Some(3), "first apply");
+        let live = Deployment::default();
+        assert_eq!(deployment_to_apply(&g, &tpl(), Some(&live)).spec.replicas, None, "later applies leave it to the HPA");
+        assert_eq!(deployment_to_apply(&gw(), &tpl(), None).spec.replicas, Some(2), "fixed replicas unchanged");
     }
 
     /// Who owns the live Deployment's replicas decides the switch: pin the
