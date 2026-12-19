@@ -1998,7 +1998,7 @@ async fn connect_and_stream(
     applied: &mut AppliedConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let endpoint = grpc_client_endpoint(controller_addr)?;
 
