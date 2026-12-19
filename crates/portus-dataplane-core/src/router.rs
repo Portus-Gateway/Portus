@@ -383,38 +383,51 @@ struct RuleIndex {
     /// Prefix rules by prefix: a path looks up each of its own prefixes that
     /// ends at a segment boundary.
     prefixes: HashMap<Arc<str>, Vec<usize>>,
-    /// Regex rules: one pass of the set names those that match, mapped to
-    /// their positions. None when the set would not compile within the regex
-    /// crate's size limit; those rules are then in `scanned`.
-    regexes: Option<(regex::RegexSet, Vec<usize>)>,
-    /// Rules no index serves, checked one by one.
+    /// Anchored regex rules by the literal every match starts with
+    /// ([`regex_literal_prefix`]): a path looks up its first bytes, and runs
+    /// only the regexes found.
+    regex_prefixes: HashMap<Box<str>, Vec<usize>>,
+    /// Rules no index serves (exact, and regexes without a literal start),
+    /// checked one by one.
     scanned: Vec<usize>,
+}
+
+/// Longest literal start of a regex the index keeps, so a lookup tries at
+/// most this many prefixes of the path.
+const REGEX_PREFIX_MAX: usize = 64;
+
+/// The literal text every match of `pattern` starts the path with: the plain
+/// characters after a leading `^`, short of one a quantifier follows. None
+/// when there is none, or the pattern has an alternation (whose branches the
+/// `^` may not cover).
+fn regex_literal_prefix(pattern: &str) -> Option<&str> {
+    let body = pattern.strip_prefix('^')?;
+    if pattern.contains('|') {
+        return None;
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/-_~%:@!,;=&'".contains(c);
+    let mut end = body.find(|c: char| !plain(c)).unwrap_or(body.len());
+    if body[end..].starts_with(['?', '*', '+', '{']) {
+        end = end.saturating_sub(1);
+    }
+    let literal = &body[..end.min(REGEX_PREFIX_MAX)];
+    (!literal.is_empty()).then_some(literal)
 }
 
 impl RuleIndex {
     fn new(rules: &[PathRoute]) -> Self {
-        let mut prefixes: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
-        let (mut patterns, mut regex_pos, mut scanned) = (Vec::new(), Vec::new(), Vec::new());
+        let mut index = Self { prefixes: HashMap::new(), regex_prefixes: HashMap::new(), scanned: Vec::new() };
         for (pos, rule) in rules.iter().enumerate() {
             match &rule.match_type {
-                PathMatchType::Prefix => prefixes.entry(Arc::clone(&rule.path)).or_default().push(pos),
-                PathMatchType::RegularExpression(re) => {
-                    patterns.push(re.as_str());
-                    regex_pos.push(pos);
-                }
-                PathMatchType::Exact => scanned.push(pos),
+                PathMatchType::Prefix => index.prefixes.entry(Arc::clone(&rule.path)).or_default().push(pos),
+                PathMatchType::RegularExpression(re) => match regex_literal_prefix(re.as_str()) {
+                    Some(literal) => index.regex_prefixes.entry(Box::from(literal)).or_default().push(pos),
+                    None => index.scanned.push(pos),
+                },
+                PathMatchType::Exact => index.scanned.push(pos),
             }
         }
-        let regexes = match regex::RegexSet::new(&patterns) {
-            Ok(set) => Some((set, regex_pos)),
-            Err(e) => {
-                warn!("{} regex path rules on one host do not fit one regex set ({e}); they are matched one by one", patterns.len());
-                scanned.extend(regex_pos);
-                scanned.sort_unstable();
-                None
-            }
-        };
-        Self { prefixes, regexes, scanned }
+        index
     }
 
     /// Positions of the rules whose path matches `path`, ascending.
@@ -430,8 +443,12 @@ impl RuleIndex {
                 out.extend_from_slice(found);
             }
         }
-        if let Some((set, positions)) = &self.regexes {
-            out.extend(set.matches(path).iter().map(|m| positions[m]));
+        if !self.regex_prefixes.is_empty() {
+            for i in (1..=bytes.len().min(REGEX_PREFIX_MAX)).filter(|&i| path.is_char_boundary(i)) {
+                if let Some(found) = self.regex_prefixes.get(&path[..i]) {
+                    out.extend(found.iter().copied().filter(|&p| path_matches(&rules[p], path)));
+                }
+            }
         }
         out.sort_unstable();
         out
@@ -439,6 +456,7 @@ impl RuleIndex {
 }
 
 /// Whether a route's path matches the request path.
+#[inline]
 fn path_matches(rule: &PathRoute, request_path: &str) -> bool {
     match rule.match_type {
         PathMatchType::Exact => request_path == rule.path.as_ref(),
@@ -1587,7 +1605,7 @@ mod tests {
     #[test]
     fn an_indexed_host_matches_exactly_as_a_scan_does() {
         let prefixes = ["", "/", "/a", "/a/", "/a/b", "/a/b/", "/ab", "/a/bc", "/x/y/z", "/v1", "/v1/messages", "/v1/messages/", "/caf\u{e9}", "/caf\u{e9}/menu"];
-        let regexes = ["^/a/[0-9]+$", "^/v1/.*", "/b", "^/caf.*"];
+        let regexes = ["^/a/[0-9]+$", "^/v1/.*", "/b", "^/caf.*", "^/ab?c", "^/(v1|v2)/x", "^/v1\\.0/.*", "^/a|^/zz"];
         // PathRoute is not Clone: each host gets its own copy.
         let build = || {
             let mut rules: Vec<PathRoute> = regexes.iter().map(|r| make_path_route(r, PathMatchType::RegularExpression(regex::Regex::new(r).unwrap()))).collect();
@@ -1612,7 +1630,7 @@ mod tests {
 
         let mut canary_headers = http::HeaderMap::new();
         canary_headers.insert("x-env", http::HeaderValue::from_static("canary"));
-        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/a/x", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b"];
+        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/a/x", "/ac", "/abc/d", "/v2/x", "/v1.0/a", "/zz", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b"];
         for path in paths {
             for method in ["GET", "POST"] {
                 for headers in [&http::HeaderMap::new(), &canary_headers] {
