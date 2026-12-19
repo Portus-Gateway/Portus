@@ -9,6 +9,7 @@ use crate::policy_types::is_policy_winner;
 use crate::reconcilers::ReconcileError;
 use crate::store::{ConfigStore, Event, NamespacedName, PolicyTargetKey};
 use dashmap::DashMap;
+use std::collections::HashMap;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta, Time};
 
 /// Run a policy's store update and publish [`Event::Policy`] if the stored
@@ -126,6 +127,40 @@ pub fn find_winner_key<S: PolicyState>(
         }
     }
     None
+}
+
+/// The data of the Secret an auth policy (`kind`, in `policy_namespace`)
+/// names, or why it cannot be used. A Secret in another namespace needs a
+/// ReferenceGrant; the compiler calls this on every compile, so deleting the
+/// grant closes the route without the policy changing.
+pub fn auth_secret(
+    store: &ConfigStore,
+    kind: &str,
+    policy_namespace: &str,
+    secret_namespace: &str,
+    secret_name: &str,
+) -> Result<HashMap<String, String>, (&'static str, String)> {
+    if secret_namespace != policy_namespace
+        && !super::is_reference_allowed_from(&store.reference_grants, "portus-gateway.dev", policy_namespace, kind, secret_namespace, "Secret", Some(secret_name))
+    {
+        return Err((
+            "RefNotPermitted",
+            format!("Secret {secret_namespace}/{secret_name} is in another namespace and no ReferenceGrant there permits {kind} from {policy_namespace}; every request is refused (401) until one does"),
+        ));
+    }
+    let key = NamespacedName { namespace: secret_namespace.to_string(), name: secret_name.to_string() };
+    match store.secrets.get(&key) {
+        Some(secret) => Ok(secret.data.clone()),
+        None => Err(("InvalidSecret", format!("Secret {secret_namespace}/{secret_name} not found; every request is refused (401) until it exists"))),
+    }
+}
+
+/// `ResolvedRefs` for an auth policy's Secret (see [`auth_secret`]).
+pub fn secret_condition(store: &ConfigStore, kind: &str, policy_namespace: &str, secret_namespace: &str, secret_name: &str, generation: i64) -> Condition {
+    match auth_secret(store, kind, policy_namespace, secret_namespace, secret_name) {
+        Ok(_) => crate::status::build_condition("ResolvedRefs", true, "ResolvedRefs", "Secret reference resolved", generation),
+        Err((reason, message)) => crate::status::build_condition("ResolvedRefs", false, reason, &message, generation),
+    }
 }
 
 /// Request headers an auth policy may not set on the backend request: the

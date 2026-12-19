@@ -1762,54 +1762,32 @@ fn apply_policies(
             route.max_connections = Some(connections[idx].max_connections);
         }
 
-        // BasicAuth policies -- resolve Secret for credentials
+        // BasicAuth and APIKeyAuth: a Secret that is missing or not granted
+        // compiles to no credentials, so the route refuses every request.
+        let secret_of = |kind: &str, ns: &str, secret_ns: &str, secret_name: &str| {
+            crate::reconcilers::policy_common::auth_secret(store, kind, ns, secret_ns, secret_name).unwrap_or_default()
+        };
         if let Some(idx) = find_matching_policy(&basic_auths, &ba_ri, &ba_gi, source, |p| &p.target) {
-            let policy = &basic_auths[idx];
-            let secret_key = NamespacedName {
-                namespace: policy.secret_namespace.clone(),
-                name: policy.secret_name.clone(),
-            };
-            if let Some(secret) = store.secrets.get(&secret_key) {
-                route.auth = Some(AuthConfig {
-                    auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
-                        credentials: secret.data.clone(),
-                        realm: policy.realm.clone(),
-                    })),
-                });
-            } else {
-                route.auth = Some(AuthConfig {
-                    auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
-                        credentials: HashMap::new(),
-                        realm: policy.realm.clone(),
-                    })),
-                });
-            }
+            let p = &basic_auths[idx];
+            route.auth = Some(AuthConfig {
+                auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
+                    credentials: secret_of("BasicAuthPolicy", &p.target.namespace, &p.secret_namespace, &p.secret_name),
+                    realm: p.realm.clone(),
+                })),
+            });
         }
 
-        // APIKeyAuth policies -- resolve Secret for valid keys
         if route.auth.is_none()
-            && let Some(idx) = find_matching_policy(&api_key_auths, &ak_ri, &ak_gi, source, |p| &p.target) {
-                let policy = &api_key_auths[idx];
-                let secret_key = NamespacedName {
-                    namespace: policy.secret_namespace.clone(),
-                    name: policy.secret_name.clone(),
-                };
-                if let Some(secret) = store.secrets.get(&secret_key) {
-                    route.auth = Some(AuthConfig {
-                        auth_type: Some(auth_config::AuthType::ApiKey(ApiKeyAuthConfig {
-                            valid_keys: secret.data.values().cloned().collect(),
-                            header_name: policy.header_name.clone(),
-                        })),
-                    });
-                } else {
-                    route.auth = Some(AuthConfig {
-                        auth_type: Some(auth_config::AuthType::ApiKey(ApiKeyAuthConfig {
-                            valid_keys: vec![],
-                            header_name: policy.header_name.clone(),
-                        })),
-                    });
-                }
-            }
+            && let Some(idx) = find_matching_policy(&api_key_auths, &ak_ri, &ak_gi, source, |p| &p.target)
+        {
+            let p = &api_key_auths[idx];
+            route.auth = Some(AuthConfig {
+                auth_type: Some(auth_config::AuthType::ApiKey(ApiKeyAuthConfig {
+                    valid_keys: secret_of("APIKeyAuthPolicy", &p.target.namespace, &p.secret_namespace, &p.secret_name).into_values().collect(),
+                    header_name: p.header_name.clone(),
+                })),
+            });
+        }
 
         // JWTAuthPolicy: keys travel once per issuer in `issuer_keys`.
         if route.auth.is_none()
@@ -8458,78 +8436,91 @@ mod tests {
         }
     }
 
+    /// How many credentials (Basic users, API keys or JWT issuers) a route
+    /// accepts; `None` when it has no auth at all.
+    fn accepted_credentials(route: &RouteConfig) -> Option<usize> {
+        Some(match route.auth.as_ref()?.auth_type.as_ref()? {
+            auth_config::AuthType::BasicAuth(b) => b.credentials.len(),
+            auth_config::AuthType::ApiKey(k) => k.valid_keys.len(),
+            auth_config::AuthType::Jwt(j) => j.providers.len(),
+        })
+    }
+
+    /// R-4, R-5: an auth policy whose Secret is missing, whose cross-namespace
+    /// Secret has no ReferenceGrant, or whose spec is invalid stays on its
+    /// route and accepts no credential (every request gets 401). Runs the
+    /// real reconcilers into the store, then compiles.
     #[test]
-    fn test_basic_auth_missing_secret_denies_all() {
-        let store = empty_store();
-        let parent = setup_default_gateway(&store);
-        let route_key = NamespacedName {
-            namespace: "default".to_string(),
-            name: "protected-route".to_string(),
+    fn test_unresolved_auth_policy_keeps_its_route_closed() {
+        use crate::policy_types::*;
+        use crate::store::{ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
+
+        let target = PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None };
+        let meta = || ObjectMeta { name: Some("auth".into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() };
+        let secret_ref = |ns: Option<&str>| SecretRef { name: "creds".into(), namespace: ns.map(str::to_string) };
+        let basic = |ns: Option<&str>| {
+            let p = BasicAuthPolicy { metadata: meta(), spec: BasicAuthPolicySpec { target_ref: target.clone(), basic_auth: BasicAuthSpec { secret_ref: secret_ref(ns), realm: None } }, status: None };
+            move |s: &ConfigStore| crate::reconcilers::basic_auth_policy::reconcile_inner(&p, s).unwrap()
         };
-        store.http_routes.insert(
-            route_key,
-            HTTPRouteState {
-                namespace: "default".to_string(),
-                hostnames: vec!["api.example.com".to_string()],
-                parent_refs: vec![parent],
-                rules: vec![HTTPRouteRuleState {
-                    matches: vec![HTTPRouteMatchState {
-                        path: Some(("/".to_string(), "Prefix".to_string())),
-                        headers: vec![],
-                        method: None,
-                        query_params: vec![],
-                    }],
-                    filters: vec![],
-                    backend_refs: vec![BackendRefState {
-                        namespace: "default".to_string(),
-                        name: "backend-svc".to_string(),
-                        port: 8080,
-                        weight: 1,
-                        filters: vec![],
-                    }],
-                    request_timeout_ms: None,
-                    backend_request_timeout_ms: None,
-                    retry: None,
-                }],
-                generation: 1,
-            },
-        );
-
-        // BasicAuthPolicy targeting the route, but NO secret in the store
-        store.basic_auth_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "ba-policy".to_string(),
-            },
-            BasicAuthPolicyState {
-                target: PolicyTargetKey {
-                    group: "gateway.networking.k8s.io".to_string(),
-                    kind: "HTTPRoute".to_string(),
-                    namespace: "default".to_string(),
-                    name: "protected-route".to_string(),
-                    section_name: None,
+        let api_key = |ns: Option<&str>| {
+            let p = APIKeyAuthPolicy { metadata: meta(), spec: APIKeyAuthPolicySpec { target_ref: target.clone(), api_key: ApiKeySpec { secret_ref: secret_ref(ns), header_name: None } }, status: None };
+            move |s: &ConfigStore| crate::reconcilers::api_key_auth_policy::reconcile_inner(&p, s).unwrap()
+        };
+        let secret = |s: &ConfigStore, ns: &str| {
+            let data = HashMap::from([("alice".to_string(), "value".to_string())]);
+            s.secrets.insert(NamespacedName { namespace: ns.into(), name: "creds".into() }, SecretState { data });
+        };
+        let grant = |s: &ConfigStore, kind: &str| {
+            s.reference_grants.insert(
+                NamespacedName { namespace: "vault".into(), name: "allow".into() },
+                ReferenceGrantState {
+                    namespace: "vault".into(),
+                    from: vec![ReferenceGrantFrom { group: "portus-gateway.dev".into(), kind: kind.into(), namespace: "default".into() }],
+                    to: vec![ReferenceGrantTo { group: String::new(), kind: "Secret".into(), name: None }],
                 },
-                secret_namespace: "default".to_string(),
-                secret_name: "missing-secret".to_string(),
-                realm: "Restricted".to_string(),
-                generation: 1,
-                creation_timestamp: None,
-                accepted: true,
-            },
-        );
-
-        let config = compile_config(&store);
-        let route = &config.routes[0];
-        let auth = route.auth.as_ref().expect("route should have auth even when secret is missing (deny-all)");
-        match auth.auth_type.as_ref().unwrap() {
-            auth_config::AuthType::BasicAuth(ba) => {
-                assert!(
-                    ba.credentials.is_empty(),
-                    "credentials should be empty (deny-all) when secret is missing, got: {:?}",
-                    ba.credentials
-                );
-            }
-            other => panic!("expected BasicAuth auth, got {:?}", other),
+            );
+        };
+        let jwt_target = target.clone();
+        let no_grant = |s: &ConfigStore| {
+            s.reference_grants.clear();
+        };
+        type Step = Box<dyn Fn(&ConfigStore)>;
+        type Reconcile = Box<dyn Fn(&ConfigStore) -> Vec<Condition>>;
+        // (case, store before reconcile, reconcile, store after reconcile, credentials compiled, condition reported)
+        let cases: Vec<(&str, Step, Reconcile, Step, usize, (&str, &str, &str))> = vec![
+            ("basic: Secret missing", Box::new(|_| {}), Box::new(basic(None)), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "InvalidSecret")),
+            ("basic: Secret created after the policy", Box::new(|_| {}), Box::new(basic(None)), Box::new(move |s| secret(s, "default")), 1, ("ResolvedRefs", "False", "InvalidSecret")),
+            ("basic: no ReferenceGrant", Box::new(move |s| secret(s, "vault")), Box::new(basic(Some("vault"))), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "RefNotPermitted")),
+            ("basic: granted", Box::new(move |s| { secret(s, "vault"); grant(s, "BasicAuthPolicy") }), Box::new(basic(Some("vault"))), Box::new(|_| {}), 1, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("basic: grant deleted", Box::new(move |s| { secret(s, "vault"); grant(s, "BasicAuthPolicy") }), Box::new(basic(Some("vault"))), Box::new(no_grant), 0, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("api key: Secret missing", Box::new(|_| {}), Box::new(api_key(None)), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "InvalidSecret")),
+            ("api key: no ReferenceGrant", Box::new(move |s| secret(s, "vault")), Box::new(api_key(Some("vault"))), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "RefNotPermitted")),
+            ("api key: granted", Box::new(move |s| { secret(s, "vault"); grant(s, "APIKeyAuthPolicy") }), Box::new(api_key(Some("vault"))), Box::new(|_| {}), 1, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("api key: grant deleted", Box::new(move |s| { secret(s, "vault"); grant(s, "APIKeyAuthPolicy") }), Box::new(api_key(Some("vault"))), Box::new(no_grant), 0, ("ResolvedRefs", "True", "ResolvedRefs")),
+            (
+                "jwt: invalid spec",
+                Box::new(|_| {}),
+                Box::new(move |s| {
+                    let spec = JWTAuthPolicySpec { target_ref: jwt_target.clone(), jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "not a url".into(), ..Default::default() }] } };
+                    crate::reconcilers::jwt_auth_policy::reconcile_inner(&JWTAuthPolicy { metadata: meta(), spec, status: None }, s).unwrap()
+                }),
+                Box::new(|_| {}),
+                0,
+                ("Accepted", "False", "Invalid"),
+            ),
+        ];
+        for (case, before, reconcile, after, credentials, (type_, status, reason)) in cases {
+            let store = empty_store();
+            let parent = setup_default_gateway(&store);
+            insert_prefix_route(&store, &parent, "api", "api.example.com");
+            before(&store);
+            let conditions = reconcile(&store);
+            after(&store);
+            let c = conditions.iter().find(|c| c.type_ == type_).unwrap_or_else(|| panic!("{case}: no {type_} in {conditions:?}"));
+            assert_eq!((c.status.as_str(), c.reason.as_str()), (status, reason), "{case}: {}", c.message);
+            let config = compile_config(&store);
+            assert_eq!(accepted_credentials(&config.routes[0]), Some(credentials), "{case}");
         }
     }
 

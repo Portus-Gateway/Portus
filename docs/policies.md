@@ -14,7 +14,9 @@ Common rules:
   policy on a listener beats one on the whole Gateway.
 - Two policies of one kind on the same target conflict: the oldest (by
   `creationTimestamp`) applies there and the other reports `Accepted: False`, reason
-  `Conflicted`. A TrafficPolicy with several targets can win on one and lose on another.
+  `Conflicted`; that is the only way a BasicAuthPolicy, ApiKeyAuthPolicy or JWTAuthPolicy
+  stops applying to its target. A TrafficPolicy with several targets can win on one and
+  lose on another.
 - A route-level policy overrides a Gateway-level one of the same kind for that route.
   TrafficPolicy goes member by member: a route takes each of `timeouts`, `retry`, `cors`
   and `rateLimit` from its own policy and, where that leaves one out, from its Gateway's.
@@ -173,7 +175,11 @@ spec:
 The Secret's data is `username: bcrypt-hash`, one entry per user (cost ≥ 10; hashes
 with a lower cost are rejected). A Secret in another namespace needs a ReferenceGrant there
 with `from: {group: portus-gateway.dev, kind: BasicAuthPolicy, namespace: <policy's>}`
-and `to: {group: "", kind: Secret}`; the same holds for APIKeyAuthPolicy. A missing or wrong credential gets `401` with
+and `to: {group: "", kind: Secret}`; the same holds for APIKeyAuthPolicy. A Secret that is
+missing, or in another namespace without that grant, does not detach the policy: the
+route refuses every request with `401` until it resolves, and the policy reports
+`ResolvedRefs: False`, reason `InvalidSecret` or `RefNotPermitted`. The grant is checked on
+every compile, so deleting it closes the route. A missing or wrong credential gets `401` with
 `WWW-Authenticate: Basic realm="…"`. Verification is constant-time and bounded to half
 the CPUs so a flood of bad passwords cannot starve the proxy.
 
@@ -211,6 +217,11 @@ issuer's published keys, name that issuer, carry `sub` and an unexpired `exp` (6
 leeway), not be before its `nbf`, and carry one of `audiences` when set. A missing token
 gets `401` with `WWW-Authenticate: Bearer realm="portus"`; a rejected one adds
 `error="invalid_token"`. The token is forwarded to the backend unchanged.
+
+A JWTAuthPolicy whose spec is invalid (no providers, an issuer or `jwksUri` that is not an
+http(s) URL, a bad `claimToHeaders` entry) reports `Accepted: False`, reason `Invalid`, with
+what to fix, and stays on its target: the route refuses every request with `401` until the
+spec is fixed.
 
 `claimToHeaders` copies verified claims into request headers. Any copy of those headers
 the client sent is removed first, so a backend can trust them. Strings are copied as

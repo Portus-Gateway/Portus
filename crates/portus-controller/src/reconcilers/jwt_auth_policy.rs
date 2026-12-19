@@ -8,7 +8,8 @@
 //!
 //! A JWKS that cannot be fetched does not un-accept the policy: the route
 //! stays protected and refuses every token until keys arrive (fail closed),
-//! and `ResolvedRefs=False` says why.
+//! and `ResolvedRefs=False` says why. An invalid spec stays attached with no
+//! issuers, so its routes refuse every token, and reports `Accepted=False`.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -176,31 +177,14 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
     };
     let my_key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
 
-    let providers = match validate(&policy.spec) {
-        Ok(p) => p,
-        Err(message) => {
-            store.jwt_auth_policies.insert(
-                my_key,
-                JwtAuthPolicyState {
-                    target,
-                    providers: Vec::new(),
-                    generation,
-                    creation_timestamp: policy.metadata.creation_timestamp.clone(),
-                    accepted: false,
-                },
-            );
-            store.notify_change();
-            return Ok(vec![
-                status::build_condition("Accepted", false, "Invalid", &message, generation),
-            ]);
-        }
-    };
-
+    // An invalid spec stays attached with no issuers, so its routes refuse
+    // every token; only losing a conflict detaches a policy.
+    let validated = validate(&policy.spec);
     store.jwt_auth_policies.insert(
         my_key.clone(),
         JwtAuthPolicyState {
             target: target.clone(),
-            providers: providers.clone(),
+            providers: validated.clone().unwrap_or_default(),
             generation,
             creation_timestamp: policy.metadata.creation_timestamp.clone(),
             accepted: true,
@@ -208,16 +192,26 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
     );
     resolve_conflicts(&my_key, &target, &store.jwt_auth_policies);
     let accepted = store.jwt_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
-    let accepted_condition = if accepted {
-        status::build_condition("Accepted", true, "Accepted", "Policy accepted", generation)
-    } else {
+    store.notify_change();
+    if !accepted {
         let winner = find_winner_key(&target, &my_key, &store.jwt_auth_policies)
             .map(|k| format!("Older JWTAuthPolicy {k} takes precedence"))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
-        status::build_condition("Accepted", false, "Conflicted", &winner, generation)
-    };
-    store.notify_change();
-    Ok(vec![accepted_condition, keys_condition(store, &providers, generation)])
+        return Ok(vec![status::build_condition("Accepted", false, "Conflicted", &winner, generation)]);
+    }
+    match validated {
+        Ok(providers) => Ok(vec![
+            status::build_condition("Accepted", true, "Accepted", "Policy accepted", generation),
+            keys_condition(store, &providers, generation),
+        ]),
+        Err(message) => Ok(vec![status::build_condition(
+            "Accepted",
+            false,
+            "Invalid",
+            &format!("{message}; every request is refused (401) until the spec is fixed"),
+            generation,
+        )]),
+    }
 }
 
 /// Main reconcile function for JWTAuthPolicy resources.
@@ -330,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_specs_are_not_accepted_and_say_why() {
+    fn invalid_specs_are_not_accepted_and_say_why_but_stay_attached() {
         let cases: Vec<(Vec<JwtProviderSpec>, &str)> = vec![
             (vec![], "at least one issuer"),
             (vec![provider("dex.example.com")], "not an http(s) URL"),
@@ -352,7 +346,8 @@ mod tests {
             let accepted = condition(&conditions, "Accepted");
             assert_eq!((accepted.status.as_str(), accepted.reason.as_str()), ("False", "Invalid"), "{why}");
             assert!(accepted.message.contains(why), "{} should mention {why}", accepted.message);
-            assert!(!store.jwt_auth_policies.iter().next().unwrap().accepted);
+            let stored = store.jwt_auth_policies.iter().next().unwrap().clone();
+            assert!(stored.accepted && stored.providers.is_empty(), "{why}: attached with no issuers");
         }
     }
 

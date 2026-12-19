@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+- **Breaking: an auth policy that does not resolve keeps its route closed.** A BasicAuthPolicy or APIKeyAuthPolicy whose Secret was missing, or was in another namespace without a ReferenceGrant, and a JWTAuthPolicy whose spec was invalid, went `Accepted: False` and the route served every request unauthenticated. The policy now stays on its target and the route refuses every request with 401 until the reference resolves: Basic and API key policies report `ResolvedRefs: False` (reason `InvalidSecret` or `RefNotPermitted`), an invalid JWTAuthPolicy `Accepted: False` (reason `Invalid`), each saying what to fix. Deleting the ReferenceGrant behind a cross-namespace auth Secret closes the route on the next compile. Only losing a conflict to an older policy of the same kind detaches one. Present in 0.9.0 and earlier.
+
+### Migration
+- Before upgrading, list auth policies that are not in effect: `kubectl get basicauthpolicies,apikeyauthpolicies,jwtauthpolicies -A -o json | jq -r '.items[] | select(any(.status.ancestors[]?.conditions[]?; .type=="Accepted" and .status=="False" and .reason!="Conflicted")) | "\(.kind) \(.metadata.namespace)/\(.metadata.name)"'`. After the upgrade each one closes its route (401 for every request). Create the missing Secret or ReferenceGrant, fix the spec, or delete the policy if the route is meant to be open.
+
 ## [0.9.0] - 2026-12-19
 
 ### Security
