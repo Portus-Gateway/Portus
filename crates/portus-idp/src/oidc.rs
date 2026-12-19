@@ -61,20 +61,17 @@ const CONSENT_TTL: u64 = 30 * 86_400;
 
 pub struct App {
     pub runtime: ArcSwap<Runtime>,
-    pub store: Store,
+    pub store: Box<dyn Store>,
     pub upstreams: Upstreams,
     /// Clients known by their metadata documents.
     pub cimd: crate::cimd::Fetcher,
     /// Who a workload's service-account token belongs to.
     pub workloads: crate::workload::Workloads,
-    /// One refresh at a time per family, so the upstream never sees its
-    /// refresh token twice (which it may treat as theft).
-    refreshing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl App {
-    pub fn new(store: Store, upstreams: Upstreams, workloads: crate::workload::Workloads) -> Self {
-        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), workloads, refreshing: std::sync::Mutex::new(HashMap::new()) }
+    pub fn new(store: Box<dyn Store>, upstreams: Upstreams, workloads: crate::workload::Workloads) -> Self {
+        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), workloads }
     }
 
     /// A registered client, or one known by its metadata document; None when
@@ -91,13 +88,6 @@ impl App {
                 None
             }
         }
-    }
-
-    fn family_lock(&self, family: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.refreshing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Drop locks nobody holds or waits on, so the map stays small.
-        map.retain(|_, l| Arc::strong_count(l) > 1);
-        map.entry(family.to_string()).or_default().clone()
     }
 }
 
@@ -440,7 +430,7 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
 
     let now = now();
     let sid = cookie(headers, &session_cookie_name(p)).unwrap_or_default();
-    let session = match (!sid.is_empty()).then(|| app.store.session(sid, &p.cfg.key, now)) {
+    let session = match if sid.is_empty() { None } else { Some(app.store.session(sid, &p.cfg.key, now).await) } {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -476,7 +466,7 @@ async fn start_upstream(app: &App, p: &ProviderRt, request: AuthRequest, force: 
     };
     let (state, nonce, verifier, binding) = (random_token(), random_token(), random_token(), random_token());
     let pending = Pending { provider: p.cfg.key.clone(), request: request.clone(), nonce: nonce.clone(), verifier: verifier.clone(), binding_hash: sha256_hex(&binding), expires: now() + LOGIN_TTL };
-    if let Err(e) = app.store.put_pending(&state, &pending) {
+    if let Err(e) = app.store.put_pending(&state, &pending).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &request.redirect_uri, request.state.as_deref(), "server_error", "the login could not be started", &[]);
     }
@@ -490,7 +480,7 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
         Err(e) => return error_page(StatusCode::BAD_REQUEST, &e),
     };
     let now = now();
-    let pending = match q.get("state").map(|s| app.store.take_pending(s, now)) {
+    let pending = match match q.get("state") { Some(s) => Some(app.store.take_pending(s, now).await), None => None } {
         Some(Ok(Some(pending))) if pending.provider == p.cfg.key => pending,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -529,7 +519,7 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
         upstream_logout: login.logout_hint.as_deref().and_then(|t| p.seal(t)),
     };
     let sid = random_token();
-    if let Err(e) = app.store.put_session(&sid, &session) {
+    if let Err(e) = app.store.put_session(&sid, &session).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "the session could not be saved", &[clear_binding]);
     }
@@ -550,8 +540,8 @@ async fn grant(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, 
         log::info!("{}: sub={} is in none of client {}'s allowedGroups", p.cfg.key, session.sub, req.client_id);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application", &cookies);
     }
-    let Some(meta) = &known.metadata else { return issue_code(app, p, req, session, cookies) };
-    let consented = match app.store.consented(&p.cfg.key, &session.sub, &req.client_id, now()) {
+    let Some(meta) = &known.metadata else { return issue_code(app, p, req, session, cookies).await };
+    let consented = match app.store.consented(&p.cfg.key, &session.sub, &req.client_id, now()).await {
         Ok(c) => c,
         Err(e) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -560,14 +550,14 @@ async fn grant(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, 
     };
     let covered = req.scope.split(' ').filter(|s| !s.is_empty()).all(|s| consented.iter().any(|c| c == s));
     if covered && !req.prompt_consent {
-        return issue_code(app, p, req, session, cookies);
+        return issue_code(app, p, req, session, cookies).await;
     }
     if prompt_none {
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "consent_required", "the user has not agreed to this client yet", &cookies);
     }
     let id = random_token();
     let pending = ConsentPending { provider: p.cfg.key.clone(), request: req.clone(), sid_hash: sha256_hex(sid), expires: now() + CONSENT_PAGE_TTL };
-    if let Err(e) = app.store.put_consent_pending(&id, &pending) {
+    if let Err(e) = app.store.put_consent_pending(&id, &pending).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "consent could not be asked", &cookies);
     }
@@ -611,7 +601,7 @@ fn consent_page(p: &ProviderRt, meta: &MetadataClient, req: &AuthRequest, id: &s
 async fn consent(app: &App, p: &ProviderRt, body: &str, headers: &HeaderMap) -> Response {
     let Ok(form) = params(body) else { return error_page(StatusCode::BAD_REQUEST, "Malformed consent.") };
     let now = now();
-    let pending = match form.get("id").map(|id| app.store.take_consent_pending(id, now)) {
+    let pending = match match form.get("id") { Some(id) => Some(app.store.take_consent_pending(id, now).await), None => None } {
         Some(Ok(Some(c))) if c.provider == p.cfg.key => c,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -620,22 +610,24 @@ async fn consent(app: &App, p: &ProviderRt, body: &str, headers: &HeaderMap) -> 
         _ => return error_page(StatusCode::BAD_REQUEST, "This request has expired or was already answered. Start again from the application."),
     };
     let sid = cookie(headers, &session_cookie_name(p)).unwrap_or_default();
-    let session = (!sid.is_empty() && bool::from(sha256_hex(sid).as_bytes().ct_eq(pending.sid_hash.as_bytes())))
-        .then(|| app.store.session(sid, &p.cfg.key, now).ok().flatten())
-        .flatten();
+    let session = if !sid.is_empty() && bool::from(sha256_hex(sid).as_bytes().ct_eq(pending.sid_hash.as_bytes())) {
+        app.store.session(sid, &p.cfg.key, now).await.ok().flatten()
+    } else {
+        None
+    };
     let Some(session) = session else { return error_page(StatusCode::BAD_REQUEST, "This answer comes from another browser session.") };
     let req = &pending.request;
     if form.get("decision").map(String::as_str) != Some("allow") {
         METRICS.consents.with_label_values(&["denied"]).inc();
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "the user did not allow this client", &[]);
     }
-    if let Err(e) = app.store.put_consent(&p.cfg.key, &session.sub, &req.client_id, &req.scope, now + CONSENT_TTL) {
+    if let Err(e) = app.store.put_consent(&p.cfg.key, &session.sub, &req.client_id, &req.scope, now + CONSENT_TTL).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "consent could not be recorded", &[]);
     }
     METRICS.consents.with_label_values(&["allowed"]).inc();
     log::info!("{}: sub={} allowed client {} scopes {:?}", p.cfg.key, session.sub, req.client_id, req.scope);
-    issue_code(app, p, req, &session, Vec::new())
+    issue_code(app, p, req, &session, Vec::new()).await
 }
 
 /// RFC 6749 §3.3 scope tokens, space-separated.
@@ -648,7 +640,7 @@ fn valid_resource(r: &str) -> bool {
     r.len() <= 2048 && reqwest::Url::parse(r).is_ok_and(|u| u.fragment().is_none())
 }
 
-fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, cookies: Vec<String>) -> Response {
+async fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, cookies: Vec<String>) -> Response {
     let code = random_token();
     let grant = Code {
         provider: p.cfg.key.clone(),
@@ -664,7 +656,7 @@ fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, c
         expires: now() + CODE_TTL,
         upstream_refresh: session.upstream_refresh.clone(),
     };
-    if let Err(e) = app.store.put_code(&code, &grant) {
+    if let Err(e) = app.store.put_code(&code, &grant).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "the code could not be issued", &cookies);
     }
@@ -717,7 +709,7 @@ struct Mint<'a> {
 
 /// Sign an access token (and an ID token with `openid`), and record the
 /// access token for userinfo and revocation: the response body and its jti.
-fn mint(app: &App, p: &ProviderRt, m: &Mint, now: u64) -> Result<(Value, String), String> {
+async fn mint(app: &App, p: &ProviderRt, m: &Mint<'_>, now: u64) -> Result<(Value, String), String> {
     let jti = random_token();
     let access_exp = now + p.cfg.access_ttl_secs;
     let mut access_claims = json!({
@@ -752,7 +744,7 @@ fn mint(app: &App, p: &ProviderRt, m: &Mint, now: u64) -> Result<(Value, String)
         response["id_token"] = json!(jwt::sign(p, "JWT", &Value::Object(id), now)?);
     }
     let stored = Grant { provider: p.cfg.key.clone(), scope: m.scope.to_string(), claims: with_sub(m.claims, m.sub), expires: access_exp };
-    app.store.put_grant(&jti, &stored, m.family)?;
+    app.store.put_grant(&jti, &stored, m.family).await?;
     Ok((response, jti))
 }
 
@@ -793,7 +785,7 @@ async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Re
     }
     use crate::agents::{JWT_BEARER, TOKEN_EXCHANGE};
     match (form.get("grant_type").map(String::as_str), &caller) {
-        (Some("authorization_code"), Caller::Client(client)) => code_grant(app, p, &form, &client.client_id),
+        (Some("authorization_code"), Caller::Client(client)) => code_grant(app, p, &form, &client.client_id).await,
         (Some("refresh_token"), Caller::Client(client)) => refresh_grant(app, p, &form, client).await,
         (Some("authorization_code" | "refresh_token"), Caller::Agent { .. }) => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "Agents use client_credentials, token exchange or an ID-JAG"),
         (Some("client_credentials"), _) => crate::agents::client_credentials(app, p, &form, &caller).await,
@@ -804,15 +796,18 @@ async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Re
     }
 }
 
-fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_id: &str) -> Response {
+async fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_id: &str) -> Response {
     let Some(code) = form.get("code") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "code is required") };
     let now = now();
-    let grant = match app.store.use_code(code, now) {
+    let grant = match app.store.use_code(code, now).await {
         Ok(CodeUse::Fresh(g)) => g,
         Ok(CodeUse::Reused { jtis, family }) => {
             METRICS.code_replays.inc();
             log::warn!("{}: authorization code replayed; revoking {} token(s) and the refresh family it produced", p.cfg.key, jtis.len());
-            let revoked = app.store.revoke(&jtis).and_then(|()| family.map_or(Ok(()), |f| app.store.revoke_family(&f).map(drop)));
+            let revoked = match (app.store.revoke(&jtis).await, family) {
+                (Ok(()), Some(f)) => app.store.revoke_family(&f).await.map(drop),
+                (r, _) => r,
+            };
             if let Err(e) = revoked {
                 log::error!("{}: {e}", p.cfg.key);
             }
@@ -853,7 +848,7 @@ fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_
         nonce: grant.nonce.as_deref(),
         family: family.as_deref(),
     };
-    let (mut response, jti) = match mint(app, p, &m, now) {
+    let (mut response, jti) = match mint(app, p, &m, now).await {
         Ok(r) => r,
         Err(e) => return server_error(p, &e),
     };
@@ -868,12 +863,12 @@ fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_
             auth_time: grant.auth_time,
             resource: grant.resource.clone().or_else(|| form.get("resource").cloned()),
         };
-        if let Err(e) = app.store.put_family(family, now + p.cfg.refresh_ttl_secs, grant.upstream_refresh.as_deref(), &token, &rg) {
+        if let Err(e) = app.store.put_family(family, now + p.cfg.refresh_ttl_secs, grant.upstream_refresh.as_deref(), &token, &rg).await {
             return server_error(p, &e);
         }
         response["refresh_token"] = json!(token);
     }
-    if let Err(e) = app.store.code_issued(code, std::slice::from_ref(&jti), family.as_deref()) {
+    if let Err(e) = app.store.code_issued(code, std::slice::from_ref(&jti), family.as_deref()).await {
         return server_error(p, &e);
     }
     METRICS.tokens.inc();
@@ -881,10 +876,10 @@ fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_
 }
 
 /// End a refresh family because of `why`, and say so.
-fn end_family(app: &App, p: &ProviderRt, family: &str, result: &str, why: &str) -> Response {
+async fn end_family(app: &App, p: &ProviderRt, family: &str, result: &str, why: &str) -> Response {
     METRICS.refreshes.with_label_values(&[result]).inc();
     log::warn!("{}: refresh family revoked: {why}", p.cfg.key);
-    if let Err(e) = app.store.revoke_family(family) {
+    if let Err(e) = app.store.revoke_family(family).await {
         log::error!("{}: {e}", p.cfg.key);
     }
     token_error(StatusCode::BAD_REQUEST, "invalid_grant", why)
@@ -894,19 +889,21 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
     let client_id = client.client_id.as_str();
     let Some(token) = form.get("refresh_token") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "refresh_token is required") };
     let now = now();
-    let family = match app.store.peek_refresh(token, now) {
+    let family = match app.store.peek_refresh(token, now).await {
         Ok(RefreshState::Live(rec)) => rec.family,
-        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used").await,
         Ok(RefreshState::Unknown) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token is unknown, expired or revoked"),
         Err(e) => return server_error(p, &e),
     };
     // Serialise refreshes of one family, then look again: a racing refresh
     // may have rotated this token meanwhile.
-    let lock = app.family_lock(&family);
-    let _held = lock.lock().await;
-    let rec = match app.store.peek_refresh(token, now) {
+    let _held = match app.store.lock_family(&family).await {
+        Ok(held) => held,
+        Err(e) => return server_error(p, &e),
+    };
+    let rec = match app.store.peek_refresh(token, now).await {
         Ok(RefreshState::Live(rec)) => rec,
-        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used").await,
         Ok(RefreshState::Unknown) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token is unknown, expired or revoked"),
         Err(e) => return server_error(p, &e),
     };
@@ -927,8 +924,8 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
     };
     let mut upstream_refresh = None;
     if p.cfg.upstream.revalidate {
-        let Some(sealed) = &rec.upstream_refresh else { return end_family(app, p, &family, "upstream_refused", "nothing to revalidate the login with") };
-        let Some(up_token) = p.open(sealed) else { return end_family(app, p, &family, "upstream_refused", "the upstream refresh token could not be read") };
+        let Some(sealed) = &rec.upstream_refresh else { return end_family(app, p, &family, "upstream_refused", "nothing to revalidate the login with").await };
+        let Some(up_token) = p.open(sealed) else { return end_family(app, p, &family, "upstream_refused", "the upstream refresh token could not be read").await };
         match app.upstreams.refresh(&p.cfg.upstream, &up_token, &grant.sub, now).await {
             Ok(r) => {
                 if let Some(c) = r.claims {
@@ -936,7 +933,7 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
                 }
                 upstream_refresh = r.refresh_token.as_deref().and_then(|t| p.seal(t));
             }
-            Err(RefreshError::Refused(e)) => return end_family(app, p, &family, "upstream_refused", &format!("the upstream no longer accepts this login ({e})")),
+            Err(RefreshError::Refused(e)) => return end_family(app, p, &family, "upstream_refused", &format!("the upstream no longer accepts this login ({e})")).await,
             Err(RefreshError::Unavailable(e)) => {
                 METRICS.refreshes.with_label_values(&["upstream_unavailable"]).inc();
                 log::warn!("{}: refresh for sub={} deferred: {e}", p.cfg.key, grant.sub);
@@ -945,16 +942,16 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
         }
     }
     if !in_allowed_groups(client, &grant.claims) {
-        return end_family(app, p, &family, "denied", "the user is in none of the client's allowed groups");
+        return end_family(app, p, &family, "denied", "the user is in none of the client's allowed groups").await;
     }
     let new_token = random_token();
-    match app.store.rotate_refresh(token, &new_token, &family, &grant, upstream_refresh.as_deref()) {
+    match app.store.rotate_refresh(token, &new_token, &family, &grant, upstream_refresh.as_deref()).await {
         Ok(true) => {}
-        Ok(false) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Ok(false) => return end_family(app, p, &family, "reused", "the refresh token was already used").await,
         Err(e) => return server_error(p, &e),
     }
     let m = Mint { client_id, sub: &grant.sub, scope: &scope, claims: &grant.claims, auth_time: grant.auth_time, audience: &audience, nonce: None, family: Some(&family) };
-    let (mut response, _) = match mint(app, p, &m, now) {
+    let (mut response, _) = match mint(app, p, &m, now).await {
         Ok(r) => r,
         Err(e) => return server_error(p, &e),
     };
@@ -981,16 +978,16 @@ async fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> R
         match claims.get("jti").and_then(Value::as_str) {
             Some(jti) if claims.get("client_id").and_then(Value::as_str) == Some(client_id.as_str()) => {
                 METRICS.revocations.with_label_values(&["access_token"]).inc();
-                app.store.revoke(&[jti.to_string()])
+                app.store.revoke(&[jti.to_string()]).await
             }
             _ => Ok(()),
         }
     } else {
-        match app.store.refresh_owner(token) {
+        match app.store.refresh_owner(token).await {
             Ok(Some((family, owner))) if owner == client_id => {
                 METRICS.revocations.with_label_values(&["refresh_token"]).inc();
                 log::info!("{}: client {} revoked a refresh family", p.cfg.key, client_id);
-                match app.store.revoke_family(&family) {
+                match app.store.revoke_family(&family).await {
                     Ok(upstream) => {
                         if let Some(t) = upstream.as_deref().and_then(|s| p.open(s)) {
                             revoke_upstream(app, p, &t).await;
@@ -1070,11 +1067,11 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
     };
     let mut upstream_hint = None;
     if let Some(sid) = cookie(headers, &session_cookie_name(p)) {
-        if let Ok(Some(s)) = app.store.session(sid, &p.cfg.key, now()) {
+        if let Ok(Some(s)) = app.store.session(sid, &p.cfg.key, now()).await {
             log::info!("{}: logout sub={}", p.cfg.key, s.sub);
             upstream_hint = s.upstream_logout.as_deref().and_then(|h| p.open(h));
         }
-        if let Err(e) = app.store.delete_session(sid) {
+        if let Err(e) = app.store.delete_session(sid).await {
             log::error!("{}: {e}", p.cfg.key);
         }
     }
@@ -1153,7 +1150,7 @@ fn bearer_error(status: StatusCode, error: &str) -> Response {
     r
 }
 
-fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Method, body: &str) -> Response {
+async fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Method, body: &str) -> Response {
     let header_token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")));
     let form_token = if *method == Method::POST { params(body).ok().and_then(|f| f.get("access_token").cloned()) } else { None };
     let token = match (header_token, &form_token) {
@@ -1168,7 +1165,11 @@ fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Method, bod
     };
     let now = now();
     let Ok(claims) = jwt::verify(p, &token, "at+jwt") else { return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token") };
-    let Some(grant) = claims.get("jti").and_then(Value::as_str).and_then(|j| app.store.grant(j, now).ok().flatten()) else {
+    let grant = match claims.get("jti").and_then(Value::as_str) {
+        Some(j) => app.store.grant(j, now).await.ok().flatten(),
+        None => None,
+    };
+    let Some(grant) = grant else {
         return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token");
     };
     if grant.provider != p.cfg.key {
@@ -1206,7 +1207,7 @@ pub async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, heade
         ("/token", &Method::POST) => token(&app, &p, &headers, &form()).await,
         ("/revoke", &Method::POST) => revoke(&app, &p, &headers, &form()).await,
         ("/consent", &Method::POST) => consent(&app, &p, &form(), &headers).await,
-        ("/userinfo", &Method::GET | &Method::POST) => userinfo(&app, &p, &headers, &method, &form()),
+        ("/userinfo", &Method::GET | &Method::POST) => userinfo(&app, &p, &headers, &method, &form()).await,
         ("/logout", &Method::GET) => logout(&app, &p, query, &headers).await,
         ("/logout", &Method::POST) => logout(&app, &p, &form(), &headers).await,
         ("/logout/callback", &Method::GET) => logout_callback(&p, &headers),
@@ -1247,6 +1248,8 @@ mod tests {
         access_claims: Option<Value>,
         /// Tokens revoked at the upstream's revocation endpoint.
         revoked: Vec<String>,
+        /// Answer refreshes this much later (to make racing refreshes overlap).
+        delay: Option<std::time::Duration>,
     }
 
     /// An upstream OpenID provider on a real port. Its "code" is the claims
@@ -1310,6 +1313,10 @@ mod tests {
                         let form = params(&body).unwrap();
                         let decode = |b: &str| -> Value { serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b).unwrap()).unwrap() };
                         let (mut claims, generation) = if form["grant_type"] == "refresh_token" {
+                            let delay = ctl.lock().unwrap().delay;
+                            if let Some(d) = delay {
+                                tokio::time::sleep(d).await;
+                            }
                             let mut c = ctl.lock().unwrap();
                             c.seen.push(form["refresh_token"].clone());
                             if c.down {
@@ -1359,6 +1366,10 @@ mod tests {
 
     impl Harness {
         async fn new(edit: impl FnOnce(&mut portus_types::idp::Provider)) -> Self {
+            Self::with_store(Box::new(crate::store::Sqlite::memory().unwrap()), edit).await
+        }
+
+        async fn with_store(store: Box<dyn Store>, edit: impl FnOnce(&mut portus_types::idp::Provider)) -> Self {
             let ctl = Arc::new(std::sync::Mutex::new(MockCtl::default()));
             let upstream = mock_upstream(ctl.clone()).await;
             let mut p = provider(ISSUER, &upstream);
@@ -1378,12 +1389,20 @@ mod tests {
                     .map(|(t, sa)| (t.to_string(), crate::workload::Workload { id: sa.into(), pod: Some(format!("{t}-pod")), client_cert: None }))
                     .collect(),
             );
-            let mut app = App::new(Store::memory().unwrap(), Upstreams::new(portus_types::jwks::client()), workloads);
+            let mut app = App::new(store, Upstreams::new(portus_types::jwks::client()), workloads);
             app.cimd = crate::cimd::Fetcher::allowing_private();
             let app = Arc::new(app);
             app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
             let router = Router::new().fallback(handle).with_state(app.clone());
             Self { app, router, upstream, ctl }
+        }
+
+        /// Another replica: same configuration and upstream, its own store.
+        fn replica(&self, store: Box<dyn Store>) -> Self {
+            let app = Arc::new(App::new(store, Upstreams::new(portus_types::jwks::client()), crate::workload::Workloads::Off));
+            app.runtime.store(self.app.runtime.load_full());
+            let router = Router::new().fallback(handle).with_state(app.clone());
+            Self { app, router, upstream: self.upstream.clone(), ctl: self.ctl.clone() }
         }
 
         async fn send(&self, method: Method, path_and_query: &str, headers: &[(&str, String)], body: &str) -> (StatusCode, HeaderMap, String) {
@@ -1730,6 +1749,28 @@ mod tests {
         assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_scope")), "never wider than the grant");
     }
 
+    /// R-2: replicas share the store, so they also share the family lock.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn two_replicas_refreshing_one_family_at_once_ask_the_upstream_once() {
+        let mut stores = crate::store::postgres::tests::shared(2).await;
+        let a = Harness::with_store(Box::new(stores.remove(0)), |_| {}).await;
+        let b = a.replica(Box::new(stores.remove(0)));
+        let tokens = offline_tokens(&a, alice()).await;
+        a.ctl.lock().unwrap().delay = Some(std::time::Duration::from_millis(500));
+        let body = format!("grant_type=refresh_token&refresh_token={}", rt(&tokens));
+        let (ra, rb) = tokio::join!(post_form(&a, "/token", Some("notes.notes:s3cret"), &body), post_form(&b, "/token", Some("notes.notes:s3cret"), &body));
+        let calls = a.ctl.lock().unwrap().seen.len();
+        let error = |body: &str| serde_json::from_str::<Value>(body).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_default();
+        println!("upstream refresh calls: {calls}; replica a: {} {}; replica b: {} {}", ra.0, error(&ra.2), rb.0, error(&rb.2));
+        assert_eq!(calls, 1, "the upstream saw its refresh token once");
+        let mut outcomes = [(ra.0, ra.2), (rb.0, rb.2)];
+        outcomes.sort_by_key(|o| o.0);
+        assert_eq!(outcomes[0].0, StatusCode::OK, "{outcomes:?}");
+        let second: Value = serde_json::from_str(&outcomes[1].1).unwrap();
+        assert!(outcomes[1].0 == StatusCode::OK || (outcomes[1].0 == StatusCode::BAD_REQUEST && second["error"] == "invalid_grant"), "{outcomes:?}");
+    }
+
     #[tokio::test]
     async fn a_reused_refresh_token_revokes_its_whole_family() {
         let h = Harness::new(|_| {}).await;
@@ -1933,9 +1974,9 @@ mod tests {
         // A session from before the setting holds no upstream ID token: only ours ends.
         let (_, session) = login(&h, &authorize_path(""), alice()).await;
         let sid = session.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap();
-        let mut old = h.app.store.session(sid, "portus/corp", now()).unwrap().unwrap();
+        let mut old = h.app.store.session(sid, "portus/corp", now()).await.unwrap().unwrap();
         old.upstream_logout = None;
-        h.app.store.put_session(sid, &old).unwrap();
+        h.app.store.put_session(sid, &old).await.unwrap();
         let (status, headers, body) = h.get("/logout", &session).await;
         assert_eq!((status, body.contains("logged out")), (StatusCode::OK, true));
         assert!(!cookies(&headers).contains("pidp-logout-"));
@@ -2353,7 +2394,7 @@ mod tests {
         let now = super::now();
         let jti = "bound-jti";
         let grant = Grant { provider: p.cfg.key.clone(), scope: "openid".into(), claims: json!({ "sub": "alice" }), expires: now + 60 };
-        h.app.store.put_grant(jti, &grant, None).unwrap();
+        h.app.store.put_grant(jti, &grant, None).await.unwrap();
         let ca = crate::certs::tests::Ca::new();
         let mine = ca.header_for("spiffe://example.org/ns/apps/sa/helper");
         let theirs = ca.header_for("spiffe://example.org/ns/apps/sa/helper");
@@ -2499,7 +2540,7 @@ mod tests {
         refused(handoff(v["access_token"].as_str().unwrap(), "agent:apps/helper").await, "invalid_grant", "one hop: a token already for an Agent");
         let p = h.app.runtime.load().providers[0].clone();
         let now = super::now();
-        h.app.store.put_grant("other-client", &Grant { provider: p.cfg.key.clone(), scope: "openid".into(), claims: json!({ "sub": "alice" }), expires: now + 60 }, None).unwrap();
+        h.app.store.put_grant("other-client", &Grant { provider: p.cfg.key.clone(), scope: "openid".into(), claims: json!({ "sub": "alice" }), expires: now + 60 }, None).await.unwrap();
         let theirs = jwt::sign(&p, "at+jwt", &json!({ "iss": p.cfg.issuer, "sub": "alice", "aud": "cli.public", "client_id": "cli.public", "iat": now, "exp": now + 60, "jti": "other-client" }), now).unwrap();
         refused(handoff(&theirs, "agent:apps/helper").await, "invalid_grant", "a token issued to another client");
         let own = d["access_token"].as_str().unwrap();

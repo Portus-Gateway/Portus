@@ -22,7 +22,8 @@ idp:
 ```
 
 This deploys `portus-idp` (one replica, SQLite on a 1 Gi volume for sessions,
-codes and issued tokens) in the release namespace.
+codes and issued tokens) in the release namespace. For more than one replica,
+see [Storage](#storage).
 
 ## Supported
 
@@ -627,10 +628,53 @@ The keys come from the IdentityProvider, not from a fetch of `/keys`.
   upstream's refresh tokens, which must be sent back to it, are stored
   encrypted (AES-256-GCM, bound to the issuer).
 
+## Storage
+
+One replica keeps sessions, codes and issued tokens in SQLite on a volume. If
+its pod is lost, nobody can log in or refresh until the volume is attached
+somewhere else. To survive losing a pod or its node, run two or more replicas
+sharing Postgres:
+
+```yaml
+idp:
+  enabled: true
+  replicas: 2
+  storage:
+    postgres:
+      url: postgres://portus@postgres.db:5432/portus   # no password here
+      passwordSecret:
+        name: idp-postgres    # in the release namespace
+        key: password
+```
+
+- `helm install` refuses `idp.replicas` above 1 without
+  `idp.storage.postgres.url`, and a `url` without `passwordSecret.name`.
+- The database must exist and the user must be able to create tables in it:
+  `portus-idp` creates its tables on start. A URL that carries a password is
+  refused; the password comes only from the Secret.
+- The connection is not TLS-encrypted: keep Postgres on a network you trust.
+- With two or more replicas the chart adds a PodDisruptionBudget
+  (`minAvailable: 1`) and drops the volume.
+- Any replica can finish a login, consent or refresh another one started:
+  everything a request leaves behind is in the database. Codes, refresh
+  tokens and pending logins stay single-use across replicas, and refreshes of
+  one family take turns across replicas (a Postgres advisory lock), so the
+  upstream never sees its refresh token twice.
+- A deleted pod goes on serving for 5 s while the Service stops sending it
+  requests, then finishes the requests in flight.
+- Each replica opens at most 16 connections. A request waits at most 5 s for
+  one, a statement runs at most 10 s, and a refresh waits at most 30 s for
+  another replica's refresh of the same family. When Postgres cannot be
+  reached, requests that need it fail with a server error and `/readyz`
+  reports not ready.
+
+Moving from SQLite to Postgres copies nothing: users log in again, and refresh
+tokens issued before stop working.
+
 ## Operating
 
 `portus-idp` serves `/healthz`, `/readyz` (ready once it has read its
-configuration) and `/metrics` on port 8081:
+configuration, and only while its store answers) and `/metrics` on port 8081:
 
 | Metric | |
 |---|---|

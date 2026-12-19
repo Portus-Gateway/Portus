@@ -1,11 +1,19 @@
 {{- if .Values.idp.enabled }}
 {{- /*
-portus-idp, the OpenID provider: one replica (the single writer of its SQLite
-file), Recreate so two never share the volume. It reads one Secret, the
-configuration the controller writes (portus-idp-config), and asks the API
-server who a service-account token belongs to (TokenReview) when an Agent
-logs in.
+portus-idp, the OpenID provider. Without Postgres: one replica, the single
+writer of its SQLite file, Recreate so two never share the volume. With
+Postgres: idp.replicas share it, and a PodDisruptionBudget keeps one up. It
+reads one Secret, the configuration the controller writes
+(portus-idp-config), and asks the API server who a service-account token
+belongs to (TokenReview) when an Agent logs in.
 */ -}}
+{{- $pg := .Values.idp.storage.postgres }}
+{{- if and (gt (int .Values.idp.replicas) 1) (not $pg.url) }}
+{{- fail (printf "idp.replicas is %d, but SQLite has one writer: set idp.storage.postgres.url and idp.storage.postgres.passwordSecret to share state in Postgres, or set idp.replicas to 1" (int .Values.idp.replicas)) }}
+{{- end }}
+{{- if and $pg.url (not $pg.passwordSecret.name) }}
+{{- fail "idp.storage.postgres.url is set without idp.storage.postgres.passwordSecret.name: name the Secret holding the database password" }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -72,6 +80,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "portus-gateway.idpServiceName" . }}
     namespace: {{ .Release.Namespace }}
+{{- if not $pg.url }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -88,6 +97,7 @@ spec:
   resources:
     requests:
       storage: {{ .Values.idp.storage.size }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -119,9 +129,11 @@ metadata:
     {{- include "portus-gateway.labels" . | nindent 4 }}
     app.kubernetes.io/component: idp
 spec:
-  replicas: 1
+  replicas: {{ int .Values.idp.replicas }}
+  {{- if not $pg.url }}
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "portus-gateway.selectorLabels" . | nindent 6 }}
@@ -160,8 +172,18 @@ spec:
               value: "0.0.0.0:{{ .Values.idp.httpPort }}"
             - name: IDP_OPS_ADDR
               value: "0.0.0.0:{{ .Values.idp.opsPort }}"
+            {{- if $pg.url }}
+            - name: IDP_POSTGRES_URL
+              value: {{ $pg.url | quote }}
+            - name: IDP_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $pg.passwordSecret.name }}
+                  key: {{ $pg.passwordSecret.key }}
+            {{- else }}
             - name: IDP_DB_PATH
               value: /data/idp.db
+            {{- end }}
             - name: IDP_NAMESPACE
               value: {{ .Release.Namespace }}
           readinessProbe:
@@ -178,11 +200,31 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.idp.resources | nindent 12 }}
+          {{- if not $pg.url }}
           volumeMounts:
             - name: data
               mountPath: /data
+          {{- end }}
+      {{- if not $pg.url }}
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "portus-gateway.idpServiceName" . }}
+      {{- end }}
+{{- if gt (int .Values.idp.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "portus-gateway.idpServiceName" . }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: idp
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "portus-gateway.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: idp
+{{- end }}
 {{- end }}
