@@ -872,7 +872,7 @@ fn build_auth_config(auth: &Option<YamlAuth>) -> Option<portus_types::AuthConfig
             auth_type: Some(
                 portus_types::proto::portus::config::v1::auth_config::AuthType::BasicAuth(
                     portus_types::BasicAuthConfig {
-                        credentials: basic.credentials.clone(),
+                        credentials: basic.credentials.clone().into_iter().collect(),
                         realm: basic.realm.clone(),
                     },
                 ),
@@ -902,8 +902,8 @@ fn build_header_mutation(mutation: &Option<YamlHeaderMutation>) -> Option<portus
         return None;
     }
     Some(portus_types::HeaderMutation {
-        add: m.add.clone(),
-        set: m.set.clone(),
+        add: m.add.clone().into_iter().collect(),
+        set: m.set.clone().into_iter().collect(),
         remove: m.remove.clone(),
     })
 }
@@ -1805,7 +1805,7 @@ mod pipeline_tests {
 
         let snap = state.snapshot.load();
         let bucket = &snap.listeners_by_port[&80][0];
-        let route = bucket.exact["api.example.com"].catch_all.as_ref().or_else(|| bucket.exact["api.example.com"].rules.first()).unwrap();
+        let route = bucket.exact["api.example.com"].catch_all.as_ref().or_else(|| bucket.exact["api.example.com"].rules().first()).unwrap();
         let mut weights: Vec<u32> = route.weighted_backends.iter().map(|wb| wb.weight).collect();
         weights.sort_unstable();
         assert_eq!(weights, vec![1, 3]);

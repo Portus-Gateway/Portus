@@ -36,7 +36,7 @@ into the provider's endpoints.
 
 | Field | Values | Notes |
 |---|---|---|
-| `kind` | `anthropic`, `openai`, `openai-compatible`, `mcp` | Decides how usage is read from responses, the default credential header and the refusal shape |
+| `type` | `anthropic`, `openai`, `openai-compatible`, `mcp` | Decides how usage is read from responses, the default credential header and the refusal shape |
 | `url` | `https://host[:port]` | Scheme and host only; the request path passes through unchanged. A host that names a Service in the cluster (`name`, `name.ns.svc`, `name.ns.svc.cluster.local`) resolves to the Service's ready pods, not its ClusterIP, so affinity, health checks and outlier ejection work per pod; any other host is resolved by DNS every 30 s |
 | `credential.secretRef.name` / `.key` | Secret in the provider's namespace; key defaults to `api-key` | Injected on every forwarded request; the client's own credential is stripped |
 | `credential.oauth2` | instead of `secretRef` | A token the controller mints and refreshes; see [Minted credentials](#minted-credentials) |
@@ -45,7 +45,7 @@ into the provider's endpoints.
 | `sessionAffinity` | `header`, `none`; default `header` for `mcp`, `none` otherwise | `header` pins requests carrying `Mcp-Session-Id` to the endpoint the session hashes to |
 
 Without a `credential`, the client's `Authorization` header passes through on a route
-whose `auth` names no credential (OAuth end to end); on a route that checks a credential
+with `auth: {none: {}}` (OAuth end to end); on a route that checks a credential
 (`auth.apiKeys` or `auth.jwt`) the client's credential is stripped and nothing is injected.
 
 ### Minted credentials
@@ -61,7 +61,7 @@ metadata:
   name: tools
   namespace: apps
 spec:
-  kind: mcp
+  type: mcp
   url: https://tools.example.com
   credential:
     oauth2:
@@ -76,7 +76,7 @@ spec:
 
 | Field | Notes |
 |---|---|
-| `tokenURL` / `issuer` | Exactly one. `issuer` reads `token_endpoint` from `/.well-known/openid-configuration`. https, or http to a Service in the cluster |
+| `tokenURL` / `issuer` | Exactly one. `issuer` reads `token_endpoint` from `/.well-known/openid-configuration`. https, or http to a Service in the cluster. Fetched under the same rules as JWKS ([policies](policies.md#jwtauthpolicy)): no link-local or metadata address, no redirect followed, at most 64 KiB read |
 | `clientSecretRef` | `name`, `idKey` (default `client_id`), `secretKey` (default `client_secret`), in the provider's namespace |
 | `authMethod` | `ClientSecretBasic` (default) or `ClientSecretPost` |
 | `scopes`, `audience`, `resource` | Sent with the token request when set |
@@ -98,7 +98,8 @@ How it behaves:
 - **Status.** Condition `CredentialReady`: `Minted`, `RefreshFailing` (the old token
   still serves), `FetchFailed` or `Pending`. `status.credential` shows `clientID`,
   `lastFetchTime`, `expiresAt`, `lastError` (the OAuth `error` code, an HTTP status or a
-  transport error) and `consecutiveFailures`. The token and the secret are never logged
+  transport failure's class, such as `refused` or `timed out`; the detail is in the
+  controller's log) and `consecutiveFailures`. The token and the secret are never logged
   or shown.
 - **Metrics.** The controller's `/metrics` has
   `portus_controller_ai_credential_fetches_total` and
@@ -130,8 +131,10 @@ match on a request that has no body (`GET`, `DELETE`) or lacks the field does no
 so a rule with only a `path` match is what carries those requests. `model`/`stream` and
 `method`/`tool` cannot appear in the same match.
 
-`auth` names the credentials the route accepts; a request must present one of them. A
-route whose `auth` names none is open.
+`auth` names the credentials the route accepts; a request must present one of them.
+`auth` is required: a route without it, or whose `auth` names no credential, is not served
+and its `Accepted` condition is `False` with reason `AuthRequired`. An open route says so
+with `auth: {none: {}}`, which combines with nothing else.
 
 - `auth.apiKeys: {}` accepts a Portus API key (`x-api-key` or `Authorization: Bearer`);
   the key is checked against the ledger's snapshot on the data plane and stripped before
@@ -146,8 +149,8 @@ included, until it is fixed. The route's `ResolvedRefs` condition says why
 
 | `auth.jwt` field | Values | Notes |
 |---|---|---|
-| `issuer` | `https://…` | The token's `iss`; must be listed in the chart's `aiGateway.jwt.issuers` |
-| `audience` | string | Required `aud` when set |
+| `issuer` | `https://…` | The token's `iss`; the controller fetches its keys (below). Or `identityProviderRef` |
+| `audience` | string, required | The `aud` a token must carry; a token without it is refused |
 | `tenantClaim` | claim name, default `groups` | A string claim, or the first entry of an array claim |
 | `toolsClaim` | claim name, not read unless set | The MCP tools the subject may call: an array of strings or a space-separated string. `scope` suits MCP clients that log in themselves and step up |
 | `tools` | `Any` | Every authenticated subject may call every tool. Not with `toolsClaim` or `toolsByGroup` |
@@ -246,7 +249,7 @@ tenants and subjects. `aiGateway.ledger.openReads: true` serves `/export.jsonl` 
 
 | Call | Body / result |
 |---|---|
-| `POST /v1/keys` | `{"tenant","name","allowed_models":[…],"allowed_tools":[…],"key","expires_in_secs","token_limit","call_limit","labels":{…}}`; `key` imports an external key (≥ 16 characters), omitted generates `portus_sk_` + 40 hex; `expires_in_secs` sets an expiry (omitted: never); `token_limit` and `call_limit` give the key its own budget per window on token and call policies, replacing the policy's limit for this key (omitted or 0: the policy's); `labels` (up to 32, keys of letters, digits, `-_./`) are returned on the key, its usage rows and events, and match `label:key=value` in `trustedKeys`. The plaintext is returned once |
+| `POST /v1/keys` | `{"tenant","name","allowed_models":[…],"allowed_tools":[…],"key","expires_in_secs","token_limit","call_limit","labels":{…}}`; `key` imports an external key (≥ 32 characters, and it must carry at least 128 bits of randomness: every data plane holds every key's SHA-256, so a guessable key can be found offline), omitted generates `portus_sk_` + 40 hex; `expires_in_secs` sets an expiry (omitted: never); `token_limit` and `call_limit` give the key its own budget per window on token and call policies, replacing the policy's limit for this key (omitted or 0: the policy's); `labels` (up to 32, keys of letters, digits, `-_./`) are returned on the key, its usage rows and events, and match `label:key=value` in `trustedKeys`. The plaintext is returned once |
 | `PATCH /v1/keys/{id}` | Change `tenant`, `name`, `allowed_models`, `allowed_tools`, `expires_in_secs`, `token_limit`, `call_limit` (0 clears each) or `labels` (replaces the map; `{}` clears) in place; the plaintext keeps working and the data planes get the change within a second, so a policy change needs no new key and no restart. Rotation grace: issue the new key, give the old one `expires_in_secs` |
 | `GET /v1/keys` | Every key, revoked ones included, without plaintext or hash; `expires_unix_secs` when set. Expired keys are revoked by the ledger within a minute and refused by the data planes at the second |
 | `DELETE /v1/keys/{id}` | Revoke; data planes drop the key within a second |
@@ -264,9 +267,18 @@ methods only need a valid key.
 
 Routes with `auth.jwt` accept bearer JWTs without any call-out on the request path:
 
-- The ledger fetches each issuer in `aiGateway.jwt.issuers` (`/.well-known/openid-configuration`
+- The controller fetches each route's issuer (`/.well-known/openid-configuration`
   → `jwks_uri`, or `<issuer>/keys` for dex-style issuers) every five minutes and ships the
-  JWKS to the data planes in the key snapshot.
+  JWKS to the data planes in the config, held for the route's namespace alone: a route in
+  another namespace naming the same issuer never changes these keys. Fetches follow the
+  rules in [policies: JWTAuthPolicy](policies.md#jwtauthpolicy) (https, at most 1 MiB, at most
+  3 redirects, never link-local or metadata addresses). The route's `ResolvedRefs` is
+  `False` with reason `JWKSUnavailable` until keys arrive; meanwhile every token is refused.
+  An `identityProviderRef` issuer's keys come from the controller without a fetch.
+  The ref may name an IdentityProvider in the release namespace with no ReferenceGrant:
+  IdentityProviders are there to be referenced, and the route's owner opts in;
+  an `issuer` that a Portus IdentityProvider serves is fetched like any other unless
+  the route lives in the IdentityProvider's namespace.
 - The data plane verifies signature, `exp`, `iss` and `aud` against those keys (RS*, PS*,
   ES*, EdDSA), then caches the verified token by hash until it expires; a cached token costs
   the same hash lookup as a Portus key.
@@ -357,14 +369,14 @@ The older HTTP+SSE transport (2024-11-05) flows through an ordinary path rule: i
 ### Federation
 
 Several MCP servers behind one endpoint, with namespaced tool names, is an `AIProvider`
-of kind `mcp-federation` whose members are other `mcp` providers in the same namespace:
+of type `mcp-federation` whose members are other `mcp` providers in the same namespace:
 
 ```yaml
 apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: tools, namespace: agents}
 spec:
-  kind: mcp-federation
+  type: mcp-federation
   members:
   - {name: github, provider: github-mcp}          # path defaults to /mcp
   - {name: wiki, provider: deepwiki, path: /mcp}
@@ -394,9 +406,9 @@ Allow lists, budgets and usage rows see the namespaced name: a key with
 rows carry `github.search` in the tool column. Members keep their own credentials, TLS and
 Host. Two members that both offer `echo` no longer clash.
 
-A server-to-client stream is a request in flight: on a pod drain it is cut after
-`PORTUS_DRAIN_SECONDS` (25) and the client resumes with `Last-Event-ID` on the new pod,
-which the affinity hash sends to the same server.
+A server-to-client stream is a request in flight: on a pod drain it is cut 25 s after the
+pod stops accepting (30 s after SIGTERM) and the client resumes with `Last-Event-ID` on the
+new pod, which the affinity hash sends to the same server.
 
 Claude Code against a Portus MCP endpoint:
 

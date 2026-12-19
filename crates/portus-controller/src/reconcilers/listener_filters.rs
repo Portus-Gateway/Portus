@@ -17,7 +17,7 @@
 
 use crate::gateway_types::{HTTPExternalAuthFilter, Listener, LocalObjectReference};
 use crate::reconcilers::is_reference_allowed_from;
-use crate::reconcilers::policy_common::is_header_name;
+use crate::reconcilers::policy_common::{is_header_name, is_uri_path};
 use crate::store::{ConfigStore, ListenerFilterState, NamespacedName, RequestFilterState};
 
 pub const REQUEST_FILTER_GROUP: &str = "portus-gateway.dev";
@@ -78,6 +78,10 @@ fn external_auth(store: &ConfigStore, namespace: &str, at: &str, auth: &HTTPExte
         return;
     }
     let http = auth.http.clone().unwrap_or_default();
+    if !http.path.is_empty() && !is_uri_path(&http.path) {
+        out.reject("InvalidListenerFilter", format!("{at}: ExternalAuth path {:?} must start with / and be a valid URI path", http.path));
+        return;
+    }
     if let Some(bad) = http.allowed_headers.iter().chain(&http.allowed_response_headers).find(|h| !is_header_name(h)) {
         out.reject("InvalidListenerFilter", format!("{at}: {bad:?} is not a valid header name"));
         return;
@@ -215,6 +219,22 @@ mod tests {
                 allowed_response_headers: vec![],
             }]
         );
+    }
+
+    #[test]
+    fn an_external_auth_path_that_is_not_a_uri_path_rejects_the_listener() {
+        let store = store_with_service("apps", "authz");
+        for bad in ["/a b", "/a\"b", "/a#b", "authz"] {
+            let mut f = ext_auth(None, "authz", "HTTP");
+            f.external_auth.as_mut().unwrap().http.as_mut().unwrap().path = bad.into();
+            let r = resolve(&store, "apps", &listener("HTTP", vec![f]));
+            let (reason, message) = r.rejected.expect(bad);
+            assert_eq!(reason, "InvalidListenerFilter", "{bad}");
+            assert!(message.starts_with("filters.requests[0]: ExternalAuth path"), "{message}");
+        }
+        let mut f = ext_auth(None, "authz", "HTTP");
+        f.external_auth.as_mut().unwrap().http.as_mut().unwrap().path = String::new();
+        assert_eq!(resolve(&store, "apps", &listener("HTTP", vec![f])).rejected, None, "no prefix is fine");
     }
 
     #[test]

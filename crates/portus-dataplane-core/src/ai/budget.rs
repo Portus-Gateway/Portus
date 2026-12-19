@@ -272,7 +272,7 @@ impl Counter {
         let previous = self.window_end.swap(window_end, Ordering::Relaxed);
         if previous == window_end {
             // The delta we shipped is now inside the global total.
-            let _ = self.unsynced_spent.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(reported)));
+            self.unsynced_spent.update(Ordering::Relaxed, Ordering::Relaxed, |v| v.saturating_sub(reported));
         } else {
             // The ledger is in a newer window than this pod's figures; the
             // reported delta belonged to the old one and is gone with it.
@@ -323,7 +323,7 @@ impl Reservation {
             Unit::Tokens => tokens.map_or(0, |t| u64::from(t.input) + u64::from(t.output) + u64::from(t.cache_read) + u64::from(t.cache_creation)),
             Unit::Calls => 1,
         };
-        let _ = self.counter.reserved.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(self.estimate)));
+        self.counter.reserved.update(Ordering::Relaxed, Ordering::Relaxed, |v| v.saturating_sub(self.estimate));
         self.counter.unsynced_spent.fetch_add(actual, Ordering::Relaxed);
     }
 
@@ -564,7 +564,7 @@ async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<SyncAsk>
             fail_open: ask.counter.fail_open,
             subject_limit: ask.counter.budget.load(Ordering::Relaxed),
         };
-        match c.sync(request).await {
+        match c.sync(super::ledger::with_grant(request)).await {
             Ok(resp) => {
                 let s = resp.into_inner();
                 ask.counter.apply_sync(s.spent_total, s.window_end_unix_micros, delta);

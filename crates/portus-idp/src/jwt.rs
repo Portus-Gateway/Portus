@@ -22,34 +22,41 @@ pub fn sign(p: &ProviderRt, typ: &str, claims: &Value, now: u64) -> Result<Strin
     Ok(format!("{input}.{}", b64(&sig)))
 }
 
-/// A token this provider issued, still valid: its claims.
-pub fn verify(p: &ProviderRt, token: &str, typ: &str) -> Result<Value, String> {
+/// Which tokens [`verify`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accept<'a> {
+    /// A live token whose header `typ` is this (`at+jwt`, `JWT`, `logout+jwt`).
+    Live(&'a str),
+    /// An ID token, expired or not: the `id_token_hint` at logout (OpenID
+    /// RP-Initiated Logout §2). Its `typ` is `JWT` or absent.
+    Hint,
+}
+
+/// The claims of a token this provider issued (RS256, one of its keys, its
+/// issuer), when it is what `accept` names.
+pub fn verify(p: &ProviderRt, token: &str, accept: Accept) -> Result<Value, String> {
     let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
-    if header.alg != jsonwebtoken::Algorithm::RS256 || header.typ.as_deref() != Some(typ) {
+    let typ_ok = match accept {
+        Accept::Live(typ) => header.typ.as_deref() == Some(typ),
+        Accept::Hint => header.typ.as_deref().is_none_or(|t| t == "JWT"),
+    };
+    if header.alg != jsonwebtoken::Algorithm::RS256 || !typ_ok {
         return Err("not a token of this kind".into());
     }
     let key = header.kid.as_ref().and_then(|k| p.verify.get(k)).ok_or("unknown key")?;
     let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
     v.set_issuer(&[&p.cfg.issuer]);
     v.validate_aud = false;
-    v.leeway = 0;
-    v.set_required_spec_claims(&["exp", "iss", "sub"]);
-    jsonwebtoken::decode::<Value>(token, key, &v).map(|d| d.claims).map_err(|e| e.to_string())
-}
-
-/// An ID token this provider issued, expired or not: the claims of an
-/// `id_token_hint` at logout (OpenID RP-Initiated Logout §2).
-pub fn verify_hint(p: &ProviderRt, token: &str) -> Result<Value, String> {
-    let header = jsonwebtoken::decode_header(token).map_err(|e| e.to_string())?;
-    if header.alg != jsonwebtoken::Algorithm::RS256 || header.typ.as_deref().is_some_and(|t| t != "JWT") {
-        return Err("not an ID token".into());
+    match accept {
+        Accept::Live(_) => {
+            v.leeway = 0;
+            v.set_required_spec_claims(&["exp", "iss", "sub"]);
+        }
+        Accept::Hint => {
+            v.validate_exp = false;
+            v.set_required_spec_claims(&["iss", "sub", "aud"]);
+        }
     }
-    let key = header.kid.as_ref().and_then(|k| p.verify.get(k)).ok_or("unknown key")?;
-    let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-    v.set_issuer(&[&p.cfg.issuer]);
-    v.validate_aud = false;
-    v.validate_exp = false;
-    v.set_required_spec_claims(&["iss", "sub", "aud"]);
     jsonwebtoken::decode::<Value>(token, key, &v).map(|d| d.claims).map_err(|e| e.to_string())
 }
 
@@ -71,15 +78,15 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let claims = serde_json::json!({ "iss": p.cfg.issuer, "sub": "u1", "exp": now + 60 });
         let token = sign(&p, "at+jwt", &claims, now).unwrap();
-        assert_eq!(verify(&p, &token, "at+jwt").unwrap()["sub"], "u1");
-        assert!(verify(&p, &token, "JWT").is_err(), "an access token is not an ID token");
+        assert_eq!(verify(&p, &token, Accept::Live("at+jwt")).unwrap()["sub"], "u1");
+        assert!(verify(&p, &token, Accept::Live("JWT")).is_err(), "an access token is not an ID token");
         let mut parts: Vec<String> = token.split('.').map(str::to_string).collect();
         parts[1] = b64(serde_json::json!({ "iss": p.cfg.issuer, "sub": "admin", "exp": now + 60 }).to_string().as_bytes());
-        assert!(verify(&p, &parts.join("."), "at+jwt").is_err());
+        assert!(verify(&p, &parts.join("."), Accept::Live("at+jwt")).is_err());
         let other = ProviderRt::build(&provider("https://login.example.com", "https://up")).unwrap();
-        assert!(verify(&other, &token, "at+jwt").is_err(), "another provider's key");
+        assert!(verify(&other, &token, Accept::Live("at+jwt")).is_err(), "another provider's key");
         let expired = sign(&p, "at+jwt", &serde_json::json!({ "iss": p.cfg.issuer, "sub": "u1", "exp": now - 1 }), now).unwrap();
-        assert!(verify(&p, &expired, "at+jwt").is_err());
+        assert!(verify(&p, &expired, Accept::Live("at+jwt")).is_err());
         assert_eq!(unverified_claims(&expired).unwrap()["sub"], "u1");
     }
 
@@ -103,8 +110,8 @@ mod tests {
         let claims = serde_json::json!({ "iss": p.cfg.issuer, "sub": "alice", "aud": "notes.notes", "client_id": "notes.notes", "exp": now + 60 });
         let token = sign(&p, "at+jwt", &claims, now).unwrap();
         let jwks = portus_dataplane_core::jwt::Jwks::from_entries([(p.cfg.issuer.as_str(), portus_types::idp::public_jwks(&p.cfg.keys).unwrap().as_str())]);
-        let (verified, exp) = portus_dataplane_core::jwt::verify_claims(&token, &p.cfg.issuer, &["notes.notes"], &jwks, now).unwrap();
+        let (verified, exp) = portus_dataplane_core::jwt::verify_claims(&token, &p.cfg.issuer, &p.cfg.issuer, &["notes.notes"], &jwks, now).unwrap();
         assert_eq!((verified["sub"].as_str(), exp), (Some("alice"), now + 60));
-        assert!(portus_dataplane_core::jwt::verify_claims(&token, &p.cfg.issuer, &["other.app"], &jwks, now).is_none(), "another audience");
+        assert!(portus_dataplane_core::jwt::verify_claims(&token, &p.cfg.issuer, &p.cfg.issuer, &["other.app"], &jwks, now).is_none(), "another audience");
     }
 }

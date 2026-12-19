@@ -151,7 +151,16 @@ fn dataplanes_behind(store: &ConfigStore) -> usize {
         .count()
 }
 
-fn respond(request: &str, health: &Health, store: &ConfigStore) -> String {
+/// `portus_cert_expiry_timestamp_seconds` for one certificate, in Prometheus text.
+fn cert_expiry_metric(cert: &str, not_after: i64) -> String {
+    format!(
+        "# HELP portus_cert_expiry_timestamp_seconds When the certificate this process presents expires (Unix seconds).\n# TYPE portus_cert_expiry_timestamp_seconds gauge\nportus_cert_expiry_timestamp_seconds{{cert=\"{cert}\"}} {not_after}\n"
+    )
+}
+
+/// The answer to a raw HTTP request head; `server_not_after` is the expiry
+/// of the gRPC server certificate.
+fn respond(request: &str, health: &Health, store: &ConfigStore, server_not_after: i64) -> String {
     let status = |ok: bool| {
         if ok {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
@@ -166,6 +175,8 @@ fn respond(request: &str, health: &Health, store: &ConfigStore) -> String {
     } else if request.starts_with("GET /metrics") {
         let body = crate::registry::STATS.render()
             + &crate::reconcilers::ai_credential::render_metrics()
+            + &crate::compiler::render_metrics()
+            + &cert_expiry_metric("server", server_not_after)
             + &format!(
                 "# HELP portus_dataplanes_behind Data planes not running their Gateway's current config\n\
                  # TYPE portus_dataplanes_behind gauge\nportus_dataplanes_behind {}\n",
@@ -178,7 +189,7 @@ fn respond(request: &str, health: &Health, store: &ConfigStore) -> String {
 }
 
 /// Serve the probes and metrics on :8082 until the process exits.
-pub async fn serve(health: Arc<Health>, store: Arc<ConfigStore>) {
+pub async fn serve(health: Arc<Health>, store: Arc<ConfigStore>, server_tls: Arc<portus_types::mtls::TlsMaterial>) {
     let listener = match tokio::net::TcpListener::bind("[::]:8082").await {
         Ok(l) => l,
         Err(e) => {
@@ -195,12 +206,12 @@ pub async fn serve(health: Arc<Health>, store: Arc<ConfigStore>) {
                 continue;
             }
         };
-        let (health, store) = (Arc::clone(&health), Arc::clone(&store));
+        let (health, store, server_not_after) = (Arc::clone(&health), Arc::clone(&store), server_tls.not_after());
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut buf = [0u8; 512];
             let n = stream.read(&mut buf).await.unwrap_or(0);
-            let response = respond(std::str::from_utf8(&buf[..n]).unwrap_or(""), &health, &store);
+            let response = respond(std::str::from_utf8(&buf[..n]).unwrap_or(""), &health, &store, server_not_after);
             if let Err(e) = stream.write_all(response.as_bytes()).await {
                 log::debug!("health endpoint write failed: {e}");
             }
@@ -214,8 +225,17 @@ mod tests {
     use crate::store::{AppliedState, NamespacedName};
 
     fn code(health: &Health, path: &str) -> u16 {
-        let response = respond(&format!("GET {path} HTTP/1.1\r\n\r\n"), health, &ConfigStore::new());
+        let response = respond(&format!("GET {path} HTTP/1.1\r\n\r\n"), health, &ConfigStore::new(), 0);
         response[9..12].parse().unwrap()
+    }
+
+    #[test]
+    fn metrics_serve_the_compile_panic_counter_and_the_server_certificate_expiry() {
+        let answer = respond("GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n", &Health::default(), &ConfigStore::new(), 1_800_000_000);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("\nportus_controller_compile_panics_total "), "{answer}");
+        assert!(answer.contains("\nportus_cert_expiry_timestamp_seconds{cert=\"server\"} 1800000000\n"), "{answer}");
+        assert!(answer.contains("\nportus_dataplanes_behind 0\n"), "{answer}");
     }
 
     #[test]
@@ -289,7 +309,7 @@ mod tests {
         let gw = |name: &str| NamespacedName { namespace: "ns".into(), name: name.into() };
         store.compiled_gateway_fingerprints.insert(gw("a"), 0xa);
         for (node, gateway, fingerprint) in [("current", "a", 0xa), ("behind", "a", 0x1), ("no-slice", "b", 0xb)] {
-            store.data_plane_applied.insert(node.into(), AppliedState { gateway: gw(gateway), fingerprint });
+            store.data_plane_applied.insert((gw(gateway), node.into()), AppliedState { gateway: gw(gateway), fingerprint });
         }
         assert_eq!(dataplanes_behind(&store), 2);
     }

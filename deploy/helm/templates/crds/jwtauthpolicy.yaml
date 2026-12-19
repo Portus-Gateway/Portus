@@ -58,7 +58,7 @@ spec:
                       maxItems: 8
                       items:
                         type: object
-                        required: [issuer]
+                        required: [issuer, audiences]
                         properties:
                           issuer:
                             type: string
@@ -66,9 +66,11 @@ spec:
                             pattern: '^https?://'
                           audiences:
                             type: array
-                            description: Accepted aud values (any one). Empty accepts any audience.
+                            description: Accepted aud values (any one); required. A token without a matching aud is refused.
+                            minItems: 1
                             items:
                               type: string
+                              minLength: 1
                           jwksUri:
                             type: string
                             description: Where the issuer publishes its keys. Found by OpenID discovery when unset.
@@ -184,7 +186,7 @@ spec:
                       maxItems: 8
                       items:
                         type: object
-                        required: [issuer]
+                        required: [issuer, audiences]
                         properties:
                           issuer:
                             type: string
@@ -192,9 +194,11 @@ spec:
                             pattern: '^https?://'
                           audiences:
                             type: array
-                            description: Accepted aud values (any one). Empty accepts any audience.
+                            description: Accepted aud values (any one); required. A token without a matching aud is refused.
+                            minItems: 1
                             items:
                               type: string
+                              minLength: 1
                           jwksUri:
                             type: string
                             description: Where the issuer publishes its keys. Found by OpenID discovery when unset.

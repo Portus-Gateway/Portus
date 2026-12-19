@@ -11,7 +11,7 @@ categories = ["network-programming"]
 
 [dependencies]
 sha2 = { workspace = true }
-portus-types = { path = "../portus-types", features = ["jwks", "idp", "logging"] }
+portus-types = { path = "../portus-types", features = ["jwks", "idp", "mtls", "logging"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 tonic = { workspace = true }
 tokio = { workspace = true }
@@ -33,9 +33,16 @@ aws-lc-rs = "1"
 base64 = "0.22"
 form_urlencoded = "1"
 rand = "0.10"
+# Signing per-Gateway data plane client certificates (D-7); x509-parser reads the CA bundle.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+x509-parser = { workspace = true }
+# rcgen's validity fields are time::OffsetDateTime.
+time = "0.3"
 
 [dev-dependencies]
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { workspace = true }
+# Serves the controller's fetches from loopback in tests (*.test.svc); a throwaway CA for the mTLS tests.
+portus-types = { path = "../portus-types", features = ["test-util", "mtls-testing"] }
 serde-saphyr = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 http = { workspace = true }

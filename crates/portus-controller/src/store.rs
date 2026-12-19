@@ -40,6 +40,11 @@ pub struct ConfigStore {
     pub ext_auth_policies: DashMap<NamespacedName, ExtAuthPolicyState>,
     /// RequestFilters: the targets of listener filters' `extensionRef`.
     pub request_filters: DashMap<NamespacedName, RequestFilterState>,
+    /// GatewayParameters: a spec that passed validation, or why it did not.
+    pub gateway_parameters: DashMap<NamespacedName, Result<crate::policy_types::GatewayParametersSpec, String>>,
+    /// Whether the GatewayParameters cache has listed every object: see
+    /// `reconcilers::gateway_parameters::SyncState`.
+    pub gateway_parameters_sync: std::sync::atomic::AtomicU8,
     /// IdentityProviders, as portus-idp is to serve them.
     pub identity_providers: DashMap<NamespacedName, IdentityProviderState>,
     /// OIDCClients that are registered with an IdentityProvider.
@@ -49,9 +54,14 @@ pub struct ConfigStore {
     /// Issuer URL -> the IdentityProvider serving it. These issuers' keys
     /// come from the IdentityProvider, never from a fetch.
     pub idp_issuers: DashMap<String, NamespacedName>,
+    /// Held while an IdentityProvider claims or releases an issuer, so two
+    /// reconciles cannot both serve one.
+    pub idp_claims: std::sync::Mutex<()>,
     /// Signalled when what portus-idp serves changed (providers or clients).
     pub idp_changed: Notify,
-    /// Issuers' public keys for JWTAuthPolicies, by issuer, as last fetched.
+    /// JWT key sets, by key set id (`reconcilers::jwt_auth_policy::key_set`):
+    /// fetched per (namespace, issuer, JWKS URI), or an IdentityProvider's.
+    /// At most `MAX_KEY_SETS` fetched ones.
     pub issuer_keys: DashMap<String, IssuerKeysState>,
     pub ip_allowlist_policies: DashMap<NamespacedName, IPAllowlistPolicyState>,
     pub request_body_size_limit_policies: DashMap<NamespacedName, RequestBodySizeLimitPolicyState>,
@@ -114,10 +124,10 @@ pub struct ConfigStore {
     /// keeps the Gateway Programmed for [`PROGRAMMED_GRACE`] while it picks up
     /// the new slice; entries older than that are pruned as they are seen.
     pub superseded_slices: DashMap<NamespacedName, Vec<(u64, Instant)>>,
-    /// node_id -> what that data plane runs: which Gateway it is dedicated to
-    /// (None = shared data plane that receives everything) and the fingerprint
-    /// of the config it has applied.
-    pub data_plane_applied: DashMap<String, AppliedState>,
+    /// (Gateway its certificate names, node_id) -> what that data plane runs.
+    /// node_id is chosen by the client, so it only names a node within its
+    /// own Gateway: one Gateway cannot overwrite or crowd out another's.
+    pub data_plane_applied: DashMap<(NamespacedName, String), AppliedState>,
     /// Signaled when any reconciler writes new state (triggers compilation).
     pub change_notify: Notify,
     /// Set by `notify_change`, cleared by the compilation loop right before it
@@ -153,10 +163,14 @@ pub enum Event {
     Route { kind: RouteKind, key: NamespacedName, parents: Vec<(ParentKind, NamespacedName)>, backends: Vec<NamespacedName> },
     /// A ReferenceGrant in `namespace` changed or was removed.
     ReferenceGrant { namespace: String },
+    /// A stored Secret appeared, changed or was removed. Carries only the key.
+    Secret(NamespacedName),
     /// A Service's ports changed or the Service was removed.
     Service(NamespacedName),
     /// A RequestFilter changed or was removed.
     RequestFilter(NamespacedName),
+    /// A GatewayParameters changed or was removed; the Gateways using it re-run.
+    GatewayParameters(NamespacedName),
     /// An IdentityProvider changed or was removed; its OIDCClients re-run.
     IdentityProvider(NamespacedName),
     /// A Namespace's labels changed or the Namespace was removed.
@@ -240,10 +254,13 @@ impl ConfigStore {
             jwt_auth_policies: DashMap::new(),
             ext_auth_policies: DashMap::new(),
             request_filters: DashMap::new(),
+            gateway_parameters: DashMap::new(),
+            gateway_parameters_sync: std::sync::atomic::AtomicU8::new(0),
             identity_providers: DashMap::new(),
             oidc_clients: DashMap::new(),
             agents: DashMap::new(),
             idp_issuers: DashMap::new(),
+            idp_claims: std::sync::Mutex::new(()),
             idp_changed: Notify::new(),
             issuer_keys: DashMap::new(),
             ip_allowlist_policies: DashMap::new(),
@@ -334,9 +351,10 @@ impl ConfigStore {
         removed
     }
 
-    /// Upper bound on distinct data plane node ids tracked, so a flood of fake
-    /// node ids cannot grow the maps without bound.
-    pub const MAX_DATA_PLANE_NODES: usize = 1000;
+    /// Upper bound on the data plane node ids tracked per Gateway, so a flood
+    /// of fake node ids cannot grow the map without bound. Far above any
+    /// replica count a Gateway runs.
+    pub const MAX_NODES_PER_GATEWAY: usize = 256;
 
     /// Whether `fingerprint` is `gateway`'s current slice, or one it had within
     /// the last [`PROGRAMMED_GRACE`]: a data plane on the previous slice while
@@ -462,47 +480,29 @@ impl ConfigStore {
     /// hundreds of Gateways per conformance run) fills the node cap with dead
     /// entries and new pods' ACKs are rejected, leaving Gateways
     /// `Programmed=False/Pending`.
-    pub fn forget_data_plane(&self, node_id: &str) {
-        let Some(gateway) = self.data_plane_applied.get(node_id).map(|s| s.gateway.clone()) else {
-            return;
-        };
-        self.with_programmed_change(&gateway, || {
-            self.data_plane_applied.remove(node_id);
+    pub fn forget_data_plane(&self, gateway: &NamespacedName, node_id: &str) {
+        self.with_programmed_change(gateway, || {
+            self.data_plane_applied.remove(&(gateway.clone(), node_id.to_string()));
         });
     }
 
-    /// Whether `node_id` may be (or already is) tracked under the node cap.
-    pub fn accepts_data_plane(&self, node_id: &str) -> bool {
-        self.data_plane_applied.len() < Self::MAX_DATA_PLANE_NODES
-            || self.data_plane_applied.contains_key(node_id)
+    /// Whether `gateway`'s `node_id` may be (or already is) tracked under the
+    /// per-Gateway cap.
+    pub fn accepts_data_plane(&self, gateway: &NamespacedName, node_id: &str) -> bool {
+        self.data_plane_applied.contains_key(&(gateway.clone(), node_id.to_string()))
+            || self.data_plane_applied.iter().filter(|e| e.key().0 == *gateway).count() < Self::MAX_NODES_PER_GATEWAY
     }
 
-    /// Record that `node_id` (serving `gateway`) has applied `fingerprint`.
-    /// Wakes the Programmed trigger for every Gateway whose answer moved (the
-    /// one the node serves, and the one it left if it moved). Returns false if
-    /// the node was rejected by the cap.
+    /// Record that `gateway`'s data plane `node_id` has applied `fingerprint`,
+    /// waking the Programmed trigger if the Gateway's answer moved. Returns
+    /// false if the node was rejected by the cap.
     pub fn record_applied(&self, node_id: &str, gateway: NamespacedName, fingerprint: u64) -> bool {
-        if fingerprint == 0 || !self.accepts_data_plane(node_id) {
+        if fingerprint == 0 || !self.accepts_data_plane(&gateway, node_id) {
             return false;
         }
-        let state = AppliedState { gateway, fingerprint };
-        let left = self
-            .data_plane_applied
-            .get(node_id)
-            .map(|p| p.gateway.clone())
-            .filter(|g| *g != state.gateway);
-        let joined = state.gateway.clone();
-        let left_before = left.as_ref().map(|g| self.is_programmed_for(g));
-        let joined_before = self.is_programmed_for(&joined);
-        self.data_plane_applied.insert(node_id.to_string(), state);
-        if let (Some(left), Some(before)) = (left, left_before)
-            && self.is_programmed_for(&left) != before
-        {
-            self.notify_programmed(&left);
-        }
-        if self.is_programmed_for(&joined) != joined_before {
-            self.notify_programmed(&joined);
-        }
+        self.with_programmed_change(&gateway.clone(), || {
+            self.data_plane_applied.insert((gateway.clone(), node_id.to_string()), AppliedState { gateway, fingerprint });
+        });
         true
     }
 
@@ -603,8 +603,8 @@ impl RouteState for AIRouteState {
 pub struct AIProviderState {
     pub namespace: String,
     pub name: String,
-    /// `anthropic`, `openai` or `openai-compatible`.
-    pub kind: String,
+    /// `spec.type`: `anthropic`, `openai`, `openai-compatible`, `mcp` or `mcp-federation`.
+    pub r#type: String,
     pub tls: bool,
     pub host: String,
     pub port: u16,
@@ -723,7 +723,8 @@ pub struct AIJwtState {
     pub issuer: String,
     /// The IdentityProvider whose issuer this is, resolved at compile time.
     pub identity_provider: Option<NamespacedName>,
-    pub audience: Option<String>,
+    /// Required; empty only on an invalid `auth.jwt`, which refuses every token.
+    pub audience: String,
     pub tenant_claim: String,
     /// None: no claim grants tools.
     pub tools_claim: Option<String>,
@@ -812,6 +813,9 @@ impl fmt::Display for NamespacedName {
 pub struct GatewayClassState {
     pub accepted: bool,
     pub generation: i64,
+    /// The GatewayParameters `parametersRef` names, or why it names none we
+    /// can use. None without a `parametersRef`.
+    pub parameters: Option<Result<NamespacedName, String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1293,6 +1297,8 @@ pub struct ExtAuthPolicyState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdentityProviderState {
     pub issuer: String,
+    /// Decides which of two IdentityProviders naming one issuer serves it.
+    pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
     /// What portus-idp serves for it, without clients; None while it cannot
     /// serve (upstream secret missing), so it fails closed.
     pub provider: Option<portus_types::idp::Provider>,
@@ -1331,16 +1337,18 @@ pub struct OidcClientState {
     pub client: portus_types::idp::Client,
 }
 
-/// One issuer's keys as the controller last fetched them.
+/// One key set as the controller last fetched it (or an IdentityProvider
+/// published it).
 #[derive(Debug, Clone)]
 pub struct IssuerKeysState {
-    /// The JWKS URI the keys came from (`None` = OpenID discovery).
-    pub jwks_uri: Option<String>,
+    pub issuer: String,
     /// The last JWKS document fetched; kept when a later fetch fails.
     pub jwks_json: Option<String>,
-    /// Why the last fetch failed, if it did.
+    /// Why the last fetch failed, if it did: the failure's class only.
     pub error: Option<String>,
     pub fetched_at: std::time::Instant,
+    /// Fetches failed in a row; sets the retry backoff.
+    pub failures: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1483,14 +1491,14 @@ mod tests {
         let store = ConfigStore::new();
         assert!(store.take_dirty(), "starts dirty so the first compile happens");
         let key = NamespacedName { namespace: "ns".into(), name: "gc".into() };
-        let state = GatewayClassState { accepted: true, generation: 1 };
+        let state = GatewayClassState { accepted: true, generation: 1, parameters: None };
         assert!(store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(store.take_dirty());
         // Same value again: nothing written, compiler left alone.
         assert!(!store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(!store.take_dirty());
         // A different value is a change.
-        assert!(store.insert_and_notify(&store.gateway_classes, key.name, GatewayClassState { accepted: true, generation: 2 }));
+        assert!(store.insert_and_notify(&store.gateway_classes, key.name, GatewayClassState { accepted: true, generation: 2, parameters: None }));
         assert!(store.take_dirty());
     }
 
@@ -1507,8 +1515,10 @@ mod tests {
         assert_eq!(two.try_recv().unwrap(), Event::Programmed(gw));
     }
 
+    /// node_ids are the client's to choose: the same one under another
+    /// Gateway is another node, and cannot touch this Gateway's state.
     #[test]
-    fn record_applied_names_the_gateway_a_node_left_and_the_one_it_joined() {
+    fn a_node_id_is_scoped_to_its_gateway() {
         let store = ConfigStore::new();
         store.compiled_fingerprint.store(1, Ordering::Release);
         let a = NamespacedName { namespace: "ns".into(), name: "a".into() };
@@ -1521,12 +1531,13 @@ mod tests {
         // Same content again: silence.
         assert!(store.record_applied("node", a.clone(), 1));
         assert!(rx.try_recv().is_err());
-        // Node moves to another Gateway: `a` loses its data plane, `b` gains one.
-        assert!(store.record_applied("node", b.clone(), 1));
+        // B's data plane reusing the id with stale content leaves A programmed.
+        assert!(store.record_applied("node", b.clone(), 0xbad));
+        assert!(store.is_programmed_for(&a));
+        store.forget_data_plane(&b, "node");
+        assert!(store.is_programmed_for(&a), "B forgetting its node does not forget A's");
+        store.forget_data_plane(&a, "node");
         assert_eq!(rx.try_recv().unwrap(), Event::Programmed(a));
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(b.clone()));
-        store.forget_data_plane("node");
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(b));
     }
 
     #[test]
@@ -1592,6 +1603,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                parameters: None,
             },
         );
         assert_eq!(store.gateway_classes.len(), 1);
@@ -1695,7 +1707,7 @@ mod tests {
     #[test]
     fn test_is_programmed_false_before_first_compile() {
         let store = ConfigStore::new();
-        store.data_plane_applied.insert("node-1".to_string(), dedicated("ns", "gw", 0xabc));
+        store.data_plane_applied.insert((gw("ns", "gw"), "node-1".into()), dedicated("ns", "gw", 0xabc));
         assert!(!store.is_programmed());
         assert!(!store.is_programmed_for(&gw("ns", "gw")));
     }
@@ -1705,7 +1717,7 @@ mod tests {
         let store = ConfigStore::new();
         store.compiled_fingerprint.store(0xabc, Ordering::Release);
         store.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 0x111);
-        store.data_plane_applied.insert("node-1".to_string(), dedicated("ns", "gw", 0x111));
+        store.data_plane_applied.insert((gw("ns", "gw"), "node-1".into()), dedicated("ns", "gw", 0x111));
         assert!(store.is_programmed());
         assert!(store.is_programmed_for(&gw("ns", "gw")));
         assert!(!store.is_programmed_for(&gw("ns", "other")), "a Gateway with no data plane");
@@ -1718,8 +1730,8 @@ mod tests {
         let store = ConfigStore::new();
         store.compiled_fingerprint.store(0xabc, Ordering::Release);
         store.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 0x111);
-        store.data_plane_applied.insert("node-1".to_string(), dedicated("ns", "gw", 0xdef));
-        store.data_plane_applied.insert("node-2".to_string(), dedicated("ns", "gw", 0x123));
+        store.data_plane_applied.insert((gw("ns", "gw"), "node-1".into()), dedicated("ns", "gw", 0xdef));
+        store.data_plane_applied.insert((gw("ns", "gw"), "node-2".into()), dedicated("ns", "gw", 0x123));
         assert!(!store.is_programmed());
     }
 
@@ -1730,17 +1742,17 @@ mod tests {
         store.compiled_gateway_fingerprints.insert(gw("ns", "a"), 0xa);
         store.compiled_gateway_fingerprints.insert(gw("ns", "b"), 0xb);
         // Dedicated data plane for `a` on the current slice.
-        store.data_plane_applied.insert("dp-a".to_string(), dedicated("ns", "a", 0xa));
+        store.data_plane_applied.insert((gw("ns", "a"), "dp-a".into()), dedicated("ns", "a", 0xa));
         assert!(store.is_programmed_for(&gw("ns", "a")));
         // `b` has no data plane yet.
         assert!(!store.is_programmed_for(&gw("ns", "b")));
         // A dedicated data plane on a stale slice does not count.
-        store.data_plane_applied.insert("dp-b".to_string(), dedicated("ns", "b", 0xbad));
+        store.data_plane_applied.insert((gw("ns", "b"), "dp-b".into()), dedicated("ns", "b", 0xbad));
         assert!(!store.is_programmed_for(&gw("ns", "b")));
         // The aggregate is true because at least one node is current.
         assert!(store.is_programmed());
         // A data plane dedicated to `a` never programs `b`.
-        store.data_plane_applied.insert("dp-a2".to_string(), dedicated("ns", "a", 0xb));
+        store.data_plane_applied.insert((gw("ns", "a"), "dp-a2".into()), dedicated("ns", "a", 0xb));
         assert!(!store.is_programmed_for(&gw("ns", "b")));
     }
 
@@ -1767,7 +1779,7 @@ mod tests {
         assert!(store.set_compiled_slice(&gw("ns", "gw"), 0xc));
         assert!(store.set_compiled_slice(&gw("ns", "gw"), 0xd));
         assert!(store.is_programmed_for(&gw("ns", "gw")), "0xb superseded twice but still inside the window");
-        store.data_plane_applied.insert("dp".into(), dedicated("ns", "gw", 0x999));
+        store.data_plane_applied.insert((gw("ns", "gw"), "dp".into()), dedicated("ns", "gw", 0x999));
         assert!(!store.is_programmed_for(&gw("ns", "gw")));
     }
 
@@ -1811,7 +1823,7 @@ mod tests {
         store.record_applied("dp", gw("ns", "gw"), 0xb);
         assert!(rx.try_recv().is_err());
         // Only data plane leaves: True -> False.
-        store.forget_data_plane("dp");
+        store.forget_data_plane(&gw("ns", "gw"), "dp");
         assert_eq!(rx.try_recv().unwrap(), Event::Programmed(gw("ns", "gw")));
         // Slice removed for a departed Gateway that was not programmed -> silence.
         store.remove_compiled_slice(&gw("ns", "gw"));
@@ -1826,24 +1838,25 @@ mod tests {
         assert!(store.record_applied("dp-1", gw("ns", "gw"), 9));
         assert!(store.is_programmed());
 
-        store.forget_data_plane("dp-1");
+        store.forget_data_plane(&gw("ns", "gw"), "dp-1");
         assert!(!store.is_programmed(), "the only current data plane is gone");
-        assert!(store.data_plane_applied.get("dp-1").is_none());
-        assert!(store.accepts_data_plane("dp-replacement"));
+        assert!(store.data_plane_applied.is_empty());
         // Forgetting an unknown node is a no-op.
-        store.forget_data_plane("never-seen");
+        store.forget_data_plane(&gw("ns", "gw"), "never-seen");
     }
 
     #[test]
-    fn test_record_applied_ignores_zero_and_enforces_cap() {
+    fn test_record_applied_ignores_zero_and_enforces_the_cap_per_gateway() {
         let store = ConfigStore::new();
         assert!(!store.record_applied("node-1", gw("ns", "gw"), 0));
-        for i in 0..ConfigStore::MAX_DATA_PLANE_NODES {
+        for i in 0..ConfigStore::MAX_NODES_PER_GATEWAY {
             assert!(store.record_applied(&format!("node-{i}"), gw("ns", "gw"), 1));
         }
         assert!(!store.record_applied("one-too-many", gw("ns", "gw"), 1));
         // A known node is still accepted at the cap.
         assert!(store.record_applied("node-0", gw("ns", "gw"), 2));
+        // A full Gateway does not use up another's room.
+        assert!(store.record_applied("node-0", gw("ns", "other"), 1));
     }
 
     #[tokio::test]

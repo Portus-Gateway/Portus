@@ -24,7 +24,7 @@ use kube::{Api, Resource, ResourceExt};
 use serde::de::DeserializeOwned;
 
 use crate::reconcilers::{ReconcileContext, ReconcileError};
-use crate::store::{ConfigStore, NamespacedName};
+use crate::store::ConfigStore;
 
 /// Requeue after a failed reconcile. One value for every kind: the API server
 /// or a dependency was unavailable, and thirty seconds is long enough not to
@@ -40,26 +40,11 @@ const SLOW_RECONCILE: Duration = Duration::from_secs(5);
 /// true when something was removed.
 pub type Gone = Arc<dyn Fn(&ConfigStore, Option<&str>, &str) -> bool + Send + Sync>;
 
-/// [`Gone`] for kinds stored in a `DashMap<NamespacedName, _>`: remove the key
-/// and wake the compiler.
-pub fn gone_map<V>(map: fn(&ConfigStore) -> &DashMap<NamespacedName, V>) -> Gone
-where
-    V: Send + Sync + 'static,
-{
-    Arc::new(move |store, ns, name| {
-        let key = NamespacedName {
-            namespace: ns.unwrap_or_default().to_string(),
-            name: name.to_string(),
-        };
-        store.remove_and_notify(map(store), &key).is_some()
-    })
-}
-
 /// A `watches` mapper that caches the watched object in the [`ConfigStore`]
 /// before naming the objects that depend on it.
 ///
-/// Dependents (a BackendTLSPolicy reading a CA ConfigMap, a Gateway reading a
-/// client-cert Secret) resolve their references from the store, and the
+/// Dependents (a BackendTLSPolicy or Gateway reading a CA ConfigMap) resolve
+/// their references from the store, and the
 /// controller that owns the cache runs on its own schedule. Without this the
 /// dependent reconcile can run first and see the previous contents; the
 /// conformance suite's "change the CA ConfigMap" step catches exactly that.
@@ -490,26 +475,6 @@ mod tests {
         assert!(store.state().is_empty());
     }
 
-    #[test]
-    fn gone_map_removes_the_key_and_reports_it() {
-        let store = ConfigStore::new();
-        let key = NamespacedName { namespace: "ns".into(), name: "r".into() };
-        store.http_routes.insert(
-            key.clone(),
-            crate::store::HTTPRouteState {
-                namespace: "ns".into(),
-                hostnames: vec![],
-                parent_refs: vec![],
-                rules: vec![],
-                generation: 1,
-            },
-        );
-        let evict = gone_map(|s| &s.http_routes);
-        assert!(evict(&store, Some("ns"), "r"));
-        assert!(store.http_routes.is_empty());
-        assert!(!evict(&store, Some("ns"), "r"), "second eviction is a no-op");
-    }
-
     fn gateway(generation: i64, programmed: &str) -> crate::gateway_types::Gateway {
         use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
         let mut gw = crate::gateway_types::Gateway::new("gw", Default::default());
@@ -615,7 +580,7 @@ mod tests {
             Arc::clone(&store),
             crate::reconcilers::configmap::reconcile_configmap_inner,
             move |cm: &ConfigMap| {
-                let key = NamespacedName { namespace: "ns".into(), name: "ca".into() };
+                let key = crate::store::NamespacedName { namespace: "ns".into(), name: "ca".into() };
                 let cached = seen_by_dependents.config_maps.get(&key).expect("cached before fan-out");
                 assert_eq!(cached.data.get("ca.crt").map(String::as_str), Some("NEW"));
                 assert_eq!(cm.metadata.name.as_deref(), Some("ca"));

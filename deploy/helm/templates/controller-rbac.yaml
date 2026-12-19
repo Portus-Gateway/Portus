@@ -57,6 +57,7 @@ rules:
       - jwtauthpolicies
       - extauthpolicies
       - requestfilters
+      - gatewayparameters
       - ipallowlistpolicies
       - requestbodysizelimitpolicies
       - healthcheckpolicies
@@ -109,9 +110,15 @@ rules:
     resources:
       - poddisruptionbudgets
     verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  # Per-Gateway HPAs (GatewayParameters autoscaling)
+  - apiGroups: ["autoscaling"]
+    resources:
+      - horizontalpodautoscalers
+    # Server-side apply (create on first apply) and delete on leaving autoscaling.
+    verbs: ["create", "patch", "delete"]
   # Secrets: read for Gateway TLS certificates and auth policies (the kube-rs
   # informer cache needs cluster-wide list+watch); write for the per-Gateway
-  # copies of the gRPC TLS Secret the provisioner owns.
+  # dataplane certificate Secrets the provisioner issues and renews.
   - apiGroups: [""]
     resources:
       - secrets

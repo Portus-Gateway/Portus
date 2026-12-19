@@ -932,10 +932,9 @@ mod tests {
     }
 
     fn snapshot_with(routes: Vec<PathRoute>) -> ProxySnapshot {
-        let needs_body = routes.iter().any(crate::router::route_needs_body);
         let mut exact_map = HashMap::new();
         exact_map.insert(Arc::from("/v1/messages"), routes);
-        let host_routes = HostRoutes { exact_map, rules: Vec::new(), catch_all: None, needs_body, oauth: None };
+        let host_routes = HostRoutes::new(exact_map, Vec::new(), None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([("llm.example.com".to_string(), host_routes)]),
@@ -1014,7 +1013,7 @@ mod tests {
             api_keys: true,
             budget: None,
             session_affinity: true,
-            jwt: Some(crate::ai::jwt::JwtPolicy { issuer: Arc::from("https://dex.example.com"), audience: None, tenant_claim: Arc::from("groups"), tools_claim: Some(Arc::from("scope")), tools_any: false, scopes: Arc::from("openid profile email groups"), groups_claim: Arc::from("groups"), tools_by_group: Arc::from(Vec::new()) }),
+            jwt: Some(crate::ai::jwt::JwtPolicy { issuer: Arc::from("https://dex.example.com"), key_set: Arc::from("https://dex.example.com"), audience: Arc::from("portus"), tenant_claim: Arc::from("groups"), tools_claim: Some(Arc::from("scope")), tools_any: false, scopes: Arc::from("openid profile email groups"), groups_claim: Arc::from("groups"), tools_by_group: Arc::from(Vec::new()) }),
             on_behalf_of: None,
             federation: None,
             upstream_unavailable: None,
@@ -1153,7 +1152,7 @@ mod tests {
     fn catch_all_snapshot(host: &str, service: &str) -> ProxySnapshot {
         let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
         route.service_name = Arc::from(service);
-        let host_routes = HostRoutes { exact_map: HashMap::new(), rules: vec![route], catch_all: None, needs_body: false, oauth: None };
+        let host_routes = HostRoutes::new(HashMap::new(), vec![route], None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([(host.to_string(), host_routes)]),
@@ -1216,14 +1215,13 @@ mod tests {
         snap.jwks = Arc::new(crate::jwt::Jwks::from_entries([("https://dex.example.com", jwks.as_str())]));
         let auth = Arc::new(crate::jwt::JwtAuth::new(vec![crate::jwt::Provider {
             issuer: Arc::from("https://dex.example.com"),
+            key_set: Arc::from("https://dex.example.com"),
             audiences: vec!["api".into()],
             claim_headers: vec![("sub".into(), HeaderName::from_static("x-user"))],
         }]));
         for bucket in snap.listeners_by_port.get_mut(&80).unwrap() {
             for hr in bucket.exact.values_mut() {
-                for r in &mut hr.rules {
-                    r.auth_config = Some(AuthConfig::Jwt(Arc::clone(&auth)));
-                }
+                hr.edit_rules(|r| r.auth_config = Some(AuthConfig::Jwt(Arc::clone(&auth))));
             }
         }
         let plan_with = |authorization: Option<String>| {
@@ -1266,11 +1264,11 @@ mod tests {
         // A token without the claim still removes the client's copy.
         let auth_no_sub_header = crate::jwt::JwtAuth::new(vec![crate::jwt::Provider {
             issuer: Arc::from("https://dex.example.com"),
-            audiences: vec![],
+            key_set: Arc::from("https://dex.example.com"),
+            audiences: vec!["api".into()],
             claim_headers: vec![("email".into(), HeaderName::from_static("x-user"))],
         }]);
         let set = auth_no_sub_header.authenticate(Some(format!("Bearer {t}").as_bytes()), None, &snap.jwks, now()).unwrap();
-        assert!(auth_no_sub_header.authenticate(Some(format!("Bearer {no_aud}").as_bytes()), None, &snap.jwks, now()).is_ok(), "no audience configured: a token without aud passes");
         let mut upstream = headers.clone();
         HeaderMutations { add: Arc::clone(&NO_HEADERS), set, remove: Arc::clone(&auth_no_sub_header.owned_headers) }.apply(&mut upstream);
         assert!(!upstream.contains_key("x-user"));
@@ -1310,9 +1308,7 @@ mod tests {
             });
             for bucket in snap.listeners_by_port.get_mut(&80).unwrap() {
                 for hr in bucket.exact.values_mut() {
-                    for r in &mut hr.rules {
-                        r.ext_auth = Some(Arc::clone(&ext));
-                    }
+                    hr.edit_rules(|r| r.ext_auth = Some(Arc::clone(&ext)));
                 }
             }
             snap
@@ -1376,13 +1372,7 @@ mod tests {
         };
         let mut fallback = crate::router::test_support::path_route("/", PathMatchType::Prefix);
         fallback.service_name = Arc::from("svc-default");
-        let host_routes = HostRoutes {
-            exact_map: HashMap::new(),
-            rules: vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback],
-            catch_all: None,
-            needs_body: false,
-            oauth: None,
-        };
+        let host_routes = HostRoutes::new(HashMap::new(), vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback], None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([("acme.example.com".to_string(), host_routes)]),

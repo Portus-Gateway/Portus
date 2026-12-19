@@ -18,7 +18,7 @@ These are the request routing and traffic management features defined in the Gat
 |---------|--------|-------|
 | Path matching (Exact) | Supported | Core. Case-sensitive exact string match. |
 | Path matching (PathPrefix) | Supported | Core. Longest-prefix-wins with proper `/` boundary handling. |
-| Path matching (RegularExpression) | Supported | Regex compiled once at config time, not per-request. |
+| Path matching (RegularExpression) | Supported | Regex compiled once at config time, not per-request. Regexes starting `^` plus a literal are indexed on hosts with many rules; others are tried in order, so anchor them. |
 | Header matching (Exact) | Supported | Core. Case-insensitive header name, exact value. |
 | Header matching (RegularExpression) | Supported | Extended. Compiled regex, same as path regex. |
 | Method matching | Supported | Extended (`HTTPRouteMethodMatching`). Matches HTTP method (GET, POST, etc.). |
@@ -71,7 +71,8 @@ These are the request routing and traffic management features defined in the Gat
 | Secret (TLS certificates) | Supported | Reconciler watches Secrets, feeds cert PEM to dataplane. |
 | EndpointSlice resolution | Supported | Watches EndpointSlices for backend IP resolution. |
 | Gateway address assignment (`GatewayAddressEmpty`) | Supported | Extended. A `spec.addresses` entry with type `IPAddress`/`Hostname` and no value is assigned by the per-Gateway Service. Unsupported types → `Accepted=False/UnsupportedAddress`. |
-| Gateway static addresses | Not supported | A fixed `spec.addresses` value → `Accepted=False/AddressNotUsable`. Would need `loadBalancerIP`/cloud annotation plumbing on the per-Gateway Service. |
+| Gateway static addresses | Supported, not claimed | Extended (`GatewayStaticAddresses`). A fixed `IPAddress` becomes the Service's `loadBalancerIP` when the GatewayClass's GatewayParameters set `allowStaticAddresses: true`; otherwise `Programmed=False/AddressNotUsable`. `Programmed` follows what the load balancer assigns (`AddressNotAssigned`, `AddressNotUsable`). The feature is not declared yet: its conformance test needs a LoadBalancer implementation with known usable addresses. |
+| GatewayParameters (`infrastructure.parametersRef`, GatewayClass `parametersRef`) | Supported | Implementation-specific. `portus-gateway.dev/v1alpha1` sizes and exposes each Gateway; an unresolved ref → `Accepted=False/InvalidParameters` on the Gateway, and on the GatewayClass for its own ref. See [deployment.md](deployment.md#sizing-and-exposing-each-gateway). |
 | Gateway infrastructure propagation | Supported | Extended. `spec.infrastructure.labels/annotations` land on the generated Deployment, Service, PDB and pods, which also carry `gateway.networking.k8s.io/gateway-name`. |
 | ListenerSet | Supported | Extended (`ListenerSet`). Listeners contributed by ListenerSet resources, with allowedListeners namespace policy, sibling precedence and ReferenceGrant for cross-namespace cert refs. |
 | Listener filters (GEP-5224) | Supported, not claimed | Experimental (v1.7). `ExternalAuth` over HTTP and `ExtensionRef` to a Portus `RequestFilter` on HTTP/HTTPS listeners; gRPC, `forwardBody` and ListenerSet listeners rejected with `UnsupportedValue`. The v1.7.0 suite has no tests for it. See [listener-filters.md](listener-filters.md). |
@@ -213,9 +214,9 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | Zero-downtime config reload | Supported | `ArcSwap` for lock-free atomic config swap. In-flight requests always see a consistent snapshot. |
 | Connection pooling (upstream keepalive) | Supported | 1024-connection upstream pool. |
 | Load balancing (round-robin) | Supported | Default. |
-| Load balancing (keyed / consistent) | Supported for MCP | Rendezvous hashing on `Mcp-Session-Id` for `AIProvider kind: mcp`; a general LoadBalancerPolicy is planned. |
-| Prometheus metrics | Supported | Exposed on configurable metrics port (default 9090). |
-| Health/readiness probes | Supported | Dedicated health port (default 8081). |
+| Load balancing (keyed / consistent) | Supported for MCP | Rendezvous hashing on `Mcp-Session-Id` for `AIProvider type: mcp`; a general LoadBalancerPolicy is planned. |
+| Prometheus metrics | Supported | Exposed on port 9090, reserved on every dataplane (a listener on it is `PortUnavailable`). |
+| Health/readiness probes | Supported | Dedicated health port 8081, reserved on every dataplane (a listener on it is `PortUnavailable`). |
 | PodDisruptionBudget | Supported | Helm chart creates PDB with configurable minAvailable. |
 
 ---

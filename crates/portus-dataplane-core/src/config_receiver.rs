@@ -601,7 +601,8 @@ pub fn build_listener_buckets_from_proto(
                         session_affinity: spec.ai_session_affinity,
                         jwt: spec.ai_jwt.as_ref().map(|j| crate::ai::jwt::JwtPolicy {
                             issuer: Arc::from(j.issuer.as_str()),
-                            audience: Some(j.audience.as_str()).filter(|a| !a.is_empty()).map(Arc::from),
+                            key_set: Arc::from(j.key_set.as_str()),
+                            audience: Arc::from(j.audience.as_str()),
                             tenant_claim: Arc::from(j.tenant_claim.as_str()),
                             tools_claim: Some(j.tools_claim.as_str()).filter(|c| !c.is_empty()).map(Arc::from),
                             tools_any: j.tools_any,
@@ -673,20 +674,7 @@ pub fn build_listener_buckets_from_proto(
             exact_map.entry(Arc::clone(&rule.path)).or_default().push(rule);
         }
 
-        let needs_body = exact_map
-            .values()
-            .flatten()
-            .chain(prefix_rules.iter())
-            .chain(catch_all.iter())
-            .any(crate::router::route_needs_body);
-        let oauth = crate::router::oauth_of(exact_map.values().flatten().chain(prefix_rules.iter()).chain(catch_all.iter()));
-        let host_routes = HostRoutes {
-            exact_map,
-            rules: prefix_rules,
-            catch_all,
-            needs_body,
-            oauth,
-        };
+        let host_routes = HostRoutes::new(exact_map, prefix_rules, catch_all);
 
         // Place this HostRoutes into the right bucket slot based on the
         // route's host (not the listener's hostname).
@@ -886,6 +874,7 @@ fn jwt_auth_from_proto(jwt: &portus_types::JwtAuthConfig) -> crate::jwt::JwtAuth
         .iter()
         .map(|p| crate::jwt::Provider {
             issuer: Arc::from(p.issuer.as_str()),
+            key_set: Arc::from(p.key_set.as_str()),
             audiences: p.audiences.clone(),
             claim_headers: p
                 .claim_to_headers
@@ -897,10 +886,10 @@ fn jwt_auth_from_proto(jwt: &portus_types::JwtAuthConfig) -> crate::jwt::JwtAuth
     crate::jwt::JwtAuth::new(providers)
 }
 
-/// Every issuer's keys with its denied subjects and subject cut-offs.
+/// Every key set with its denied subjects and subject cut-offs, by key set.
 pub fn jwks_from_proto(issuer_keys: &[portus_types::IssuerKeys]) -> crate::jwt::Jwks {
     let cutoffs: Vec<Vec<(String, u64)>> = issuer_keys.iter().map(|k| k.revoked_before.iter().map(|c| (c.subject.clone(), c.issued_before)).collect()).collect();
-    crate::jwt::Jwks::from_issuer_rules(issuer_keys.iter().zip(&cutoffs).map(|(k, c)| (k.issuer.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice(), c.as_slice())))
+    crate::jwt::Jwks::from_issuer_rules(issuer_keys.iter().zip(&cutoffs).map(|(k, c)| (k.key_set.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice(), c.as_slice())))
 }
 
 /// MCP federations as the stack fans out to them; members keep the pool key
@@ -1224,7 +1213,7 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
     struct ListenerBuild {
         routes: HashMap<String, (String, u16)>,
         tls_mode: TlsMode,
-        cert: Option<Arc<rustls::sign::CertifiedKey>>,
+        cert: Option<Arc<rustls::ServerConfig>>,
         listener_port: u16,
     }
     let mut listeners_map: HashMap<String, ListenerBuild> =
@@ -1249,7 +1238,7 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
             && !tls_route.key_pem.is_empty()
         {
             match load_certified_key_from_pem(&tls_route.cert_pem, &tls_route.key_pem) {
-                Ok(ck) => Some(Arc::new(ck)),
+                Ok(ck) => Some(crate::l4_proxy::terminate_config(Arc::new(ck))),
                 Err(e) => {
                     warn!("failed to load TLS cert for terminate route: {}", e);
                     None
@@ -1409,7 +1398,7 @@ fn collect_per_ip_limiters(
                 collect_from_route(pr, seen);
             }
         }
-        for pr in &hr.rules {
+        for pr in hr.rules() {
             collect_from_route(pr, seen);
         }
         if let Some(ref ca) = hr.catch_all {
@@ -1856,20 +1845,23 @@ pub fn apply_decision(
     }
 }
 
+/// How long an open stream may go without a config before a data plane that
+/// has none serves its cached one, as if the controller were unreachable.
+const FIRST_CONFIG_WAIT: Duration = Duration::from_secs(10);
+
 /// Main entry point for the gRPC config receiver loop.
 /// Reconnects with exponential backoff (1 s, capped at 2 s) on error.
 /// Resets backoff on clean stream termination.
+/// Returns only when the controller refuses a data plane that has no config
+/// from the stream (none, or the cached one), with the reason: the caller
+/// drains and exits.
 pub async fn config_stream_loop(
     controller_addr: String,
     state: Arc<ProxyState>,
     readiness: Arc<Readiness>,
     metrics: Arc<crate::metrics::ProxyMetrics>,
-) {
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-
-    let mut backoff_ms: u64 = 1000;
-
+    cache: Option<std::path::PathBuf>,
+) -> String {
     // SEC F-2: Spawn a background task to evict idle per-IP rate limiter entries.
     // Runs every 60 seconds and removes entries idle for more than 5 minutes.
     // The task loads the current snapshot on each tick, so it always sees the
@@ -1888,23 +1880,80 @@ pub async fn config_stream_loop(
         });
     }
 
+    stream_until_refused(
+        &controller_addr,
+        || grpc_client_endpoint(&controller_addr),
+        &state,
+        &readiness,
+        &metrics,
+        cache.as_deref(),
+        FIRST_CONFIG_WAIT,
+    )
+    .await
+}
+
+/// What a failed config stream means for the cached config.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamFailure {
+    /// The controller could not be reached, or sent no config in time: the
+    /// cached config may stand in.
+    Unreachable,
+    /// The controller refused this data plane: never serve the cache.
+    Refused,
+    /// Anything else: retry, without the cache.
+    Other,
+}
+
+/// The open stream sent no config within the first-config wait.
+#[derive(Debug)]
+struct NoConfigInTime(Duration);
+
+impl std::fmt::Display for NoConfigInTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the controller sent no config within {:?}", self.0)
+    }
+}
+
+impl std::error::Error for NoConfigInTime {}
+
+fn classify(e: &(dyn std::error::Error + 'static)) -> StreamFailure {
+    if let Some(status) = e.downcast_ref::<tonic::Status>() {
+        return match status.code() {
+            tonic::Code::Unavailable => StreamFailure::Unreachable,
+            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => StreamFailure::Refused,
+            _ => StreamFailure::Other,
+        };
+    }
+    if e.is::<tonic::transport::Error>() || e.is::<NoConfigInTime>() {
+        return StreamFailure::Unreachable;
+    }
+    StreamFailure::Other
+}
+
+/// [`config_stream_loop`] against the endpoint `endpoint` builds for each
+/// attempt (tests connect to a local fake controller).
+async fn stream_until_refused<E: Dial>(
+    controller_addr: &str,
+    endpoint: impl Fn() -> Result<E, Box<dyn std::error::Error + Send + Sync>>,
+    state: &Arc<ProxyState>,
+    readiness: &Readiness,
+    metrics: &crate::metrics::ProxyMetrics,
+    cache: Option<&std::path::Path>,
+    first_config_wait: Duration,
+) -> String {
+    let mut backoff_ms: u64 = 1000;
     // What this data plane is running, carried across reconnects so an
     // identical config from a restarted controller is not re-applied.
     let mut applied = AppliedConfig::default();
+    let mut cache_tried = false;
 
     loop {
-        readiness.grpc_connected.store(false, Ordering::Release);
         metrics.grpc_stream_connected.set(0.0);
-
-        match connect_and_stream(
-            &controller_addr,
-            &state,
-            &readiness,
-            &metrics,
-            &mut applied,
-        )
-        .await
-        {
+        let result = match endpoint() {
+            Ok(ep) => connect_and_stream(ep, controller_addr, state, readiness, metrics, &mut applied, cache, first_config_wait).await,
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(()) => {
                 log::info!("config stream ended cleanly, reconnecting");
                 backoff_ms = 1000; // reset on clean disconnect
@@ -1914,6 +1963,40 @@ pub async fn config_stream_loop(
                     .watcher_errors_total
                     .with_label_values(&["grpc_config_stream"])
                     .inc();
+                match classify(e.as_ref()) {
+                    // Serving what the stream sent: a wrong refusal (a proxy
+                    // answering 403, a controller bug) must not take the
+                    // Gateway down, and the stream sends nothing new anyway.
+                    StreamFailure::Refused if applied.from_stream => {
+                        metrics.watcher_errors_total.with_label_values(&["grpc_config_refused"]).inc();
+                        log::error!("the controller at {controller_addr} refused this data plane: {e}; serving the config it sent earlier and retrying");
+                    }
+                    StreamFailure::Refused => {
+                        metrics.watcher_errors_total.with_label_values(&["grpc_config_refused"]).inc();
+                        // A refused data plane must not come back on old
+                        // config and credentials, now or after a restart.
+                        if let Some(path) = cache
+                            && let Err(rm) = std::fs::remove_file(path)
+                            && rm.kind() != std::io::ErrorKind::NotFound
+                        {
+                            log::error!("could not delete the cached config at {}: {}", path.display(), rm);
+                        }
+                        return format!("the controller at {controller_addr} refused this data plane: {e}");
+                    }
+                    // A container that restarted while the controller is away
+                    // serves the config it last applied rather than none.
+                    StreamFailure::Unreachable => {
+                        if let (Some(path), false) = (cache, cache_tried) {
+                            cache_tried = true;
+                            if !readiness.config_received.load(std::sync::atomic::Ordering::Acquire)
+                                && let Some(cached) = serve_cached(path, state, readiness)
+                            {
+                                applied = cached;
+                            }
+                        }
+                    }
+                    StreamFailure::Other => {}
+                }
                 log::warn!("config stream error: {}, retrying in {}ms", e, backoff_ms);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = next_backoff(backoff_ms);
@@ -1922,96 +2005,142 @@ pub async fn config_stream_loop(
     }
 }
 
+/// Apply the config cached at `path`, if there is a trustworthy one, and mark
+/// the data plane configured. Returns its identity, which the next connect
+/// reports so the controller resends only a different config.
+fn serve_cached(path: &std::path::Path, state: &ProxyState, readiness: &Readiness) -> Option<AppliedConfig> {
+    let config = crate::config_cache::load(path)?;
+    let applied = AppliedConfig { fingerprint: config.fingerprint, version: config.version, from_stream: false };
+    log::warn!(
+        "controller unreachable: serving the config cached at {} (v{}, fingerprint {:#x}) until it is back",
+        path.display(),
+        applied.version,
+        applied.fingerprint
+    );
+    apply_config(config, state);
+    readiness.mark_configured();
+    Some(applied)
+}
+
 /// Identity of the config currently applied by this data plane.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AppliedConfig {
     pub fingerprint: u64,
     pub version: u64,
+    /// The controller sent it in this process (not the cache).
+    pub from_stream: bool,
 }
 
-/// A tonic endpoint for `addr` (`host:port`) with the TLS policy the
-/// `GRPC_TLS_*` variables define: CA set → TLS (client cert when
-/// `GRPC_TLS_CERT`/`GRPC_TLS_KEY` are set), else plaintext only with
-/// `GRPC_TLS_INSECURE=true`. Shared by the config stream and the ledger
-/// reporter, which trust the same CA.
-pub fn grpc_client_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+/// A mutual-TLS gRPC endpoint for `addr` (`host:port`), presenting this
+/// data plane's certificate (`GRPC_TLS_CA`, `GRPC_TLS_CERT`, `GRPC_TLS_KEY`,
+/// all required). Shared by the config stream and the ledger clients, which
+/// trust the same CA.
+pub fn grpc_client_endpoint(addr: &str) -> Result<GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
-    // SEC-2: TLS on gRPC config stream (carries TLS private keys and auth credentials).
-    // Set GRPC_TLS_CA to enable server certificate verification (TLS).
-    // Set GRPC_TLS_CERT and GRPC_TLS_KEY to additionally present a client certificate (mTLS).
-    // Plaintext is only allowed when explicitly opted in via GRPC_TLS_INSECURE=true.
-    let scheme = if std::env::var("GRPC_TLS_CA").is_ok() {
-        "https"
-    } else if std::env::var("GRPC_TLS_INSECURE").as_deref() == Ok("true") {
-        log::warn!(
-            "gRPC client connecting WITHOUT TLS (GRPC_TLS_INSECURE=true) -- config stream is unencrypted"
-        );
-        "http"
-    } else {
-        log::error!(
-            "GRPC_TLS_CA is not set. The gRPC config stream carries TLS private keys and auth \
-             credentials. Set GRPC_TLS_CA to enable TLS, or set GRPC_TLS_INSECURE=true to \
-             explicitly allow plaintext (NOT recommended for production)."
-        );
-        return Err("gRPC TLS is required: set GRPC_TLS_CA or GRPC_TLS_INSECURE=true".into());
-    };
-    let mut endpoint = tonic::transport::Endpoint::from_shared(format!("{}://{}", scheme, addr))?
+    let tls = client_tls()?;
+    // TLS runs in our connector (`portus_types::mtls::Connector`), so tonic
+    // itself always sees plain http.
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?
         .keep_alive_while_idle(true)
         .http2_keep_alive_interval(Duration::from_secs(15))
         .keep_alive_timeout(Duration::from_secs(60))
         .http2_adaptive_window(true)
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(30)));
-
-    if let Ok(ca_path) = std::env::var("GRPC_TLS_CA") {
-        let ca_cert = std::fs::read_to_string(&ca_path)
-            .map_err(|e| format!("failed to read GRPC_TLS_CA at {}: {}", ca_path, e))?;
-        let ca = tonic::transport::Certificate::from_pem(ca_cert);
-
-        let mut tls_config = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(ca);
-
-        // Optional client cert for mTLS
-        if let (Ok(cert_path), Ok(key_path)) = (
-            std::env::var("GRPC_TLS_CERT"),
-            std::env::var("GRPC_TLS_KEY"),
-        ) {
-            let cert = std::fs::read_to_string(&cert_path)
-                .map_err(|e| format!("failed to read GRPC_TLS_CERT at {}: {}", cert_path, e))?;
-            let key = std::fs::read_to_string(&key_path)
-                .map_err(|e| format!("failed to read GRPC_TLS_KEY at {}: {}", key_path, e))?;
-            let identity = tonic::transport::Identity::from_pem(cert, key);
-            tls_config = tls_config.identity(identity);
-            log::info!("gRPC client mTLS enabled (presenting client cert)");
-        }
-
-        // Use the controller service name as the TLS domain for certificate verification.
-        // The addr is typically "service-name:port", so extract just the host.
-        let domain = addr.split(':').next().unwrap_or(addr);
-        tls_config = tls_config.domain_name(domain);
-
-        endpoint = endpoint.tls_config(tls_config)
-            .map_err(|e| format!("failed to configure gRPC client TLS: {}", e))?;
-        log::info!("gRPC client TLS enabled (verifying server cert)");
-    }
-    Ok(endpoint)
+    // The server certificate must name the host we dial.
+    let connector = portus_types::mtls::Connector::new(tls.client_config(), addr.rsplit_once(':').map_or(addr, |(host, _)| host))?;
+    Ok(GrpcEndpoint { endpoint, connector })
 }
 
+/// A gRPC endpoint whose TLS handshakes use the data plane's current
+/// certificate and CA bundle (renewals apply to every new connection).
+pub struct GrpcEndpoint {
+    pub(crate) endpoint: tonic::transport::Endpoint,
+    pub(crate) connector: portus_types::mtls::Connector,
+}
+
+impl GrpcEndpoint {
+    pub async fn connect(&self) -> Result<tonic::transport::Channel, tonic::transport::Error> {
+        self.endpoint.connect_with_connector(self.connector.clone()).await
+    }
+}
+
+/// Opens the config stream's channel: over mTLS in production, plain to a
+/// local fake controller in tests.
+trait Dial {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send;
+}
+
+impl Dial for GrpcEndpoint {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send {
+        self.connect()
+    }
+}
+
+#[cfg(test)]
+impl Dial for tonic::transport::Endpoint {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send {
+        self.connect()
+    }
+}
+
+/// When the certificate this data plane presents expires.
+static CERT_EXPIRY: std::sync::LazyLock<prometheus::IntGaugeVec> = std::sync::LazyLock::new(|| {
+    prometheus::register_int_gauge_vec!(
+        "portus_cert_expiry_timestamp_seconds",
+        "When the certificate this process presents expires (Unix seconds)",
+        &["cert"]
+    )
+    .expect("portus_cert_expiry_timestamp_seconds metric registration failed (duplicate?)")
+});
+
+/// This data plane's client TLS material, loaded on first successful use
+/// and re-read while it runs. A failed load is not remembered: the next
+/// connection attempt tries again (the Secret may not be mounted yet).
+fn client_tls() -> Result<Arc<portus_types::mtls::TlsMaterial>, String> {
+    static TLS: std::sync::Mutex<Option<Arc<portus_types::mtls::TlsMaterial>>> = std::sync::Mutex::new(None);
+    cache_success(&TLS, || {
+        let tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+        tls.spawn_reloader(|not_after| CERT_EXPIRY.with_label_values(&["client"]).set(not_after));
+        log::info!("gRPC client mTLS enabled (presenting this Gateway's data plane certificate)");
+        Ok(tls)
+    })
+}
+
+/// What `slot` holds, else the result of `load`, kept only when it succeeded.
+fn cache_success<T: Clone>(slot: &std::sync::Mutex<Option<T>>, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let mut held = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(value) = held.as_ref() {
+        return Ok(value.clone());
+    }
+    let value = load()?;
+    *held = Some(value.clone());
+    Ok(value)
+}
+
+/// Record a config (or heartbeat) as received at `now`. A clock before 1970
+/// is logged and leaves the last recorded time in place: 0 would read as a
+/// config received in 1970.
+fn record_config_time(metrics: &crate::metrics::ProxyMetrics, now: std::time::SystemTime) {
+    match now.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => metrics.config_last_update_timestamp.set(since.as_secs() as f64),
+        Err(e) => log::error!("system clock reads before 1970 ({e}); the last config time is not updated"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_stream(
+    endpoint: impl Dial,
     controller_addr: &str,
     state: &Arc<ProxyState>,
     readiness: &Readiness,
-    metrics: &Arc<crate::metrics::ProxyMetrics>,
+    metrics: &crate::metrics::ProxyMetrics,
     applied: &mut AppliedConfig,
+    cache: Option<&std::path::Path>,
+    first_config_wait: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::sync::atomic::Ordering;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let endpoint = grpc_client_endpoint(controller_addr)?;
-
     let mut client =
-        portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient::connect(endpoint)
-            .await?
+        portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient::new(endpoint.dial().await?)
             .max_decoding_message_size(64 * 1024 * 1024); // 64MB — compiled config can include TLS certs
 
     let node_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
@@ -2036,16 +2165,28 @@ async fn connect_and_stream(
 
     let mut stream = client.stream_config(request).await?.into_inner();
 
-    readiness.grpc_connected.store(true, Ordering::Release);
     metrics.grpc_stream_connected.set(1.0);
     log::info!("gRPC config stream connected to {}", controller_addr);
 
-    while let Some(config) = stream.message().await? {
+    // Heartbeats and the "no config yet" sentinel do not count: only a config.
+    let first_config_by = tokio::time::Instant::now() + first_config_wait;
+    loop {
+        let next = if readiness.config_received.load(std::sync::atomic::Ordering::Acquire) {
+            stream.message().await?
+        } else {
+            tokio::time::timeout_at(first_config_by, stream.message())
+                .await
+                .map_err(|_| NoConfigInTime(first_config_wait))??
+        };
+        let Some(config) = next else { break };
         // Skip version 0 — sentinel "no config yet" from watch channel initial value
         if config.version == 0 {
             log::debug!("skipping sentinel config (version 0)");
             continue;
         }
+
+        // The grant comes re-signed with every message, applied or not.
+        crate::ai::ledger::set_grant(&config.ledger_grant);
 
         match apply_decision(config.fingerprint, config.version, applied.fingerprint, applied.version) {
             ApplyDecision::Apply => {}
@@ -2054,13 +2195,7 @@ async fn connect_and_stream(
                     "heartbeat received (v{} fingerprint {:#x} already applied), skipping apply",
                     config.version, config.fingerprint
                 );
-                // Still update timestamp for staleness tracking
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-                readiness.last_config_time.store(now, Ordering::Release);
-                metrics.config_last_update_timestamp.set(now as f64);
+                record_config_time(metrics, std::time::SystemTime::now());
                 continue;
             }
             ApplyDecision::Stale => {
@@ -2113,24 +2248,24 @@ async fn connect_and_stream(
                 .with_label_values(&[group.service_name.as_str()])
                 .set(group.endpoints.len() as i64);
         }
+        // Cached before applying: apply_config zeroizes the credentials.
+        if let Some(path) = cache
+            && let Err(e) = crate::config_cache::save(path, &config)
+        {
+            log::warn!("could not cache config v{} at {}: {}; the cache is removed, so a container restart while the controller is away waits for it", version, path.display(), e);
+        }
         apply_config(config, state);
-        *applied = AppliedConfig { fingerprint, version };
+        *applied = AppliedConfig { fingerprint, version, from_stream: true };
 
         // Programmed ACK.
         if fingerprint != 0 {
             report_applied(&mut client, applied_report(&node_id, (&gateway_namespace, &gateway_name), *applied, None)).await;
         }
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        readiness.last_config_time.store(now, Ordering::Release);
-        metrics.config_last_update_timestamp.set(now as f64);
-        readiness.config_received.store(true, Ordering::Release);
+        record_config_time(metrics, std::time::SystemTime::now());
+        readiness.mark_configured();
     }
 
-    readiness.grpc_connected.store(false, Ordering::Release);
     metrics.grpc_stream_connected.set(0.0);
     Ok(())
 }
@@ -2153,6 +2288,26 @@ async fn report_applied(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed TLS load (Secret not mounted yet) is retried on the next
+    /// connection attempt; a good one is kept.
+    #[test]
+    fn only_a_successful_tls_load_is_kept() {
+        let slot = std::sync::Mutex::new(None);
+        assert!(cache_success(&slot, || Err::<u8, _>("not mounted yet".into())).is_err());
+        assert_eq!(cache_success(&slot, || Ok(7)), Ok(7), "retried after the failure");
+        assert_eq!(cache_success(&slot, || Err("must not be called".into())), Ok(7));
+    }
+
+    #[test]
+    fn a_clock_before_1970_keeps_the_last_config_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let metrics = crate::metrics::shared_metrics();
+        record_config_time(metrics, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        assert_eq!(metrics.config_last_update_timestamp.get(), 1_700_000_000.0);
+        record_config_time(metrics, UNIX_EPOCH - Duration::from_secs(5));
+        assert_eq!(metrics.config_last_update_timestamp.get(), 1_700_000_000.0, "not reset to 0");
+    }
 
     #[test]
     fn parse_client_cert_key_tells_missing_from_malformed_pem() {
@@ -2271,6 +2426,220 @@ mod tests {
             out.extend(b.exact.keys().cloned());
         }
         out
+    }
+
+    #[test]
+    fn a_cached_config_is_served_when_the_controller_is_unreachable() {
+        let dir = std::env::temp_dir().join(format!("portus-serve-cached-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.pb");
+        let state = empty_proxy_state();
+        let readiness = Readiness::default();
+        assert!(serve_cached(&path, &state, &readiness).is_none(), "no cache, nothing served");
+        assert!(!readiness.is_ready());
+
+        let cached = portus_types::CompiledConfig {
+            version: 7,
+            fingerprint: 0xfeed,
+            schema_version: "1.0.0".into(),
+            routes: vec![RouteConfig {
+                host: "cached.example.com".into(),
+                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                service_name: "backend".into(),
+                port: 8080,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::config_cache::save(&path, &cached).expect("save");
+        let applied = serve_cached(&path, &state, &readiness).expect("the cached config is served");
+        assert_eq!((applied.version, applied.fingerprint), (7, 0xfeed), "reported on the next connect");
+        assert!(readiness.is_ready());
+        assert!(snapshot_flat_exact(&state.snapshot.load()).contains(&"cached.example.com".to_string()));
+    }
+
+    /// A controller that answers every StreamConfig as `behaviour` says.
+    #[derive(Clone, Copy)]
+    enum FakeController {
+        Refuse(tonic::Code),
+        /// Opens the stream, sends the "no config yet" sentinel, then nothing.
+        Silent,
+        /// Sends one config for `live.example.com`, then ends the stream.
+        Serve,
+    }
+
+    #[tonic::async_trait]
+    impl portus_types::proto::portus::config::v1::config_distribution_server::ConfigDistribution for FakeController {
+        type StreamConfigStream =
+            std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<CompiledConfig, tonic::Status>> + Send>>;
+
+        async fn stream_config(
+            &self,
+            _: tonic::Request<portus_types::ConfigRequest>,
+        ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+            match *self {
+                FakeController::Refuse(code) => Err(tonic::Status::new(code, "not this data plane")),
+                FakeController::Silent => {
+                    let sentinel = tokio_stream::once(Ok(CompiledConfig::default()));
+                    Ok(tonic::Response::new(Box::pin(tokio_stream::StreamExt::chain(sentinel, tokio_stream::pending()))))
+                }
+                FakeController::Serve => {
+                    let live = CompiledConfig {
+                        version: 9,
+                        fingerprint: 0xbeef,
+                        schema_version: "1.0.0".into(),
+                        routes: vec![RouteConfig {
+                            host: "live.example.com".into(),
+                            paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                            service_name: "backend".into(),
+                            port: 8080,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    Ok(tonic::Response::new(Box::pin(tokio_stream::once(Ok(live)))))
+                }
+            }
+        }
+
+        async fn report_applied(
+            &self,
+            _: tonic::Request<portus_types::AppliedReport>,
+        ) -> Result<tonic::Response<portus_types::AppliedAck>, tonic::Status> {
+            Ok(tonic::Response::new(portus_types::AppliedAck::default()))
+        }
+    }
+
+    /// Serve `fake` on a local port; returns the endpoint for it.
+    async fn serve_fake(fake: FakeController) -> tonic::transport::Endpoint {
+        let incoming = tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = incoming.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(portus_types::proto::portus::config::v1::config_distribution_server::ConfigDistributionServer::new(fake))
+                .serve_with_incoming(incoming),
+        );
+        tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap()
+    }
+
+    /// A cache file under a fresh directory holding a config for `host`.
+    fn cache_with(name: &str, host: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("portus-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.pb");
+        let cached = portus_types::CompiledConfig {
+            version: 7,
+            fingerprint: 0xfeed,
+            schema_version: "1.0.0".into(),
+            routes: vec![RouteConfig {
+                host: host.into(),
+                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                service_name: "backend".into(),
+                port: 8080,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::config_cache::save(&path, &cached).expect("save");
+        path
+    }
+
+    #[tokio::test]
+    async fn stream_failures_are_classified_for_the_cache() {
+        let transport = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect().await.expect_err("nothing listens on port 1");
+        let cases: [(Box<dyn std::error::Error + Send + Sync>, StreamFailure); 8] = [
+            (Box::new(transport), StreamFailure::Unreachable),
+            (Box::new(tonic::Status::unavailable("down")), StreamFailure::Unreachable),
+            (Box::new(NoConfigInTime(Duration::from_secs(10))), StreamFailure::Unreachable),
+            (Box::new(tonic::Status::permission_denied("no")), StreamFailure::Refused),
+            (Box::new(tonic::Status::unauthenticated("no")), StreamFailure::Refused),
+            (Box::new(tonic::Status::invalid_argument("bad request")), StreamFailure::Other),
+            (Box::new(tonic::Status::unknown("h2 protocol error")), StreamFailure::Other),
+            ("gRPC TLS is required".into(), StreamFailure::Other),
+        ];
+        for (e, want) in cases {
+            assert_eq!(classify(e.as_ref()), want, "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusing_controller_never_gets_the_cache_served_and_the_loop_ends() {
+        for code in [tonic::Code::PermissionDenied, tonic::Code::Unauthenticated] {
+            let endpoint = serve_fake(FakeController::Refuse(code)).await;
+            let path = cache_with(&format!("refused-{code:?}"), "cached.example.com");
+            let state = Arc::new(empty_proxy_state());
+            let readiness = Readiness::default();
+            let refused = tokio::time::timeout(
+                Duration::from_secs(5),
+                stream_until_refused("fake", || Ok(endpoint.clone()), &state, &readiness, crate::metrics::shared_metrics(), Some(&path), Duration::from_secs(10)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{code:?}: the loop ends on a refusal"));
+            assert!(refused.contains("refused this data plane"), "{code:?}: {refused}");
+            assert!(!readiness.is_ready(), "{code:?}: the cache is not served");
+            assert!(!path.exists(), "{code:?}: the cache is deleted, so a later restart cannot serve it either");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_ends_only_a_data_plane_without_config_from_the_stream() {
+        // (what the controller does first, whether the loop must end on the refusal that follows)
+        for (first, ends) in [(FakeController::Serve, false), (FakeController::Refuse(tonic::Code::Unavailable), true)] {
+            let first = serve_fake(first).await;
+            let refusing = serve_fake(FakeController::Refuse(tonic::Code::PermissionDenied)).await;
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let endpoint = || Ok(if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { first.clone() } else { refusing.clone() });
+            let path = cache_with(&format!("refused-after-{ends}"), "cached.example.com");
+            let state = Arc::new(empty_proxy_state());
+            let readiness = Readiness::default();
+            let metrics = crate::metrics::shared_metrics();
+            let refusals = metrics.watcher_errors_total.with_label_values(&["grpc_config_refused"]);
+            let before = refusals.get();
+            let result = tokio::time::timeout(
+                Duration::from_secs(4),
+                stream_until_refused("fake", endpoint, &state, &readiness, metrics, Some(&path), Duration::from_secs(10)),
+            )
+            .await;
+            assert!(refusals.get() > before, "ends={ends}: the refusal is counted");
+            if ends {
+                assert!(result.expect("a data plane serving only the cache stops on a refusal").contains("refused"));
+                assert!(!path.exists(), "and deletes the cache");
+            } else {
+                assert!(result.is_err(), "a data plane with config from the stream keeps retrying");
+                assert!(readiness.is_ready(), "and stays Ready");
+                assert!(snapshot_flat_exact(&state.snapshot.load()).contains(&"live.example.com".to_string()), "serving the stream's config");
+                assert!(path.exists(), "its cache is kept");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_or_silent_controller_gets_the_cache_served() {
+        // (controller, first-config wait, cache served no sooner than)
+        let cases = [
+            (FakeController::Refuse(tonic::Code::Unavailable), Duration::from_secs(10), Duration::ZERO),
+            (FakeController::Silent, Duration::from_millis(300), Duration::from_millis(300)),
+        ];
+        for (i, (fake, wait, not_before)) in cases.into_iter().enumerate() {
+            let endpoint = serve_fake(fake).await;
+            let path = cache_with(&format!("fallback-{i}"), "cached.example.com");
+            let state = Arc::new(empty_proxy_state());
+            let readiness = Arc::new(Readiness::default());
+            let started = tokio::time::Instant::now();
+            let task = {
+                let (state, readiness, path) = (state.clone(), readiness.clone(), path.clone());
+                tokio::spawn(async move {
+                    stream_until_refused("fake", || Ok(endpoint.clone()), &state, &readiness, crate::metrics::shared_metrics(), Some(&path), wait).await
+                })
+            };
+            while !readiness.is_ready() && started.elapsed() < Duration::from_secs(3) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            task.abort();
+            assert!(readiness.is_ready(), "case {i}: the cached config is served");
+            assert!(started.elapsed() >= not_before, "case {i}: served after {:?}, not before {not_before:?}", started.elapsed());
+            assert!(snapshot_flat_exact(&state.snapshot.load()).contains(&"cached.example.com".to_string()), "case {i}");
+        }
     }
 
     fn empty_proxy_state() -> ProxyState {
@@ -2584,7 +2953,7 @@ mod tests {
         let first_rl = first_map
             .get("api.example.com")
             .unwrap()
-            .rules[0]
+            .rules()[0]
             .rate_limiter
             .as_ref()
             .unwrap()
@@ -2596,7 +2965,7 @@ mod tests {
         let second_rl = second_map
             .get("api.example.com")
             .unwrap()
-            .rules[0]
+            .rules()[0]
             .rate_limiter
             .as_ref()
             .unwrap()
@@ -2725,7 +3094,7 @@ mod tests {
 
     #[test]
     fn a_refused_config_is_reported_with_the_config_still_serving() {
-        let applied = AppliedConfig { fingerprint: 0xaa, version: 3 };
+        let applied = AppliedConfig { fingerprint: 0xaa, version: 3, from_stream: true };
         let r = applied_report("dp-1", ("ns", "gw"), applied, Some((0xbb, "listener[0] (http): port is 0")));
         assert_eq!((r.fingerprint, r.version, r.refused_fingerprint, r.refused_reason.as_str()), (0xaa, 3, 0xbb, "listener[0] (http): port is 0"));
         assert_eq!((r.node_id.as_str(), r.gateway_namespace.as_str(), r.gateway_name.as_str()), ("dp-1", "ns", "gw"));
@@ -2797,7 +3166,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.header_matches.len(), 1);
         assert_eq!(route.header_matches[0].name.as_str(), "x-api-key");
@@ -2821,7 +3190,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.method_match, Some(http::Method::POST));
     }
@@ -2850,7 +3219,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("old.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.has_redirect());
         let redir = route.redirect.as_ref().unwrap();
@@ -2977,7 +3346,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.url_rewrite.is_some());
         let rw = route.url_rewrite.as_ref().unwrap();
@@ -3007,7 +3376,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.query_param_matches.len(), 1);
         assert_eq!(route.query_param_matches[0].name, "version");
@@ -3036,7 +3405,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("grpc.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         // gRPC service/method selection is compiled into the path rule by the
         // controller; the dataplane only needs to know the backend speaks gRPC.
@@ -3060,7 +3429,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.listener_name.as_ref(), "http-listener");
     }
@@ -5325,7 +5694,7 @@ mod tests {
 
         let (route_map, _, _) = build_routes(routes);
         let hr = route_map.get("example.com").unwrap();
-        let route = &hr.rules[0];
+        let route = &hr.rules()[0];
 
         assert_eq!(route.request_headers_add.len(), 1, "should have 1 add header");
         assert_eq!(route.request_headers_add[0].0.as_str(), "x-added");
@@ -6066,7 +6435,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("secure.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.ip_allow_cidrs.len(), 1);
         assert_eq!(route.ip_deny_cidrs.len(), 1);
@@ -6097,7 +6466,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.max_request_body_bytes, 1048576);
     }
@@ -6119,7 +6488,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.retry_on.len(), 2);
         assert_eq!(route.retry_on[0], "5xx");
@@ -6140,7 +6509,7 @@ mod tests {
             ..Default::default()
         }];
         let (result, _, _) = build_route_map_from_proto(&routes, HashMap::new(), &HashMap::new(), &HashMap::new());
-        let route = &result.get("retry.example.com").unwrap().rules[0];
+        let route = &result.get("retry.example.com").unwrap().rules()[0];
         assert_eq!(route.max_retries, 2);
         assert_eq!(*route.retry_codes, vec![500u16, 502, 503, 504], "out-of-range codes are dropped");
     }
@@ -6161,7 +6530,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.ip_allow_cidrs.is_empty(), "ip_allow_cidrs should be empty by default");
         assert!(route.ip_deny_cidrs.is_empty(), "ip_deny_cidrs should be empty by default");
@@ -6804,6 +7173,7 @@ mod tests {
                         portus_types::JwtClaimHeader { claim: "sub".to_string(), header: "X-User".to_string() },
                         portus_types::JwtClaimHeader { claim: "bad".to_string(), header: "not a header".to_string() },
                     ],
+                    key_set: "default https://dex.example.com ".to_string(),
                 }],
             })),
         };
@@ -6812,21 +7182,22 @@ mod tests {
             version: 1,
             routes: vec![RouteConfig { auth: Some(auth), ..backend_route("gw", "api", 80) }],
             issuer_keys: vec![
-                portus_types::IssuerKeys { issuer: "https://dex.example.com".to_string(), jwks_json: jwks, ..Default::default() },
-                portus_types::IssuerKeys { issuer: "https://down.example.com".to_string(), jwks_json: String::new(), ..Default::default() },
+                portus_types::IssuerKeys { issuer: "https://dex.example.com".to_string(), jwks_json: jwks, key_set: "default https://dex.example.com ".to_string(), ..Default::default() },
+                portus_types::IssuerKeys { issuer: "https://down.example.com".to_string(), jwks_json: String::new(), key_set: "default https://down.example.com ".to_string(), ..Default::default() },
             ],
             ..Default::default()
         };
         apply_config(config, &state);
         let snap = state.snapshot.load();
-        assert_eq!(snap.jwks.issuer_count(), 1, "an issuer the controller could not fetch has no keys");
+        assert!(snap.jwks.fingerprint("default https://down.example.com ").is_none(), "an issuer the controller could not fetch has no keys");
+        assert!(snap.jwks.fingerprint("default https://dex.example.com ").is_some(), "keys are found by key set");
         let routes: Vec<&PathRoute> = snap
             .listeners_by_port
             .values()
             .flatten()
             .chain(snap.any_port_listeners.iter())
             .flat_map(|b| b.exact.values().chain(b.catch_all.iter()))
-            .flat_map(|hr| hr.rules.iter().chain(hr.exact_map.values().flatten()).chain(hr.catch_all.iter()))
+            .flat_map(|hr| hr.rules().iter().chain(hr.exact_map.values().flatten()).chain(hr.catch_all.iter()))
             .collect();
         let jwt = routes
             .iter()
