@@ -8,7 +8,7 @@ metadata:
   name: github-mcp
   namespace: tools
 spec:
-  kind: mcp
+  type: mcp
   url: http://github-mcp.tools.svc.cluster.local:3001
 ---
 apiVersion: portus-gateway.dev/v1beta1

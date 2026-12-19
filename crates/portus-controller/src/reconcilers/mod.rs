@@ -16,6 +16,7 @@ pub mod endpointslice;
 pub mod ext_auth_policy;
 pub mod gateway;
 pub mod gateway_class;
+pub mod gateway_parameters;
 pub mod grpc_route;
 pub mod health_check_policy;
 pub mod http_route;

@@ -372,7 +372,7 @@ async fn snapshot(c: &impl GenericClient, version: u64) -> R<KeySnapshot> {
             labels: keys::labels_from(r.get(9)).into_iter().collect(),
         })
         .collect();
-    Ok(KeySnapshot { version, keys, issuers: Vec::new() })
+    Ok(KeySnapshot { version, keys })
 }
 
 /// How often a policy row is rewritten while its shape stays the same, so
@@ -685,10 +685,6 @@ impl Store for Postgres {
 
     async fn key_snapshot(&self, version: u64) -> R<KeySnapshot> {
         snapshot(&self.conn().await?, version).await
-    }
-
-    async fn bump_key_version(&self) -> R<u64> {
-        bump_key_version(&self.conn().await?).await
     }
 
     async fn sync_spend(&self, once: Option<(String, String)>, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>> {

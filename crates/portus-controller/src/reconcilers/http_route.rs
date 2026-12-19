@@ -80,7 +80,7 @@ pub(crate) fn bind_to_parents(
         // For ListenerSet parents: resolve via store.listener_sets. The
         // ListenerSet must be accepted (its parent Gateway must exist and
         // allow attachment) for routes to bind.
-        let (gw_namespace, gw_name, gw_listeners, gw_ns_for_allowedroutes, parent_accepted_reject) =
+        let (gw_namespace, gw_name, gw_listeners) =
             if parent_kind == ParentKind::ListenerSet {
                 let ls = match store.listener_sets.get(&parent_key) {
                     Some(ls) => ls.clone(),
@@ -111,17 +111,7 @@ pub(crate) fn bind_to_parents(
                     });
                     continue;
                 }
-                // The ListenerSet's parent Gateway is the namespace owner for
-                // allowedRoutes checks. Look it up for its namespace (in case
-                // ls.parent_gateway's namespace differs from route namespace).
-                let gw_namespace = ls.parent_gateway.namespace.clone();
-                (
-                    ls.namespace.clone(),
-                    ls.name.clone(),
-                    ls.listeners.clone(),
-                    gw_namespace,
-                    None::<String>,
-                )
+                (ls.namespace.clone(), ls.name.clone(), ls.listeners.clone())
             } else {
                 let gw = match store.gateways.get(&parent_key) {
                     Some(gw) => gw.clone(),
@@ -139,15 +129,8 @@ pub(crate) fn bind_to_parents(
                         continue;
                     }
                 };
-                (
-                    gw.namespace.clone(),
-                    gw.name.clone(),
-                    gw.listeners.clone(),
-                    gw.namespace.clone(),
-                    None,
-                )
+                (gw.namespace.clone(), gw.name.clone(), gw.listeners.clone())
             };
-        let _ = parent_accepted_reject;
 
         // Build a Gateway-shaped view so existing matching logic below applies.
         let gw = crate::store::GatewayState {
@@ -158,7 +141,6 @@ pub(crate) fn bind_to_parents(
             allowed_listener_namespaces_from: None,
             allowed_listener_match_labels: Vec::new(),
         };
-        let _ = gw_ns_for_allowedroutes;
 
         // Determine which listeners to check based on sectionName and port
         let listeners_to_check: Vec<_> = if let Some(ref section) = pref.section_name {

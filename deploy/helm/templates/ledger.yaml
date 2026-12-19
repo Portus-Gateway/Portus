@@ -111,7 +111,9 @@ spec:
               protocol: TCP
           env:
             - name: RUST_LOG
-              value: {{ .Values.controller.logLevel }}
+              value: {{ .Values.aiGateway.ledger.logLevel | quote }}
+            - name: LOG_FORMAT
+              value: {{ .Values.logFormat | quote }}
             - name: LEDGER_GRPC_ADDR
               value: "0.0.0.0:{{ .Values.aiGateway.ledger.grpcPort }}"
             - name: LEDGER_HTTP_ADDR
@@ -158,25 +160,23 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- with .Values.aiGateway.jwt }}
-            {{- with .issuers }}
-            - name: LEDGER_JWT_ISSUERS
-              value: {{ join "," . | quote }}
-            {{- end }}
-            {{- end }}
             - name: LEDGER_ADMIN_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "portus-gateway.ledgerAdminSecretName" . }}
                   key: token
-            {{- if .Values.grpcTls.enabled }}
+            - name: GRPC_MAX_HANDSHAKES_PER_ADDRESS
+              value: {{ .Values.grpcTls.maxHandshakesPerAddress | int | quote }}
+            # Ledger grants count only when signed by a certificate naming
+            # the controller as the dataplanes dial it.
+            - name: PORTUS_GRANT_SIGNER
+              value: {{ regexReplaceAll ":[0-9]+$" (.Values.dataplane.controllerUrl | default (printf "%s.%s" (include "portus-gateway.controllerServiceName" .) .Release.Namespace)) "" | quote }}
             - name: GRPC_TLS_CERT
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY
               value: /etc/grpc-tls/tls.key
             - name: GRPC_TLS_CA
               value: /etc/grpc-tls/ca.crt
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -207,11 +207,9 @@ spec:
               mountPath: /etc/portus-ledger/postgres-ca
               readOnly: true
             {{- end }}
-            {{- if .Values.grpcTls.enabled }}
             - name: grpc-tls
               mountPath: /etc/grpc-tls
               readOnly: true
-            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -228,11 +226,13 @@ spec:
               - key: {{ $pgCA.key | default "ca.crt" }}
                 path: ca.crt
         {{- end }}
-        {{- if .Values.grpcTls.enabled }}
         - name: grpc-tls
           secret:
             secretName: {{ include "portus-gateway.grpcTlsSecretName" . }}
-        {{- end }}
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
       {{- if gt $replicas 1 }}
       # Replicas on different nodes where the cluster has them, so losing a
       # node does not take every replica; preferred, so one node still fits all.

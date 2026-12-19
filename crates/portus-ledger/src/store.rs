@@ -97,8 +97,6 @@ pub trait Store: Send + Sync {
     async fn key_version(&self) -> R<u64>;
     /// The live keys at `version`.
     async fn key_snapshot(&self, version: u64) -> R<KeySnapshot>;
-    /// Move the version with no key change (the OAuth issuers' keys changed).
-    async fn bump_key_version(&self) -> R<u64>;
 
     /// Add each subject's delta to its window's counter and return the new
     /// totals, in order; `None` for an unknown window. With events on, a
@@ -874,10 +872,6 @@ impl Store for Sqlite {
         self.light(move |c| keys::snapshot(c, version)).await
     }
 
-    async fn bump_key_version(&self) -> R<u64> {
-        self.write(|c, _| bump_key_version(c)).await
-    }
-
     async fn sync_spend(&self, once: Option<(String, String)>, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>> {
         self.write(move |c, events| {
             let thresholds = events.map(|e| e.thresholds.as_slice()).unwrap_or(&[]);
@@ -1127,8 +1121,6 @@ mod tests {
         assert_eq!(store.key_version().await.unwrap(), v3);
         assert_eq!(store.expire_keys(exp).await.unwrap(), 1);
         assert!(store.key_version().await.unwrap() > v3, "an expiry moves the version");
-        let v4 = store.bump_key_version().await.unwrap();
-        assert!(v4 > v3, "a bump with no key change (new JWKS) moves it too");
         let listed = store.list_keys().await.unwrap();
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|k| k.revoked_unix_micros.is_some()));
@@ -1589,7 +1581,6 @@ mod tests {
         let store = Sqlite::open(&path, None).unwrap();
         let v = store.key_version().await.unwrap();
         assert!(v > 1, "a restart keeps the version");
-        assert!(store.bump_key_version().await.unwrap() > v);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

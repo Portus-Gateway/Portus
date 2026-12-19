@@ -352,7 +352,7 @@ impl Reservation {
             Unit::Tokens => tokens.map_or(0, |t| u64::from(t.input) + u64::from(t.output) + u64::from(t.cache_read) + u64::from(t.cache_creation)),
             Unit::Calls => 1,
         };
-        let _ = self.counter.reserved.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(self.estimate)));
+        self.counter.reserved.update(Ordering::Relaxed, Ordering::Relaxed, |v| v.saturating_sub(self.estimate));
         self.counter.unsynced_spent.fetch_add(actual, Ordering::Relaxed);
     }
 
@@ -708,7 +708,7 @@ async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<Vec<Sync
             continue;
         }
         let request = SyncBatch { node: node.clone(), subjects: sync.subjects.clone(), sync_id: sync.id.clone() };
-        let result = super::ledger::within(c.sync_all(request)).await;
+        let result = super::ledger::within(c.sync_all(super::ledger::with_grant(request))).await;
         let now = now_micros();
         match result {
             Ok(resp) => {
@@ -1035,10 +1035,6 @@ mod tests {
         }
     }
 
-    fn plain_text(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?)
-    }
-
     /// A ledger that takes connections and never speaks (a frozen replica):
     /// its address and the connections it has taken.
     async fn black_hole() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -1079,11 +1075,11 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(Silent);
-            tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+            tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::ai::ledger::test_ledger::incoming(listener)));
             addr
         };
         for (case, addr) in [("no handshake", black_hole().await.0), ("no answer", silent)] {
-            let budgets = Budgets::start_with(addr, "pod".into(), plain_text);
+            let budgets = Budgets::start_with(addr, "pod".into(), crate::ai::ledger::test_ledger::endpoint);
             let p = policy(1_000);
             let subject: Arc<str> = Arc::from("key-1");
             assert_eq!(budgets.check(&p, &subject, 10, now_micros()), Verdict::Unknown);
@@ -1114,8 +1110,8 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let ledger = FakeLedger::default();
         let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(ledger.clone());
-        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
-        let budgets = Budgets::start_with(addr, "pod".into(), plain_text);
+        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::ai::ledger::test_ledger::incoming(listener)));
+        let budgets = Budgets::start_with(addr, "pod".into(), crate::ai::ledger::test_ledger::endpoint);
         let p = policy(1_000_000);
         let now = now_micros();
         let subjects: Vec<Arc<str>> = (0..50).map(|i| Arc::from(format!("key-{i}"))).collect();
@@ -1194,8 +1190,8 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let ledger = LosesFirstAck::default();
         let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(ledger.clone());
-        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
-        let budgets = Budgets::start_with(addr, "pod".into(), plain_text);
+        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::ai::ledger::test_ledger::incoming(listener)));
+        let budgets = Budgets::start_with(addr, "pod".into(), crate::ai::ledger::test_ledger::endpoint);
         let p = policy(1_000);
         let subject: Arc<str> = Arc::from("key-1");
         let now = now_micros();

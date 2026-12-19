@@ -24,12 +24,14 @@
 //!   certificate verified against it) or `LEDGER_POSTGRES_PLAINTEXT=true`.
 //! - `LEDGER_RETENTION` (default `90d`): usage rows older than this many
 //!   days are deleted, once at start and then daily.
-//! - `GRPC_TLS_CERT`, `GRPC_TLS_KEY`: serve TLS; with `GRPC_TLS_CA` require
-//!   client certificates (the data planes present the config-stream cert).
+//! - `GRPC_TLS_CA`, `GRPC_TLS_CERT`, `GRPC_TLS_KEY` (required): serve mutual
+//!   TLS and accept only data plane certificates (a URI SAN naming a
+//!   Gateway); the files are re-read while the ledger runs. A data plane
+//!   touches only its own namespace's budgets and those its controller-signed
+//!   grant names.
 
 mod budget;
 mod events;
-mod jwks;
 mod keys;
 mod store;
 
@@ -67,14 +69,21 @@ struct Stats {
     events_delivered: AtomicU64,
     events_failed: AtomicU64,
     events_dropped: AtomicU64,
-    /// Sum of the data planes' own drop counters, as last reported per node.
-    dataplane_dropped: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Usage rows dropped because they lie outside the reporter's scope.
+    out_of_scope: AtomicU64,
+    /// The data planes' own drop counters, as last reported, per Gateway and
+    /// node (the node name is the client's: at most MAX_NODES_PER_GATEWAY).
+    dataplane_dropped: std::sync::Mutex<std::collections::HashMap<(String, String), std::collections::HashMap<String, u64>>>,
     /// Usage rows and undelivered events at the last count, or [`UNCOUNTED`].
     stored: AtomicU64,
     pending: AtomicU64,
     /// Times the stored key version was found below the one held.
     key_version_regressions: AtomicU64,
 }
+
+/// Node names tracked per Gateway for `dataplane_dropped`, as the controller
+/// bounds the node ids it tracks.
+const MAX_NODES_PER_GATEWAY: usize = 256;
 
 /// A count not taken yet, or whose last attempt failed: left out of
 /// `/metrics` rather than shown as 0.
@@ -94,6 +103,7 @@ impl Default for Stats {
             events_delivered: AtomicU64::new(0),
             events_failed: AtomicU64::new(0),
             events_dropped: AtomicU64::new(0),
+            out_of_scope: AtomicU64::new(0),
             dataplane_dropped: std::sync::Mutex::default(),
             stored: AtomicU64::new(UNCOUNTED),
             pending: AtomicU64::new(UNCOUNTED),
@@ -119,8 +129,6 @@ struct Shared {
     admin_token: Option<String>,
     /// Serve the usage reads without the admin token.
     open_reads: bool,
-    /// OAuth issuers' JWKS as last fetched, attached to every key snapshot.
-    jwks: std::sync::Mutex<Vec<portus_types::proto::portus::ledger::v1::JwksEntry>>,
     /// Where shutdown has got to: key streams end and readiness fails from
     /// `Draining`, servers stop at `Closing`.
     phase: watch::Sender<Phase>,
@@ -177,7 +185,6 @@ impl Shared {
             keys: watch::channel(Arc::new(initial)).0,
             admin_token,
             open_reads,
-            jwks: std::sync::Mutex::new(Vec::new()),
             phase: watch::channel(Phase::Serving).0,
             key_refresh_failures: std::sync::atomic::AtomicU32::new(0),
             keys_cut: watch::channel(false).0,
@@ -228,10 +235,6 @@ impl Shared {
         let _ = rx.wait_for(|p| *p >= phase).await;
     }
 
-    fn issuers(&self) -> Vec<portus_types::proto::portus::ledger::v1::JwksEntry> {
-        self.jwks.lock().map(|j| j.clone()).unwrap_or_default()
-    }
-
     /// Publish the stored key snapshot if its version is newer than the
     /// one this replica holds: a change made here or on another replica.
     /// Every key change stores its version in the same write, so a failed
@@ -249,8 +252,7 @@ impl Shared {
         if version <= held {
             return Ok(());
         }
-        let mut snapshot = self.store.key_snapshot(version).await?;
-        snapshot.issuers = self.issuers();
+        let snapshot = self.store.key_snapshot(version).await?;
         // send_if_modified also updates the value with no data plane
         // connected (`send` would not); only a newer version replaces, so two
         // refreshes racing never put an older snapshot back.
@@ -263,7 +265,7 @@ impl Shared {
         });
         if newer {
             let current = self.keys.borrow();
-            log::info!("key snapshot v{}: {} live keys, {} OAuth issuers", current.version, current.keys.len(), current.issuers.len());
+            log::info!("key snapshot v{}: {} live keys", current.version, current.keys.len());
         }
         Ok(())
     }
@@ -286,16 +288,131 @@ fn status(what: &str, e: &StoreError) -> Status {
     }
 }
 
-struct Ingest(Arc<Shared>);
+/// Which namespaces' policies and usage a data plane's call may touch: its
+/// Gateway's own, plus those a controller-signed grant (metadata
+/// [`portus_types::mtls::GRANT_METADATA`]) gives that Gateway. No grant, or
+/// one that does not verify, leaves the own namespace only.
+struct Scope {
+    gateway: (String, String),
+    namespaces: std::collections::BTreeSet<String>,
+    /// Host patterns of the Gateway's AI routes, from its grant ("*" any,
+    /// "*.example.com" a wildcard); none without a valid grant.
+    hosts: Vec<String>,
+}
+
+/// `host` (a request Host, port removed) matches route host `pattern`:
+/// "*" any, "*.example.com" any name under example.com, else exactly.
+fn host_matches(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix('*') {
+        Some("") => true,
+        Some(suffix) => suffix.starts_with('.') && host.len() > suffix.len() && host.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()),
+        None => pattern.eq_ignore_ascii_case(host),
+    }
+}
+
+static GRANT_LOG: portus_types::mtls::LogLimit = portus_types::mtls::LogLimit::new(std::time::Duration::from_secs(10));
+static REFUSED_LOG: portus_types::mtls::LogLimit = portus_types::mtls::LogLimit::new(std::time::Duration::from_secs(10));
+
+impl Scope {
+    fn of<T>(request: &Request<T>, grants: &Grants) -> Result<Self, Status> {
+        let gateway = portus_types::mtls::peer_gateway(request)?;
+        let mut namespaces = std::collections::BTreeSet::from([gateway.0.clone()]);
+        let mut hosts = Vec::new();
+        if let Some(grant) = request.metadata().get_bin(portus_types::mtls::GRANT_METADATA) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let granted = grant.to_bytes().map_err(|e| e.to_string()).and_then(|g| grants.tls.verify_grant(&g, &gateway, &grants.signer, now));
+            match granted {
+                Ok(granted) => {
+                    namespaces.extend(granted.namespaces);
+                    hosts = granted.hosts;
+                }
+                Err(e) => {
+                    if let Some(held) = GRANT_LOG.allow() {
+                        log::warn!("ignoring the ledger grant of Gateway {}/{}: {e}; its own namespace only ({held} similar lines held back)", gateway.0, gateway.1);
+                    }
+                }
+            }
+        }
+        Ok(Self { gateway, namespaces, hosts })
+    }
+
+    /// A usage row this Gateway may report: on one of its AI routes' hosts,
+    /// for a key that exists with the row's tenant (key_id 0: an OAuth
+    /// subject, which the ledger has no record of), and, for a refusal whose
+    /// `rule` names an AIUsagePolicy (else "key"/"jwt"), in its scope.
+    /// It can still put usage of a real key on its own routes.
+    fn keeps(&self, row: &portus_types::proto::portus::ledger::v1::UsageRecord, tenants: &std::collections::HashMap<u64, &str>) -> bool {
+        let host = row.route_host.rsplit_once(':').map_or(row.route_host.as_str(), |(h, _)| h);
+        let on_my_routes = !host.is_empty() && self.hosts.iter().any(|p| host_matches(p, host));
+        let key_ok = row.key_id == 0 || tenants.get(&row.key_id).is_some_and(|t| *t == row.tenant);
+        on_my_routes && key_ok && (!row.rule.contains('/') || self.allows(&row.rule))
+    }
+
+    fn allows(&self, what: &str) -> bool {
+        self.namespaces.contains(what.split_once('/').map_or("", |(ns, _)| ns))
+    }
+
+    /// `what` (an AIUsagePolicy's namespace/name) is in a namespace this
+    /// call may touch.
+    fn allow(&self, what: &str) -> Result<(), Status> {
+        if self.allows(what) {
+            return Ok(());
+        }
+        let (ns, name) = &self.gateway;
+        if let Some(held) = REFUSED_LOG.allow() {
+            log::warn!("refused Gateway {ns}/{name} touching {what}, outside the namespaces it may use ({held} similar refusals held back)");
+        }
+        Err(Status::permission_denied(format!(
+            "Gateway {ns}/{name} may use the budgets of namespaces {:?}, not {what}: an AIRoute in that namespace must attach to this Gateway",
+            self.namespaces
+        )))
+    }
+}
+
+/// Shortest key `POST /v1/keys` imports: 128 bits as hex.
+const MIN_IMPORTED_KEY_LEN: usize = 32;
+
+/// What a grant is checked against: the CA bundle (the ledger's TLS
+/// material) and the DNS name the signing certificate must carry, the
+/// controller's (`PORTUS_GRANT_SIGNER`).
+struct Grants {
+    tls: Arc<portus_types::mtls::TlsMaterial>,
+    signer: String,
+}
+
+struct Ingest(Arc<Shared>, Arc<Grants>);
 
 #[tonic::async_trait]
 impl LedgerIngest for Ingest {
     async fn report(&self, request: Request<UsageBatch>) -> Result<tonic::Response<ReportAck>, Status> {
-        let batch = request.into_inner();
-        let n = batch.records.len();
-        if let Ok(mut m) = self.0.stats.dataplane_dropped.lock() {
-            m.insert(batch.node.clone(), batch.dropped_total);
+        let scope = Scope::of(&request, &self.1)?;
+        let mut batch = request.into_inner();
+        // Out-of-scope rows are dropped one by one, never the batch: the data
+        // plane retries a refused batch, so one bad row would stall the rest.
+        let before = batch.records.len();
+        let keys = self.0.keys.borrow().clone();
+        let tenants: std::collections::HashMap<u64, &str> = keys.keys.iter().map(|k| (k.id, k.tenant.as_str())).collect();
+        batch.records.retain(|r| scope.keeps(r, &tenants));
+        let dropped = before - batch.records.len();
+        if dropped > 0 {
+            self.0.stats.out_of_scope.fetch_add(dropped as u64, Ordering::Relaxed);
+            let (ns, name) = &scope.gateway;
+            if let Some(held) = REFUSED_LOG.allow() {
+                log::warn!("dropped {dropped} usage rows from Gateway {ns}/{name}: a host not on its AI routes, an unknown key or one of another tenant, or a budget outside the namespaces it may use ({held} similar refusals held back)");
+            }
         }
+        if let Ok(mut m) = self.0.stats.dataplane_dropped.lock() {
+            let nodes = m.entry(scope.gateway.clone()).or_default();
+            if nodes.len() < MAX_NODES_PER_GATEWAY || nodes.contains_key(&batch.node) {
+                nodes.insert(batch.node.clone(), batch.dropped_total);
+            } else if let Some(held) = REFUSED_LOG.allow() {
+                let (ns, name) = &scope.gateway;
+                log::warn!("not tracking the drop counter of node {:?} of Gateway {ns}/{name}: max {MAX_NODES_PER_GATEWAY} nodes per Gateway ({held} similar lines held back)", batch.node);
+            }
+        }
+        // Rows say which Gateway reported them; the node name alone is the client's.
+        batch.node = format!("{}/{}/{}", scope.gateway.0, scope.gateway.1, batch.node);
+        let n = batch.records.len();
         match self.0.store.insert_report(batch.node, batch.batch_id, batch.records).await {
             Ok(written) => {
                 self.0.stats.batches.fetch_add(1, Ordering::Relaxed);
@@ -310,19 +427,26 @@ impl LedgerIngest for Ingest {
     }
 }
 
-struct Spend(Arc<Shared>);
+struct Spend(Arc<Shared>, Arc<Grants>);
 
 #[tonic::async_trait]
 impl Budget for Spend {
     async fn sync_all(&self, request: Request<SyncBatch>) -> Result<tonic::Response<SyncBatchResponse>, Status> {
-        let batch = request.into_inner();
+        let scope = Scope::of(&request, &self.1)?;
+        let mut batch = request.into_inner();
+        // The node names its Gateway, as usage rows do: sync ids are per node.
+        batch.node = format!("{}/{}/{}", scope.gateway.0, scope.gateway.1, batch.node);
         if batch.subjects.len() > MAX_SYNC_SUBJECTS {
             return Err(Status::invalid_argument(format!("{} subjects in one sync; at most {MAX_SYNC_SUBJECTS}", batch.subjects.len())));
         }
-        // Entries without a policy or subject keep window 0 and are not stored.
+        // Entries without a policy or subject, or outside the namespaces this
+        // Gateway may use, keep window 0 and are not stored: one refused
+        // entry must not stall the rest, which a refused call would (the
+        // data plane resends it unchanged).
         let mut totals = vec![SpendTotal::default(); batch.subjects.len()];
         let (mut index, mut syncs) = (Vec::new(), Vec::new());
-        for (i, s) in batch.subjects.into_iter().enumerate().filter(|(_, s)| !s.policy.is_empty() && !s.subject.is_empty()) {
+        let in_scope = |s: &portus_types::proto::portus::ledger::v1::SpendSync| scope.allow(&s.policy).is_ok();
+        for (i, s) in batch.subjects.into_iter().enumerate().filter(|(_, s)| !s.policy.is_empty() && !s.subject.is_empty() && in_scope(s)) {
             let shape = (s.limit > 0).then_some(budget::Shape { limit: s.limit, unit: s.unit, per: s.per, fail_open: s.fail_open, subject_limit: s.subject_limit });
             index.push(i);
             syncs.push(budget::SpendSync { policy: s.policy, subject: s.subject, window: s.window, delta: s.spent_delta, shape });
@@ -341,7 +465,11 @@ impl Budget for Spend {
     }
 
     async fn declare(&self, request: Request<PolicyDeclaration>) -> Result<tonic::Response<DeclareAck>, Status> {
+        let scope = Scope::of(&request, &self.1)?;
         let req = request.into_inner();
+        for p in req.policies.iter().filter(|p| !p.policy.is_empty()) {
+            scope.allow(&p.policy)?;
+        }
         let policies: Vec<budget::Declared> = req
             .policies
             .into_iter()
@@ -451,8 +579,11 @@ async fn ready(State(shared): State<Arc<Shared>>) -> Response {
     }
 }
 
+/// Expiry of the gRPC server certificate in use (Unix seconds).
+static GRPC_CERT_EXPIRY: std::sync::OnceLock<std::sync::atomic::AtomicI64> = std::sync::OnceLock::new();
+
 async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
-    let dropped: u64 = shared.stats.dataplane_dropped.lock().map(|m| m.values().sum()).unwrap_or(0);
+    let dropped: u64 = shared.stats.dataplane_dropped.lock().map(|m| m.values().flat_map(|nodes| nodes.values()).sum()).unwrap_or(0);
     let (live_keys, key_version) = {
         let snap = shared.keys.borrow();
         (snap.keys.len(), snap.version)
@@ -469,6 +600,7 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
     put("counter", "ledger_write_errors_total", st.write_errors.load(Ordering::Relaxed));
     put("gauge", "ledger_records_stored", st.stored.load(Ordering::Relaxed));
     put("gauge", "ledger_dataplane_dropped_total", dropped);
+    put("counter", "ledger_records_out_of_scope_total", st.out_of_scope.load(Ordering::Relaxed));
     put("gauge", "ledger_api_keys_live", live_keys as u64);
     put("gauge", "ledger_key_snapshot_version", key_version);
     put("counter", "ledger_key_version_regressions_total", st.key_version_regressions.load(Ordering::Relaxed));
@@ -478,6 +610,12 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
     put("counter", "ledger_events_delivered_total", st.events_delivered.load(Ordering::Relaxed));
     put("counter", "ledger_events_failed_total", st.events_failed.load(Ordering::Relaxed));
     put("counter", "ledger_events_dropped_total", st.events_dropped.load(Ordering::Relaxed));
+    if let Some(not_after) = GRPC_CERT_EXPIRY.get() {
+        body += &format!(
+            "# HELP portus_cert_expiry_timestamp_seconds When the certificate this process presents expires (Unix seconds).\n# TYPE portus_cert_expiry_timestamp_seconds gauge\nportus_cert_expiry_timestamp_seconds{{cert=\"server\"}} {}\n",
+            not_after.load(Ordering::Relaxed)
+        );
+    }
     ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
@@ -609,8 +747,10 @@ async fn issue_key(State(shared): State<Arc<Shared>>, headers: HeaderMap, Json(m
     if new.name.is_empty() {
         return (StatusCode::BAD_REQUEST, "name is required").into_response();
     }
-    if new.plaintext.as_deref().is_some_and(|k| k.len() < 16) {
-        return (StatusCode::BAD_REQUEST, "an imported key must be at least 16 characters").into_response();
+    // Every data plane holds every key's SHA-256, so a short key could be
+    // guessed offline from any one of them.
+    if new.plaintext.as_deref().is_some_and(|k| k.len() < MIN_IMPORTED_KEY_LEN) {
+        return (StatusCode::BAD_REQUEST, "an imported key must be at least 32 characters with at least 128 bits of randomness (32 hex digits)").into_response();
     }
     if let Err(e) = keys::validate_labels(&new.labels) {
         return (StatusCode::BAD_REQUEST, e).into_response();
@@ -689,7 +829,7 @@ fn router(shared: Arc<Shared>) -> Router {
 /// Deliver outbox events in id order: POST each one, delete it on a 2xx,
 /// back off on anything else, drop it after `events::MAX_ATTEMPTS`.
 async fn deliver_events(shared: Arc<Shared>, url: String, secret: Option<String>) {
-    let client = match portus_types::jwks::client_builder().timeout(std::time::Duration::from_secs(10)).build() {
+    let client = match portus_types::https::client_builder().timeout(std::time::Duration::from_secs(10)).build() {
         Ok(c) => c,
         Err(e) => {
             log::error!("webhook client: {e}; no events will be delivered");
@@ -751,19 +891,6 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string())
 }
 
-fn server_tls() -> Option<tonic::transport::ServerTlsConfig> {
-    let (cert_path, key_path) = (std::env::var("GRPC_TLS_CERT").ok()?, std::env::var("GRPC_TLS_KEY").ok()?);
-    let cert = std::fs::read_to_string(&cert_path).unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CERT at {cert_path}: {e}"));
-    let key = std::fs::read_to_string(&key_path).unwrap_or_else(|e| panic!("failed to read GRPC_TLS_KEY at {key_path}: {e}"));
-    let mut tls = tonic::transport::ServerTlsConfig::new().identity(tonic::transport::Identity::from_pem(cert, key));
-    if let Ok(ca_path) = std::env::var("GRPC_TLS_CA") {
-        let ca = std::fs::read_to_string(&ca_path).unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CA at {ca_path}: {e}"));
-        tls = tls.client_ca_root(tonic::transport::Certificate::from_pem(ca));
-        log::info!("ledger gRPC mTLS enabled (client certs required)");
-    }
-    Some(tls)
-}
-
 /// SQLite at `LEDGER_DB_PATH`, or Postgres when `LEDGER_POSTGRES_URL` is set.
 async fn open_store(events: Option<events::EventConfig>) -> Result<Arc<dyn Store>, Box<dyn std::error::Error>> {
     if let Some(pg) = connect_postgres(events.clone()).await? {
@@ -821,7 +948,8 @@ fn retention_days(value: &str) -> Result<u64, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    portus_types::panic::abort_on_uncaught_panic();
+    portus_types::logging::init("info");
     // tonic and reqwest both use rustls; one process-wide provider, chosen here.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut args = std::env::args().skip(1);
@@ -831,6 +959,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(other) => return Err(format!("unknown command {other:?}; the only one is: portus-ledger migrate [sqlite path]").into()),
     }
 
+    // gRPC mTLS material, re-read while the ledger runs. Required: there is
+    // no plaintext gRPC.
+    let tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+    let handshakes_per_address = portus_types::mtls::handshakes_per_address()?;
+    let signer = std::env::var("PORTUS_GRANT_SIGNER")
+        .map_err(|_| "PORTUS_GRANT_SIGNER is not set: give the DNS name on the controller's gRPC certificate (the Helm chart sets it)")?;
+    let expiry = GRPC_CERT_EXPIRY.get_or_init(Default::default);
+    tls.spawn_reloader(move |not_after| expiry.store(not_after, Ordering::Relaxed));
     let grpc_addr: std::net::SocketAddr = env_or("LEDGER_GRPC_ADDR", "0.0.0.0:9444").parse()?;
     let http_addr = env_or("LEDGER_HTTP_ADDR", "0.0.0.0:8083");
     let admin_token = std::env::var("LEDGER_ADMIN_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
@@ -859,31 +995,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shared = Arc::new(Shared::new(store, initial, admin_token, open_reads));
     if shared.admin_token.is_none() {
         log::warn!("LEDGER_ADMIN_TOKEN is not set; the key admin API is disabled");
-    }
-    // OAuth issuers: fetch their JWKS now and every few minutes; a change
-    // goes out in a new key snapshot.
-    let issuers = jwks::issuers_from_env(&std::env::var("LEDGER_JWT_ISSUERS").unwrap_or_default());
-    if !issuers.is_empty() {
-        log::info!("OAuth issuers: {}", issuers.join(", "));
-        let refresher = Arc::clone(&shared);
-        tokio::spawn(async move {
-            let client = jwks::client();
-            let mut tick = tokio::time::interval(jwks::REFRESH_INTERVAL);
-            loop {
-                tick.tick().await;
-                let current = refresher.jwks.lock().map(|j| j.clone()).unwrap_or_default();
-                let fresh = jwks::refresh(&client, &issuers, &current).await;
-                if fresh != current {
-                    if let Ok(mut j) = refresher.jwks.lock() {
-                        *j = fresh;
-                    }
-                    match refresher.store.bump_key_version().await {
-                        Ok(_) => refresher.publish_after_change().await,
-                        Err(e) => log::warn!("publishing JWKS: {e}"),
-                    }
-                }
-            }
-        });
     }
 
     let listener = tokio::net::TcpListener::bind(&http_addr).await?;
@@ -960,23 +1071,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let mut builder = tonic::transport::Server::builder()
-        .http2_keepalive_interval(Some(Duration::from_secs(15)))
-        .http2_keepalive_timeout(Some(Duration::from_secs(60)));
-    match server_tls() {
-        Some(tls) => {
-            builder = builder.tls_config(tls)?;
-            log::info!("ledger gRPC TLS enabled");
-        }
-        None => log::warn!("ledger gRPC ingest running WITHOUT TLS; set GRPC_TLS_CERT and GRPC_TLS_KEY"),
-    }
-    log::info!("ledger gRPC listening on {grpc_addr}");
+    log::info!("ledger gRPC listening on {grpc_addr} (mTLS, data plane certificates only)");
+    let listener = tokio::net::TcpListener::bind(grpc_addr).await?;
+    let config = tls.server_config();
+    let grants = Arc::new(Grants { tls, signer });
     let grpc_closing = Arc::clone(&shared);
-    let grpc_server = builder
-        .add_service(LedgerIngestServer::new(Ingest(Arc::clone(&shared))).max_decoding_message_size(16 * 1024 * 1024))
-        .add_service(KeyDistributionServer::new(Keys(Arc::clone(&shared))))
-        .add_service(BudgetServer::new(Spend(Arc::clone(&shared))))
-        .serve_with_shutdown(grpc_addr, async move { grpc_closing.reached(Phase::Closing).await });
+    let grpc_server = grpc_router(Arc::clone(&shared), grants)
+        .serve_with_incoming_shutdown(portus_types::mtls::incoming(listener, config, handshakes_per_address), async move { grpc_closing.reached(Phase::Closing).await });
     let mut grpc = tokio::spawn(async move { grpc_server.await.map_err(|e| e.to_string()) });
     tokio::select! {
         // The gRPC server stopping on its own (it could not bind) is fatal.
@@ -1030,6 +1131,28 @@ async fn shut_down_on_sigterm(shared: Arc<Shared>) {
     tokio::time::sleep(DRAIN).await;
     log::info!("finishing calls in flight");
     shared.phase.send_replace(Phase::Closing);
+}
+
+/// The ledger's gRPC services. Every call they serve (report, watch_keys,
+/// sync, declare) is a data plane's; the controller makes none. So only a
+/// client certificate naming a Gateway gets in, and [`Scope`] limits what
+/// it may touch, checking grants against `grants`.
+fn grpc_router(shared: Arc<Shared>, grants: Arc<Grants>) -> tonic::transport::server::Router {
+    use tonic::service::interceptor::InterceptedService;
+    let data_planes_only = |request: Request<()>| -> Result<Request<()>, Status> {
+        portus_types::mtls::peer_gateway(&request)?;
+        Ok(request)
+    };
+    tonic::transport::Server::builder()
+        .max_concurrent_streams(portus_types::mtls::MAX_STREAMS_PER_CONNECTION)
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
+        .add_service(InterceptedService::new(
+            LedgerIngestServer::new(Ingest(Arc::clone(&shared), Arc::clone(&grants))).max_decoding_message_size(16 * 1024 * 1024),
+            data_planes_only,
+        ))
+        .add_service(InterceptedService::new(KeyDistributionServer::new(Keys(Arc::clone(&shared))), data_planes_only))
+        .add_service(InterceptedService::new(BudgetServer::new(Spend(shared, grants)), data_planes_only))
 }
 
 #[cfg(test)]
@@ -1086,6 +1209,178 @@ mod tests {
         // The explicit opt-out serves them to anyone.
         let open = Arc::new(Shared::new(Arc::clone(&shared.store), KeySnapshot::default(), None, true));
         assert_eq!(call(&router(open), "GET", "/export.jsonl", None, None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn grpc_calls_need_a_data_plane_certificate() {
+        use portus_types::mtls::{self, testing::*};
+        use portus_types::proto::portus::ledger::v1::{
+            budget_client::BudgetClient, key_distribution_client::KeyDistributionClient, ledger_ingest_client::LedgerIngestClient,
+        };
+        let (_app, shared) = app().await;
+        let ca = TestCa::new("ca");
+        let (cert, key) = ca.leaf(&["ledger"], &[]);
+        let server_tls = mtls::TlsMaterial::load(files(&write_dir("ledger", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let grants = Arc::new(Grants { tls: Arc::clone(&server_tls), signer: "controller".into() });
+        tokio::spawn(grpc_router(shared, grants).serve_with_incoming(mtls::incoming(listener, server_tls.server_config(), mtls::DEFAULT_HANDSHAKES_PER_ADDRESS)));
+
+        let channel = |uris: &[&str]| {
+            let (cert, key) = ca.leaf(&["client"], uris);
+            let tls = mtls::TlsMaterial::load(files(&write_dir("client", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+            let connector = mtls::Connector::new(tls.client_config(), "ledger").unwrap();
+            tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect_with_connector_lazy(connector)
+        };
+        // A data plane makes every ledger call; any other certificate from the
+        // CA (the controller's, a hand-made one) makes none.
+        for (who, uris, allowed) in [("data plane", vec![mtls::gateway_uri("ns", "gw")], true), ("not a data plane", vec![], false)] {
+            let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
+            let ch = channel(&uris);
+            let codes = [
+                LedgerIngestClient::new(ch.clone()).report(UsageBatch { node: "n".into(), ..Default::default() }).await.err().map(|e| e.code()),
+                KeyDistributionClient::new(ch.clone()).watch_keys(KeyWatchRequest { node: "n".into() }).await.err().map(|e| e.code()),
+                BudgetClient::new(ch.clone()).declare(PolicyDeclaration { node: "n".into(), policies: vec![] }).await.err().map(|e| e.code()),
+                BudgetClient::new(ch).sync_all(SyncBatch::default()).await.err().map(|e| e.code()),
+            ];
+            let expect = if allowed { None } else { Some(tonic::Code::PermissionDenied) };
+            assert_eq!(codes, [expect; 4], "{who}: report, watch_keys, declare, sync_all");
+        }
+    }
+
+    /// A request from Gateway `namespace/gw`'s data plane, as `mtls::incoming`
+    /// hands it over, with `grant` in its metadata.
+    fn from_gateway<T>(msg: T, namespace: &str, grant: Option<&[u8]>) -> Request<T> {
+        let mut request = Request::new(msg);
+        request.extensions_mut().insert(portus_types::mtls::Peer { gateway: Some((namespace.into(), "gw".into())), not_after: i64::MAX });
+        if let Some(g) = grant {
+            request.metadata_mut().insert_bin(portus_types::mtls::GRANT_METADATA, tonic::metadata::MetadataValue::from_bytes(g));
+        }
+        request
+    }
+
+    fn test_grants() -> Arc<Grants> {
+        use portus_types::mtls::testing::*;
+        let ca = TestCa::new("ca");
+        let (cert, key) = ca.leaf(&["ledger"], &[]);
+        let tls = portus_types::mtls::TlsMaterial::load(files(&write_dir("ledger", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+        Arc::new(Grants { tls, signer: "controller".into() })
+    }
+
+    /// A data plane syncs, declares and reports only for its own namespace
+    /// and the namespaces its controller-signed grant names (R-14).
+    #[tokio::test]
+    async fn a_data_plane_touches_only_its_own_and_its_granted_namespaces() {
+        use portus_types::mtls::{testing::*, TlsMaterial};
+        use portus_types::proto::portus::ledger::v1::DeclaredPolicy;
+        let (_app, shared) = app().await;
+        let ca = TestCa::new("ca");
+        let load = |ca: &TestCa, dns: &str| {
+            let (cert, key) = ca.leaf(&[dns], &[]);
+            TlsMaterial::load(files(&write_dir(dns, &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap()
+        };
+        let (controller, ledger, forger) = (load(&ca, "controller"), load(&ca, "ledger"), load(&TestCa::new("other"), "controller"));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let apps = |signer: &TlsMaterial, gateway: (&str, &str), not_after: i64| Some(signer.sign_grant(gateway, vec!["apps".into()], vec![], not_after).unwrap());
+        let spend = Spend(Arc::clone(&shared), Arc::new(Grants { tls: Arc::clone(&ledger), signer: "controller".into() }));
+        let sync = |policy: &str| SyncBatch { node: "n".into(), sync_id: String::new(), subjects: vec![spend_sync(policy, 1)] };
+        let cases = [
+            ("own namespace, no grant", "infra/own", None, true),
+            ("other namespace, no grant", "apps/daily", None, false),
+            ("granted namespace", "apps/daily", apps(&controller, ("infra", "gw"), now + 3600), true),
+            ("namespace not in the grant", "victim/daily", apps(&controller, ("infra", "gw"), now + 3600), false),
+            ("forged grant", "apps/daily", apps(&forger, ("infra", "gw"), now + 3600), false),
+            ("another Gateway's grant", "apps/daily", apps(&controller, ("apps", "gw"), now + 3600), false),
+            ("expired grant", "apps/daily", apps(&controller, ("infra", "gw"), now - 1), false),
+        ];
+        for (what, policy, grant, allowed) in cases {
+            // A subject out of scope is left out (window 0), not the call.
+            let totals = spend.sync_all(from_gateway(sync(policy), "infra", grant.as_deref())).await.unwrap().into_inner().totals;
+            let declare = PolicyDeclaration { node: "n".into(), policies: vec![DeclaredPolicy { policy: "infra/own".into(), ..Default::default() }, DeclaredPolicy { policy: policy.into(), ..Default::default() }] };
+            let declare = spend.declare(from_gateway(declare, "infra", grant.as_deref())).await.err().map(|e| e.code());
+            let expect = if allowed { None } else { Some(tonic::Code::PermissionDenied) };
+            assert_eq!((totals[0].window_end_unix_micros > 0, declare), (allowed, expect), "{what}: synced, declare");
+        }
+    }
+
+    fn spend_sync(policy: &str, delta: u64) -> SpendSync {
+        SpendSync { policy: policy.into(), subject: "s".into(), window: "DAILY".into(), spent_delta: delta, limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), ..Default::default() }
+    }
+
+    /// Sync ids are per data plane, and node names are the client's: two
+    /// Gateways' pods with one name and one sync id are two syncs.
+    #[tokio::test]
+    async fn a_sync_is_deduplicated_per_gateway_and_node() {
+        let (_app, shared) = app().await;
+        let spend = Spend(Arc::clone(&shared), test_grants());
+        let sync = |policy: &str| SyncBatch { node: "pod".into(), sync_id: "s1".into(), subjects: vec![spend_sync(policy, 10)] };
+        let mut spent = Vec::new();
+        for (namespace, policy) in [("infra", "infra/p"), ("apps", "apps/p"), ("infra", "infra/p")] {
+            let totals = spend.sync_all(from_gateway(sync(policy), namespace, None)).await.unwrap().into_inner().totals;
+            spent.push(totals[0].spent_total);
+        }
+        assert_eq!(spent, [10, 10, 10], "infra's sync, apps' sync under the same node and id, infra's resend");
+    }
+
+    /// Report checks every row on its own: on the Gateway's AI route hosts
+    /// (from its grant), for a key that exists with the row's tenant, and a
+    /// refusal's budget in scope. Failing rows are dropped and counted; the
+    /// rest of the batch lands, stamped with the reporting Gateway.
+    #[tokio::test]
+    async fn report_drops_each_row_outside_the_gateways_scope_and_keeps_the_rest() {
+        use portus_types::mtls::{testing::*, TlsMaterial};
+        use portus_types::proto::portus::ledger::v1::{KeyEntry, UsageRecord};
+        let (_app, shared) = app().await;
+        shared.keys.send_replace(Arc::new(KeySnapshot { version: 2, keys: vec![KeyEntry { id: 7, tenant: "team-a".into(), ..Default::default() }] }));
+        let ca = TestCa::new("ca");
+        let load = |dns: &str| {
+            let (cert, key) = ca.leaf(&[dns], &[]);
+            TlsMaterial::load(files(&write_dir(dns, &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap()
+        };
+        let (controller, ledger) = (load("controller"), load("ledger"));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let grant = controller.sign_grant(("infra", "gw"), vec!["apps".into()], vec!["llm.example.com".into(), "*.ai.example.com".into()], now + 3600).unwrap();
+        let ingest = Ingest(Arc::clone(&shared), Arc::new(Grants { tls: ledger, signer: "controller".into() }));
+        let row = |host: &str, key_id: u64, tenant: &str, rule: &str| UsageRecord { ts_unix_micros: 1, route_host: host.into(), key_id, tenant: tenant.into(), rule: rule.into(), ..Default::default() };
+        let good = row("llm.example.com", 0, "", "");
+        let cases = [
+            ("OAuth row on the route host", good.clone(), true),
+            ("host with a port", row("llm.example.com:443", 0, "", ""), true),
+            ("name under a wildcard route", row("x.ai.example.com", 0, "", ""), true),
+            ("the wildcard's own name", row("ai.example.com", 0, "", ""), false),
+            ("another Gateway's host", row("other.example.com", 0, "", ""), false),
+            ("no host", row("", 0, "", ""), false),
+            ("a real key with its tenant", row("llm.example.com", 7, "team-a", ""), true),
+            ("a real key under another tenant", row("llm.example.com", 7, "team-b", ""), false),
+            ("a key the ledger does not have", row("llm.example.com", 8, "team-a", ""), false),
+            ("refused by a granted budget", row("llm.example.com", 0, "", "apps/daily"), true),
+            ("refused by a budget outside the grant", row("llm.example.com", 0, "", "victim/daily"), false),
+            ("refused by an allow list", row("llm.example.com", 0, "", "key"), true),
+        ];
+        for (what, r, kept) in cases {
+            let batch = UsageBatch { node: "pod".into(), records: vec![r, good.clone()], dropped_total: 0, batch_id: String::new() };
+            let before = shared.stats.out_of_scope.load(Ordering::Relaxed);
+            let accepted = ingest.report(from_gateway(batch, "infra", Some(&grant))).await.map(|r| r.into_inner().accepted).map_err(|e| e.code());
+            let dropped = shared.stats.out_of_scope.load(Ordering::Relaxed) - before;
+            assert_eq!((accepted, dropped), if kept { (Ok(2), 0) } else { (Ok(1), 1) }, "{what}: accepted, dropped");
+        }
+        let batch = UsageBatch { node: "pod".into(), records: vec![good.clone()], dropped_total: 0, batch_id: String::new() };
+        let accepted = ingest.report(from_gateway(batch, "infra", None)).await.map(|r| r.into_inner().accepted).map_err(|e| e.code());
+        assert_eq!(accepted, Ok(0), "without a grant no host is the Gateway's");
+        let rows = shared.store.export(0, None, 100).await.unwrap();
+        assert!(!rows.is_empty() && rows.iter().all(|r| r.node == "infra/gw/pod"), "rows name the reporting Gateway: {:?}", rows.iter().map(|r| &r.node).collect::<Vec<_>>());
+
+        // Node names are the client's: one Gateway tracks at most
+        // MAX_NODES_PER_GATEWAY drop counters, and a known node still updates.
+        for i in 0..MAX_NODES_PER_GATEWAY + 10 {
+            let batch = UsageBatch { node: format!("n{i}"), records: vec![], dropped_total: 1, batch_id: String::new() };
+            ingest.report(from_gateway(batch, "infra", Some(&grant))).await.unwrap();
+        }
+        let batch = UsageBatch { node: "n0".into(), records: vec![], dropped_total: 5, batch_id: String::new() };
+        ingest.report(from_gateway(batch, "infra", Some(&grant))).await.unwrap();
+        let m = shared.stats.dataplane_dropped.lock().unwrap();
+        let nodes = &m[&("infra".to_string(), "gw".to_string())];
+        assert_eq!((nodes.len(), nodes["n0"]), (MAX_NODES_PER_GATEWAY, 5), "node names per Gateway are capped");
     }
 
     async fn call(app: &Router, method: &str, uri: &str, auth: Option<&str>, body: Option<&str>) -> (StatusCode, String) {
@@ -1254,10 +1549,11 @@ mod tests {
         assert_eq!(call(&app, "GET", "/v1/keys", Some("Bearer wrong"), None).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"  "}"#)).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"x","key":"short"}"#)).await.0, StatusCode::BAD_REQUEST);
-        let (status, body) = call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"ext","key":"sk-external-0123456789"}"#)).await;
+        assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"x","key":"sk-external-0123456789abcdef012"}"#)).await.0, StatusCode::BAD_REQUEST, "31 characters");
+        let (status, body) = call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"ext","key":"sk-external-0123456789abcdef0123"}"#)).await;
         assert_eq!(status, StatusCode::CREATED);
-        assert!(body.contains("\"external\":true") && body.contains("sk-external-0123456789"));
-        assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"again","key":"sk-external-0123456789"}"#)).await.0, StatusCode::CONFLICT);
+        assert!(body.contains("\"external\":true") && body.contains("sk-external-0123456789abcdef0123"));
+        assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"again","key":"sk-external-0123456789abcdef0123"}"#)).await.0, StatusCode::CONFLICT);
         assert_eq!(call(&app, "GET", "/healthz", None, None).await, (StatusCode::OK, "ok".to_string()));
         let (status, body) = call(&app, "GET", "/metrics", None, None).await;
         assert_eq!(status, StatusCode::OK);
@@ -1281,9 +1577,10 @@ mod tests {
         let (status, body) = call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"tenant":"team-a","name":"plain"}"#)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         // A data plane syncs the big key's spend under a daily policy.
-        let spend = Spend(Arc::clone(&shared));
+        let spend = Spend(Arc::clone(&shared), test_grants());
         let req = SpendSync { policy: "llm/daily".into(), subject: id.to_string(), window: "DAILY".into(), spent_delta: 1_500, limit: 1_000_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: true, subject_limit: 200_000_000 };
-        let totals = spend.sync_all(Request::new(SyncBatch { node: "pod".into(), sync_id: String::new(), subjects: vec![SpendSync { policy: String::new(), ..req.clone() }, req] })).await.unwrap().into_inner().totals;
+        let batch = SyncBatch { node: "pod".into(), sync_id: String::new(), subjects: vec![SpendSync { policy: String::new(), ..req.clone() }, req] };
+        let totals = spend.sync_all(from_gateway(batch, "llm", None)).await.unwrap().into_inner().totals;
         assert_eq!((totals[0].window_end_unix_micros, totals[1].spent_total), (0, 1_500), "a subject without a policy is not counted; the next is");
         let (status, body) = call(&app, "GET", "/v1/limits", Some("Bearer secret-admin"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1299,7 +1596,7 @@ mod tests {
         let entry = shared.keys.borrow().keys.iter().find(|k| k.id == id).unwrap().clone();
         assert_eq!((entry.token_limit, entry.call_limit, entry.labels.get("expert").map(String::as_str)), (200_000_000, 50, Some("ns")));
         // A declared policy shows before any spend.
-        let ack = spend.declare(Request::new(PolicyDeclaration { node: "pod".into(), policies: vec![portus_types::proto::portus::ledger::v1::DeclaredPolicy { policy: "mcp/calls".into(), limit: 100, unit: "CALLS".into(), window: "DAILY".into(), per: "SUBJECT".into(), fail_open: false }] })).await.unwrap().into_inner();
+        let ack = spend.declare(from_gateway(PolicyDeclaration { node: "pod".into(), policies: vec![portus_types::proto::portus::ledger::v1::DeclaredPolicy { policy: "mcp/calls".into(), limit: 100, unit: "CALLS".into(), window: "DAILY".into(), per: "SUBJECT".into(), fail_open: false }] }, "mcp", None)).await.unwrap().into_inner();
         assert_eq!(ack.accepted, 1);
         let (_, body) = call(&app, "GET", "/v1/limits", Some("Bearer secret-admin"), None).await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();

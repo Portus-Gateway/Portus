@@ -19,9 +19,31 @@ use super::budget::Budgets;
 use super::keys::KeySet;
 use super::usage::{UsageRecord, UsageRing};
 
-/// Builds the gRPC endpoint for the ledger's address (TLS per the pod's
-/// settings); a parameter so tests can reach a plain-text address.
-pub(crate) type EndpointFor = fn(&str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>>;
+/// Builds the gRPC endpoint for the ledger's address; a parameter so tests
+/// can use their own certificates.
+pub(crate) type EndpointFor = fn(&str) -> Result<crate::config_receiver::GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The controller-signed grant from the latest config message: which other
+/// namespaces' budgets this Gateway may use. Empty until the first config.
+static GRANT: LazyLock<ArcSwap<Vec<u8>>> = LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
+
+/// Hold `grant` for the next Sync, Declare and Report calls.
+pub(crate) fn set_grant(grant: &[u8]) {
+    if GRANT.load().as_slice() != grant {
+        GRANT.store(Arc::new(grant.to_vec()));
+    }
+}
+
+/// `msg` as a ledger call carrying the grant this data plane holds. The
+/// ledger limits a call without one to the Gateway's own namespace.
+pub(crate) fn with_grant<T>(msg: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(msg);
+    let grant = GRANT.load();
+    if !grant.is_empty() {
+        request.metadata_mut().insert_bin(portus_types::mtls::GRANT_METADATA, tonic::metadata::MetadataValue::from_bytes(grant.as_slice()));
+    }
+    request
+}
 
 /// Verified OAuth tokens remembered per pod.
 const TOKEN_CACHE_CAPACITY: usize = 65_536;
@@ -56,8 +78,11 @@ const KEEPALIVE: Duration = Duration::from_secs(5);
 
 /// A connection to the ledger at `addr`: up to [`CONNECT_TRIES`] tries of
 /// [`CONNECT_TRY`] each.
-pub(crate) async fn connect(endpoint: tonic::transport::Endpoint, addr: &str) -> Result<tonic::transport::Channel, String> {
-    let endpoint = endpoint.keep_alive_while_idle(true).http2_keep_alive_interval(KEEPALIVE).keep_alive_timeout(KEEPALIVE);
+pub(crate) async fn connect(endpoint: crate::config_receiver::GrpcEndpoint, addr: &str) -> Result<tonic::transport::Channel, String> {
+    let endpoint = crate::config_receiver::GrpcEndpoint {
+        endpoint: endpoint.endpoint.keep_alive_while_idle(true).http2_keep_alive_interval(KEEPALIVE).keep_alive_timeout(KEEPALIVE),
+        ..endpoint
+    };
     let mut last = String::new();
     for _ in 0..CONNECT_TRIES {
         match tokio::time::timeout(CONNECT_TRY, endpoint.connect()).await {
@@ -212,7 +237,7 @@ impl LedgerReporter {
                     }
                 }
                 let Some(c) = client.as_mut() else { continue };
-                match within(c.declare(PolicyDeclaration { node: node.clone(), policies: policies.clone() })).await {
+                match within(c.declare(with_grant(PolicyDeclaration { node: node.clone(), policies: policies.clone() }))).await {
                     Ok(_) => sent = Some((policies, tokio::time::Instant::now())),
                     Err(e) => {
                         log::warn!("declaring budget policies to the ledger failed: {e}");
@@ -312,7 +337,7 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, endpoint_f
             continue;
         };
         let request = UsageBatch { node: node.clone(), records: batch.clone(), dropped_total: ring.dropped(), batch_id: batch_id.clone() };
-        match within(c.report(request)).await {
+        match within(c.report(with_grant(request))).await {
             Ok(_) => {
                 let sent = batch.len() as u64;
                 pending.pop_front();
@@ -368,7 +393,7 @@ async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>,
                             if first || snapshot.version > current.version || current.is_empty() {
                                 first = false;
                                 let set = KeySet::from_snapshot(&snapshot);
-                                log::info!("API key snapshot v{} applied: {} keys, {} OAuth issuers", set.version, set.len(), set.jwks.issuer_count());
+                                log::info!("API key snapshot v{} applied: {} keys", set.version, set.len());
                                 keys.store(Arc::new(set));
                             }
                         }
@@ -391,8 +416,40 @@ async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>,
     }
 }
 
+/// A fake ledger over mTLS for tests: one CA, a server certificate for
+/// "ledger" and a data plane client certificate.
+#[cfg(test)]
+pub(crate) mod test_ledger {
+    use std::sync::{Arc, LazyLock};
+
+    use portus_types::mtls::{TlsMaterial, testing::*};
+
+    static TLS: LazyLock<(Arc<TlsMaterial>, Arc<TlsMaterial>)> = LazyLock::new(|| {
+        let ca = TestCa::new("ca");
+        let (cert, key) = ca.leaf(&["ledger"], &[]);
+        let server = TlsMaterial::load(files(&write_dir("ledger", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).expect("server TLS");
+        let (cert, key) = ca.client_leaf(&portus_types::mtls::gateway_uri("ns", "gw"));
+        let client = TlsMaterial::load(files(&write_dir("dp", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).expect("client TLS");
+        (server, client)
+    });
+
+    /// An [`super::EndpointFor`] dialling the fake ledger at `addr`.
+    pub(crate) fn endpoint(addr: &str) -> Result<crate::config_receiver::GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(crate::config_receiver::GrpcEndpoint {
+            endpoint: tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?,
+            connector: portus_types::mtls::Connector::new(TLS.1.client_config(), "ledger")?,
+        })
+    }
+
+    /// The fake ledger's connections on `listener`, after the handshake.
+    pub(crate) fn incoming(listener: tokio::net::TcpListener) -> impl tokio_stream::Stream<Item = Result<portus_types::mtls::PeerConn, std::io::Error>> {
+        portus_types::mtls::incoming(listener, TLS.0.server_config(), portus_types::mtls::DEFAULT_HANDSHAKES_PER_ADDRESS)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_ledger::endpoint as test_endpoint;
     use super::*;
     use crate::ai::usage::{Dialect, Tokens};
     use arrayvec::ArrayString;
@@ -405,29 +462,27 @@ mod tests {
         addr.to_string()
     }
 
-    fn plain_text(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?)
-    }
-
     #[tokio::test]
     async fn a_frozen_ledger_holds_neither_usage_reports_nor_the_key_watch() {
-        // Takes connections and never speaks.
+        // Completes the TLS handshake, then never speaks.
+        use tokio_stream::StreamExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&taken);
         tokio::spawn(async move {
             let mut held = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
+            let mut conns = std::pin::pin!(test_ledger::incoming(listener));
+            while let Some(conn) = conns.next().await {
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                held.push(socket);
+                held.push(conn);
             }
         });
         let ring = Arc::new(UsageRing::new(16));
         ring.push(record());
         let (drain, keys) = (
-            tokio::spawn(drain_loop(addr.clone(), "n".into(), Arc::clone(&ring), plain_text)),
-            tokio::spawn(watch_keys_loop(addr, "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), plain_text)),
+            tokio::spawn(drain_loop(addr.clone(), "n".into(), Arc::clone(&ring), test_endpoint)),
+            tokio::spawn(watch_keys_loop(addr, "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), test_endpoint)),
         );
         tokio::time::sleep(Duration::from_secs(7)).await;
         drain.abort();
@@ -464,10 +519,10 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let ledger = LosesFirstAck::default();
         let server = portus_types::proto::portus::ledger::v1::ledger_ingest_server::LedgerIngestServer::new(ledger.clone());
-        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(test_ledger::incoming(listener)));
         let ring = Arc::new(UsageRing::new(16));
         ring.push(record());
-        let drain = tokio::spawn(drain_loop(addr, "n".into(), Arc::clone(&ring), plain_text));
+        let drain = tokio::spawn(drain_loop(addr, "n".into(), Arc::clone(&ring), test_endpoint));
         tokio::time::sleep(Duration::from_millis(3_500)).await;
         ring.push(record());
         tokio::time::sleep(Duration::from_millis(2_000)).await;
@@ -494,12 +549,9 @@ mod tests {
                 held.push(socket);
             }
         });
-        let endpoint = tonic::transport::Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
-            .unwrap()
-            .tls_config(tonic::transport::ClientTlsConfig::new().domain_name("ledger"))
-            .unwrap();
+        let addr = format!("127.0.0.1:{port}");
         let t = std::time::Instant::now();
-        assert!(connect(endpoint, "ledger").await.is_err());
+        assert!(connect(test_endpoint(&addr).unwrap(), &addr).await.is_err());
         let tries = taken.load(std::sync::atomic::Ordering::Relaxed);
         // Three tries in at most 1.5 s, so about seven reach the Service
         // before a Closed budget goes stale (5 s; the call that found the
@@ -511,7 +563,7 @@ mod tests {
     async fn a_connection_that_never_completes_is_given_up_within_its_bound() {
         // TEST-NET-1: routed nowhere, so the handshake never completes.
         let t = std::time::Instant::now();
-        let got = connect(plain_text("192.0.2.1:9444").unwrap(), "192.0.2.1:9444").await;
+        let got = connect(test_endpoint("192.0.2.1:9444").unwrap(), "192.0.2.1:9444").await;
         assert!(got.is_err() && t.elapsed() < Duration::from_millis(1_500), "{:?} after {:?}", got.err(), t.elapsed());
     }
 
@@ -528,7 +580,7 @@ mod tests {
                 drop(socket);
             }
         });
-        let keys = tokio::spawn(watch_keys_loop(addr, "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), plain_text));
+        let keys = tokio::spawn(watch_keys_loop(addr, "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), test_endpoint));
         // Backoff 1, 2, 4, 5, 5: attempts at 0, 1, 3, 7, 12 and 17 s; with a
         // longer cap the gap after 7 s would be 8 s.
         tokio::time::sleep(Duration::from_millis(18_500)).await;
@@ -596,8 +648,8 @@ mod tests {
             upstream_client: ArrayString::new(),
         });
         let (drain, keys) = (
-            tokio::spawn(drain_loop(dead_ledger(), "n".into(), Arc::clone(&ring), plain_text)),
-            tokio::spawn(watch_keys_loop(dead_ledger(), "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), plain_text)),
+            tokio::spawn(drain_loop(dead_ledger(), "n".into(), Arc::clone(&ring), test_endpoint)),
+            tokio::spawn(watch_keys_loop(dead_ledger(), "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), test_endpoint)),
         );
         let failures = METRICS.send_failures.get();
         tokio::time::sleep(Duration::from_millis(1_500)).await;

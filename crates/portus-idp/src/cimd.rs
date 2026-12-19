@@ -107,7 +107,7 @@ impl Fetcher {
         if !self.allow_private && addrs.iter().any(|a| !is_public(a.ip())) {
             return Err(format!("{host} resolves to a non-public address"));
         }
-        let http = portus_types::jwks::client_builder()
+        let http = portus_types::https::client_builder()
             .resolve(host, addrs[0])
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT)

@@ -4,11 +4,13 @@
 //! status. A cross-namespace `backendRef` needs a ReferenceGrant for
 //! `Service`; without one the policy stays accepted and the route refuses
 //! every request (500) rather than going unprotected, and `ResolvedRefs`
-//! says why. The compiler re-checks the grant on every compile.
+//! says why. The compiler re-checks the grant on every compile. An invalid
+//! spec stays attached with no Service, so its routes refuse every request,
+//! and reports `Accepted=False`.
 
 use std::sync::Arc;
 
-use super::policy_common::{find_winner_key, is_header_name, resolve_conflicts, RESERVED_HEADERS};
+use super::policy_common::{find_winner_key, is_header_name, is_uri_path, resolve_conflicts, RESERVED_HEADERS};
 use super::{is_reference_allowed_from, ReconcileContext, ReconcileError};
 use crate::policy_types::{ExtAuthPolicy, ExtAuthPolicySpec};
 use crate::status;
@@ -30,8 +32,8 @@ pub fn validate(spec: &ExtAuthPolicySpec, namespace: &str, target: PolicyTargetK
         return Err("extAuth.backendRef.port must be 1-65535".to_string());
     }
     let path = e.path.clone().unwrap_or_else(|| "/".to_string());
-    if !path.starts_with('/') || path.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return Err(format!("extAuth.path {path:?} must start with / and contain no spaces"));
+    if !is_uri_path(&path) {
+        return Err(format!("extAuth.path {path:?} must start with / and be a valid URI path (no spaces, quotes or #)"));
     }
     let timeout_ms = e.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
@@ -89,12 +91,14 @@ pub fn reconcile_inner(policy: &ExtAuthPolicy, store: &ConfigStore) -> Result<Ve
     };
     let my_key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
 
-    let state = match validate(&policy.spec, namespace, target.clone(), generation, policy.metadata.creation_timestamp.clone()) {
-        Ok(s) => s,
+    // An invalid spec stays attached with no Service, so its routes refuse
+    // every request; only losing a conflict detaches a policy.
+    let (state, invalid) = match validate(&policy.spec, namespace, target.clone(), generation, policy.metadata.creation_timestamp.clone()) {
+        Ok(s) => (s, None),
         Err(message) => {
-            let rejected = ExtAuthPolicyState {
-                target,
-                service_namespace: String::new(),
+            let refused = ExtAuthPolicyState {
+                target: target.clone(),
+                service_namespace: namespace.to_string(),
                 service_name: String::new(),
                 port: 0,
                 path: String::new(),
@@ -104,13 +108,9 @@ pub fn reconcile_inner(policy: &ExtAuthPolicy, store: &ConfigStore) -> Result<Ve
                 response_headers: Vec::new(),
                 generation,
                 creation_timestamp: policy.metadata.creation_timestamp.clone(),
-                accepted: false,
+                accepted: true,
             };
-            store.ext_auth_policies.insert(my_key, rejected);
-            store.notify_change();
-            return Ok(vec![
-                status::build_condition("Accepted", false, "Invalid", &message, generation),
-            ]);
+            (refused, Some(message))
         }
     };
     let refs = if reference_permitted(store, namespace, &state) {
@@ -125,16 +125,23 @@ pub fn reconcile_inner(policy: &ExtAuthPolicy, store: &ConfigStore) -> Result<Ve
     store.ext_auth_policies.insert(my_key.clone(), state);
     resolve_conflicts(&my_key, &target, &store.ext_auth_policies);
     let accepted = store.ext_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
-    let accepted_condition = if accepted {
-        status::build_condition("Accepted", true, "Accepted", "Policy accepted", generation)
-    } else {
+    store.notify_change();
+    if !accepted {
         let winner = find_winner_key(&target, &my_key, &store.ext_auth_policies)
             .map(|k| format!("Older ExtAuthPolicy {k} takes precedence"))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
-        status::build_condition("Accepted", false, "Conflicted", &winner, generation)
-    };
-    store.notify_change();
-    Ok(vec![accepted_condition, refs])
+        return Ok(vec![status::build_condition("Accepted", false, "Conflicted", &winner, generation)]);
+    }
+    match invalid {
+        None => Ok(vec![status::build_condition("Accepted", true, "Accepted", "Policy accepted", generation), refs]),
+        Some(message) => Ok(vec![status::build_condition(
+            "Accepted",
+            false,
+            "Invalid",
+            &format!("{message}; every request is refused until the spec is fixed"),
+            generation,
+        )]),
+    }
 }
 
 /// Main reconcile function for ExtAuthPolicy resources.
@@ -214,6 +221,8 @@ mod tests {
             (ExtAuthSpec { backend_ref: ServiceBackendRef { name: String::new(), ..spec("a", None).backend_ref }, ..spec("a", None) }, "name is required"),
             (ExtAuthSpec { path: Some("check".into()), ..spec("a", None) }, "must start with /"),
             (ExtAuthSpec { path: Some("/a b".into()), ..spec("a", None) }, "must start with /"),
+            (ExtAuthSpec { path: Some("/a\"b".into()), ..spec("a", None) }, "valid URI path"),
+            (ExtAuthSpec { path: Some("/a#b".into()), ..spec("a", None) }, "valid URI path"),
             (ExtAuthSpec { timeout_ms: Some(0), ..spec("a", None) }, "timeoutMs"),
             (ExtAuthSpec { timeout_ms: Some(120_000), ..spec("a", None) }, "timeoutMs"),
             (ExtAuthSpec { request_headers: vec!["bad header".into()], ..spec("a", None) }, "not a valid header name"),

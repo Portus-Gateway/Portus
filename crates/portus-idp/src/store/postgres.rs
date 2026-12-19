@@ -50,8 +50,33 @@ CREATE TABLE IF NOT EXISTS consent_pending (id_hash TEXT PRIMARY KEY, body TEXT 
 CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (provider, sub, client_id));
 CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_clients (sid TEXT NOT NULL, client_id TEXT NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (sid, client_id));
+CREATE INDEX IF NOT EXISTS pending_expires ON pending (expires);
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires);
+CREATE INDEX IF NOT EXISTS codes_expires ON codes (expires);
+CREATE INDEX IF NOT EXISTS grants_expires ON grants (expires);
+CREATE INDEX IF NOT EXISTS families_expires ON families (expires);
+CREATE INDEX IF NOT EXISTS consent_pending_expires ON consent_pending (expires);
+CREATE INDEX IF NOT EXISTS consents_expires ON consents (expires);
+CREATE INDEX IF NOT EXISTS assertions_expires ON assertions (expires);
+CREATE INDEX IF NOT EXISTS session_clients_expires ON session_clients (expires);
 COMMIT;
 ";
+
+/// What `purge` deletes, in order; each one is served by an index on its
+/// `expires` (or `family`) column.
+const PURGE: [&str; 10] = [
+    "DELETE FROM pending WHERE expires <= $1",
+    "DELETE FROM sessions WHERE expires <= $1",
+    "DELETE FROM codes WHERE expires <= $1::BIGINT - $2::BIGINT",
+    "DELETE FROM grants WHERE expires <= $1",
+    "DELETE FROM refresh WHERE family IN (SELECT family FROM families WHERE expires <= $1)",
+    "DELETE FROM families WHERE expires <= $1",
+    "DELETE FROM consent_pending WHERE expires <= $1",
+    "DELETE FROM consents WHERE expires <= $1",
+    "DELETE FROM assertions WHERE expires <= $1",
+    "DELETE FROM session_clients WHERE expires <= $1",
+];
+const REVOKE_FAMILY_GRANTS: &str = "UPDATE grants SET revoked = TRUE WHERE family = $1";
 
 pub struct Postgres {
     pool: Pool,
@@ -313,7 +338,7 @@ impl Store for Postgres {
         let upstream: Option<String> =
             tx.query_opt("SELECT upstream_refresh FROM families WHERE family = $1 FOR UPDATE", &[&family]).await.map_err(pe)?.and_then(|r| r.get(0));
         tx.execute("UPDATE families SET revoked = TRUE, upstream_refresh = NULL WHERE family = $1", &[&family]).await.map_err(pe)?;
-        tx.execute("UPDATE grants SET revoked = TRUE WHERE family = $1", &[&family]).await.map_err(pe)?;
+        tx.execute(REVOKE_FAMILY_GRANTS, &[&family]).await.map_err(pe)?;
         tx.commit().await.map_err(pe)?;
         Ok(upstream)
     }
@@ -379,18 +404,8 @@ impl Store for Postgres {
         let c = self.conn().await?;
         let (now, keep) = (now as i64, keep_used_codes_secs as i64);
         let mut n = 0;
-        for (sql, args) in [
-            ("DELETE FROM pending WHERE expires <= $1", vec![now]),
-            ("DELETE FROM sessions WHERE expires <= $1", vec![now]),
-            ("DELETE FROM codes WHERE expires <= $1::BIGINT - $2::BIGINT", vec![now, keep]),
-            ("DELETE FROM grants WHERE expires <= $1", vec![now]),
-            ("DELETE FROM refresh WHERE family IN (SELECT family FROM families WHERE expires <= $1)", vec![now]),
-            ("DELETE FROM families WHERE expires <= $1", vec![now]),
-            ("DELETE FROM consent_pending WHERE expires <= $1", vec![now]),
-            ("DELETE FROM consents WHERE expires <= $1", vec![now]),
-            ("DELETE FROM assertions WHERE expires <= $1", vec![now]),
-            ("DELETE FROM session_clients WHERE expires <= $1", vec![now]),
-        ] {
+        for sql in PURGE {
+            let args = if sql.contains("$2") { vec![now, keep] } else { vec![now] };
             let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = args.iter().map(|a| a as _).collect();
             n += c.execute(sql, &params).await.map_err(pe)? as usize;
         }
@@ -456,6 +471,22 @@ pub mod tests {
         ] {
             let err = pe(c.batch_execute(sql).await.unwrap_err());
             assert_eq!(matches!(err, StoreError::Unavailable(_)), retry, "{sql}: {err}");
+        }
+    }
+
+    /// With sequential scans priced out, each statement is planned on an
+    /// index; a statement no index serves still shows a `Seq Scan`.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn purge_and_family_revocation_use_indexes() {
+        let db = shared(1).await;
+        let c = db.client().await;
+        c.batch_execute("SET enable_seqscan = off").await.unwrap();
+        for sql in PURGE.iter().chain([&REVOKE_FAMILY_GRANTS]) {
+            let explain = format!("EXPLAIN {}", sql.replace("$1::BIGINT", "0::BIGINT").replace("$2::BIGINT", "0::BIGINT").replace("$1", "'0'"));
+            let plan: Vec<String> = c.query(&explain, &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+            eprintln!("{sql}\n  {}", plan.join("\n  "));
+            assert!(plan.iter().all(|l| !l.contains("Seq Scan")), "{sql}: {plan:?}");
         }
     }
 
