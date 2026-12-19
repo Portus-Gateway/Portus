@@ -158,5 +158,9 @@ spec:
         - name: grpc-tls
           secret:
             secretName: {{ include "portus-gateway.grpcTlsSecretName" . }}
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
         {{- end }}
 {{- end }}

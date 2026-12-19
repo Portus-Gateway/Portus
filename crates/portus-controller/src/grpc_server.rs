@@ -25,6 +25,28 @@ fn gateway_ref(namespace: &str, name: &str) -> Option<NamespacedName> {
 pub struct ConfigServer {
     pub tx: watch::Sender<CompiledConfig>,
     pub store: Arc<ConfigStore>,
+    /// Serve a Gateway only to a client certificate naming it. False only
+    /// when the stream runs in plaintext (`grpcTls.enabled: false`, dev).
+    pub require_peer_identity: bool,
+}
+
+impl ConfigServer {
+    /// The caller's client certificate must name `gateway`: what the request
+    /// body says is never trusted on its own.
+    fn authorize<T>(&self, request: &Request<T>, gateway: &NamespacedName) -> Result<(), Status> {
+        if !self.require_peer_identity {
+            return Ok(());
+        }
+        let (namespace, name) = portus_types::mtls::peer_gateway(request)?;
+        if namespace == gateway.namespace && name == gateway.name {
+            Ok(())
+        } else {
+            log::warn!("refused data plane of Gateway {namespace}/{name} asking for Gateway {gateway}");
+            Err(Status::permission_denied(format!(
+                "this client certificate is for Gateway {namespace}/{name}, not {gateway}"
+            )))
+        }
+    }
 }
 
 /// Removes the data plane from the store when its config stream ends (pod
@@ -61,12 +83,13 @@ impl ConfigDistribution for ConfigServer {
         &self,
         request: Request<ConfigRequest>,
     ) -> Result<Response<Self::StreamConfigStream>, Status> {
-        let req = request.into_inner();
-        let Some(gateway) = gateway_ref(&req.gateway_namespace, &req.gateway_name) else {
+        let Some(gateway) = gateway_ref(&request.get_ref().gateway_namespace, &request.get_ref().gateway_name) else {
             return Err(Status::invalid_argument(
                 "ConfigRequest must name the Gateway this data plane serves (gateway_namespace/gateway_name)",
             ));
         };
+        self.authorize(&request, &gateway)?;
+        let req = request.into_inner();
         log::info!(
             "data plane connected: node_id={}, gateway={}/{}, schema_version={}, last_applied_fingerprint={:#x}",
             req.node_id,
@@ -127,15 +150,16 @@ impl ConfigDistribution for ConfigServer {
         &self,
         request: Request<AppliedReport>,
     ) -> Result<Response<AppliedAck>, Status> {
-        let report = request.into_inner();
-        if report.fingerprint == 0 {
-            return Err(Status::invalid_argument("fingerprint must be non-zero"));
-        }
-        let Some(gateway) = gateway_ref(&report.gateway_namespace, &report.gateway_name) else {
+        let Some(gateway) = gateway_ref(&request.get_ref().gateway_namespace, &request.get_ref().gateway_name) else {
             return Err(Status::invalid_argument(
                 "AppliedReport must name the Gateway this data plane serves (gateway_namespace/gateway_name)",
             ));
         };
+        self.authorize(&request, &gateway)?;
+        let report = request.into_inner();
+        if report.fingerprint == 0 {
+            return Err(Status::invalid_argument("fingerprint must be non-zero"));
+        }
         if !self.store.record_applied(&report.node_id, gateway, report.fingerprint) {
             return Err(Status::resource_exhausted(format!(
                 "max {} data plane nodes reached",
@@ -164,6 +188,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
+            require_peer_identity: false,
         };
 
         let request = Request::new(ConfigRequest {
@@ -218,6 +243,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
+            require_peer_identity: false,
         };
 
         let request = Request::new(ConfigRequest {
@@ -244,6 +270,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
+            require_peer_identity: false,
         };
         let request = Request::new(ConfigRequest {
             node_id: "dp-a".to_string(),
@@ -306,6 +333,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
+            require_peer_identity: false,
         };
         let request = Request::new(ConfigRequest {
             node_id: "dp-gone".to_string(),
@@ -342,6 +370,7 @@ mod tests {
         let server = ConfigServer {
             tx,
             store: Arc::clone(&store),
+            require_peer_identity: false,
         };
 
         // Stale content: recorded, not programmed.
@@ -397,11 +426,73 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
+    /// A controller serving mTLS on a loopback port, and a client channel
+    /// presenting a certificate for Gateway `ns/<client_gateway>`.
+    async fn mtls_pair(client_gateway: &str) -> (Arc<ConfigStore>, tonic::transport::Channel) {
+        use portus_types::mtls::{self, testing::*};
+        use portus_types::proto::portus::config::v1::config_distribution_server::ConfigDistributionServer;
+        let ca = TestCa::new("ca");
+        let (cert, key) = ca.leaf(&["controller"], &[]);
+        let server_tls = mtls::TlsMaterial::load(files(&write_dir("ctl", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+        let (cert, key) = ca.leaf(&[], &[&mtls::gateway_uri("ns", client_gateway)]);
+        let client_tls = mtls::TlsMaterial::load(files(&write_dir("dp", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let store = Arc::new(ConfigStore::new());
+        let server = ConfigServer { tx, store: Arc::clone(&store), require_peer_identity: true };
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ConfigDistributionServer::new(server))
+                .serve_with_incoming(mtls::incoming(listener, server_tls.server_config())),
+        );
+        let connector = mtls::Connector::new(client_tls.client_config(), "controller").unwrap();
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect_with_connector(connector)
+            .await
+            .unwrap();
+        (store, channel)
+    }
+
+    #[tokio::test]
+    async fn test_a_gateway_certificate_cannot_ask_for_another_gateway() {
+        use portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient;
+        let (store, channel) = mtls_pair("a").await;
+        let mut client = ConfigDistributionClient::new(channel);
+        let ask = |gateway: &str| ConfigRequest {
+            node_id: format!("dp-{gateway}"),
+            schema_version: "1.0.0".into(),
+            gateway_namespace: "ns".into(),
+            gateway_name: gateway.into(),
+            ..Default::default()
+        };
+        let report = |gateway: &str| AppliedReport {
+            node_id: format!("dp-{gateway}"),
+            fingerprint: 0x1,
+            version: 1,
+            gateway_namespace: "ns".into(),
+            gateway_name: gateway.into(),
+        };
+
+        let Err(err) = client.stream_config(ask("b")).await else { panic!("A's certificate must not stream B's config") };
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
+        let err = client.report_applied(report("b")).await.expect_err("A's certificate must not report for B");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
+        assert!(store.data_plane_applied.get("dp-b").is_none(), "nothing recorded for B");
+
+        // Its own Gateway is served.
+        let mut stream = client.stream_config(ask("a")).await.unwrap().into_inner();
+        assert_eq!(stream.message().await.unwrap().unwrap().version, 0);
+        client.report_applied(report("a")).await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_stream_config_rejects_a_data_plane_without_a_gateway() {
         let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
-        let server = ConfigServer { tx, store: Arc::clone(&store) };
+        let server = ConfigServer { tx, store: Arc::clone(&store), require_peer_identity: false };
         let request = Request::new(ConfigRequest {
             node_id: "anon".to_string(),
             last_known_version: 0,

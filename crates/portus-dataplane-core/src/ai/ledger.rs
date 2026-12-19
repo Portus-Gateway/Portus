@@ -21,7 +21,7 @@ use super::usage::{UsageRecord, UsageRing};
 
 /// Builds the gRPC endpoint for the ledger's address (TLS per the pod's
 /// settings); a parameter so tests can reach a plain-text address.
-type EndpointFor = fn(&str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>>;
+type EndpointFor = fn(&str) -> Result<crate::config_receiver::GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Verified OAuth tokens remembered per pod.
 const TOKEN_CACHE_CAPACITY: usize = 65_536;
@@ -361,8 +361,8 @@ mod tests {
         addr.to_string()
     }
 
-    fn plain_text(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?)
+    fn plain_text(addr: &str) -> Result<crate::config_receiver::GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(crate::config_receiver::GrpcEndpoint { endpoint: tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?, connector: None })
     }
 
     #[tokio::test]

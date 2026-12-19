@@ -124,12 +124,22 @@ If `helm rollback` has already run, the routes are open now: run the `kubectl pa
 
 ### mTLS on the config stream
 
-The stream between controller and dataplanes carries the compiled routing config, the Gateways' TLS private keys and auth credentials, so it is encrypted and mutually authenticated by default (`grpcTls.enabled: true`):
+The stream between controller and dataplanes carries the compiled routing config, the Gateways' TLS private keys and auth credentials, so it is encrypted and mutually authenticated by default (`grpcTls.enabled: true`). The dataplanes' calls to the ledger use the same CA.
 
-- With `grpcTls.secretName` empty, the chart generates a CA and a certificate for the controller Service (SANs `<release>-portus-gateway-controller`, `.<namespace>`, `.<namespace>.svc`, `.<namespace>.svc.cluster.local`; ten years) into the Secret `<release>-portus-gateway-grpc-tls`, and keeps the existing material on every upgrade.
-- To bring your own, set `grpcTls.secretName` to a Secret in the release namespace with `ca.crt`, `tls.crt` and `tls.key`. The certificate must be valid for the host the dataplanes dial: the controller Service name, or `dataplane.controllerUrl` when set. The dataplanes present the same certificate as their client identity, so it needs the `clientAuth` extended key usage as well as `serverAuth`.
-- A pod can only mount Secrets from its own namespace, so the controller copies the three keys into a Gateway-owned Secret (named like the Deployment) in each Gateway's namespace and mounts that. Changing the source Secret re-provisions every Gateway; the controller itself reads its certificate at start, so restart it after rotating.
-- `grpcTls.enabled: false` sends the stream in plaintext. Local development only.
+- With `grpcTls.secretName` empty, the chart generates a CA (`ca.crt`, `ca.key`) and a server certificate for the controller and ledger Services (SANs `<release>-portus-gateway-controller` and `<release>-portus-gateway-ledger`, each with `.<namespace>`, `.<namespace>.svc`, `.<namespace>.svc.cluster.local`; ten years) into the Secret `<release>-portus-gateway-grpc-tls`, and keeps it on every upgrade.
+- To bring your own, set `grpcTls.secretName` to a Secret in the release namespace with `ca.crt` (the CA bundle), `ca.key` (the private key of the CA in the bundle that signs dataplane certificates), `tls.crt` and `tls.key` (a `serverAuth` certificate valid for the controller and ledger Service names, or `dataplane.controllerUrl` when set).
+- Each dataplane has its own client certificate. The controller signs it with `ca.key`, with the URI SAN `spiffe://portus/ns/<namespace>/gateway/<name>` naming its Gateway, and writes it, its key and `ca.crt` into a Gateway-owned Secret (named like the Deployment) in the Gateway's namespace. `ca.key`, `tls.key` and the server certificate never leave the release namespace. A dataplane certificate is valid for `grpcTls.dataplaneCertValiditySeconds` (default one day) and is re-issued when a third of that is left, when `ca.crt` or the signing CA changes, or when it names another Gateway.
+- The controller serves a dataplane only the Gateway its certificate names: a `StreamConfig` or `ReportApplied` call for any other Gateway is refused with `PermissionDenied`. The ledger accepts only certificates that name a Gateway; the controller makes no ledger calls.
+- The controller, the ledger and the dataplanes re-read their certificate files every 10 s, so a renewed certificate is used without a restart (kubelet takes up to about a minute to update a mounted Secret). Open connections keep their handshake. Each exports `portus_cert_expiry_timestamp_seconds` (label `cert`: `server` for the controller and ledger, `client` for a dataplane).
+- `grpcTls.enabled: false` sends everything in plaintext and nothing checks who is asking. Local development only.
+
+**Rotating the CA.** `ca.crt` may hold two CAs, so a rotation has an overlap. With `S=<release>-portus-gateway-grpc-tls` in the release namespace:
+
+1. Make a new CA (`new-ca.crt`, `new-ca.key`) and put both CAs in the bundle: `kubectl -n portus patch secret $S -p "{\"data\":{\"ca.crt\":\"$(cat old-ca.crt new-ca.crt | base64 -w0)\"}}"`. The controller re-issues every dataplane Secret with the two-CA bundle. Wait until every component trusts both (about two minutes).
+2. Switch signing to the new CA and serve a server certificate it signed: patch `ca.key` with `new-ca.key` and `tls.crt`/`tls.key` with a certificate for the same Service names signed by the new CA. The controller re-issues every dataplane certificate under the new CA; the controller and ledger pick up their new server certificate. Wait about two minutes.
+3. Drop the old CA: patch `ca.crt` with `new-ca.crt` alone.
+
+Do not change `ca.key` and `ca.crt` in one step: a dataplane that has not yet received the new bundle cannot reconnect until it does.
 
 ### Cloud LoadBalancers
 

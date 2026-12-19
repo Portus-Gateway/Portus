@@ -10,7 +10,7 @@ keywords = ["proxy", "gateway-api", "llm"]
 categories = ["network-programming"]
 
 [dependencies]
-portus-types = { path = "../portus-types", features = ["jwks"] }
+portus-types = { path = "../portus-types", features = ["jwks", "mtls"] }
 tonic = { workspace = true }
 tokio = { workspace = true }
 log = { workspace = true }
@@ -27,4 +27,5 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { workspace = true }
 
 [dev-dependencies]
+portus-types = { path = "../portus-types", features = ["mtls-testing"] }
 tower = { version = "0.5", features = ["util"] }

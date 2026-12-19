@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+- **Each dataplane has its own client certificate, and the controller and ledger authorize calls against it.** Before, one certificate and key, which was also the controller's server key, was copied into every Gateway's namespace, and the controller served whichever Gateway a caller named: anyone who could read Secrets in one Gateway's namespace could stream any other Gateway's config (its TLS private keys, API keys, basic-auth hashes) and talk to the ledger. Now the controller signs a certificate per Gateway from the chart CA (URI SAN `spiffe://portus/ns/<namespace>/gateway/<name>`) and writes only that certificate, its key and the CA bundle next to the dataplane; the CA key and the server key stay in the release namespace. `StreamConfig` and `ReportApplied` for any Gateway but the certificate's are refused with `PermissionDenied`, and the ledger accepts only dataplane certificates. Present in 0.9.0 and earlier.
+
+### Added
+- Dataplane certificates are valid for `grpcTls.dataplaneCertValiditySeconds` (default 86400) and renewed with a third left. The controller, the ledger and the dataplanes re-read their certificate files every 10 s, so renewals and CA rotations need no restart; `ca.crt` may hold two CAs for a rotation with an overlap (steps in `docs/deployment.md`). Each exports `portus_cert_expiry_timestamp_seconds`.
+
+### Migration
+- The generated gRPC TLS Secret gains `ca.key`. On upgrade from 0.9.0 the chart sees it missing and generates a new CA and server certificate; the new controller then issues every Gateway's dataplane certificate from it. Nothing to do; a 0.9.0 dataplane cannot reconnect to the new controller until its Deployment rolls to 0.10.0, which the upgrade does, and keeps serving its last config meanwhile.
+- With `grpcTls.secretName` (your own Secret): add `ca.key`, the private key of the CA in `ca.crt` that signs dataplane certificates. Without it no Gateway is provisioned and the Gateway reconcile logs `has no \`ca.key\` key`. `tls.crt` no longer needs `clientAuth`: it is only a server certificate now.
+- A dataplane needs all of `GRPC_TLS_CA`, `GRPC_TLS_CERT` and `GRPC_TLS_KEY` (the provisioner sets them); `GRPC_TLS_CA` alone is refused at start.
+
 ## [0.9.0] - 2026-12-19
 
 ### Security

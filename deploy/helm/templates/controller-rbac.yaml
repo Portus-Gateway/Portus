@@ -111,7 +111,7 @@ rules:
     verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
   # Secrets: read for Gateway TLS certificates and auth policies (the kube-rs
   # informer cache needs cluster-wide list+watch); write for the per-Gateway
-  # copies of the gRPC TLS Secret the provisioner owns.
+  # dataplane certificate Secrets the provisioner issues and renews.
   - apiGroups: [""]
     resources:
       - secrets

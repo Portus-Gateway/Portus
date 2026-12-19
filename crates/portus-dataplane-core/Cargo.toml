@@ -10,7 +10,7 @@ keywords = ["proxy", "gateway-api", "networking"]
 categories = ["network-programming"]
 
 [dependencies]
-portus-types = { path = "../portus-types" }
+portus-types = { path = "../portus-types", features = ["mtls"] }
 arc-swap = { workspace = true }
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
 tokio = { workspace = true }

@@ -17,8 +17,9 @@
 //!   without the token (usage rows name keys, tenants and subjects; only for
 //!   a ledger nothing but operators can reach).
 //! - `LEDGER_DB_PATH` (default `/data/ledger.db`).
-//! - `GRPC_TLS_CERT`, `GRPC_TLS_KEY`: serve TLS; with `GRPC_TLS_CA` require
-//!   client certificates (the data planes present the config-stream cert).
+//! - `GRPC_TLS_CA`, `GRPC_TLS_CERT`, `GRPC_TLS_KEY`: serve mutual TLS and
+//!   accept only data plane certificates (a URI SAN naming a Gateway); the
+//!   files are re-read while the ledger runs. Unset: plaintext (dev only).
 
 mod budget;
 mod events;
@@ -335,11 +336,14 @@ async fn health() -> &'static str {
     "ok"
 }
 
+/// Expiry of the gRPC server certificate in use (Unix seconds); unset in plaintext.
+static GRPC_CERT_EXPIRY: std::sync::OnceLock<std::sync::atomic::AtomicI64> = std::sync::OnceLock::new();
+
 async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
     let stored = shared.run(Op::Count).await.unwrap_or(0);
     let dropped: u64 = shared.stats.dataplane_dropped.lock().map(|m| m.values().sum()).unwrap_or(0);
     let live_keys = shared.keys.borrow().keys.len();
-    let body = format!(
+    let mut body = format!(
         "# TYPE ledger_batches_total counter\nledger_batches_total {}\n\
          # TYPE ledger_records_total counter\nledger_records_total {}\n\
          # TYPE ledger_write_errors_total counter\nledger_write_errors_total {}\n\
@@ -367,6 +371,12 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
         shared.stats.events_failed.load(Ordering::Relaxed),
         shared.stats.events_dropped.load(Ordering::Relaxed),
     );
+    if let Some(not_after) = GRPC_CERT_EXPIRY.get() {
+        body += &format!(
+            "# HELP portus_cert_expiry_timestamp_seconds When the certificate this process presents expires (Unix seconds).\n# TYPE portus_cert_expiry_timestamp_seconds gauge\nportus_cert_expiry_timestamp_seconds{{cert=\"server\"}} {}\n",
+            not_after.load(Ordering::Relaxed)
+        );
+    }
     ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
@@ -642,25 +652,18 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string())
 }
 
-fn server_tls() -> Option<tonic::transport::ServerTlsConfig> {
-    let (cert_path, key_path) = (std::env::var("GRPC_TLS_CERT").ok()?, std::env::var("GRPC_TLS_KEY").ok()?);
-    let cert = std::fs::read_to_string(&cert_path).unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CERT at {cert_path}: {e}"));
-    let key = std::fs::read_to_string(&key_path).unwrap_or_else(|e| panic!("failed to read GRPC_TLS_KEY at {key_path}: {e}"));
-    let mut tls = tonic::transport::ServerTlsConfig::new().identity(tonic::transport::Identity::from_pem(cert, key));
-    if let Ok(ca_path) = std::env::var("GRPC_TLS_CA") {
-        let ca = std::fs::read_to_string(&ca_path).unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CA at {ca_path}: {e}"));
-        tls = tls.client_ca_root(tonic::transport::Certificate::from_pem(ca));
-        log::info!("ledger gRPC mTLS enabled (client certs required)");
-    }
-    Some(tls)
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     // tonic and reqwest both use rustls; one process-wide provider, chosen here.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    // gRPC mTLS material, re-read while the ledger runs.
+    let tls = portus_types::mtls::TlsFiles::from_env()?.map(portus_types::mtls::TlsMaterial::load).transpose()?;
+    if let Some(tls) = &tls {
+        let expiry = GRPC_CERT_EXPIRY.get_or_init(Default::default);
+        tls.spawn_reloader(move |not_after| expiry.store(not_after, Ordering::Relaxed));
+    }
     let db_path = PathBuf::from(env_or("LEDGER_DB_PATH", "/data/ledger.db"));
     let grpc_addr: std::net::SocketAddr = env_or("LEDGER_GRPC_ADDR", "0.0.0.0:9444").parse()?;
     let http_addr = env_or("LEDGER_HTTP_ADDR", "0.0.0.0:8083");
@@ -760,24 +763,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let mut builder = tonic::transport::Server::builder()
-        .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
-        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)));
-    match server_tls() {
+    let router = grpc_router(shared, tls.is_some());
+    match tls {
         Some(tls) => {
-            builder = builder.tls_config(tls)?;
-            log::info!("ledger gRPC TLS enabled");
+            log::info!("ledger gRPC listening on {grpc_addr} (mTLS, data plane certificates only)");
+            let listener = tokio::net::TcpListener::bind(grpc_addr).await?;
+            router.serve_with_incoming(portus_types::mtls::incoming(listener, tls.server_config())).await?;
         }
-        None => log::warn!("ledger gRPC ingest running WITHOUT TLS; set GRPC_TLS_CERT and GRPC_TLS_KEY"),
+        None => {
+            log::warn!("ledger gRPC listening on {grpc_addr} WITHOUT TLS: any client can report usage and read API keys. Set GRPC_TLS_CA, GRPC_TLS_CERT and GRPC_TLS_KEY.");
+            router.serve(grpc_addr).await?;
+        }
     }
-    log::info!("ledger gRPC listening on {grpc_addr}");
-    builder
-        .add_service(LedgerIngestServer::new(Ingest(Arc::clone(&shared))).max_decoding_message_size(16 * 1024 * 1024))
-        .add_service(KeyDistributionServer::new(Keys(Arc::clone(&shared))))
-        .add_service(BudgetServer::new(Spend(shared)))
-        .serve(grpc_addr)
-        .await?;
     Ok(())
+}
+
+/// The ledger's gRPC services. Every call they serve (report, watch_keys,
+/// sync, declare) is a data plane's; the controller makes none. So with
+/// `require_peer_identity` only a client certificate naming a Gateway gets in.
+fn grpc_router(shared: Arc<Shared>, require_peer_identity: bool) -> tonic::transport::server::Router {
+    use tonic::service::interceptor::InterceptedService;
+    let data_planes_only = move |request: Request<()>| -> Result<Request<()>, Status> {
+        if require_peer_identity {
+            portus_types::mtls::peer_gateway(&request)?;
+        }
+        Ok(request)
+    };
+    tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
+        .add_service(InterceptedService::new(
+            LedgerIngestServer::new(Ingest(Arc::clone(&shared))).max_decoding_message_size(16 * 1024 * 1024),
+            data_planes_only,
+        ))
+        .add_service(InterceptedService::new(KeyDistributionServer::new(Keys(Arc::clone(&shared))), data_planes_only))
+        .add_service(InterceptedService::new(BudgetServer::new(Spend(shared)), data_planes_only))
 }
 
 #[cfg(test)]
@@ -844,6 +864,43 @@ mod tests {
         // The explicit opt-out serves them to anyone.
         let open = Arc::new(Shared { ops: shared.ops.clone(), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, key_version: AtomicU64::new(1), admin_token: None, open_reads: true, jwks: std::sync::Mutex::new(Vec::new()) });
         assert_eq!(call(&router(open), "GET", "/export.jsonl", None, None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn grpc_calls_need_a_data_plane_certificate() {
+        use portus_types::mtls::{self, testing::*};
+        use portus_types::proto::portus::ledger::v1::{
+            budget_client::BudgetClient, key_distribution_client::KeyDistributionClient, ledger_ingest_client::LedgerIngestClient,
+        };
+        let (_app, shared) = app().await;
+        let ca = TestCa::new("ca");
+        let (cert, key) = ca.leaf(&["ledger"], &[]);
+        let server_tls = mtls::TlsMaterial::load(files(&write_dir("ledger", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(grpc_router(shared, true).serve_with_incoming(mtls::incoming(listener, server_tls.server_config())));
+
+        let channel = |uris: &[&str]| {
+            let (cert, key) = ca.leaf(&["client"], uris);
+            let tls = mtls::TlsMaterial::load(files(&write_dir("client", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+            let connector = mtls::Connector::new(tls.client_config(), "ledger").unwrap();
+            tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect_with_connector_lazy(connector)
+        };
+        // A data plane makes every ledger call; any other certificate from the
+        // CA (the controller's, a hand-made one) makes none.
+        for (who, uris, allowed) in [("data plane", vec![mtls::gateway_uri("ns", "gw")], true), ("not a data plane", vec![], false)] {
+            let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
+            let ch = channel(&uris);
+            let codes = [
+                LedgerIngestClient::new(ch.clone()).report(UsageBatch { node: "n".into(), ..Default::default() }).await.err().map(|e| e.code()),
+                KeyDistributionClient::new(ch.clone()).watch_keys(KeyWatchRequest { node: "n".into() }).await.err().map(|e| e.code()),
+                BudgetClient::new(ch.clone()).declare(PolicyDeclaration { node: "n".into(), policies: vec![] }).await.err().map(|e| e.code()),
+                BudgetClient::new(ch).sync(SyncRequest::default()).await.err().map(|e| e.code()),
+            ];
+            let expect_last = if allowed { Some(tonic::Code::InvalidArgument) } else { Some(tonic::Code::PermissionDenied) };
+            let expect = if allowed { [None, None, None, expect_last] } else { [expect_last; 4] };
+            assert_eq!(codes, expect, "{who}: report, watch_keys, declare, sync");
+        }
     }
 
     async fn call(app: &Router, method: &str, uri: &str, auth: Option<&str>, body: Option<&str>) -> (StatusCode, String) {

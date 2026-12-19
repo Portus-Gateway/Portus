@@ -66,17 +66,25 @@ dataplane:
     type: LoadBalancer
     annotations: {}
 
-# mTLS on the controller -> dataplane config stream. It carries the compiled
-# routing config, Gateway TLS private keys and auth credentials, so it is on by
-# default: the chart generates a CA and a certificate for the controller
-# Service on first install and keeps them across upgrades. The controller
-# copies the Secret into every Gateway's namespace for its dataplane pods.
+# mTLS on the controller -> dataplane config stream and the dataplane -> ledger
+# calls. The stream carries the compiled routing config, Gateway TLS private
+# keys and auth credentials, so it is on by default: the chart generates a CA
+# and a server certificate for the controller and ledger Services on first
+# install and keeps them across upgrades. The CA key and the server key stay in
+# the release namespace: the controller issues each Gateway's dataplane its own
+# client certificate (identity: the Gateway's namespace/name) into a Secret in
+# the Gateway's namespace, renews it with a third of its validity left, and
+# serves each dataplane only its own Gateway's config.
 grpcTls:
   enabled: true
-  # Bring your own Secret (ca.crt, tls.crt, tls.key) instead of the generated
-  # one. Its server certificate must name the controller Service
-  # (<release>-portus-gateway-controller.<namespace>) or dataplane.controllerUrl.
+  # Bring your own Secret instead of the generated one: ca.crt (the CA bundle;
+  # two CAs during a rotation), ca.key (the key of the CA in the bundle that
+  # signs dataplane certificates), tls.crt and tls.key (a server certificate
+  # naming the controller and ledger Services, or dataplane.controllerUrl).
+  # Every component re-reads it while running; see docs/deployment.md for CA rotation.
   secretName: ""
+  # How long a dataplane certificate is valid (seconds, at least 120).
+  dataplaneCertValiditySeconds: 86400
   # enabled: false sends everything in plaintext; local development only.
 
 # Portus's own CRDs (policies, AI gateway). The chart installs and upgrades

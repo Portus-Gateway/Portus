@@ -21,12 +21,25 @@ webpki-root-certs = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 aws-lc-rs = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
+# mtls: certificate parsing, hot-swapped TLS material and the TLS accept loop.
+tokio = { workspace = true, features = ["net", "rt"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+# mtls-testing: a throwaway CA for other crates' tests.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 
 [features]
 # Fetching issuers' JWKS (controller and ledger).
 jwks = ["dep:reqwest", "dep:serde_json", "dep:rustls", "dep:webpki-root-certs"]
 # The controller -> portus-idp configuration document.
 idp = ["dep:serde", "dep:serde_json", "dep:aws-lc-rs", "dep:base64"]
+# Mutual TLS between controller, ledger and data planes (per-Gateway identity, reloading).
+mtls = ["dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-stream", "dep:x509-parser", "dep:arc-swap", "dep:log", "dep:hyper-util"]
+mtls-testing = ["mtls", "dep:rcgen"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }
