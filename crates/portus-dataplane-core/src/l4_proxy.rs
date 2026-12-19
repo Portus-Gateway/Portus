@@ -1045,7 +1045,7 @@ pub fn port_role(cfg: &L4Config, port: u16) -> PortRole {
     let has_tls_listener = cfg
         .tls_listeners
         .iter()
-        .any(|l| l.listener_port == port || l.listener_port == 0);
+        .any(|l| l.listener_port == port);
     if cfg.https_ports.contains(&port) || cfg.tls_ports.contains(&port) || has_tls_listener {
         return PortRole::Tls;
     }
@@ -1058,13 +1058,12 @@ pub fn port_role(cfg: &L4Config, port: u16) -> PortRole {
     PortRole::Tls
 }
 
-/// `sni_mux_decision` restricted to the TLS listeners bound on `port`
-/// (listeners without a recorded port are legacy and match any port).
+/// `sni_mux_decision` restricted to the TLS listeners bound on `port`.
 pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -> MuxDecision {
     let on_port = cfg
         .tls_listeners
         .iter()
-        .filter(|l| l.listener_port == port || l.listener_port == 0);
+        .filter(|l| l.listener_port == port);
     sni_mux_decision_over(on_port, sni)
 }
 
@@ -1277,6 +1276,27 @@ mod tests {
         // ...but on :443, which has no TLS listener, the same SNI is plain HTTPS.
         assert!(matches!(
             sni_mux_decision_for_port(&cfg, Some("abc.example.com"), 443),
+            MuxDecision::Terminate
+        ));
+    }
+
+    /// R-63: a listener entry without a port claims no port; port 0 was read
+    /// as "every port" and dropped plain HTTP on the whole Gateway.
+    #[test]
+    fn tls_listener_without_a_port_claims_no_port() {
+        let mut cfg = L4Config::default();
+        cfg.http_ports.insert(80);
+        cfg.https_ports.insert(443);
+        cfg.tls_listeners.push(TlsPassthroughListener {
+            hostname: "echo.example.com".into(),
+            routes: HashMap::new(),
+            tls_mode: TlsMode::Passthrough,
+            cert: None,
+            listener_port: 0,
+        });
+        assert_eq!(port_role(&cfg, 80), PortRole::Http);
+        assert!(matches!(
+            sni_mux_decision_for_port(&cfg, Some("echo.example.com"), 443),
             MuxDecision::Terminate
         ));
     }

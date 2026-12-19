@@ -1062,11 +1062,22 @@ pub enum RequestFilterState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AllowedRoutesState {
     pub namespaces_from: String,
-    /// matchLabels for `namespaces.from: Selector`. `None` means no selector
-    /// was configured; `Some(vec)` lists the required (key, value) pairs that
-    /// the route's namespace labels must all contain. An empty `Some(vec)`
-    /// matches all namespaces (per K8s LabelSelector semantics).
-    pub namespace_selector: Option<Vec<(String, String)>>,
+    /// The selector for `namespaces.from: Selector`, `matchLabels` and
+    /// `matchExpressions` both. `None` means no selector was configured (no
+    /// namespace matches); an empty selector matches every namespace (K8s
+    /// LabelSelector semantics).
+    pub namespace_selector: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
+    /// `allowedRoutes.kinds` the listener supports, by kind name. `None`: the
+    /// field was not set and the protocol's default kinds apply. `Some` with
+    /// an empty list (every kind given was invalid) admits no route.
+    pub kinds: Option<Vec<String>>,
+}
+
+impl AllowedRoutesState {
+    /// Whether `allowedRoutes.kinds` admits a route of `kind`.
+    pub fn admits_kind(&self, kind: &str) -> bool {
+        self.kinds.as_ref().is_none_or(|kinds| kinds.iter().any(|k| k == kind))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1273,6 +1284,27 @@ impl TrafficPolicyState {
             creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                 k8s_openapi::jiff::Timestamp::from_second(created).expect("valid unix time"),
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ListenerState {
+    /// An accepted listener that allows routes from its own namespace; a TLS
+    /// listener is Passthrough.
+    pub fn accepted(name: &str, port: u16, protocol: &str, hostname: Option<&str>) -> Self {
+        Self {
+            name: name.into(),
+            port,
+            protocol: protocol.into(),
+            hostname: hostname.map(str::to_string),
+            accepted: true,
+            conflicted: false,
+            resolved_refs: true,
+            allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None, kinds: None },
+            tls_cert_refs: Vec::new(),
+            tls_mode: (protocol == "TLS").then(|| "Passthrough".into()),
+            filters: Vec::new(),
         }
     }
 }
@@ -2023,6 +2055,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "Same".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![("default".to_string(), "tls-cert".to_string())],
                     tls_mode: Some("Terminate".to_string()),

@@ -194,6 +194,16 @@ There's a subtle problem with kube-rs: when an object is deleted and no requeue 
 
 The pruning covers HTTPRoutes, Gateways, ReferenceGrants, GRPCRoutes, TLSRoutes, TCPRoutes and UDPRoutes. ObjectNotFound errors from reconciler callbacks also trigger cleanup.
 
+### Listener Conflicts and Route Admission
+
+The Gateway reconciler (`reconcilers/gateway.rs` `evaluate_gateway`) and the ListenerSet reconciler decide which listeners are accepted. Routes then attach only to accepted listeners, and the compiler serves only those.
+
+- **A port shared with TCP.** A TCP listener and an HTTP, HTTPS or TLS listener on the same port are indistinct (Gateway API v1.7). All of them, the TCP listener included, report `Accepted: False` and `Conflicted: True` with reason `ProtocolConflict`. Nothing on that port is compiled, and the Gateway reports `ListenersNotValid`. No listener wins the port. A UDP listener may share the port number with a TCP one. On a ListenerSet, any two protocols on one port conflict.
+- **Hostname conflicts.** Two listeners of one protocol on one port whose hostnames overlap report `Conflicted: True` with reason `HostnameConflict`. Hostnames overlap when they are equal, when a wildcard covers the other, or when either is empty. Both stay `Accepted`.
+- **`allowedRoutes.kinds`.** The listener keeps the kinds it names that its protocol carries (`AllowedRoutesState.kinds`). A kind the protocol does not carry makes `ResolvedRefs: False` with reason `InvalidRouteKinds`. When every kind named is invalid, no route attaches. Leaving the field unset allows the protocol's kinds: HTTPRoute and GRPCRoute on HTTP and HTTPS, TLSRoute on TLS, TCPRoute on TCP, UDPRoute on UDP. Every route reconciler and the compiler check the kind (`http_route::allowed_routes_admit`, `AllowedRoutesState::admits_kind`). An AIRoute is not a kind a listener can name, so it attaches only where `kinds` is unset.
+- **`allowedRoutes.namespaces`.** `Same` admits the listener's own namespace and `All` admits every namespace. `Selector` evaluates the full LabelSelector against the route namespace's labels: every `matchLabels` pair, and every `matchExpressions` requirement (`In`, `NotIn`, `Exists`, `DoesNotExist`). An unknown operator matches no namespace. An empty selector matches every namespace; no selector matches none.
+- **`attachedRoutes`.** `gateway::attached_routes` counts the routes, of every kind, whose accepted parentRef selects the listener: the parent's kind (Gateway or ListenerSet), name, sectionName and port all match, and the listener admits the route (protocol, hostname, kinds and namespaces). Gateway and ListenerSet listeners share this count. TCP and UDP conflict losers still count, because the spec counts attachment, not programming.
+
 ## Dataplane Architecture
 
 ### Startup Sequence

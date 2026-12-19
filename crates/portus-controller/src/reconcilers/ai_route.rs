@@ -221,7 +221,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
     let generation = route.metadata.generation.unwrap_or(0).max(1);
 
     let route_ns_labels = store.namespace_labels.get(namespace).map(|v| v.value().clone()).unwrap_or_default();
-    let mut parent_refs = bind_to_parents(&route.spec.parent_refs, namespace, &route_ns_labels, &route.spec.hostnames, store);
+    let mut parent_refs = bind_to_parents(&route.spec.parent_refs, "AIRoute", namespace, &route_ns_labels, &route.spec.hostnames, store);
     // Not attached anywhere, so the compiler never serves it.
     let auth_problem = auth_required(route.spec.auth.as_ref());
     if auth_problem.is_some() {
@@ -463,7 +463,7 @@ mod tests {
                     accepted: true,
                     conflicted: false,
                     resolved_refs: true,
-                    allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
+                    allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None, kinds: None },
                     tls_cert_refs: Vec::new(),
                     tls_mode: None,
                 }],

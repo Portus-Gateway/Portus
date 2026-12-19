@@ -121,7 +121,6 @@ fn encode_streamed(c: &CompiledConfig, out: &mut HashingWriter) -> std::io::Resu
     each!(5, c.listeners, message::encode);
     each!(7, c.tls_passthrough_routes, message::encode);
     each!(8, c.tcp_proxy_routes, message::encode);
-    each!(9, c.tls_passthrough_listener_hostnames, string::encode);
     if c.fingerprint != 0 {
         uint64::encode(10, &c.fingerprint, &mut scratch);
         out.put(&mut scratch)?;
@@ -134,6 +133,7 @@ fn encode_streamed(c: &CompiledConfig, out: &mut HashingWriter) -> std::io::Resu
         bytes::encode(15, &c.ledger_grant, &mut scratch);
         out.put(&mut scratch)?;
     }
+    each!(16, c.tls_passthrough_listeners, message::encode);
     Ok(())
 }
 
@@ -258,7 +258,7 @@ mod tests {
             tls_passthrough_routes: vec![Default::default()],
             tcp_proxy_routes: vec![Default::default()],
             udp_proxy_routes: vec![Default::default()],
-            tls_passthrough_listener_hostnames: vec!["tls.example.com".into(), String::new()],
+            tls_passthrough_listeners: vec![Default::default()],
             gateway_backend_tls: vec![Default::default()],
             mcp_federations: vec![Default::default()],
             issuer_keys: vec![Default::default()],
