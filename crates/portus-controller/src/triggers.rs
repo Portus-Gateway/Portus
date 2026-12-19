@@ -607,9 +607,7 @@ mod tests {
     use crate::store::{ListenerSetState, RouteKind};
     use kube::api::ObjectMeta;
 
-    fn nn(ns: &str, name: &str) -> NamespacedName {
-        NamespacedName { namespace: ns.into(), name: name.into() }
-    }
+    use crate::test_support::nn;
 
     fn meta(ns: &str, name: &str) -> ObjectMeta {
         ObjectMeta { namespace: Some(ns.into()), name: Some(name.into()), ..Default::default() }

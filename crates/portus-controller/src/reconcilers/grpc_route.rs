@@ -361,45 +361,18 @@ mod tests {
         GRPCRouteRule as GRPCRouteRuleInput, GRPCRouteSpec, ParentReference,
     };
     use crate::store::{
-        AllowedRoutesState, ConfigStore, GatewayState, ListenerState, ReferenceGrantFrom,
+        ConfigStore, ListenerState, ReferenceGrantFrom,
         ReferenceGrantState, ReferenceGrantTo,
     };
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-    fn make_store() -> Arc<ConfigStore> {
-        Arc::new(ConfigStore::new())
-    }
+    use crate::test_support::make_store;
 
     fn make_listener(name: &str, protocol: &str, accepted: bool) -> ListenerState {
-        ListenerState {
-            filters: Vec::new(),
-            name: name.to_string(),
-            port: 80,
-            protocol: protocol.to_string(),
-            hostname: None,
-            accepted,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState {
-                namespaces_from: "Same".to_string(),
-                namespace_selector: None,
-                kinds: None,
-            },
-            tls_cert_refs: vec![],
-            tls_mode: None,
-        }
+        ListenerState { accepted, ..crate::test_support::listener(name, protocol, 80, None, "Same") }
     }
 
-    fn make_gateway(name: &str, ns: &str, listeners: Vec<ListenerState>) -> GatewayState {
-        GatewayState {
-            name: name.to_string(),
-            namespace: ns.to_string(),
-            listeners,
-            generation: 1,
-            allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        }
-    }
+    use crate::test_support::make_gateway;
 
     fn make_grpc_route(
         name: &str,

@@ -945,19 +945,7 @@ mod tests {
         namespace: &str,
         listeners: Vec<ListenerState>,
     ) -> (NamespacedName, GatewayState) {
-        let key = NamespacedName {
-            namespace: namespace.to_string(),
-            name: name.to_string(),
-        };
-        let state = GatewayState {
-            name: name.to_string(),
-            namespace: namespace.to_string(),
-            listeners,
-            generation: 1,
-            allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        };
-        (key, state)
+        (crate::test_support::nn(namespace, name), crate::test_support::make_gateway(name, namespace, listeners))
     }
 
     fn make_listener(
@@ -967,23 +955,7 @@ mod tests {
         hostname: Option<&str>,
         namespaces_from: &str,
     ) -> ListenerState {
-        ListenerState {
-            filters: Vec::new(),
-            name: name.to_string(),
-            port,
-            protocol: protocol.to_string(),
-            hostname: hostname.map(|s| s.to_string()),
-            accepted: true,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState {
-                namespaces_from: namespaces_from.to_string(),
-                namespace_selector: None,
-                kinds: None,
-            },
-            tls_cert_refs: vec![],
-            tls_mode: None,
-        }
+        crate::test_support::listener(name, protocol, port, hostname, namespaces_from)
     }
 
     fn make_parent_ref(

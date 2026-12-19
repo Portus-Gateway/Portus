@@ -170,15 +170,11 @@ pub async fn reconcile_service(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::ConfigStore;
     use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-    use std::sync::Arc;
 
-    fn make_store() -> Arc<ConfigStore> {
-        Arc::new(ConfigStore::new())
-    }
+    use crate::test_support::make_store;
 
     fn make_service(name: &str, namespace: &str, ports: Vec<ServicePort>) -> Service {
         Service {

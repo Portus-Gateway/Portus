@@ -426,42 +426,17 @@ mod tests {
         TLSBackendRef, TLSRouteRule, TLSRouteSpec, ParentReference,
     };
     use crate::store::{
-        AllowedRoutesState, ConfigStore, GatewayState, ListenerState,
+        ConfigStore, ListenerState,
         ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo, ServiceKey,
     };
     use portus_types::BackendEndpoint;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     fn make_listener(name: &str, protocol: &str, port: u16, hostname: Option<&str>, accepted: bool) -> ListenerState {
-        ListenerState {
-            filters: Vec::new(),
-            name: name.to_string(),
-            port,
-            protocol: protocol.to_string(),
-            hostname: hostname.map(|h| h.to_string()),
-            accepted,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState {
-                namespaces_from: "All".to_string(),
-                namespace_selector: None,
-                kinds: None,
-            },
-            tls_cert_refs: vec![],
-            tls_mode: None,
-        }
+        ListenerState { accepted, ..crate::test_support::listener(name, protocol, port, hostname, "All") }
     }
 
-    fn make_gateway(name: &str, ns: &str, listeners: Vec<ListenerState>) -> GatewayState {
-        GatewayState {
-            name: name.to_string(),
-            namespace: ns.to_string(),
-            listeners,
-            generation: 1,
-            allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        }
-    }
+    use crate::test_support::make_gateway;
 
     fn make_tls_route(
         name: &str,

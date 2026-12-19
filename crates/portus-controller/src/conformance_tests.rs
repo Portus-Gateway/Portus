@@ -12,6 +12,7 @@
 mod tests {
     use crate::compiler::compile_config;
     use crate::store::*;
+    use crate::test_support::*;
     use portus_types::*;
 
     // -----------------------------------------------------------------------
@@ -121,55 +122,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test helpers (same pattern as compiler.rs tests)
     // -----------------------------------------------------------------------
-
-    fn empty_store() -> ConfigStore {
-        ConfigStore::new()
-    }
-
-    /// Add a gateway with an accepted HTTP listener and no hostname restriction.
-    fn setup_gateway_no_hostname(store: &ConfigStore, ns: &str, name: &str) -> ParentRefState {
-        let key = NamespacedName {
-            namespace: ns.to_string(),
-            name: name.to_string(),
-        };
-        store.gateways.insert(
-            key,
-            GatewayState {
-                name: name.to_string(),
-                namespace: ns.to_string(),
-                listeners: vec![ListenerState {
-                    filters: Vec::new(),
-                    name: "http".to_string(),
-                    port: 80,
-                    protocol: "HTTP".to_string(),
-                    hostname: None,
-                    accepted: true,
-                    conflicted: false,
-                    resolved_refs: true,
-                    allowed_routes: AllowedRoutesState {
-                        namespaces_from: "Same".to_string(),
-                        namespace_selector: None,
-                        kinds: None,
-                    },
-                    tls_cert_refs: vec![],
-                    tls_mode: None,
-                }],
-                generation: 1,
-                allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
-            },
-        );
-        ParentRefState {
-            parent_kind: ParentKind::Gateway,
-            gateway_namespace: ns.to_string(),
-            gateway_name: name.to_string(),
-            section_name: None,
-            port: None,
-            accepted: true,
-            resolved_refs: true,
-            reject_reason: None,
-        }
-    }
 
     /// Add a gateway with an accepted HTTP listener that has a specific hostname.
     fn setup_gateway_with_hostname(

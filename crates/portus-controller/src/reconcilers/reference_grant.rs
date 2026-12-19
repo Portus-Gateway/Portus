@@ -89,13 +89,9 @@ pub async fn reconcile_reference_grant(
 mod tests {
     use super::*;
     use crate::gateway_types::{ReferenceGrantFromCRD, ReferenceGrantSpec, ReferenceGrantToCRD};
-    use crate::store::ConfigStore;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-    use std::sync::Arc;
 
-    fn make_store() -> Arc<ConfigStore> {
-        Arc::new(ConfigStore::new())
-    }
+    use crate::test_support::make_store;
 
     fn make_grant(
         name: &str,

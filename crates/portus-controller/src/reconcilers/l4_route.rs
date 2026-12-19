@@ -421,39 +421,14 @@ pub async fn reconcile_l4_route<K: L4Route>(
 mod tests {
     use super::*;
     use crate::gateway_types::{L4BackendRef, L4RouteRule, ParentReference, TCPRouteSpec, UDPRouteSpec};
-    use crate::store::{AllowedRoutesState, ConfigStore, GatewayState, ListenerState};
+    use crate::store::{ConfigStore, ListenerState};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     fn make_listener(name: &str, protocol: &str, port: u16, accepted: bool) -> ListenerState {
-        ListenerState {
-            filters: Vec::new(),
-            name: name.to_string(),
-            port,
-            protocol: protocol.to_string(),
-            hostname: None,
-            accepted,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState {
-                namespaces_from: "All".to_string(),
-                namespace_selector: None,
-                kinds: None,
-            },
-            tls_cert_refs: vec![],
-            tls_mode: None,
-        }
+        ListenerState { accepted, ..crate::test_support::listener(name, protocol, port, None, "All") }
     }
 
-    fn make_gateway(name: &str, ns: &str, listeners: Vec<ListenerState>) -> GatewayState {
-        GatewayState {
-            name: name.to_string(),
-            namespace: ns.to_string(),
-            listeners,
-            generation: 1,
-            allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        }
-    }
+    use crate::test_support::make_gateway;
 
     fn meta(name: &str, namespace: &str) -> ObjectMeta {
         ObjectMeta {

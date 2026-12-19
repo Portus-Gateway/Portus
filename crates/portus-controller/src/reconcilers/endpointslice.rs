@@ -151,17 +151,13 @@ pub async fn reconcile_endpointslice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::ConfigStore;
     use k8s_openapi::api::discovery::v1::{
         Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
     };
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
-    fn make_store() -> Arc<ConfigStore> {
-        Arc::new(ConfigStore::new())
-    }
+    use crate::test_support::make_store;
 
     fn make_endpoint_slice(
         name: &str,

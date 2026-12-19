@@ -2391,60 +2391,17 @@ mod tests {
     use super::*;
     use crate::reconcilers::intersect_hostnames;
     use crate::store::*;
-
-    fn empty_store() -> ConfigStore {
-        ConfigStore::new()
-    }
+    use crate::test_support::*;
 
     /// Build a gateway map from the store (for compute_effective_hostnames tests)
     fn gw_map_from_store(store: &ConfigStore) -> HashMap<NamespacedName, GatewayState> {
         store.gateways.iter().map(|e| (e.key().clone(), e.value().clone())).collect()
     }
 
-    /// Add a default gateway with an accepted HTTP listener (no hostname restriction)
-    /// and return the ParentRefState to use in HTTPRoutes.
+    /// Gateway `default/test-gw` with one HTTP listener on port 80, and a
+    /// parentRef to it.
     fn setup_default_gateway(store: &ConfigStore) -> ParentRefState {
-        let key = NamespacedName {
-            namespace: "default".to_string(),
-            name: "test-gw".to_string(),
-        };
-        store.gateways.insert(
-            key,
-            GatewayState {
-                name: "test-gw".to_string(),
-                namespace: "default".to_string(),
-                listeners: vec![ListenerState {
-                    filters: Vec::new(),
-                    name: "http".to_string(),
-                    port: 80,
-                    protocol: "HTTP".to_string(),
-                    hostname: None, // no hostname restriction
-                    accepted: true,
-                    conflicted: false,
-                    resolved_refs: true,
-                    allowed_routes: AllowedRoutesState {
-                        namespaces_from: "Same".to_string(),
-                        namespace_selector: None,
-                        kinds: None,
-                    },
-                    tls_cert_refs: vec![],
-                    tls_mode: None,
-                }],
-                generation: 1,
-                allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
-            },
-        );
-        ParentRefState {
-            parent_kind: ParentKind::Gateway,
-            gateway_namespace: "default".to_string(),
-            gateway_name: "test-gw".to_string(),
-            section_name: None,
-            port: None,
-            accepted: true,
-            resolved_refs: true,
-            reject_reason: None,
-        }
+        setup_gateway_no_hostname(store, "default", "test-gw")
     }
 
     #[test]
@@ -5253,23 +5210,7 @@ mod tests {
     }
 
     fn make_listener(name: &str, hostname: Option<&str>) -> ListenerState {
-        ListenerState {
-            filters: Vec::new(),
-            name: name.to_string(),
-            port: 80,
-            protocol: "HTTP".to_string(),
-            hostname: hostname.map(|s| s.to_string()),
-            accepted: true,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState {
-                namespaces_from: "Same".to_string(),
-                namespace_selector: None,
-                kinds: None,
-            },
-            tls_cert_refs: vec![],
-            tls_mode: None,
-        }
+        listener(name, "HTTP", 80, hostname, "Same")
     }
 
     fn make_listener_on_port(name: &str, hostname: Option<&str>, port: u16) -> ListenerState {
@@ -5280,16 +5221,7 @@ mod tests {
     }
 
     fn make_parent_ref(ns: &str, gw_name: &str, section: Option<&str>) -> ParentRefState {
-        ParentRefState {
-            parent_kind: ParentKind::Gateway,
-            gateway_namespace: ns.to_string(),
-            gateway_name: gw_name.to_string(),
-            section_name: section.map(|s| s.to_string()),
-            port: None,
-            accepted: true,
-            resolved_refs: true,
-            reject_reason: None,
-        }
+        gateway_parent(ns, gw_name, section)
     }
 
     fn make_parent_ref_with_port(

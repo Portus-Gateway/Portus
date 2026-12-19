@@ -276,9 +276,7 @@ mod tests {
     use super::*;
     use crate::store::{GatewayState, HTTPRouteState, ListenerSetState, ServiceKey};
 
-    fn nn(ns: &str, name: &str) -> NamespacedName {
-        NamespacedName { namespace: ns.into(), name: name.into() }
-    }
+    use crate::test_support::nn;
 
     fn target(kind: &str, ns: &str, name: &str) -> PolicyTargetKey {
         let group = if kind == "Service" { "" } else { GATEWAY_GROUP };

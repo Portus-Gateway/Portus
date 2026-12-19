@@ -15,6 +15,8 @@ pub mod status;
 pub mod registry;
 pub mod storage_migration;
 pub mod store;
+#[cfg(test)]
+mod test_support;
 
 use std::sync::Arc;
 

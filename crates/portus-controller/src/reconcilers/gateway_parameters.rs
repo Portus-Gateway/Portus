@@ -325,9 +325,7 @@ mod tests {
     use crate::policy_types::GatewayAutoscaling;
     use crate::store::GatewayClassState;
 
-    fn nn(ns: &str, name: &str) -> NamespacedName {
-        NamespacedName { namespace: ns.into(), name: name.into() }
-    }
+    use crate::test_support::nn;
 
     fn gateway(infra_ref: Option<(&str, &str, &str)>) -> Gateway {
         let mut gw = Gateway::new(
@@ -571,7 +569,7 @@ mod tests {
     /// A list that never completes (CRD missing, RBAC) stops holding
     /// Gateways back at the deadline: one without a reference resolves,
     /// one with a reference says the kind cannot be listed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unlistable_kind_stops_blocking_at_the_deadline() {
         let store = Arc::new(store_with_class(None));
         let (reader, _writer) = kube::runtime::reflector::store::<GatewayParameters>();
