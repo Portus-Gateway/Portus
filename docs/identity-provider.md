@@ -572,6 +572,13 @@ spec:
 - A token with a `cnf` the data plane cannot check (DPoP's `jkt`, say) is
   refused rather than treated as a bearer token.
 - Discovery advertises `tls_client_certificate_bound_access_tokens: true`.
+- The Agent's `ClientCertificates` condition says whether a Gateway listener
+  serving its issuer asks for client certificates: `False` (`NotRequested`)
+  names the Gateway and port without `spec.tls.frontend` validation. Two
+  limits: it is re-checked every 10 minutes, so it can lag a Gateway TLS
+  change by that long; and it checks only Gateway parents of the issuer's
+  route, not ListenerSet parents, so an issuer served only through a ListenerSet
+  reports `IssuerNotBound`.
 
 ### On the data planes
 

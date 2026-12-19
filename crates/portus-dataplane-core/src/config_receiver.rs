@@ -2329,6 +2329,11 @@ mod tests {
             let backend = ai(route(api_keys, with_jwt));
             assert_eq!([backend.credential(None), backend.credential(Some(key)), backend.credential(Some(jwt))], want, "apiKeys {api_keys}, jwt {with_jwt}");
         }
+        // The 401 names what the route accepts.
+        let says = |api_keys, jwt| ai(route(api_keys, jwt)).unauthenticated_message();
+        assert!(says(false, true).contains("bearer token") && !says(false, true).contains("API key"), "{}", says(false, true));
+        assert!(says(true, true).contains("Portus API key") && says(true, true).contains("bearer token"), "{}", says(true, true));
+        assert_eq!(says(true, false), "invalid or missing Portus API key");
         let jwt_only = ai(route(false, true));
         assert_eq!(jwt_only.jwt.as_ref().and_then(|j| j.tools_claim.as_deref()), Some("scope"));
         assert!(!jwt_only.jwt.unwrap().tools_any);

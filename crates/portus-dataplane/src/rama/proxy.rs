@@ -368,6 +368,7 @@ impl ProxyService {
                 Err(refusal) => {
                     let mut reply = match (refusal, ai.jwt.as_ref(), known.as_ref(), subject) {
                         (Refusal::ToolNotAllowed, Some(policy), Some(info), Some(tool)) if via_jwt => refusal.reply_with(ai.dialect, &tool_refusal(policy, info, tool), request_id),
+                        (Refusal::Unauthenticated, ..) => refusal.reply_with(ai.dialect, ai.unauthenticated_message(), request_id),
                         _ => refusal.reply(ai.dialect, subject, request_id),
                     };
                     // A route that accepts OAuth tokens tells the client where
@@ -1138,5 +1139,169 @@ mod tests {
         assert_eq!(classify(&nested), AttemptError::BodyTooLarge);
         let other: BoxError = "connection reset".into();
         assert!(matches!(classify(&other), AttemptError::Exchange(_)));
+    }
+
+    /// The auth.jwt gate as a client meets it: a ProxyService over a
+    /// JWT-only MCP route, a ledger and a backend that answers 200.
+    mod jwt_gate {
+        use super::*;
+        use portus_dataplane_core::config_receiver::{apply_config, ProxyState};
+        use portus_types::{AiJwt, BackendEndpoint, BackendGroup, CompiledConfig, IssuerKeys, PathRule, RouteConfig};
+        use rama::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const ISSUER: &str = "https://login.example.com";
+        const TOOLS_HOST: &str = "tools.example.com";
+
+        fn base64url(b: &[u8]) -> String {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            for chunk in b.chunks(3) {
+                let n = chunk.iter().fold(0u32, |acc, x| (acc << 8) | u32::from(*x)) << (8 * (3 - chunk.len()));
+                for i in 0..=chunk.len() {
+                    out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                }
+            }
+            out
+        }
+
+        /// The signing key and the JWKS the issuer publishes for it.
+        fn issuer_keys() -> (jsonwebtoken::EncodingKey, String) {
+            let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256 key");
+            let raw = pair.public_key_raw();
+            let jwks = format!(
+                r#"{{"keys":[{{"kty":"EC","crv":"P-256","kid":"k1","alg":"ES256","use":"sig","x":"{}","y":"{}"}}]}}"#,
+                base64url(&raw[1..33]),
+                base64url(&raw[33..65])
+            );
+            (jsonwebtoken::EncodingKey::from_ec_der(&pair.serialize_der()), jwks)
+        }
+
+        fn token(key: &jsonwebtoken::EncodingKey, scope: &str) -> String {
+            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+            header.kid = Some("k1".into());
+            let claims = serde_json::json!({"iss": ISSUER, "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": scope});
+            jsonwebtoken::encode(&header, &claims, key).expect("sign")
+        }
+
+        /// A backend that answers every request with 200 and a JSON body.
+        async fn backend() -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                while let Ok((mut conn, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        let _ = conn.read(&mut buf).await;
+                        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+                    });
+                }
+            });
+            port
+        }
+
+        fn metrics() -> Arc<ProxyMetrics> {
+            static METRICS: std::sync::OnceLock<Arc<ProxyMetrics>> = std::sync::OnceLock::new();
+            Arc::clone(METRICS.get_or_init(|| Arc::new(ProxyMetrics::new())))
+        }
+
+        /// A proxy serving one MCP route whose auth names only `jwt`.
+        async fn serving(jwt: AiJwt, jwks: String) -> ProxyService {
+            let port = backend().await;
+            let state = ProxyState {
+                snapshot: Default::default(),
+                lbs: Default::default(),
+                l4_config: Default::default(),
+                tls_cert: Default::default(),
+                tls_cert_notify: Default::default(),
+                health_check_min_interval: Default::default(),
+            };
+            apply_config(
+                CompiledConfig {
+                    routes: vec![RouteConfig {
+                        host: TOOLS_HOST.into(),
+                        paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                        service_name: "tools".into(),
+                        port: u32::from(port),
+                        ai_dialect: "mcp".into(),
+                        ai_provider: "tools".into(),
+                        ai_jwt: Some(jwt),
+                        ..Default::default()
+                    }],
+                    backends: vec![BackendGroup {
+                        service_name: "tools".into(),
+                        port: u32::from(port),
+                        endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port: u32::from(port) }],
+                        health_check: None,
+                        backend_tls: None,
+                    }],
+                    issuer_keys: vec![IssuerKeys { issuer: ISSUER.into(), jwks_json: jwks, ..Default::default() }],
+                    ..Default::default()
+                },
+                &state,
+            );
+            let outliers = Arc::new(Outliers::new(Default::default()));
+            let ledger = LedgerReporter::start("http://127.0.0.1:1".into());
+            ProxyService::new(state.snapshot, metrics(), outliers, Upstream::new(rama::rt::Executor::default()), Some(ledger))
+        }
+
+        fn policy(issuer: &str) -> AiJwt {
+            AiJwt { issuer: issuer.into(), tenant_claim: "groups".into(), groups_claim: "groups".into(), tools_claim: "scope".into(), ..Default::default() }
+        }
+
+        async fn call(proxy: &ProxyService, bearer: Option<&str>, body: &str) -> (u16, Option<String>, String) {
+            let mut req = Request::new(Body::from(body.to_string()));
+            *req.method_mut() = Method::POST;
+            *req.uri_mut() = "/mcp".parse().expect("uri");
+            req.headers_mut().insert(HOST, HeaderValue::from_static(TOOLS_HOST));
+            req.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            req.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+            if let Some(t) = bearer {
+                req.headers_mut().insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {t}")).expect("header"));
+            }
+            let resp = proxy.handle(req).await;
+            let status = resp.status().as_u16();
+            let challenge = resp.headers().get(WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            (status, challenge, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+
+        #[tokio::test]
+        async fn a_jwt_only_route_refuses_a_request_without_a_token_and_passes_a_valid_one() {
+            let (key, jwks) = issuer_keys();
+            let proxy = serving(policy(ISSUER), jwks.clone()).await;
+
+            let (status, challenge, body) = call(&proxy, None, INITIALIZE).await;
+            assert_eq!(status, 401, "{body}");
+            assert!(challenge.is_some_and(|c| c.starts_with("Bearer ")), "a 401 on an auth.jwt route carries WWW-Authenticate");
+            let message = serde_json::from_str::<serde_json::Value>(&body).expect("json")["error"]["message"].as_str().map(str::to_string);
+            assert_eq!(message.as_deref(), Some("invalid or missing bearer token: this route accepts a JWT from its auth.jwt issuer as Authorization: Bearer"));
+
+            let (status, _, body) = call(&proxy, Some("portus_sk_0123456789abcdef0123456789abcdef01234567"), INITIALIZE).await;
+            assert_eq!(status, 401, "a Portus key on a JWT-only route is no credential: {body}");
+
+            let (status, challenge, body) = call(&proxy, Some(&token(&key, "openid")), INITIALIZE).await;
+            assert_eq!((status, challenge, body.as_str()), (200, None, "{}"), "a valid token reaches the backend");
+
+            // An auth.jwt that failed validation compiles to no issuer: the same token is refused.
+            let refusing = serving(policy(""), jwks).await;
+            assert_eq!(call(&refusing, Some(&token(&key, "openid")), INITIALIZE).await.0, 401);
+        }
+
+        #[tokio::test]
+        async fn a_tool_outside_the_tokens_tools_claim_is_refused_with_a_body_naming_the_claim() {
+            let (key, jwks) = issuer_keys();
+            let proxy = serving(policy(ISSUER), jwks).await;
+            let t = token(&key, "openid github.read");
+            let call_tool = |tool: &str| format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#);
+            assert_eq!(call(&proxy, Some(&t), &call_tool("github.read")).await.0, 200, "a granted tool passes");
+            let (status, challenge, body) = call(&proxy, Some(&t), &call_tool("shell.run")).await;
+            // 403 with a step-up challenge: the tools claim is scope, so a token with more scope could call it.
+            assert_eq!(status, 403);
+            assert!(challenge.is_some_and(|c| c.contains("insufficient_scope")));
+            assert_eq!(body, r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"tool shell.run is not granted to this token: claim \"scope\" (auth.jwt.toolsClaim) holds [openid, github.read]"}}"#);
+        }
     }
 }

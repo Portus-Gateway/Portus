@@ -216,7 +216,7 @@ impl Refusal {
             Refusal::Unauthenticated => (401, "authentication_error"),
             Refusal::ModelNotAllowed | Refusal::ToolNotAllowed => (403, "permission_error"),
         };
-        let quoted = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string());
+        let quoted = serde_json::Value::from(message).to_string();
         let (status, body) = match dialect {
             Dialect::Anthropic => (status, format!(r#"{{"type":"error","error":{{"type":"{kind}","message":{quoted}}}}}"#)),
             Dialect::OpenAi => (status, format!(r#"{{"error":{{"message":{quoted},"type":"{kind}","code":null}}}}"#)),
@@ -469,5 +469,19 @@ mod tests {
         assert!(std::str::from_utf8(&r.body).unwrap().contains("gpt-5"));
         assert!(r.headers.iter().any(|(n, v)| n == http::header::CONTENT_TYPE && v == "application/json"));
         assert!(r.headers.iter().any(|(n, v)| n == http::header::CONTENT_LENGTH && v == r.body.len().to_string().as_str()), "the length must match the body or clients read nothing");
+    }
+
+    /// A tool name is the client's text: a quote or backslash in it must not
+    /// break the refusal body out of its JSON string.
+    #[test]
+    fn a_refused_tool_name_with_quotes_stays_inside_the_message() {
+        let tool = r#"x","admin":true,"y":"\"#;
+        for dialect in [Dialect::Anthropic, Dialect::OpenAi, Dialect::Mcp] {
+            let r = Refusal::ToolNotAllowed.reply(dialect, Some(tool), Some("7"));
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_else(|e| panic!("{dialect:?} body is not JSON ({e}): {}", String::from_utf8_lossy(&r.body)));
+            let message = body.pointer("/error/message").and_then(|m| m.as_str());
+            assert_eq!(message, Some(format!("this API key may not call tool {tool}").as_str()), "{dialect:?}");
+            assert!(body.pointer("/error/admin").is_none() && body.get("admin").is_none(), "{dialect:?}");
+        }
     }
 }

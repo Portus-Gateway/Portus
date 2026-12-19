@@ -2760,6 +2760,16 @@ mod tests {
         assert_eq!(compiled("{apiKeys: {}}"), (true, None), "Portus keys only");
         assert_eq!(compiled("{apiKeys: {}, jwt: {issuer: 'https://login.example.com'}}"), (true, Some((String::new(), false))), "either credential; no tools claim unless named");
         assert_eq!(compiled("{}"), (false, None), "names no credential: open");
+        // An auth.jwt that fails validation is not served open: it compiles to
+        // a policy with no issuer (every token refused) and drops the keys.
+        let config = |auth: &str| {
+            compiled(auth);
+            let c = compile_config(&store);
+            c.routes.iter().find(|r| r.host == "mcp.example.com").map(|r| (r.ai_api_keys, r.ai_jwt.as_ref().map(|j| j.issuer.clone())))
+        };
+        for invalid in ["{jwt: {issuer: 'https://login.example.com', tools: Any, toolsClaim: scope}}", "{apiKeys: {}, jwt: {issuer: 'https://login.example.com', tools: Some}}"] {
+            assert_eq!(config(invalid), Some((false, Some(String::new()))), "{invalid}");
+        }
     }
 
     #[test]

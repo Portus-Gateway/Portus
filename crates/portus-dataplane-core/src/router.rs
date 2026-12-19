@@ -296,6 +296,15 @@ impl AiBackend {
             (false, _) => Credential::Open,
         }
     }
+
+    /// The 401 message: the credentials this route accepts, never what was presented.
+    pub fn unauthenticated_message(&self) -> &'static str {
+        match (self.api_keys, self.jwt.is_some()) {
+            (true, true) => "invalid or missing credential: this route accepts a Portus API key or a bearer token (a JWT from its auth.jwt issuer)",
+            (false, true) => "invalid or missing bearer token: this route accepts a JWT from its auth.jwt issuer as Authorization: Bearer",
+            _ => "invalid or missing Portus API key",
+        }
+    }
 }
 
 impl PathRoute {

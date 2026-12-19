@@ -254,18 +254,22 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         rules.push(AIRouteRuleState { matches, backend_refs, provider, filters });
     }
 
+    // An auth.jwt that fails validation still authenticates the route: it
+    // compiles to a policy naming no issuer and accepting no key, so every
+    // request is refused with 401 instead of the route being served open.
+    let mut jwt_invalid = false;
     let jwt = match route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()) {
         Some(j) => match jwt_state(j, namespace) {
             Ok(state) => Some(state),
             Err(e) => {
                 problems.push(format!("auth.jwt: {e}"));
-                None
+                jwt_invalid = true;
+                Some(AIJwtState::default())
             }
         },
         None => None,
     };
     let missing_idp = jwt.as_ref().and_then(|j| j.identity_provider.as_ref()).filter(|k| !store.identity_providers.contains_key(*k)).cloned();
-    let other_problems = problems.len();
     if let Some(k) = &missing_idp {
         problems.push(format!("auth.jwt: {}", super::identity_provider::not_found_message(store, k)));
     }
@@ -286,7 +290,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         hostnames: route.spec.hostnames.clone(),
         parent_refs,
         rules,
-        api_keys: route.spec.auth.as_ref().is_some_and(|a| a.api_keys.is_some()),
+        api_keys: !jwt_invalid && route.spec.auth.as_ref().is_some_and(|a| a.api_keys.is_some()),
         jwt,
         on_behalf_of,
         generation,
@@ -301,7 +305,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         generation,
     )];
     let problem_text = problems.join("; ");
-    let unresolved_reason = if missing_idp.is_some() && other_problems == 0 { "IdentityProviderNotFound" } else { "BackendNotFound" };
+    let unresolved_reason = if missing_idp.is_some() { "IdentityProviderNotFound" } else { "BackendNotFound" };
     conditions.push(status::build_condition(
         "ResolvedRefs",
         resolved,
@@ -310,19 +314,16 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         generation,
     ));
     let mcp = state.rules.iter().any(|r| store.ai_providers.get(&r.provider).is_some_and(|p| p.kind.starts_with("mcp")));
-    if let Some(j) = state.jwt.as_ref().filter(|_| mcp) {
-        let named = j.tools_any || j.tools_claim.is_some() || route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()).is_some_and(|s| s.tools_by_group.is_some());
-        conditions.push(status::build_condition(
-            "ToolGrants",
-            named,
-            if named { "Named" } else { "NoToolSource" },
-            if named {
-                "auth.jwt names where tool grants come from"
-            } else {
-                "auth.jwt names no tools source, so every tools/call is refused: set auth.jwt.toolsByGroup (tools per group), auth.jwt.toolsClaim (a token claim listing tools, such as scope) or auth.jwt.tools: Any (every authenticated caller may call every tool)"
-            },
-            generation,
-        ));
+    if let Some(j) = state.jwt.as_ref().filter(|_| mcp && !jwt_invalid) {
+        let by_group = route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()).and_then(|s| s.tools_by_group.as_ref());
+        let (named, reason, message) = if j.tools_any || j.tools_claim.is_some() || by_group.is_some_and(|m| !m.is_empty()) {
+            (true, "Named", "auth.jwt names where tool grants come from")
+        } else if by_group.is_some() {
+            (false, "EmptyToolsByGroup", "auth.jwt.toolsByGroup is empty, so it grants no tool and every tools/call is refused: list tools per group in auth.jwt.toolsByGroup, or set auth.jwt.tools: Any (every authenticated caller may call every tool)")
+        } else {
+            (false, "NoToolSource", "auth.jwt names no tools source, so every tools/call is refused: set auth.jwt.toolsByGroup (tools per group), auth.jwt.toolsClaim (a token claim listing tools, such as scope) or auth.jwt.tools: Any (every authenticated caller may call every tool)")
+        };
+        conditions.push(status::build_condition("ToolGrants", named, reason, message, generation));
     }
     let programmed = accepted && resolved && store.is_programmed();
     conditions.push(status::build_condition(
@@ -488,7 +489,7 @@ mod tests {
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(conditions[1].status, "False");
         assert!(conditions[1].message.contains("auth.jwt"), "{}", conditions[1].message);
-        assert!(state.jwt.is_none());
+        assert_eq!((state.jwt, state.api_keys), (Some(AIJwtState::default()), false), "a bad auth.jwt refuses every request, keys included");
     }
 
     #[test]
@@ -516,9 +517,13 @@ mod tests {
         let (status, reason, message) = grants("tools", jwt(&|_| {})).expect("an MCP route with auth.jwt reports its tools source");
         assert_eq!((status.as_str(), reason.as_str()), ("False", "NoToolSource"));
         assert_eq!(message, "auth.jwt names no tools source, so every tools/call is refused: set auth.jwt.toolsByGroup (tools per group), auth.jwt.toolsClaim (a token claim listing tools, such as scope) or auth.jwt.tools: Any (every authenticated caller may call every tool)");
-        for named in [jwt(&|j| j.tools_claim = Some("scope".into())), jwt(&|j| j.tools = Some("Any".into())), jwt(&|j| j.tools_by_group = Some(Default::default()))] {
+        let eng: std::collections::BTreeMap<String, Vec<String>> = [("eng".to_string(), vec!["github.*".to_string()])].into_iter().collect();
+        for named in [jwt(&|j| j.tools_claim = Some("scope".into())), jwt(&|j| j.tools = Some("Any".into())), jwt(&|j| j.tools_by_group = Some(eng.clone()))] {
             assert_eq!(grants("tools", named).map(|g| (g.0, g.1)), Some(("True".to_string(), "Named".to_string())));
         }
+        let (status, reason, message) = grants("tools", jwt(&|j| j.tools_by_group = Some(Default::default()))).expect("reported");
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "EmptyToolsByGroup"));
+        assert_eq!(message, "auth.jwt.toolsByGroup is empty, so it grants no tool and every tools/call is refused: list tools per group in auth.jwt.toolsByGroup, or set auth.jwt.tools: Any (every authenticated caller may call every tool)");
         assert_eq!(grants("anthropic", jwt(&|_| {})), None, "an LLM route calls no tools");
         assert_eq!(grants("tools", Some(AIRouteAuth { api_keys: Some(Default::default()), ..Default::default() })), None, "keys carry their own tool lists");
         let both = jwt(&|j| {
@@ -529,7 +534,7 @@ mod tests {
         r.spec.auth = both;
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert!(conditions[1].message.contains("tools: Any grants every tool, so it cannot be combined with toolsClaim or toolsByGroup"), "{}", conditions[1].message);
-        assert!(state.jwt.is_none());
+        assert_eq!(state.jwt, Some(AIJwtState::default()), "an invalid auth.jwt names no issuer, so every token is refused");
     }
 
     #[test]
@@ -550,6 +555,14 @@ mod tests {
         assert_eq!(resolved.message, "auth.jwt: identityProviderRef names IdentityProvider portus/portus-idp, which does not exist or is not accepted; accepted IdentityProviders: portus/corp. The ref names an IdentityProvider object (kubectl get identityproviders -A), not the portus-idp Deployment");
         r.spec.auth = by_ref("corp");
         assert_eq!(reconcile_inner(&r, &store).unwrap().1[1].status, "True");
+        // The IdentityProvider is deleted: the route's ResolvedRefs flips, and
+        // the missing IdP's reason wins over another unresolved ref.
+        assert!(crate::reconcilers::identity_provider::forget(&store, "portus", "corp"));
+        let resolved = reconcile_inner(&r, &store).unwrap().1.remove(1);
+        assert_eq!((resolved.status.as_str(), resolved.reason.as_str()), ("False", "IdentityProviderNotFound"));
+        r.spec.rules = vec![rule(None, None, &["anthropic", "gone"])];
+        let resolved = reconcile_inner(&r, &store).unwrap().1.remove(1);
+        assert_eq!((resolved.status.as_str(), resolved.reason.as_str()), ("False", "IdentityProviderNotFound"), "{}", resolved.message);
     }
 
     #[test]

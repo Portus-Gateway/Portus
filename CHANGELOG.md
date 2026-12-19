@@ -8,18 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - **Breaking: an AIRoute names the credentials it accepts under `auth`.** `requireApiKey` is removed; `auth.apiKeys: {}` accepts Portus API keys, `auth.jwt` accepts OAuth tokens, and with both either is accepted. A route whose `auth` names neither is open.
-- **Breaking: an MCP AIRoute with `auth.jwt` names where tool grants come from.** `toolsClaim` no longer defaults to `scope`; set `toolsByGroup` (tools per group), `toolsClaim` (a token claim listing tools; `scope` for MCP clients that step up) or `tools: Any` (every authenticated caller may call every tool). With none, every `tools/call` is refused and the route's `ToolGrants` condition is `False` and lists the three. A token without the named claim, or whose groups map to nothing, may call no tool (before, a token without the claim could call any). A delegated token's `agent_tools` still only narrows its user's grant.
+- **Breaking: an MCP AIRoute with `auth.jwt` names where tool grants come from.** `toolsClaim` no longer defaults to `scope`; set `toolsByGroup` (tools per group), `toolsClaim` (a token claim listing tools; `scope` for MCP clients that step up) or `tools: Any` (every authenticated caller may call every tool). With none, every `tools/call` is refused and the route's `ToolGrants` condition is `False` and lists the three; an empty `toolsByGroup` grants nothing and reports `EmptyToolsByGroup`. A token without the named claim, or whose groups map to nothing, may call no tool (before, a token without the claim could call any). A delegated token's `agent_tools` still only narrows its user's grant.
 - Refusals name what was expected, what was found and the setting to change: a refused tool names the tools claim, the values it held and `auth.jwt.toolsClaim` (or the groups and `auth.jwt.toolsByGroup`); a refused token exchange names the token's `aud` and the `resource` to request; audience, scope, delegation and client-type refusals in portus-idp name the Agent or OIDCClient field.
-- A ref to an IdentityProvider that does not exist sets `ResolvedRefs=False` on the AIRoute, OIDCClient or Agent, and the message lists the IdentityProviders that do exist.
+- A ref to an IdentityProvider that does not exist sets `ResolvedRefs=False` (reason `IdentityProviderNotFound`) on the AIRoute, OIDCClient or Agent, and the message lists the IdentityProviders that do exist. AIRoutes are re-checked when their IdentityProvider is created, changed or deleted.
+- A 401 on an AIRoute names the credentials it accepts: a bearer token on a route with only `auth.jwt`, a Portus API key or a bearer token on a route with both.
 - An Agent with `certificateBound: true` reports a `ClientCertificates` condition: `False` when a Gateway listener serving its issuer has no `spec.tls.frontend` client-certificate validation.
 
 ### Fixed
 - An AIRoute with `auth.jwt` but without `requireApiKey: true` checked no credentials at all, and passed the client's `Authorization` header to the backend. Such a route now refuses a request without a valid token with 401 and the `WWW-Authenticate` challenge.
+- An AIRoute whose `auth.jwt` fails validation (for example `tools: Any` with `toolsClaim`) was served as if it named no credential. It now refuses every request with 401 until `auth.jwt` is fixed; its `ResolvedRefs` condition says what is wrong.
 
 ### Migration
 Change every AIRoute **before** upgrading: the new CRD drops `requireApiKey`, so a route that still carries it after the upgrade loses it and, with no `auth.apiKeys`, is open.
 - `requireApiKey: true` becomes `auth: {apiKeys: {}}` (one line, under any existing `auth`).
-- An MCP route with `auth.jwt` adds one tools source. To read tools from `scope` as 0.8.3 did, add `toolsClaim: scope`; to grant by group, add `toolsByGroup`; where authentication alone is the gate, add `tools: Any`.
+- An MCP route with `auth.jwt` adds one tools source. To read tools from `scope` as 0.8.3 did, add `toolsClaim: scope`; a token without that claim then gets no tools (0.8.3 let it call any); to grant by group, add `toolsByGroup`; where authentication alone is the gate, add `tools: Any`.
 
 ## [0.8.3] - 2026-12-18
 
