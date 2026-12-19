@@ -1228,7 +1228,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
     let issuer_keys = compile_issuer_keys(store, &routes, &listeners);
     CompiledConfig {
-        schema_version: "1.0.0".to_string(),
+        schema_version: portus_types::SCHEMA_VERSION.to_string(),
         version,
         routes,
         backends,
@@ -2416,13 +2416,19 @@ pub const COMPILE_DEBOUNCE: Duration = Duration::from_millis(100);
 /// one), compiles once. `Notify::notify_one` stores a permit when no waiter is
 /// parked, so a notification sent between two iterations is never lost; there
 /// is no timer. Panics inside compile_config are caught and logged — the loop
-/// never dies silently.
-pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>) {
+/// never dies silently. Nothing compiles before `health` says every watched
+/// kind has listed: a partial cache would compile a partial config. Each
+/// cycle is reported to `health` for the liveness probe.
+pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>, health: Arc<crate::health::Health>) {
     let mut version: u64 = 0;
     let mut last_fingerprint: u64 = 0;
     let mut iterations: u64 = 0;
+    health.wait_synced().await;
     loop {
+        // Every `continue` below lands here: the previous cycle is over.
+        health.cycle_done();
         store.change_notify.notified().await;
+        health.cycle_started();
         // tokio's clock, the same one the quiet-period timeout runs on.
         let deadline = tokio::time::Instant::now() + COMPILE_DEBOUNCE;
         while let Ok(()) = tokio::time::timeout(COMPILE_QUIET, store.change_notify.notified()).await {
@@ -2524,6 +2530,7 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         broadcast.version = version;
         broadcast.fingerprint = fp;
         let _ = tx.send(broadcast);
+        health.set_compiled();
     }
 }
 
@@ -2591,7 +2598,7 @@ mod tests {
     fn test_compile_empty_store() {
         let store = empty_store();
         let config = compile_config(&store);
-        assert_eq!(config.schema_version, "1.0.0");
+        assert_eq!(config.schema_version, portus_types::SCHEMA_VERSION);
         assert_eq!(config.version, 0); // version is set by compilation_loop, not compile_config
         assert!(config.routes.is_empty());
         assert!(config.backends.is_empty());
@@ -4386,7 +4393,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, crate::health::Health::synced()).await;
         });
 
         // Signal a change
@@ -4400,7 +4407,7 @@ mod tests {
         let config = rx.borrow_and_update().clone();
 
         assert_eq!(config.version, 1);
-        assert_eq!(config.schema_version, "1.0.0");
+        assert_eq!(config.schema_version, portus_types::SCHEMA_VERSION);
         assert_eq!(
             store
                 .compiled_version
@@ -4408,6 +4415,37 @@ mod tests {
             1
         );
 
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn compilation_loop_waits_for_every_cache_to_list_before_its_first_compile() {
+        let store = Arc::new(ConfigStore::new());
+        let health = Arc::new(crate::health::Health::default());
+        health.set_leader();
+        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, Arc::clone(&health)));
+        let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.insert_and_notify(&store.gateways, gw_key, bench_gateway(&[80]));
+        assert!(tokio::time::timeout(COMPILE_DEBOUNCE * 3, rx.changed()).await.is_err(), "compiled before the caches listed");
+        assert!(!health.ready());
+
+        health.mark_synced(&store);
+        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("first compile").unwrap();
+        assert_eq!(rx.borrow_and_update().listeners.len(), 1);
+        assert!(health.ready());
+        handle.abort();
+
+        // An empty cluster still gets its first compile, and so readiness.
+        let store = Arc::new(ConfigStore::new());
+        let health = Arc::new(crate::health::Health::default());
+        health.set_leader();
+        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, Arc::clone(&health)));
+        health.mark_synced(&store);
+        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("first compile of an empty cluster").unwrap();
+        assert_eq!(rx.borrow_and_update().version, 1);
+        assert!(health.ready());
         handle.abort();
     }
 
@@ -4442,7 +4480,7 @@ mod tests {
         // compile; back-to-back single writes each propagate quickly.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced()));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
 
@@ -4481,7 +4519,7 @@ mod tests {
         // stretched the churn past the receive timeout and made this flaky.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced()));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
         let churn = tokio::spawn({
@@ -4550,7 +4588,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, crate::health::Health::synced()).await;
         });
 
         // Step 1: Add an HTTPRoute
@@ -4631,7 +4669,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, crate::health::Health::synced()).await;
         });
 
         // First notify: empty store → version 1
@@ -7528,7 +7566,7 @@ mod tests {
         let comp_tx = tx.clone();
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, comp_tx).await;
+            compilation_loop(store_clone, comp_tx, crate::health::Health::synced()).await;
         });
 
         // Simulate what reconcilers do: add gateway + TLS route + endpoints

@@ -3,6 +3,7 @@ pub mod compiler;
 #[cfg(test)]
 mod conformance_tests;
 pub mod gateway_types;
+pub mod health;
 pub mod idp_types;
 pub mod leader_election;
 pub mod policy_types;

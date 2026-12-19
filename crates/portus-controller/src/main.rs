@@ -3,6 +3,7 @@ pub mod compiler;
 #[cfg(test)]
 mod conformance_tests;
 pub mod gateway_types;
+mod health;
 pub mod idp_types;
 mod grpc_server;
 mod triggers;
@@ -72,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
-    env_logger::init();
+    portus_types::logging::init("error");
 
     // kube-client 4 defaults `read_timeout` to None. Restore the kube 3 safety net
     // so a dead connection cannot hang a request indefinitely; watches are bounded
@@ -83,14 +84,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     kube_config.read_timeout = Some(std::time::Duration::from_secs(295));
     let client = kube::Client::try_from(kube_config)?;
 
+    let store = Arc::new(ConfigStore::new());
+    let health = Arc::new(health::Health::default());
+    // Probes answer from now on: a standby blocked on the Lease below stays
+    // live and unready.
+    tokio::spawn(health::serve(Arc::clone(&health), Arc::clone(&store)));
+
     // --- Leader election: block until this instance holds the lease ---
     let leader_config = leader_election::LeaderElectionConfig::from_env()?;
     leader_election::acquire_lease(client.clone(), &leader_config).await?;
+    health.set_leader();
     let mut leader_lost_rx = leader_election::spawn_renewal_task(client.clone(), &leader_config);
 
-    let store = Arc::new(ConfigStore::new());
     let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
-        schema_version: "1.0.0".to_string(),
+        schema_version: portus_types::SCHEMA_VERSION.to_string(),
         ..Default::default()
     });
 
@@ -104,6 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the main runtime's worker threads during heavy resource churn.
     let comp_store = Arc::clone(&store);
     let comp_tx = tx.clone();
+    let comp_health = Arc::clone(&health);
     std::thread::Builder::new()
         .name("compilation-loop".to_string())
         .spawn(move || {
@@ -112,7 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("failed to build compilation runtime");
             rt.block_on(async move {
-                compiler::compilation_loop(comp_store, comp_tx).await;
+                compiler::compilation_loop(comp_store, comp_tx, comp_health).await;
                 log::error!("BUG: compilation_loop exited — no more configs will be sent to data planes");
             });
         })
@@ -248,7 +256,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Caches the routes, Gateways and ListenerSets read from: each publishes
     // its own event on change.
-    spawn(
+    let ns_reader = spawn(
         "Namespace",
         controller::<k8s_openapi::api::core::v1::Namespace>(&client),
         reconcile_namespace,
@@ -280,7 +288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::endpointslice::forget(store, ns.unwrap_or_default(), name))),
     );
-    spawn(
+    let svc_reader = spawn(
         "Service",
         controller::<Service>(&client),
         reconcile_service,
@@ -421,10 +429,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let secret_reader = spawn("Secret", controller::<Secret>(&client), reconcile_secret, ctx.clone(), Some(gone_map(|s| &s.secrets)));
 
-    // Periodic store pruning. kube-rs doesn't always emit ObjectNotFound for
-    // deleted objects (e.g. deleted with no requeue pending), so every two
-    // minutes each ConfigStore map is checked against the controllers' own
-    // reflector caches (no LISTs against the API server).
+    // Once every watched kind has listed, the compile loop may start
+    // (`Health::mark_synced`). Then periodic store pruning: kube-rs doesn't
+    // always emit ObjectNotFound for deleted objects (e.g. deleted with no
+    // requeue pending), so every two minutes each ConfigStore map is checked
+    // against the controllers' own reflector caches (no LISTs against the API
+    // server).
     {
         let prune_store = Arc::clone(&store);
         let readers = PruneReaders {
@@ -459,13 +469,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             gateway_classes: gc_reader,
             endpoint_slices: eps_reader,
         };
+        let sync_health = Arc::clone(&health);
         tokio::spawn(async move {
-            // Never prune against a cache that has not finished its initial
-            // list: an empty store would look like "everything was deleted".
-            if let Err(e) = readers.wait_until_ready().await {
-                log::warn!("prune: reflector store closed before ready ({e}); pruning disabled");
+            // Never compile or prune against a cache that has not finished its
+            // initial list: an empty store would look like "everything was
+            // deleted".
+            let listed = async {
+                readers.wait_until_ready().await?;
+                ns_reader.wait_until_ready().await?;
+                svc_reader.wait_until_ready().await
+            };
+            if let Err(e) = listed.await {
+                log::error!("a reflector store closed before its initial list ({e}); not compiling, readiness stays false");
                 return;
             }
+            log::info!("every watched kind has listed; compiling");
+            sync_health.mark_synced(&prune_store);
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(120)).await;
                 let pruned = readers.prune(&prune_store);
@@ -542,44 +561,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .expect("gRPC server failed");
         });
-    });
-
-    // Minimal HTTP health endpoint for liveness/readiness probes.
-    // /healthz: always 200 (process is alive)
-    // /readyz: 200 only after first config is compiled (compiled_version > 0)
-    // /metrics: per-kind reconcile counters and durations (Prometheus text)
-    tokio::spawn(async {
-        let listener = match tokio::net::TcpListener::bind("[::]:8082").await {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("failed to bind health endpoint on :8082: {}", e);
-                return;
-            }
-        };
-        log::info!("controller health endpoint listening on :8082");
-        loop {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = [0u8; 512];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                    let response = if req.starts_with("GET /healthz") || req.starts_with("GET /readyz") {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
-                    } else if req.starts_with("GET /metrics") {
-                        let body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics();
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    } else {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
-                    };
-                    let _ = stream.write_all(response.as_bytes()).await;
-                });
-            }
-        }
     });
 
     // Wait for shutdown signal OR leadership loss.

@@ -1456,22 +1456,11 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
     // --- Hard rejections (route-level) ---
     let mut seen_keys = hashbrown::HashSet::new();
     for (i, route) in config.routes.iter().enumerate() {
-        // A route with no service_name *and* no weighted_backends cannot be proxied
-        // (unless it is a redirect-only route).
-        if route.service_name.is_empty()
-            && route.weighted_backends.is_empty()
-            && route.redirect.is_none()
-        {
-            return Err(format!("route[{}]: empty service_name with no weighted_backends and no redirect", i));
-        }
-
-        // Port 0 is never valid for a backend.
-        if route.port == 0 && route.weighted_backends.is_empty() && route.redirect.is_none() {
-            return Err(format!(
-                "route[{}] ({}): port is 0",
-                i,
-                if route.service_name.is_empty() { "<empty>" } else { &route.service_name }
-            ));
+        // A route with no service is how the compiler marks a rule with no
+        // valid backend (the data plane answers 500); a service on port 0 is
+        // a compiler bug.
+        if !route.service_name.is_empty() && route.port == 0 && route.weighted_backends.is_empty() {
+            return Err(format!("route[{}] ({}): port is 0", i, route.service_name));
         }
 
         // Empty hostname with non-empty paths creates unreachable routes
@@ -1765,11 +1754,54 @@ pub fn next_backoff(current_ms: u64) -> u64 {
     (current_ms * 2).min(5_000)
 }
 
-/// Check if a schema version is compatible (major version must be 1).
-pub fn is_schema_compatible(schema_version: &str) -> bool {
-    schema_version
-        .split('.')
-        .next() == Some("1")
+/// How a config's `schema_version` relates to [`portus_types::SCHEMA_VERSION`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum SchemaSkew {
+    Same,
+    /// Same major, another minor: applied, and logged.
+    Minor,
+    /// Another major (or none): refused.
+    Incompatible,
+}
+
+pub fn schema_skew(theirs: &str) -> SchemaSkew {
+    let (mut ours, mut theirs) = (portus_types::SCHEMA_VERSION.split('.'), theirs.split('.'));
+    if theirs.next() != ours.next() {
+        SchemaSkew::Incompatible
+    } else if theirs.next() != ours.next() {
+        SchemaSkew::Minor
+    } else {
+        SchemaSkew::Same
+    }
+}
+
+/// Whether to apply `config`: `Ok(warnings)`, or `Err(why)` when its schema
+/// major differs or it fails critical validation. A refused config is never
+/// applied; the last good one keeps serving.
+pub fn admit(config: &portus_types::CompiledConfig) -> Result<Vec<String>, String> {
+    if schema_skew(&config.schema_version) == SchemaSkew::Incompatible {
+        return Err(format!(
+            "schema version {:?} is incompatible with {}",
+            config.schema_version,
+            portus_types::SCHEMA_VERSION
+        ));
+    }
+    validate_config(config)
+}
+
+/// The `ReportApplied` message: what this data plane serves, and the config
+/// it just refused, if any.
+pub fn applied_report(node_id: &str, (gateway_namespace, gateway_name): (&str, &str), applied: AppliedConfig, refused: Option<(u64, &str)>) -> portus_types::AppliedReport {
+    let (refused_fingerprint, refused_reason) = refused.unwrap_or_default();
+    portus_types::AppliedReport {
+        node_id: node_id.to_string(),
+        fingerprint: applied.fingerprint,
+        version: applied.version,
+        gateway_namespace: gateway_namespace.to_string(),
+        gateway_name: gateway_name.to_string(),
+        refused_fingerprint,
+        refused_reason: refused_reason.to_string(),
+    }
 }
 
 /// Legacy helper kept for the generation-only rule (controllers without
@@ -1989,8 +2021,7 @@ async fn connect_and_stream(
     let request = portus_types::ConfigRequest {
         node_id: node_id.clone(),
         last_known_version: applied.version,
-        schema_version: "1.0.0".to_string(),
-        last_applied_version: applied.version,
+        schema_version: portus_types::SCHEMA_VERSION.to_string(),
         last_applied_fingerprint: applied.fingerprint,
         gateway_namespace: gateway_namespace.clone(),
         gateway_name: gateway_name.clone(),
@@ -2006,15 +2037,6 @@ async fn connect_and_stream(
         // Skip version 0 — sentinel "no config yet" from watch channel initial value
         if config.version == 0 {
             log::debug!("skipping sentinel config (version 0)");
-            continue;
-        }
-
-        // Schema version compatibility check (reject incompatible major version)
-        if !is_schema_compatible(&config.schema_version) {
-            log::error!(
-                "incompatible config schema version: {} (expected major version 1), keeping last good config",
-                config.schema_version
-            );
             continue;
         }
 
@@ -2043,24 +2065,29 @@ async fn connect_and_stream(
             }
         }
 
-        // Content validation: reject configs with critical invariant violations.
-        match validate_config(&config) {
+        match admit(&config) {
             Ok(warnings) => {
                 for w in &warnings {
                     log::warn!("config v{} validation: {}", config.version, w);
                 }
+                if schema_skew(&config.schema_version) == SchemaSkew::Minor {
+                    log::warn!(
+                        "config v{} has schema {}, this data plane speaks {}; applying",
+                        config.version,
+                        config.schema_version,
+                        portus_types::SCHEMA_VERSION
+                    );
+                }
             }
-            Err(e) => {
-                metrics
-                    .watcher_errors_total
-                    .with_label_values(&["config_validation"])
-                    .inc();
-                log::warn!(
-                    "config v{} validation warning (applying anyway): {}",
-                    config.version, e
+            Err(reason) => {
+                metrics.watcher_errors_total.with_label_values(&["config_validation"]).inc();
+                log::error!(
+                    "refused config v{} (fingerprint {:#x}): {}; still serving fingerprint {:#x}",
+                    config.version, config.fingerprint, reason, applied.fingerprint
                 );
-                // Apply despite validation failure -- strict rejection caused
-                // false positives with legitimate conformance test configs.
+                let report = applied_report(&node_id, (&gateway_namespace, &gateway_name), *applied, Some((config.fingerprint, &reason)));
+                report_applied(&mut client, report).await;
+                continue;
             }
         }
 
@@ -2082,22 +2109,9 @@ async fn connect_and_stream(
         apply_config(config, state);
         *applied = AppliedConfig { fingerprint, version };
 
-        // Programmed ACK. Best effort: the controller also learns what we run
-        // from the next (re)connect request, so a failed report only delays
-        // the Gateway's Programmed condition.
+        // Programmed ACK.
         if fingerprint != 0 {
-            let report = portus_types::AppliedReport {
-                node_id: node_id.clone(),
-                fingerprint,
-                version,
-                gateway_namespace: gateway_namespace.clone(),
-                gateway_name: gateway_name.clone(),
-            };
-            match tokio::time::timeout(Duration::from_secs(5), client.report_applied(report)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => log::warn!("failed to report applied config v{}: {}", version, e),
-                Err(_) => log::warn!("timed out reporting applied config v{}", version),
-            }
+            report_applied(&mut client, applied_report(&node_id, (&gateway_namespace, &gateway_name), *applied, None)).await;
         }
 
         let now = SystemTime::now()
@@ -2112,6 +2126,21 @@ async fn connect_and_stream(
     readiness.grpc_connected.store(false, Ordering::Release);
     metrics.grpc_stream_connected.set(0.0);
     Ok(())
+}
+
+/// Send a `ReportApplied`. Best effort: the controller also learns what we
+/// run from the next (re)connect request, so a failed report only delays the
+/// Gateway's Programmed condition.
+async fn report_applied(
+    client: &mut portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient<tonic::transport::Channel>,
+    report: portus_types::AppliedReport,
+) {
+    let version = report.version;
+    match tokio::time::timeout(std::time::Duration::from_secs(5), client.report_applied(report)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => log::warn!("failed to report applied config v{}: {}", version, e),
+        Err(_) => log::warn!("timed out reporting applied config v{}", version),
+    }
 }
 
 #[cfg(test)]
@@ -2658,18 +2687,48 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_schema_version_compatible() {
-        assert!(is_schema_compatible("1.0.0"));
-        assert!(is_schema_compatible("1.2.3"));
-        assert!(is_schema_compatible("1.99.0"));
+    fn schema_skew_refuses_another_major_and_accepts_another_minor() {
+        assert_eq!(portus_types::SCHEMA_VERSION, "1.1.0");
+        for (theirs, want) in [
+            ("1.1.0", SchemaSkew::Same),
+            ("1.1.7", SchemaSkew::Same),
+            ("1.0.0", SchemaSkew::Minor),
+            ("1.9.0", SchemaSkew::Minor),
+            ("2.1.0", SchemaSkew::Incompatible),
+            ("0.1.0", SchemaSkew::Incompatible),
+            ("", SchemaSkew::Incompatible),
+        ] {
+            assert_eq!(schema_skew(theirs), want, "{theirs:?}");
+        }
     }
 
     #[test]
-    fn test_schema_version_incompatible() {
-        assert!(!is_schema_compatible("2.0.0"));
-        assert!(!is_schema_compatible("3.1.0"));
-        assert!(!is_schema_compatible("0.1.0"));
-        assert!(!is_schema_compatible(""));
+    fn a_config_failing_critical_validation_or_of_another_major_is_refused() {
+        assert_eq!(admit(&valid_config()), Ok(vec![]));
+        // A rule with no valid backend compiles to a route with no service
+        // (the data plane answers 500): not a reason to refuse the config.
+        let mut no_backend = valid_config();
+        no_backend.routes[0].service_name.clear();
+        no_backend.routes[0].port = 0;
+        assert!(admit(&no_backend).is_ok(), "{:?}", admit(&no_backend));
+        let mut bad_listener = valid_config();
+        bad_listener.listeners[0].port = 0;
+        assert!(admit(&bad_listener).unwrap_err().contains("port is 0"));
+        for schema in ["2.0.0", ""] {
+            let mut other = valid_config();
+            other.schema_version = schema.into();
+            assert!(admit(&other).unwrap_err().contains("schema"), "{schema:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_config_is_reported_with_the_config_still_serving() {
+        let applied = AppliedConfig { fingerprint: 0xaa, version: 3 };
+        let r = applied_report("dp-1", ("ns", "gw"), applied, Some((0xbb, "listener[0] (http): port is 0")));
+        assert_eq!((r.fingerprint, r.version, r.refused_fingerprint, r.refused_reason.as_str()), (0xaa, 3, 0xbb, "listener[0] (http): port is 0"));
+        assert_eq!((r.node_id.as_str(), r.gateway_namespace.as_str(), r.gateway_name.as_str()), ("dp-1", "ns", "gw"));
+        let r = applied_report("dp-1", ("ns", "gw"), applied, None);
+        assert_eq!((r.fingerprint, r.refused_fingerprint, r.refused_reason.as_str()), (0xaa, 0, ""));
     }
 
     // -----------------------------------------------------------------------
@@ -6143,7 +6202,7 @@ mod tests {
     /// Helper to build a minimal valid CompiledConfig with one route.
     fn valid_config() -> CompiledConfig {
         CompiledConfig {
-            schema_version: "1.0.0".into(),
+            schema_version: portus_types::SCHEMA_VERSION.into(),
             version: 1,
             routes: vec![RouteConfig {
                 host: "app.example.com".into(),
@@ -6171,31 +6230,6 @@ mod tests {
         let result = validate_config(&config);
         assert!(result.is_ok(), "valid config should pass");
         assert!(result.unwrap().is_empty(), "valid config should have no warnings");
-    }
-
-    #[test]
-    fn test_validate_config_rejects_empty_service_name() {
-        let config = CompiledConfig {
-            schema_version: "1.0.0".into(),
-            version: 1,
-            routes: vec![RouteConfig {
-                host: "app.example.com".into(),
-                paths: vec![PathRule {
-                    path: "/".into(),
-                    match_type: "Prefix".into(),
-                }],
-                service_name: String::new(),
-                port: 8080,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let result = validate_config(&config);
-        assert!(result.is_err(), "empty service_name should be rejected");
-        assert!(
-            result.unwrap_err().contains("empty service_name"),
-            "error should mention empty service_name"
-        );
     }
 
     #[test]

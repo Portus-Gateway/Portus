@@ -12,6 +12,10 @@ spec:
       port: {{ .Values.controller.grpcPort }}
       targetPort: grpc
       protocol: TCP
+    - name: metrics
+      port: 8082
+      targetPort: health
+      protocol: TCP
   selector:
     {{- include "portus-gateway.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: controller

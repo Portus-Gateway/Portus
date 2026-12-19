@@ -1,6 +1,25 @@
 # Global
 nameOverride: ""
 fullnameOverride: ""
+# Log format of every Portus binary (controller, dataplanes, ledger, idp):
+# json (one JSON object per line: timestamp, level, target, message) or text.
+logFormat: json
+
+# Prometheus Operator objects. Both off by default; each needs the
+# monitoring.coreos.com CRDs installed.
+monitoring:
+  # A ServiceMonitor for the controller (and the ledger and portus-idp when
+  # enabled) and a PodMonitor for the dataplane pods of every Gateway.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}  # e.g. release: kube-prometheus-stack, to match your Prometheus
+  # Alerts: dataplane config stream down, dataplane behind its Gateway's
+  # config, ledger records dropped, IdP refresh-token reuse, certificate
+  # expiring within 7 days.
+  prometheusRule:
+    enabled: false
+    labels: {}
 
 controller:
   image:
@@ -110,6 +129,7 @@ aiGateway:
       pullPolicy: IfNotPresent
     grpcPort: 9444
     httpPort: 8083
+    logLevel: info
     # Bring your own Secret (key `token`) for the key admin API; empty
     # generates one on first install.
     adminTokenSecretName: ""

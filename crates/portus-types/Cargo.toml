@@ -21,12 +21,16 @@ webpki-root-certs = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 aws-lc-rs = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
+env_logger = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
 
 [features]
 # Fetching issuers' JWKS (controller and ledger).
 jwks = ["dep:reqwest", "dep:serde_json", "dep:rustls", "dep:webpki-root-certs"]
 # The controller -> portus-idp configuration document.
 idp = ["dep:serde", "dep:serde_json", "dep:aws-lc-rs", "dep:base64"]
+# LOG_FORMAT=json for the binaries that log through env_logger (controller, ledger, idp).
+logging = ["dep:env_logger", "dep:log", "dep:serde_json"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }

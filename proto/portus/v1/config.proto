@@ -12,9 +12,9 @@ service ConfigDistribution {
 message ConfigRequest {
   string node_id = 1;              // data plane pod hostname
   uint64 last_known_version = 2;   // informational: last generation seen (resets with the controller)
-  string schema_version = 3;       // e.g., "1.0.0" -- for compatibility check
+  string schema_version = 3;       // required; a different major is refused
   reserved 4;                      // was bound_ports (shared data planes, removed)
-  uint64 last_applied_version = 5; // deprecated: generation applied; use last_applied_fingerprint
+  reserved 5;                      // was last_applied_version (use last_applied_fingerprint)
   uint64 last_applied_fingerprint = 6; // content fingerprint of the config currently applied (0 = none)
   // The Gateway this data plane serves (required): the controller streams only
   // that Gateway's slice of the config.
@@ -24,16 +24,20 @@ message ConfigRequest {
 
 message AppliedReport {
   string node_id = 1;
-  uint64 fingerprint = 2;          // CompiledConfig.fingerprint that was applied
+  uint64 fingerprint = 2;          // CompiledConfig.fingerprint applied and serving (0 = none yet)
   uint64 version = 3;              // CompiledConfig.version that carried it (informational)
   string gateway_namespace = 4;    // Gateway this data plane serves (empty = shared)
   string gateway_name = 5;
+  // A config the data plane refused (failed validation or unknown schema
+  // major): its fingerprint and why. It keeps serving `fingerprint`.
+  uint64 refused_fingerprint = 6;
+  string refused_reason = 7;
 }
 
 message AppliedAck {}
 
 message CompiledConfig {
-  string schema_version = 1;       // semantic version for compatibility
+  string schema_version = 1;       // portus_types::SCHEMA_VERSION; a different major is refused
   uint64 version = 2;              // generation counter; restarts with the controller, informational only
   uint64 fingerprint = 10;         // order-independent content hash; identical content => identical fingerprint
 

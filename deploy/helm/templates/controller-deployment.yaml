@@ -43,6 +43,9 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.controller.logLevel }}
+            # Also passed to the dataplanes it provisions.
+            - name: LOG_FORMAT
+              value: {{ .Values.logFormat | quote }}
             - name: GATEWAY_CLASS_NAME
               value: {{ .Values.controller.gatewayClassName }}
             - name: CONTROLLER_NAME

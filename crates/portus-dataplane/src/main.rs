@@ -19,11 +19,18 @@ fn init_logging() {
     use tracing_subscriber::{fmt, EnvFilter};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_writer(std::io::stderr).with_target(true).with_ansi(false))
-        .init();
+    let format = std::env::var("LOG_FORMAT").unwrap_or_default();
+    let layer = fmt::layer().with_writer(std::io::stderr).with_target(true).with_ansi(false);
+    let registry = tracing_subscriber::registry().with(filter);
+    if format == "json" {
+        registry.with(layer.json()).init();
+    } else {
+        registry.with(layer).init();
+    }
     tracing_log::LogTracer::init().ok();
+    if !matches!(format.as_str(), "" | "json" | "text") {
+        log::warn!("LOG_FORMAT={format:?} is not json or text; logging text");
+    }
 }
 
 fn main() {
