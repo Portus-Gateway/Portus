@@ -45,7 +45,7 @@ use super::client::{Upstream, UpstreamTarget};
 use super::usage::{observe, record_refusal, RequestSide};
 use portus_dataplane_core::ai::usage::RefusalKind;
 use portus_dataplane_core::ai::budget::{cost, exhausted_reply, now_micros, remaining_header, rewrite_model, BudgetPolicy, Scope, Verdict, FALLBACK_HEADER};
-use portus_dataplane_core::ai::keys::{authorize, check_access, presented_key, upstream_unavailable_reply, Access, KeyInfo, Refusal};
+use portus_dataplane_core::ai::keys::{authorize, check_access, key_tool_refusal, presented_key, upstream_unavailable_reply, Access, KeyInfo, Refusal};
 use portus_dataplane_core::ai::jwt::{challenge_header, step_up_header, tool_refusal};
 use portus_dataplane_core::readiness::unix_now;
 use portus_dataplane_core::ai::usage::Dialect;
@@ -368,6 +368,7 @@ impl ProxyService {
                 Err(refusal) => {
                     let mut reply = match (refusal, ai.jwt.as_ref(), known.as_ref(), subject) {
                         (Refusal::ToolNotAllowed, Some(policy), Some(info), Some(tool)) if via_jwt => refusal.reply_with(ai.dialect, &tool_refusal(policy, info, tool), request_id),
+                        (Refusal::ToolNotAllowed, _, Some(info), Some(tool)) if !via_jwt => refusal.reply_with(ai.dialect, &key_tool_refusal(info, tool), request_id),
                         (Refusal::Unauthenticated, ..) => refusal.reply_with(ai.dialect, ai.unauthenticated_message(), request_id),
                         _ => refusal.reply(ai.dialect, subject, request_id),
                     };

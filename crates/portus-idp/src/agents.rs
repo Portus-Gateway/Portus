@@ -238,14 +238,8 @@ fn covers(p: &str, q: &str) -> bool {
     p == q || p.strip_suffix('*').is_some_and(|pre| q.len() > pre.len() && q.starts_with(pre))
 }
 
-/// Tools allowed by both lists (empty: no limit).
+/// Tools allowed by both lists (`*`: any; empty: none).
 pub fn intersect_tools(a: &[String], b: &[String]) -> Vec<String> {
-    if a.is_empty() {
-        return b.to_vec();
-    }
-    if b.is_empty() {
-        return a.to_vec();
-    }
     let mut out: Vec<String> = Vec::new();
     for x in a {
         for y in b {
@@ -260,10 +254,6 @@ pub fn intersect_tools(a: &[String], b: &[String]) -> Vec<String> {
                 out.push(narrower.clone());
             }
         }
-    }
-    if out.is_empty() {
-        // Both limit and nothing is in both: no tool at all.
-        out.push("(none)".into());
     }
     out
 }
@@ -354,10 +344,7 @@ pub async fn client_credentials(app: &App, p: &ProviderRt, form: &HashMap<String
                 Ok(a) => a,
                 Err(r) => return r,
             };
-            let mut extra = Map::new();
-            if !agent.tools.is_empty() {
-                extra.insert("agent_tools".into(), json!(agent.tools));
-            }
+            let extra = Map::from_iter([("agent_tools".to_string(), json!(agent.tools))]);
             let user = json!({ "sub": agent.id });
             issue(app, p, Issue { grant: "client_credentials", sub: &agent.id, client_id: &agent.id, audience, scope, ttl: agent.token_ttl_secs, user, extra, typed: false, workload: Some(workload) }, now).await
         }
@@ -451,10 +438,13 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
         act["act"] = inner.clone();
     }
     let mut extra = Map::from_iter([("act".to_string(), act)]);
-    let tools = intersect_tools(&string_list(claims.get("agent_tools")), &agent.tools);
-    if !tools.is_empty() {
-        extra.insert("agent_tools".into(), json!(tools));
-    }
+    // A subject token without the claim is a user's, which sets no ceiling.
+    let upstream = match claims.get("agent_tools") {
+        Some(t) => string_list(Some(t)),
+        None if claims.get("act").is_some() => Vec::new(),
+        None => vec!["*".to_string()],
+    };
+    extra.insert("agent_tools".into(), json!(intersect_tools(&upstream, &agent.tools)));
     // The client that handed the user over stays named down the chain.
     if let Some(by) = claims.get("handoff_by").filter(|v| v.is_string()) {
         extra.insert("handoff_by".into(), by.clone());
@@ -591,10 +581,7 @@ pub async fn id_jag(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
                 Ok(a) => a,
                 Err(r) => return r,
             };
-            let mut extra = Map::from_iter([("act".to_string(), json!({ "sub": agent.id }))]);
-            if !agent.tools.is_empty() {
-                extra.insert("agent_tools".into(), json!(agent.tools));
-            }
+            let extra = Map::from_iter([("act".to_string(), json!({ "sub": agent.id })), ("agent_tools".to_string(), json!(agent.tools))]);
             issue(app, p, Issue { grant: "id_jag", sub: &sub, client_id: &agent.id, audience, scope, ttl: agent.token_ttl_secs, user, extra, typed: true, workload: Some(workload) }, now).await
         }
     }
@@ -607,11 +594,19 @@ mod tests {
     #[test]
     fn tool_lists_intersect_to_the_narrower_pattern() {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(intersect_tools(&v(&[]), &v(&["echo"])), v(&["echo"]));
-        assert_eq!(intersect_tools(&v(&["github.*"]), &v(&[])), v(&["github.*"]));
-        assert_eq!(intersect_tools(&v(&["github.*", "echo"]), &v(&["github.read*", "jira.*"])), v(&["github.read*"]));
-        assert_eq!(intersect_tools(&v(&["github.read_issue"]), &v(&["github.*"])), v(&["github.read_issue"]));
-        assert_eq!(intersect_tools(&v(&["a"]), &v(&["b"])), v(&["(none)"]), "both limit, nothing shared: no tool");
+        let none: &[&str] = &[];
+        for (a, b, want) in [
+            (none, &["echo"][..], none),
+            (&["github.*"], none, none),
+            (&["*"], &["echo"], &["echo"]),
+            (&["github.*"], &["*"], &["github.*"]),
+            (&["*"], &["*"], &["*"]),
+            (&["github.*", "echo"], &["github.read*", "jira.*"], &["github.read*"]),
+            (&["github.read_issue"], &["github.*"], &["github.read_issue"]),
+            (&["a"], &["b"], none),
+        ] {
+            assert_eq!(intersect_tools(&v(a), &v(b)), v(want), "{a:?} and {b:?}");
+        }
     }
 
     #[test]

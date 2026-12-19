@@ -39,6 +39,31 @@ const MAX_LABEL_VALUE: usize = 253;
 
 pub type Labels = BTreeMap<String, String>;
 
+/// 0.10.0's one-time carry-over, the same SQL on every store: an empty
+/// `allowed_tools` meant any tool before and means none now, so keys stored
+/// before the upgrade become `["*"]`. In one transaction:
+/// [`TOOLS_MIGRATION_CLAIM`] inserts the marker; only when it inserted a
+/// row (the first start) does [`TOOLS_MIGRATION_REWRITE`] run, and when
+/// that rewrote a key, [`TOOLS_MIGRATION_BUMP`] makes data planes holding
+/// the old snapshot reload it. A key issued empty afterwards stays empty.
+pub const TOOLS_MIGRATION_CLAIM: &str = "INSERT INTO meta (key, value) VALUES ('empty_tools_to_any', 1) ON CONFLICT (key) DO NOTHING";
+pub const TOOLS_MIGRATION_REWRITE: &str = "UPDATE api_keys SET allowed_tools = '*' WHERE allowed_tools = ''";
+pub const TOOLS_MIGRATION_BUMP: &str = "INSERT INTO meta (key, value) VALUES ('key_version', 2) ON CONFLICT (key) DO UPDATE SET value = meta.value + 1";
+
+/// The tools migration on SQLite; how many keys it rewrote.
+pub fn migrate_empty_tools(conn: &Connection) -> rusqlite::Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute(TOOLS_MIGRATION_CLAIM, [])? == 0 {
+        return Ok(0);
+    }
+    let rewritten = tx.execute(TOOLS_MIGRATION_REWRITE, [])?;
+    if rewritten > 0 {
+        tx.execute(TOOLS_MIGRATION_BUMP, [])?;
+    }
+    tx.commit()?;
+    Ok(rewritten)
+}
+
 /// A key as listed: never the plaintext, never the hash.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct KeyRow {

@@ -157,9 +157,9 @@ included, until it is fixed. The route's `ResolvedRefs` condition says why
 
 An MCP route with `auth.jwt` names where tool grants come from: `toolsByGroup`,
 `toolsClaim` or `tools: Any`. There is no default: with none, every `tools/call` is
-refused and the route's `ToolGrants` condition is `False` and lists the three. A delegated
-token (one carrying `agent_tools`) may call only tools within both its user's grant and its
-`agent_tools`. A refused tool's error names the claim, the values it held and the setting.
+refused and the route's `ToolGrants` condition is `False` and lists the three. An Agent's
+token (one with `act`, or issued to an Agent) may call only tools within both its user's
+grant and its `agent_tools`; without the claim, or with `[]`, it may call none. A refused tool's error names the claim, the values it held and the setting.
 
 `auth.onBehalfOf` is for a caller that holds one key for many users (a hub, an
 orchestrator): it names the user it acts for in a header, the gateway records that user as
@@ -257,8 +257,10 @@ tenants and subjects. `aiGateway.ledger.openReads: true` serves `/export.jsonl` 
 | `GET /metrics` | Prometheus; no token |
 
 `allowed_models` applies to LLM requests (empty: any model). `allowed_tools` applies to
-MCP `tools/call` requests, exact names or `prefix.*` (empty: any tool); other MCP
-methods only need a valid key.
+MCP `tools/call` requests, exact names or `prefix.*`, or `["*"]` for any tool; empty or
+absent grants no tool, and the refusal says `set ["*"] for any tool`. Other MCP methods
+only need a valid key. Keys stored before 0.10.0 with no list were rewritten to `["*"]` on
+the ledger's first 0.10.0 start, so they kept their access.
 
 ## OAuth clients
 

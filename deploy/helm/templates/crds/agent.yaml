@@ -73,7 +73,7 @@ spec:
                     maxLength: 2048
                 tools:
                   type: array
-                  description: MCP tools it may call (exact or prefix.*); a ceiling on what its tokens grant. Empty means no narrowing.
+                  description: MCP tools it may call (exact or prefix.*, or ["*"] for any); a ceiling on what its tokens grant. Empty or absent means none.
                   maxItems: 256
                   items:
                     type: string
@@ -198,7 +198,7 @@ spec:
                     maxLength: 2048
                 tools:
                   type: array
-                  description: MCP tools it may call (exact or prefix.*); a ceiling on what its tokens grant. Empty means no narrowing.
+                  description: MCP tools it may call (exact or prefix.*, or ["*"] for any); a ceiling on what its tokens grant. Empty or absent means none.
                   maxItems: 256
                   items:
                     type: string

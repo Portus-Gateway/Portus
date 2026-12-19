@@ -142,9 +142,8 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
             }
         }
     }
-    // An empty allow-list means any tool, which only `tools: Any` grants.
-    if tools.is_empty() && !policy.tools_any {
-        tools.push(NO_TOOLS.to_string());
+    if tools.is_empty() {
+        tools.push(if policy.tools_any { "*" } else { NO_TOOLS }.to_string());
     }
     // The name people read in the ledger: an address or username when the
     // token has one, else the opaque subject (dex's `sub` is a protobuf).
@@ -170,9 +169,12 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
         call_limit: 0,
         labels: Arc::from(Vec::new()),
         acting_for,
+        // An Agent's token without the claim (or with a malformed one) may call no tool.
         tool_ceiling: match claims.get("agent_tools") {
-            Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
-            _ => Arc::from(Vec::new()),
+            Some(serde_json::Value::Array(a)) => Some(a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()),
+            Some(_) => Some(Arc::from(Vec::new())),
+            None if actor.is_some() || sub.starts_with("agent:") => Some(Arc::from(Vec::new())),
+            None => None,
         },
         grants_seen: Some(Arc::new(GrantsSeen { tools_claim: claimed, groups })),
     };
@@ -190,9 +192,12 @@ pub struct GrantsSeen {
 /// Why a verified token may not call `tool`: what granted it which tools,
 /// and the setting that grants more. Names claim values, never the token.
 pub fn tool_refusal(policy: &JwtPolicy, info: &KeyInfo, tool: &str) -> String {
-    let granted = |list: &[String]| list.is_empty() || super::keys::tool_allowed(list, tool);
-    if granted(&info.allowed_tools) {
-        return format!("tool {tool} is outside this agent's tools: the token's agent_tools claim holds [{}], set by the Agent's spec.tools", info.tool_ceiling.join(", "));
+    if super::keys::tool_allowed(&info.allowed_tools, tool) {
+        let ceiling = info.tool_ceiling.as_deref().unwrap_or_default();
+        if ceiling.is_empty() {
+            return format!(r#"tool {tool} is refused: this agent's spec.tools is empty (set ["*"] for any tool)"#);
+        }
+        return format!("tool {tool} is outside this agent's tools: the token's agent_tools claim holds [{}], set by the Agent's spec.tools", ceiling.join(", "));
     }
     let seen = info.grants_seen.as_deref();
     let mut found = Vec::new();
@@ -503,6 +508,45 @@ mod tests {
         let (info, _) = verify(&unscoped, &any, &set, now()).unwrap();
         assert_eq!(check_access(&info, Access::ToolCall(Some("echo"))), Ok(()));
         assert_eq!(check_access(&info, Access::ToolCall(Some("other"))), Err(Refusal::ToolNotAllowed), "the ceiling applies under tools: Any");
+    }
+
+    #[test]
+    fn an_agent_token_s_tools_come_only_from_its_agent_tools_claim() {
+        use super::super::keys::{check_access, Access, Refusal};
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://dex.example.com";
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let any = JwtPolicy { tools_claim: None, tools_any: true, ..policy(None) };
+        let user = serde_json::json!({"iss":iss,"sub":"u-1","exp":now()+60});
+        let delegated = serde_json::json!({"iss":iss,"sub":"u-1","exp":now()+60,"act":{"sub":"agent:apps/helper"}});
+        let own = serde_json::json!({"iss":iss,"sub":"agent:apps/helper","exp":now()+60});
+        let ok = Ok(());
+        let no = Err(Refusal::ToolNotAllowed);
+        // (claims, agent_tools claim, tool, verdict)
+        let cases = [
+            (&user, None, "echo", ok),
+            (&delegated, None, "echo", no),
+            (&own, None, "echo", no),
+            (&own, Some(serde_json::json!([])), "echo", no),
+            (&user, Some(serde_json::json!([])), "echo", no),
+            (&own, Some(serde_json::json!("echo")), "echo", no),
+            (&own, Some(serde_json::json!(["*"])), "echo", ok),
+            (&delegated, Some(serde_json::json!(["*"])), "echo", ok),
+            (&own, Some(serde_json::json!(["echo"])), "echo", ok),
+            (&own, Some(serde_json::json!(["echo"])), "shell.run", no),
+            (&own, Some(serde_json::json!(["github.*"])), "github.search", ok),
+            (&own, Some(serde_json::json!(["github.*"])), "jira.search", no),
+        ];
+        for (claims, agent_tools, tool, want) in cases {
+            let mut c = claims.clone();
+            if let Some(t) = &agent_tools {
+                c["agent_tools"] = t.clone();
+            }
+            let info = verify(&token(&key, "k1", c.clone()), &any, &set, now()).unwrap().0;
+            assert_eq!(check_access(&info, Access::ToolCall(Some(tool))), want, "{c} calling {tool}");
+        }
+        let info = verify(&token(&key, "k1", own.clone()), &any, &set, now()).unwrap().0;
+        assert_eq!(tool_refusal(&any, &info, "echo"), r#"tool echo is refused: this agent's spec.tools is empty (set ["*"] for any tool)"#);
     }
 
     #[test]

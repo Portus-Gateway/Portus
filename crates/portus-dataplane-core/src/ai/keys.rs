@@ -23,7 +23,8 @@ pub struct KeyInfo {
     pub name: Arc<str>,
     /// Empty: any model.
     pub allowed_models: Arc<[String]>,
-    /// MCP: tools a `tools/call` may name, exact or `prefix.*`. Empty: any.
+    /// MCP: tools a `tools/call` may name, exact or `prefix.*`; `"*"`: any.
+    /// Empty: none.
     pub allowed_tools: Arc<[String]>,
     /// Unix seconds after which the key is refused; 0: never. The ledger
     /// drops expired keys from the snapshot; this covers the gap between
@@ -40,8 +41,9 @@ pub struct KeyInfo {
     /// acts for. The key is then the agent, as with `onBehalfOf`.
     pub acting_for: Option<Arc<str>>,
     /// An Agent's tools (`agent_tools` claim of a Portus token): a ceiling
-    /// on `allowed_tools`, whatever its scopes or groups grant. Empty: none.
-    pub tool_ceiling: Arc<[String]>,
+    /// on `allowed_tools`, whatever its scopes or groups grant. None: not an
+    /// Agent's token; empty: no tools.
+    pub tool_ceiling: Option<Arc<[String]>>,
     /// A JWT's tools and groups claims, for refusals to name. None for keys.
     pub grants_seen: Option<Arc<super::jwt::GrantsSeen>>,
 }
@@ -128,7 +130,7 @@ impl KeySet {
                         Arc::from(l)
                     },
                     acting_for: None,
-                    tool_ceiling: Arc::from(Vec::new()),
+                    tool_ceiling: None,
                     grants_seen: None,
                 },
             );
@@ -248,6 +250,14 @@ pub(crate) fn tool_allowed(allowed: &[String], tool: &str) -> bool {
     allowed.iter().any(|a| a == tool || a.strip_suffix('*').is_some_and(|p| tool.len() > p.len() && tool.starts_with(p)))
 }
 
+/// Why an API key may not call `tool`, naming the fix when its list is empty.
+pub fn key_tool_refusal(info: &KeyInfo, tool: &str) -> String {
+    if info.allowed_tools.is_empty() {
+        return format!(r#"tool {tool} is refused: this key's allowed_tools is empty (set ["*"] for any tool)"#);
+    }
+    format!("this API key may not call tool {tool}")
+}
+
 /// Check a request against the key set at `now_unix_secs`. `Ok` is the
 /// key to charge; an expired key is as good as unknown.
 pub fn authorize<'k>(
@@ -271,14 +281,13 @@ pub fn check_access(info: &KeyInfo, access: Access<'_>) -> Result<(), Refusal> {
                 return Err(Refusal::ModelNotAllowed);
             }
         }
-        Access::ToolCall(tool) if !info.allowed_tools.is_empty() || !info.tool_ceiling.is_empty() => {
-            let Some(t) = tool else { return Err(Refusal::ToolNotAllowed) };
-            let within = |list: &[String]| list.is_empty() || tool_allowed(list, t);
-            if !within(&info.allowed_tools) || !within(&info.tool_ceiling) {
+        Access::ToolCall(tool) => {
+            let within = |list: &[String]| list.iter().any(|a| a == "*") || tool.is_some_and(|t| tool_allowed(list, t));
+            if !within(&info.allowed_tools) || info.tool_ceiling.as_deref().is_some_and(|c| !within(c)) {
                 return Err(Refusal::ToolNotAllowed);
             }
         }
-        Access::Model(_) | Access::ToolCall(_) | Access::Other => {}
+        Access::Model(_) | Access::Other => {}
     }
     Ok(())
 }
@@ -431,19 +440,42 @@ mod tests {
     }
 
     #[test]
-    fn tool_allow_lists_apply_to_tool_calls_only_and_accept_prefixes() {
+    fn a_tool_allow_list_grants_only_what_it_names_and_empty_grants_nothing() {
         let set = KeySet::from_snapshot(&snapshot());
-        let id = |r: Result<&KeyInfo, Refusal>| r.map(|k| k.id);
-        let h = headers(&[("authorization", "Bearer portus_sk_tools")]);
-        assert_eq!(id(authorize(&set, &h, Access::ToolCall(Some("echo")))), Ok(4));
-        assert_eq!(id(authorize(&set, &h, Access::ToolCall(Some("github.search")))), Ok(4));
-        assert_eq!(id(authorize(&set, &h, Access::ToolCall(Some("github.")))), Err(Refusal::ToolNotAllowed), "the prefix alone is not a tool");
-        assert_eq!(id(authorize(&set, &h, Access::ToolCall(Some("shell.run")))), Err(Refusal::ToolNotAllowed));
-        assert_eq!(id(authorize(&set, &h, Access::ToolCall(None))), Err(Refusal::ToolNotAllowed), "an unreadable tool name is refused when a list exists");
-        assert_eq!(id(authorize(&set, &h, Access::Other)), Ok(4), "tools/list and initialize only need the key");
-        assert_eq!(id(authorize(&set, &h, Access::Model(None))), Ok(4), "no model list on this key");
-        let any = headers(&[("authorization", "Bearer portus_sk_any")]);
-        assert_eq!(id(authorize(&set, &any, Access::ToolCall(None))), Ok(1), "no tool list: any tool");
+        let base = set.lookup("portus_sk_any").unwrap();
+        let list = |l: &[&str]| -> Arc<[String]> { l.iter().map(|s| s.to_string()).collect() };
+        let ok = Ok(());
+        let no = Err(Refusal::ToolNotAllowed);
+        // (allowed_tools, agent ceiling, tool, verdict)
+        type Case<'a> = (&'a [&'a str], Option<&'a [&'a str]>, Option<&'a str>, Result<(), Refusal>);
+        let cases: &[Case] = &[
+            (&[], None, Some("echo"), no),
+            (&[], None, None, no),
+            (&["*"], None, Some("echo"), ok),
+            (&["*"], None, None, ok),
+            (&["echo"], None, Some("echo"), ok),
+            (&["echo"], None, Some("shell.run"), no),
+            (&["echo"], None, None, no),
+            (&["github.*"], None, Some("github.search"), ok),
+            (&["github.*"], None, Some("github."), no),
+            (&["*"], Some(&[]), Some("echo"), no),
+            (&["*"], Some(&["*"]), Some("echo"), ok),
+            (&["*"], Some(&["echo"]), Some("echo"), ok),
+            (&["*"], Some(&["echo"]), Some("shell.run"), no),
+            (&["*"], Some(&["github.*"]), Some("github.search"), ok),
+            (&["*"], Some(&["github.*"]), Some("jira.search"), no),
+            (&["echo"], Some(&["*"]), Some("shell.run"), no),
+        ];
+        for (tools, ceiling, tool, want) in cases {
+            let info = KeyInfo { allowed_tools: list(tools), tool_ceiling: ceiling.map(list), ..base.clone() };
+            assert_eq!(&check_access(&info, Access::ToolCall(*tool)), want, "allowed_tools {tools:?}, ceiling {ceiling:?}, tool {tool:?}");
+        }
+        let empty = KeyInfo { allowed_tools: list(&[]), ..base.clone() };
+        assert_eq!(check_access(&empty, Access::Other), Ok(()), "tools/list and initialize only need the key");
+        assert_eq!(check_access(&empty, Access::Model(None)), Ok(()), "allowed_models keeps empty as any");
+        assert_eq!(key_tool_refusal(&empty, "echo"), r#"tool echo is refused: this key's allowed_tools is empty (set ["*"] for any tool)"#);
+        let named = KeyInfo { allowed_tools: list(&["github.*"]), ..base.clone() };
+        assert_eq!(key_tool_refusal(&named, "echo"), "this API key may not call tool echo");
     }
 
     #[test]

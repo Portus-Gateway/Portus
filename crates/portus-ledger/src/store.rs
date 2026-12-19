@@ -277,6 +277,10 @@ impl Store {
             }
             conn.execute_batch("UPDATE api_keys SET budget_limit = NULL")?;
         }
+        let rewritten = keys::migrate_empty_tools(&conn)?;
+        if rewritten > 0 {
+            log::info!("{rewritten} keys stored with no allowed_tools now hold [\"*\"] (any tool): from 0.10.0 an empty list grants no tools");
+        }
         conn.execute_batch(budget::SCHEMA)?;
         if !has_column("spend", "subject_limit")? {
             conn.execute_batch("ALTER TABLE spend ADD COLUMN subject_limit INTEGER NOT NULL DEFAULT 0")?;
@@ -977,6 +981,41 @@ mod tests {
         assert!(k.labels.is_empty());
         let still: Option<i64> = store.conn.query_row("SELECT budget_limit FROM api_keys WHERE id = 7", [], |r| r.get(0)).unwrap();
         assert_eq!(still, None, "cleared, so the warning is logged once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_stored_before_0_10_with_no_tool_list_become_any_tool_once() {
+        let dir = std::env::temp_dir().join(format!("portus-ledger-tools-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE api_keys (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE, tenant TEXT NOT NULL, name TEXT NOT NULL,
+                 allowed_models TEXT NOT NULL, allowed_tools TEXT NOT NULL DEFAULT '', external INTEGER NOT NULL, created_unix_micros INTEGER NOT NULL,
+                 revoked_unix_micros INTEGER, expires_unix_secs INTEGER);
+                 INSERT INTO api_keys VALUES (7, x'00', 't', 'expert', '', '', 0, 1, NULL, NULL);
+                 INSERT INTO api_keys VALUES (8, x'01', 't', 'reader', '', 'github.*', 0, 1, NULL, NULL);",
+            )
+            .unwrap();
+        }
+        let tools = |s: &Store| -> Vec<(u64, Vec<String>)> {
+            let mut t: Vec<_> = s.list_keys().unwrap().into_iter().map(|k| (k.id, k.allowed_tools)).collect();
+            t.sort();
+            t
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(tools(&store)[..2], [(7, vec!["*".to_string()]), (8, vec!["github.*".to_string()])], "the empty list kept its old meaning, any tool");
+        let version = store.key_version().unwrap();
+        assert!(version > 1, "data planes holding the old snapshot reload it");
+        let (fresh, _) = store.issue_key(&keys::new_key("t", "new")).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let after = tools(&store);
+        assert_eq!(after.iter().find(|(id, _)| *id == fresh.id).map(|(_, t)| t.len()), Some(0), "a key issued empty after the migration stays empty");
+        assert_eq!(after[..2], [(7, vec!["*".to_string()]), (8, vec!["github.*".to_string()])]);
+        assert_eq!(store.key_version().unwrap(), version, "a second start changes nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
