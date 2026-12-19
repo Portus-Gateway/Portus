@@ -1,6 +1,8 @@
 # whoami, which knows nothing about logins, at https://whoami.sso.localhost
 # behind oauth2-proxy. oauth2-proxy is the OIDCClient: it logs the user in
-# and passes who they are to whoami in X-Forwarded-* headers.
+# and passes who they are to whoami in X-Forwarded-* headers. Both run in one
+# pod, so oauth2-proxy reaches whoami on localhost and nothing else can reach
+# whoami without a login.
 apiVersion: portus-gateway.dev/v1alpha1
 kind: OIDCClient
 metadata:
@@ -11,6 +13,7 @@ spec:
   type: Confidential
   redirectURIs:
     - https://whoami.sso.localhost/oauth2/callback
+  allowedGroups: [staff]   # only users in group staff may log in to whoami
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -28,43 +31,20 @@ spec:
       containers:
         - name: whoami
           image: traefik/whoami:v1.12.0
-          ports: [{containerPort: 80}]
+          args: [--port=8080]
+          ports: [{containerPort: 8080}]
           readinessProbe:
-            tcpSocket: {port: 80}
+            tcpSocket: {port: 8080}
             periodSeconds: 2
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: whoami
-  namespace: sso
-spec:
-  selector: {app: whoami}
-  ports: [{port: 80}]
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: oauth2-proxy
-  namespace: sso
-spec:
-  replicas: 1
-  selector:
-    matchLabels: {app: oauth2-proxy}
-  template:
-    metadata:
-      labels: {app: oauth2-proxy}
-    spec:
-      containers:
         - name: oauth2-proxy
           image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
           args:
             - --provider=oidc
             - --provider-ca-file=/etc/sso-ca/ca.crt   # the certificate the issuer's Gateway serves
             - --redirect-url=https://whoami.sso.localhost/oauth2/callback
-            - --upstream=http://whoami:80
+            - --upstream=http://127.0.0.1:8080
             - --http-address=0.0.0.0:4180
-            - --email-domain=*
+            - --email-domain=*   # any user the issuer lets through: its allowedGroups decides who
             - --scope=openid email profile groups
             - --code-challenge-method=S256
             - --skip-provider-button
@@ -89,11 +69,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: oauth2-proxy
+  name: whoami
   namespace: sso
 spec:
-  selector: {app: oauth2-proxy}
-  ports: [{port: 4180}]
+  selector: {app: whoami}
+  ports: [{port: 4180}]   # oauth2-proxy only
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -106,4 +86,4 @@ spec:
   hostnames: [whoami.sso.localhost]
   rules:
     - backendRefs:
-        - {name: oauth2-proxy, port: 4180}
+        - {name: whoami, port: 4180}

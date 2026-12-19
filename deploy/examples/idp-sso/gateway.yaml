@@ -25,19 +25,24 @@ spec:
           - name: sso-tls
       allowedRoutes:
         namespaces:
-          from: All   # the issuer's route lives in the portus namespace
+          from: Selector   # only the issuer's route (portus) and the apps (sso)
+          selector:
+            matchExpressions:
+              - {key: kubernetes.io/metadata.name, operator: In, values: [portus, sso]}
     - name: mock
       protocol: HTTP
       port: 80
       hostname: mock.sso.localhost
       allowedRoutes:
         namespaces:
-          from: All
+          from: Selector   # only the mock upstream's route
+          selector:
+            matchLabels: {kubernetes.io/metadata.name: portus}
 ---
 # A fixed in-cluster name for the Gateway's pods. Grafana, oauth2-proxy and
 # portus-idp reach https://login.sso.localhost and http://mock.sso.localhost
 # through it (see cluster-dns.yaml); the Service Portus provisions for the
-# Gateway has a generated name.
+# Gateway has a generated name. The two labels are stable (docs/deployment.md).
 apiVersion: v1
 kind: Service
 metadata:

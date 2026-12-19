@@ -30,6 +30,10 @@ spec:
           image: grafana/grafana:13.2.8
           env:
             - {name: GF_SERVER_ROOT_URL, value: https://grafana.sso.localhost/}
+            # Sign-in only through Portus; the built-in admin gets a random password.
+            - {name: GF_AUTH_DISABLE_LOGIN_FORM, value: "true"}
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom: {secretKeyRef: {name: grafana-admin, key: password}}
             # [auth.generic_oauth], one GF_AUTH_GENERIC_OAUTH_* variable per setting
             - {name: GF_AUTH_GENERIC_OAUTH_ENABLED, value: "true"}
             - {name: GF_AUTH_GENERIC_OAUTH_NAME, value: Portus}

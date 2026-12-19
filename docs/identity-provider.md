@@ -611,7 +611,7 @@ spec:
 ## Protecting a route with the issuer's tokens
 
 ```yaml
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: JWTAuthPolicy
 metadata:
   name: notes-api
