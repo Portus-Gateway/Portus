@@ -1824,8 +1824,9 @@ const FIRST_CONFIG_WAIT: Duration = Duration::from_secs(10);
 /// Main entry point for the gRPC config receiver loop.
 /// Reconnects with exponential backoff (1s to 30s cap) on error.
 /// Resets backoff on clean stream termination.
-/// Returns only when the controller refuses this data plane, with the reason:
-/// the caller exits.
+/// Returns only when the controller refuses a data plane that has no config
+/// from the stream (none, or the cached one), with the reason: the caller
+/// drains and exits.
 pub async fn config_stream_loop(
     controller_addr: String,
     state: Arc<ProxyState>,
@@ -1935,7 +1936,15 @@ async fn stream_until_refused(
                     .with_label_values(&["grpc_config_stream"])
                     .inc();
                 match classify(e.as_ref()) {
+                    // Serving what the stream sent: a wrong refusal (a proxy
+                    // answering 403, a controller bug) must not take the
+                    // Gateway down, and the stream sends nothing new anyway.
+                    StreamFailure::Refused if applied.from_stream => {
+                        metrics.watcher_errors_total.with_label_values(&["grpc_config_refused"]).inc();
+                        log::error!("the controller at {controller_addr} refused this data plane: {e}; serving the config it sent earlier and retrying");
+                    }
                     StreamFailure::Refused => {
+                        metrics.watcher_errors_total.with_label_values(&["grpc_config_refused"]).inc();
                         // A refused data plane must not come back on old
                         // config and credentials, now or after a restart.
                         if let Some(path) = cache
@@ -1973,7 +1982,7 @@ async fn stream_until_refused(
 /// reports so the controller resends only a different config.
 fn serve_cached(path: &std::path::Path, state: &ProxyState, readiness: &Readiness) -> Option<AppliedConfig> {
     let config = crate::config_cache::load(path)?;
-    let applied = AppliedConfig { fingerprint: config.fingerprint, version: config.version };
+    let applied = AppliedConfig { fingerprint: config.fingerprint, version: config.version, from_stream: false };
     log::warn!(
         "controller unreachable: serving the config cached at {} (v{}, fingerprint {:#x}) until it is back",
         path.display(),
@@ -1990,6 +1999,8 @@ fn serve_cached(path: &std::path::Path, state: &ProxyState, readiness: &Readines
 pub struct AppliedConfig {
     pub fingerprint: u64,
     pub version: u64,
+    /// The controller sent it in this process (not the cache).
+    pub from_stream: bool,
 }
 
 /// A tonic endpoint for `addr` (`host:port`) with the TLS policy the
@@ -2187,10 +2198,10 @@ async fn connect_and_stream(
         if let Some(path) = cache
             && let Err(e) = crate::config_cache::save(path, &config)
         {
-            log::warn!("could not cache config v{} at {}: {}; a container restart while the controller is away will not have it", version, path.display(), e);
+            log::warn!("could not cache config v{} at {}: {}; the cache is removed, so a container restart while the controller is away waits for it", version, path.display(), e);
         }
         apply_config(config, state);
-        *applied = AppliedConfig { fingerprint, version };
+        *applied = AppliedConfig { fingerprint, version, from_stream: true };
 
         // Programmed ACK. Best effort: the controller also learns what we run
         // from the next (re)connect request, so a failed report only delays
@@ -2377,6 +2388,8 @@ mod tests {
         Refuse(tonic::Code),
         /// Opens the stream, sends the "no config yet" sentinel, then nothing.
         Silent,
+        /// Sends one config for `live.example.com`, then ends the stream.
+        Serve,
     }
 
     #[tonic::async_trait]
@@ -2393,6 +2406,22 @@ mod tests {
                 FakeController::Silent => {
                     let sentinel = tokio_stream::once(Ok(CompiledConfig::default()));
                     Ok(tonic::Response::new(Box::pin(tokio_stream::StreamExt::chain(sentinel, tokio_stream::pending()))))
+                }
+                FakeController::Serve => {
+                    let live = CompiledConfig {
+                        version: 9,
+                        fingerprint: 0xbeef,
+                        schema_version: "1.0.0".into(),
+                        routes: vec![RouteConfig {
+                            host: "live.example.com".into(),
+                            paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                            service_name: "backend".into(),
+                            port: 8080,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    Ok(tonic::Response::new(Box::pin(tokio_stream::once(Ok(live)))))
                 }
             }
         }
@@ -2473,6 +2502,38 @@ mod tests {
             assert!(refused.contains("refused this data plane"), "{code:?}: {refused}");
             assert!(!readiness.is_ready(), "{code:?}: the cache is not served");
             assert!(!path.exists(), "{code:?}: the cache is deleted, so a later restart cannot serve it either");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_ends_only_a_data_plane_without_config_from_the_stream() {
+        // (what the controller does first, whether the loop must end on the refusal that follows)
+        for (first, ends) in [(FakeController::Serve, false), (FakeController::Refuse(tonic::Code::Unavailable), true)] {
+            let first = serve_fake(first).await;
+            let refusing = serve_fake(FakeController::Refuse(tonic::Code::PermissionDenied)).await;
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let endpoint = || Ok(if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { first.clone() } else { refusing.clone() });
+            let path = cache_with(&format!("refused-after-{ends}"), "cached.example.com");
+            let state = Arc::new(empty_proxy_state());
+            let readiness = Readiness::default();
+            let metrics = crate::metrics::shared_metrics();
+            let refusals = metrics.watcher_errors_total.with_label_values(&["grpc_config_refused"]);
+            let before = refusals.get();
+            let result = tokio::time::timeout(
+                Duration::from_secs(4),
+                stream_until_refused("fake", endpoint, &state, &readiness, metrics, Some(&path), Duration::from_secs(10)),
+            )
+            .await;
+            assert!(refusals.get() > before, "ends={ends}: the refusal is counted");
+            if ends {
+                assert!(result.expect("a data plane serving only the cache stops on a refusal").contains("refused"));
+                assert!(!path.exists(), "and deletes the cache");
+            } else {
+                assert!(result.is_err(), "a data plane with config from the stream keeps retrying");
+                assert!(readiness.is_ready(), "and stays Ready");
+                assert!(snapshot_flat_exact(&state.snapshot.load()).contains(&"live.example.com".to_string()), "serving the stream's config");
+                assert!(path.exists(), "its cache is kept");
+            }
         }
     }
 

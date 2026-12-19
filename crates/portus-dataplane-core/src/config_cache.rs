@@ -37,6 +37,21 @@ pub fn path_from_env() -> Option<PathBuf> {
 /// file one element at a time, so caching never holds a second copy of the
 /// config in memory.
 pub fn save(path: &Path, config: &CompiledConfig) -> std::io::Result<()> {
+    let written = write(path, config);
+    if written.is_err() {
+        // The older config must not stand in for the one being served.
+        for stale in [path.to_path_buf(), path.with_extension("tmp")] {
+            if let Err(e) = std::fs::remove_file(&stale)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                log::error!("could not delete the stale cached config at {}: {e}", stale.display());
+            }
+        }
+    }
+    written
+}
+
+fn write(path: &Path, config: &CompiledConfig) -> std::io::Result<()> {
     let len = config.encoded_len();
     if len > MAX_CONFIG_BYTES {
         return Err(std::io::Error::other(format!("config is {len} bytes, over the {MAX_CONFIG_BYTES}-byte cache limit")));
@@ -306,6 +321,17 @@ mod tests {
         let path = temp_path("large");
         save(&path, &large_config()).expect("save");
         assert_eq!(load(&path).expect("load").routes.len(), 1_000);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_cache_behind() {
+        let path = temp_path("failed-save");
+        save(&path, &config(7, "1.0.0")).expect("save");
+        let mut too_big = config(8, "1.0.0");
+        too_big.routes[0].host = "x".repeat(MAX_CONFIG_BYTES + 1);
+        assert!(save(&path, &too_big).is_err(), "over the cap");
+        assert!(!path.exists(), "the older config is gone, so a restart cannot serve it in place of the newer one");
+        assert!(!path.with_extension("tmp").exists());
     }
 
     #[test]

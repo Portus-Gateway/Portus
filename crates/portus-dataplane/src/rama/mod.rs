@@ -48,12 +48,14 @@ pub fn run(boot: Bootstrap, drain: DrainSettings) -> ! {
     info!("rama: {threads} worker threads");
 
     let exit_code = runtime.block_on(async move {
-        let Bootstrap { snapshot, readiness, metrics, outliers, tls, http_handoff, https_handoff, l4_drain, .. } = boot;
+        let Bootstrap { snapshot, readiness, metrics, outliers, tls, http_handoff, https_handoff, l4_drain, refused, .. } = boot;
         // The graceful executor and every task it spawns hold the shutdown
         // guard, so only the hand-off loops and the connections they serve
         // may use it; the upstream client, health, metrics and this scope run
         // without one or the drain would never complete.
-        let shutdown = graceful_shutdown(rama::graceful::default_signal(), drain.delay, readiness.clone(), l4_drain);
+        let refusal = Arc::new(std::sync::OnceLock::new());
+        let signal = drain::stop_signal(rama::graceful::default_signal(), refused, refusal.clone());
+        let shutdown = graceful_shutdown(signal, drain.delay, readiness.clone(), l4_drain);
         let exec = Executor::graceful(shutdown.guard());
         let plain = Executor::default();
         // An HTTP/1.1 + HTTP/2 (prior knowledge or ALPN) server with the
@@ -112,7 +114,7 @@ pub fn run(boot: Bootstrap, drain: DrainSettings) -> ! {
         match shutdown.shutdown_with_limit(drain.drain).await {
             Ok(elapsed) => {
                 info!("rama: drained in {elapsed:?}, exiting");
-                0
+                i32::from(refusal.get().is_some())
             }
             Err(e) => {
                 error!("rama: drain did not finish within {:?} ({e}); exiting with requests or sessions in flight", drain.drain);

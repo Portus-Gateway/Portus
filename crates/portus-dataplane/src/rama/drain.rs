@@ -5,10 +5,10 @@
 //! drain limit.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use log::info;
+use log::{error, info};
 use portus_dataplane_core::l4_proxy::L4Drain;
 use portus_dataplane_core::readiness::Readiness;
 use portus_types::drain::{DELAY_SECONDS, DRAIN_SECONDS, TERMINATION_GRACE_SECONDS};
@@ -55,6 +55,26 @@ impl DrainSettings {
             ));
         }
         Ok(Self { delay: Duration::from_secs(delay), drain: Duration::from_secs(drain) })
+    }
+}
+
+/// Resolves on `os` (SIGTERM/SIGINT) or when the controller refuses this data
+/// plane, which it records in `refusal` so the process exits 1 after the same
+/// drain. A refusal channel closed without a reason (standalone mode) never
+/// fires.
+pub async fn stop_signal(os: impl Future, refused: tokio::sync::oneshot::Receiver<String>, refusal: Arc<OnceLock<String>>) {
+    let refused = async {
+        match refused.await {
+            Ok(reason) => reason,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = os => {}
+        reason = refused => {
+            error!("{reason}: draining, then exiting 1");
+            let _ = refusal.set(reason);
+        }
     }
 }
 
@@ -115,6 +135,31 @@ mod tests {
         let r = Arc::new(Readiness::default());
         r.mark_configured();
         r
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_drains_like_sigterm_and_is_recorded_for_the_exit_code() {
+        for refused in [false, true] {
+            let (sigterm, os) = tokio::sync::oneshot::channel::<()>();
+            let (refuse, refusals) = tokio::sync::oneshot::channel::<String>();
+            let refusal = Arc::new(std::sync::OnceLock::new());
+            let readiness = configured();
+            let l4 = L4Drain::default();
+            let _shutdown = graceful_shutdown(stop_signal(os, refusals, refusal.clone()), Duration::from_secs(5), readiness.clone(), l4.clone());
+            tokio::task::yield_now().await;
+            assert!(readiness.is_ready(), "refused={refused}");
+            if refused {
+                refuse.send("the controller refused this data plane".into()).expect("refuse");
+            } else {
+                sigterm.send(()).expect("sigterm");
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(!readiness.is_ready(), "refused={refused}: unready at once");
+            assert!(!l4.is_stopped(), "refused={refused}: still accepting during the delay");
+            tokio::time::sleep(Duration::from_millis(5_100)).await;
+            assert!(l4.is_stopped(), "refused={refused}: stops accepting after the delay");
+            assert_eq!(refusal.get().is_some(), refused, "only a refusal makes the exit code 1");
+        }
     }
 
     #[tokio::test(start_paused = true)]

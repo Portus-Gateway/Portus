@@ -61,6 +61,9 @@ pub struct Bootstrap {
     pub https_handoff: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
     /// Stops the listener manager and tracks its L4 sessions on shutdown.
     pub l4_drain: L4Drain,
+    /// Why the controller refused this data plane, once it does; the stack
+    /// drains and exits 1. Never fires in standalone mode.
+    pub refused: tokio::sync::oneshot::Receiver<String>,
 }
 
 /// Read the environment, load the first config and start the background
@@ -95,6 +98,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         health_check_min_interval: health_check_min_interval.clone(),
     });
 
+    let (refused_tx, mut refused) = tokio::sync::oneshot::channel::<String>();
     let standalone_config = std::env::var("PORTUS_CONFIG_FILE").ok();
     if let Some(config_path) = &standalone_config {
         info!("standalone mode: loading config from {}", config_path);
@@ -109,13 +113,12 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
             let metrics = metrics.clone();
             let addr = controller_addr.clone();
             std::thread::spawn(move || {
-                let refused = tokio::runtime::Builder::new_current_thread()
+                let reason = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("config receiver runtime")
-                    .block_on(config_stream_loop(addr, state, readiness.clone(), metrics, crate::config_cache::path_from_env()));
-                readiness.start_draining();
-                fatal(&refused);
+                    .block_on(config_stream_loop(addr, state, readiness, metrics, crate::config_cache::path_from_env()));
+                let _ = refused_tx.send(reason);
             })
         };
 
@@ -133,7 +136,8 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
                 ));
             }
             if config_handle.is_finished() {
-                return Err("gRPC config receiver thread died before first config".to_string());
+                // Nothing served yet and never Ready: no drain to run.
+                return Err(refused.try_recv().unwrap_or_else(|_| "gRPC config receiver thread died before first config".to_string()));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -200,6 +204,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         http_handoff,
         https_handoff,
         l4_drain,
+        refused,
     })
 }
 

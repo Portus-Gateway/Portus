@@ -38,7 +38,7 @@ dataplane:
   # Seconds a dataplane pod keeps accepting connections after SIGTERM while
   # reporting unready, so load balancers and kube-proxy stop sending to it
   # first. The pod's terminationGracePeriodSeconds is this plus 30 (25 s to
-  # drain requests and TCP sessions, 5 s to exit).
+  # drain requests and TCP sessions, 5 s to exit). 0 to 300.
   drainDelaySeconds: 5
   image:
     repository: ghcr.io/portus-gateway/dataplane
