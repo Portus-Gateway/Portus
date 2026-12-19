@@ -12,7 +12,7 @@ use kube::runtime::controller::Action;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,6 +88,71 @@ pub fn detect_listener_conflicts(
     }
 
     results
+}
+
+/// Listeners on a port shared by a TCP listener and an HTTP, HTTPS or TLS
+/// listener. Gateway API v1.7: all of them are indistinct, none may be
+/// accepted, and no one of them may win the port.
+fn detect_protocol_conflicts(listeners: &[(String, u16, String, Option<String>)]) -> HashSet<String> {
+    let on_port = |port: u16, wanted: fn(&str) -> bool| listeners.iter().any(|(_, p, proto, _)| *p == port && wanted(proto));
+    let is_tcp = |p: &str| p == "TCP";
+    let is_stream_over_tcp = |p: &str| matches!(p, "HTTP" | "HTTPS" | "TLS");
+    listeners
+        .iter()
+        .filter(|(_, port, protocol, _)| match protocol.as_str() {
+            "TCP" => on_port(*port, is_stream_over_tcp),
+            "HTTP" | "HTTPS" | "TLS" => on_port(*port, is_tcp),
+            _ => false,
+        })
+        .map(|(name, ..)| name.clone())
+        .collect()
+}
+
+/// A listener's `attachedRoutes`: the routes of every kind with an accepted
+/// parentRef that selects this listener of the parent (`parent_kind`
+/// Gateway or ListenerSet, by sectionName and port) and that the listener
+/// admits (protocol, hostname, `allowedRoutes` kinds and namespaces). Every
+/// accepted route counts, including TCP/UDP conflict losers the compiler
+/// drops: the spec counts attachment, not programming.
+pub(crate) fn attached_routes(
+    store: &ConfigStore,
+    parent_kind: crate::store::ParentKind,
+    parent_namespace: &str,
+    parent_name: &str,
+    listener: &ListenerState,
+) -> i64 {
+    let selects = |pr: &crate::store::ParentRefState| {
+        pr.accepted
+            && pr.parent_kind == parent_kind
+            && pr.gateway_namespace == parent_namespace
+            && pr.gateway_name == parent_name
+            && pr.section_name.as_deref().is_none_or(|sn| sn == listener.name)
+            && pr.port.is_none_or(|p| p == listener.port)
+    };
+    let admits = |kind: &str, route_namespace: &str| {
+        let labels = store.namespace_labels.get(route_namespace).map(|v| v.value().clone()).unwrap_or_default();
+        crate::reconcilers::http_route::allowed_routes_admit(&listener.allowed_routes, kind, route_namespace, parent_namespace, &labels)
+    };
+    let http_hosts = |hostnames: &[String]| crate::reconcilers::http_route::hostnames_compatible(&listener.hostname, hostnames);
+    let tls_hosts = |hostnames: &[String]| {
+        listener.hostname.as_deref().is_none_or(|lh| {
+            hostnames.is_empty() || hostnames.iter().any(|rh| crate::reconcilers::tls_route::hostname_matches_pub(lh, rh))
+        })
+    };
+    let l4 = |routes: &dashmap::DashMap<NamespacedName, crate::store::L4RouteState>, kind: &str| {
+        routes.iter().filter(|e| e.parent_refs.iter().any(selects) && admits(kind, &e.namespace)).count()
+    };
+    let count = match listener.protocol.as_str() {
+        "HTTP" | "HTTPS" => {
+            store.http_routes.iter().filter(|e| e.parent_refs.iter().any(selects) && http_hosts(&e.hostnames) && admits("HTTPRoute", &e.namespace)).count()
+                + store.grpc_routes.iter().filter(|e| e.parent_refs.iter().any(selects) && http_hosts(&e.hostnames) && admits("GRPCRoute", &e.namespace)).count()
+        }
+        "TLS" => store.tls_routes.iter().filter(|e| e.parent_refs.iter().any(selects) && tls_hosts(&e.hostnames) && admits("TLSRoute", &e.namespace)).count(),
+        "TCP" => l4(&store.tcp_routes, "TCPRoute"),
+        "UDP" => l4(&store.udp_routes, "UDPRoute"),
+        _ => 0,
+    };
+    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 /// Evaluate a Gateway resource against its GatewayClass and listener rules.
@@ -490,6 +555,7 @@ fn evaluate_gateway(
         .collect();
 
     let conflicts = detect_listener_conflicts(&listener_tuples);
+    let protocol_conflicts = detect_protocol_conflicts(&listener_tuples);
 
     // Programmed means a data plane serving this Gateway is actually running
     // its current compiled config: data planes report every applied config (by
@@ -509,7 +575,8 @@ fn evaluate_gateway(
         let mut resolved_refs = true;
         let mut resolved_refs_reason = "ResolvedRefs";
         let mut resolved_refs_message = "All references resolved";
-        let conflicted = *conflicts.get(&l.name).unwrap_or(&false);
+        let protocol_conflicted = protocol_conflicts.contains(&l.name);
+        let conflicted = protocol_conflicted || *conflicts.get(&l.name).unwrap_or(&false);
         let mut tls_cert_refs: Vec<(String, String)> = Vec::new();
 
         let mut conditions = Vec::new();
@@ -554,6 +621,17 @@ fn evaluate_gateway(
                     false,
                     "PortUnavailable",
                     &format!("Port {} is reserved for the dataplane's health and metrics servers; use another port", l.port),
+                    generation,
+                ));
+            }
+
+            if accepted && protocol_conflicted {
+                accepted = false;
+                conditions.push(status::build_condition(
+                    "Accepted",
+                    false,
+                    "ProtocolConflict",
+                    &format!("Port {} has a TCP listener and an HTTP, HTTPS or TLS listener; none of them is accepted", l.port),
                     generation,
                 ));
             }
@@ -782,7 +860,15 @@ fn evaluate_gateway(
         }
 
         // Conflict condition
-        if conflicted {
+        if protocol_conflicted {
+            conditions.push(status::build_condition(
+                "Conflicted",
+                true,
+                "ProtocolConflict",
+                "A TCP listener shares this port with an HTTP, HTTPS or TLS listener",
+                generation,
+            ));
+        } else if conflicted {
             conditions.push(status::build_condition(
                 "Conflicted",
                 true,
@@ -809,8 +895,8 @@ fn evaluate_gateway(
             generation,
         ));
 
-        // AllowedRoutes defaults. Parse selector.matchLabels when `Selector`
-        // mode is used so route reconcilers can filter by namespace labels.
+        // AllowedRoutes defaults. The selector (for `Selector` mode) and the
+        // kinds the listener supports are kept so route binding checks both.
         let allowed_routes = l
             .allowed_routes
             .as_ref()
@@ -823,21 +909,18 @@ fn evaluate_gateway(
                 let namespace_selector = ar
                     .namespaces
                     .as_ref()
-                    .and_then(|ns| ns.selector.as_ref())
-                    .map(|sel| {
-                        sel.match_labels
-                            .as_ref()
-                            .map(|ml| ml.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                            .unwrap_or_default()
-                    });
+                    .and_then(|ns| ns.selector.clone());
+                let kinds = (!ar.kinds.is_empty()).then(|| supported_kinds.iter().map(|(_, k)| k.clone()).collect());
                 AllowedRoutesState {
                     namespaces_from,
                     namespace_selector,
+                    kinds,
                 }
             })
             .unwrap_or(AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             });
 
         // Extract TLS mode for TLS protocol listeners
@@ -1004,160 +1087,9 @@ pub async fn reconcile_gateway(
                 gs.listeners.iter().find(|l| l.name == *listener_name)
             });
 
-            // Count attached routes from the store — only routes that actually
-            // match this specific listener (hostname intersection, protocol,
-            // namespace, port, sectionName).
-            let attached_routes = ctx.store.http_routes.iter().filter(|entry| {
-                let route = entry.value();
-                route.parent_refs.iter().any(|pr| {
-                    // Must target this gateway and be accepted
-                    if pr.gateway_namespace != gateway_key.namespace
-                        || pr.gateway_name != gateway_key.name
-                        || !pr.accepted
-                    {
-                        return false;
-                    }
-
-                    // If parentRef specifies a sectionName, it must match this listener
-                    if let Some(ref sn) = pr.section_name {
-                        return sn == listener_name;
-                    }
-
-                    // If parentRef specifies a port, it must match this listener's port
-                    if let Some(li) = listener_info {
-                        if let Some(requested_port) = pr.port
-                            && li.port != requested_port {
-                                return false;
-                            }
-                        // Protocol check: HTTPRoute only binds to HTTP/HTTPS
-                        if li.protocol != "HTTP" && li.protocol != "HTTPS" {
-                            return false;
-                        }
-                        // Hostname intersection check
-                        if !crate::reconcilers::http_route::hostnames_compatible(&li.hostname, &route.hostnames) {
-                            return false;
-                        }
-                        // Namespace check. Pull route-ns labels from the store
-                        // cache (populated by http_route reconciler). Empty
-                        // when the route hasn't been reconciled yet — in that
-                        // case Selector rejects, which is fine: the Gateway
-                        // will re-reconcile once labels land and the route is
-                        // accepted upstream.
-                        let route_ns_labels = ctx
-                            .store
-                            .namespace_labels
-                            .get(&route.namespace)
-                            .map(|v| v.value().clone())
-                            .unwrap_or_default();
-                        crate::reconcilers::http_route::namespace_allowed(
-                            &li.allowed_routes,
-                            &route.namespace,
-                            &gateway_key.namespace,
-                            &route_ns_labels,
-                        )
-                    } else {
-                        false
-                    }
-                })
-            }).count() as i64;
-
-            // Also count GRPC routes attached to this listener
-            let attached_grpc = ctx.store.grpc_routes.iter().filter(|entry| {
-                let route = entry.value();
-                route.parent_refs.iter().any(|pr| {
-                    if pr.gateway_namespace != gateway_key.namespace
-                        || pr.gateway_name != gateway_key.name
-                        || !pr.accepted
-                    {
-                        return false;
-                    }
-                    if let Some(ref sn) = pr.section_name {
-                        return sn == listener_name;
-                    }
-                    if let Some(li) = listener_info {
-                        li.protocol == "HTTP" || li.protocol == "HTTPS"
-                    } else {
-                        false
-                    }
-                })
-            }).count() as i64;
-
-            // Also count TLS routes attached to this listener
-            let attached_tls = ctx.store.tls_routes.iter().filter(|entry| {
-                let route = entry.value();
-                route.parent_refs.iter().any(|pr| {
-                    if pr.gateway_namespace != gateway_key.namespace
-                        || pr.gateway_name != gateway_key.name
-                        || !pr.accepted
-                    {
-                        return false;
-                    }
-                    if let Some(ref sn) = pr.section_name {
-                        return sn == listener_name;
-                    }
-                    if let Some(li) = listener_info {
-                        if li.protocol != "TLS" {
-                            return false;
-                        }
-                        // Hostname intersection: only count routes whose hostnames
-                        // intersect with this listener's hostname
-                        if let Some(ref lh) = li.hostname
-                            && !route.hostnames.is_empty()
-                                && !route.hostnames.iter().any(|rh| {
-                                    crate::reconcilers::tls_route::hostname_matches_pub(lh, rh)
-                                })
-                            {
-                                return false;
-                            }
-                        true
-                    } else {
-                        false
-                    }
-                })
-            }).count() as i64;
-
-            // Also count TCP and UDP routes attached to this listener. Every
-            // accepted route counts, including ones the compiler later drops as
-            // conflict losers (the spec counts attachment, not programming).
-            let attached_l4 = |routes: &dashmap::DashMap<NamespacedName, crate::store::L4RouteState>, protocol: &str| {
-                routes.iter().filter(|entry| {
-                    let route = entry.value();
-                    route.parent_refs.iter().any(|pr| {
-                        if pr.gateway_namespace != gateway_key.namespace
-                            || pr.gateway_name != gateway_key.name
-                            || !pr.accepted
-                        {
-                            return false;
-                        }
-                        let Some(li) = listener_info else { return false };
-                        if li.protocol != protocol {
-                            return false;
-                        }
-                        if pr.section_name.as_deref().is_some_and(|sn| sn != listener_name) {
-                            return false;
-                        }
-                        if pr.port.is_some_and(|p| p != li.port) {
-                            return false;
-                        }
-                        let route_ns_labels = ctx
-                            .store
-                            .namespace_labels
-                            .get(&route.namespace)
-                            .map(|v| v.value().clone())
-                            .unwrap_or_default();
-                        crate::reconcilers::http_route::namespace_allowed(
-                            &li.allowed_routes,
-                            &route.namespace,
-                            &gateway_key.namespace,
-                            &route_ns_labels,
-                        )
-                    })
-                }).count() as i64
-            };
-            let attached_tcp = attached_l4(&ctx.store.tcp_routes, "TCP");
-            let attached_udp = attached_l4(&ctx.store.udp_routes, "UDP");
-
-            let attached_routes = attached_routes + attached_grpc + attached_tls + attached_tcp + attached_udp;
+            let attached = listener_info.map_or(0, |li| {
+                attached_routes(&ctx.store, crate::store::ParentKind::Gateway, &gateway_key.namespace, &gateway_key.name, li)
+            });
 
             let kinds_json: Vec<serde_json::Value> = supported_kinds.iter()
                 .map(|(g, k)| json!({"group": g, "kind": k}))
@@ -1165,7 +1097,7 @@ pub async fn reconcile_gateway(
 
             json!({
                 "name": listener_name,
-                "attachedRoutes": attached_routes,
+                "attachedRoutes": attached,
                 "supportedKinds": kinds_json,
                 "conditions": conditions.iter().map(|c| json!({
                     "type": c.type_,
@@ -1822,17 +1754,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         assert!(*conflicts.get("l2").unwrap_or(&false));
     }
 
-    #[test]
-    fn test_no_conflict_different_protocols_same_port() {
-        // Different protocols on same port should not conflict
-        let listeners = vec![
-            ("l1".to_string(), 80, "HTTP".to_string(), Some("example.com".to_string())),
-            ("l2".to_string(), 80, "TCP".to_string(), Some("example.com".to_string())),
-        ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(conflicts.is_empty());
-    }
-
     // --- evaluate_gateway tests ---
 
     fn make_store_with_class() -> Arc<ConfigStore> {
@@ -1994,6 +1915,130 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let conflict_cond = conds_l1.iter().find(|c| c.type_ == "Conflicted").unwrap();
         assert_eq!(conflict_cond.status, "True");
         assert_eq!(conflict_cond.reason, "HostnameConflict");
+    }
+
+    /// Gateway API v1.7: listeners that share a port with a TCP listener
+    /// (HTTP, HTTPS or TLS) are indistinct, so all of them are refused with
+    /// ProtocolConflict, none is compiled, and the Gateway reports
+    /// ListenersNotValid. A UDP listener may share the port number.
+    #[test]
+    fn test_listeners_sharing_a_port_with_tcp_are_all_refused() {
+        for (other, conflict) in [("TLS", true), ("HTTP", true), ("HTTPS", true), ("UDP", false)] {
+            let store = make_store_with_class();
+            let hostname = (other != "UDP").then_some("echo.example.com");
+            let listeners = vec![
+                make_listener_spec("tcp", 8443, "TCP", None),
+                make_listener_spec("other", 8443, other, hostname),
+                make_listener_spec("bystander", 9443, "TCP", None),
+            ];
+            let (state, conditions, _) =
+                evaluate_gateway("my-gw", "default", 1, "my-class", &listeners, &GatewayTlsState::default(), None, Vec::new(), &store);
+            let cond = |i: usize, ty: &str| {
+                let c = conditions[i].1.iter().find(|c| c.type_ == ty).unwrap();
+                (c.status.clone(), c.reason.clone())
+            };
+            for i in [0, 1] {
+                assert_eq!(state.listeners[i].accepted, !conflict, "{other}: listener {i} accepted");
+                if conflict {
+                    assert_eq!(cond(i, "Accepted"), ("False".into(), "ProtocolConflict".into()), "{other}: listener {i}");
+                    assert_eq!(cond(i, "Conflicted"), ("True".into(), "ProtocolConflict".into()), "{other}: listener {i}");
+                    assert_eq!(cond(i, "Programmed"), ("False".into(), "ProtocolConflict".into()), "{other}: listener {i}");
+                } else {
+                    assert_eq!(cond(i, "Conflicted").0, "False", "{other}: listener {i}");
+                }
+            }
+            assert!(state.listeners[2].accepted, "{other}: the listener on another port is unaffected");
+            let accepted = state.listeners.iter().filter(|l| l.accepted).count();
+            let (gw_accepted, reason, _) = gateway_accepted_condition(true, "", None, &[], state.listeners.len(), accepted);
+            assert!(gw_accepted);
+            assert_eq!(reason, if conflict { "ListenersNotValid" } else { "Accepted" }, "{other}");
+
+            // Nothing on the conflicted port is compiled, not even a TCPRoute
+            // that names it.
+            store.gateways.insert(NamespacedName { namespace: "default".into(), name: "my-gw".into() }, state);
+            store.tcp_routes.insert(
+                NamespacedName { namespace: "default".into(), name: "tcp".into() },
+                crate::store::L4RouteState {
+                    namespace: "default".into(),
+                    parent_refs: vec![ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "default".into(),
+                        gateway_name: "my-gw".into(),
+                        section_name: None,
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    }],
+                    backend_refs: vec![crate::store::BackendRefState {
+                        namespace: "default".into(),
+                        name: "tcp-echo".into(),
+                        port: 3000,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                    resolved_refs_reason: None,
+                },
+            );
+            let config = crate::compiler::compile_config(&store);
+            let listener_ports: Vec<(String, u32)> = config.listeners.iter().map(|l| (l.name.clone(), l.port)).collect();
+            let tcp_ports: Vec<u32> = config.tcp_proxy_routes.iter().map(|r| r.listener_port).collect();
+            assert_eq!(listener_ports.iter().any(|(_, p)| *p == 8443), !conflict, "{other}: listeners {listener_ports:?}");
+            assert_eq!(tcp_ports.contains(&8443), !conflict, "{other}: TCP routes {tcp_ports:?}");
+            assert!(tcp_ports.contains(&9443), "{other}: TCP routes {tcp_ports:?}");
+        }
+    }
+
+    /// `allowedRoutes.kinds` is kept on the listener for route binding: unset
+    /// means the protocol's kinds, set means the supported ones it names
+    /// (none when every kind is invalid). The selector keeps matchExpressions.
+    #[test]
+    fn test_listener_keeps_allowed_route_kinds_and_selector() {
+        use crate::gateway_types::{AllowedRoutes, RouteGroupKind, RouteNamespaces};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, LabelSelectorRequirement};
+        let kinds = |ks: &[&str]| AllowedRoutes {
+            namespaces: None,
+            kinds: ks.iter().map(|k| RouteGroupKind { group: None, kind: k.to_string() }).collect(),
+        };
+        let cases = [
+            ("unset", None, None),
+            ("GRPCRoute only", Some(kinds(&["GRPCRoute"])), Some(vec!["GRPCRoute".to_string()])),
+            ("one invalid", Some(kinds(&["HTTPRoute", "TLSRoute"])), Some(vec!["HTTPRoute".to_string()])),
+            ("all invalid", Some(kinds(&["TCPRoute"])), Some(vec![])),
+        ];
+        let store = make_store_with_class();
+        for (name, allowed, want) in cases {
+            let mut spec = make_listener_spec("http", 80, "HTTP", None);
+            spec.allowed_routes = allowed;
+            let (state, _, _) =
+                evaluate_gateway("my-gw", "default", 1, "my-class", &[spec], &GatewayTlsState::default(), None, Vec::new(), &store);
+            assert_eq!(state.listeners[0].allowed_routes.kinds, want, "{name}");
+        }
+
+        // A selector with only matchExpressions must not become "every namespace".
+        let mut spec = make_listener_spec("http", 80, "HTTP", None);
+        spec.allowed_routes = Some(AllowedRoutes {
+            namespaces: Some(RouteNamespaces {
+                from: Some("Selector".into()),
+                selector: Some(LabelSelector {
+                    match_labels: None,
+                    match_expressions: Some(vec![LabelSelectorRequirement {
+                        key: "env".into(),
+                        operator: "In".into(),
+                        values: Some(vec!["prod".into()]),
+                    }]),
+                }),
+            }),
+            kinds: vec![],
+        });
+        let (state, _, _) =
+            evaluate_gateway("my-gw", "default", 1, "my-class", &[spec], &GatewayTlsState::default(), None, Vec::new(), &store);
+        let allowed = &state.listeners[0].allowed_routes;
+        let labels = |env: &str| [("env".to_string(), env.to_string())].into();
+        assert!(crate::reconcilers::http_route::allowed_routes_admit(allowed, "HTTPRoute", "app", "default", &labels("prod")));
+        assert!(!crate::reconcilers::http_route::allowed_routes_admit(allowed, "HTTPRoute", "app", "default", &labels("dev")));
     }
 
     #[test]
@@ -2250,48 +2295,13 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     #[allow(unused_imports)]
     use crate::store::{HTTPRouteState, ParentKind, ParentRefState};
 
-    /// Count attached routes for a specific listener using the same logic
-    /// as the gateway reconciler (hostname intersection, protocol, namespace).
+    /// A Gateway listener's attachedRoutes, as its status reports it.
     fn count_attached_routes_for_listener(
         store: &ConfigStore,
         gateway_key: &NamespacedName,
         listener: &crate::store::ListenerState,
     ) -> i64 {
-        store.http_routes.iter().filter(|entry| {
-            let route = entry.value();
-            route.parent_refs.iter().any(|pr| {
-                if pr.gateway_namespace != gateway_key.namespace
-                    || pr.gateway_name != gateway_key.name
-                    || !pr.accepted
-                {
-                    return false;
-                }
-                if let Some(ref sn) = pr.section_name {
-                    return sn == &listener.name;
-                }
-                if let Some(requested_port) = pr.port
-                    && listener.port != requested_port {
-                        return false;
-                    }
-                if listener.protocol != "HTTP" && listener.protocol != "HTTPS" {
-                    return false;
-                }
-                if !crate::reconcilers::http_route::hostnames_compatible(&listener.hostname, &route.hostnames) {
-                    return false;
-                }
-                let route_ns_labels = store
-                    .namespace_labels
-                    .get(&route.namespace)
-                    .map(|v| v.value().clone())
-                    .unwrap_or_default();
-                crate::reconcilers::http_route::namespace_allowed(
-                    &listener.allowed_routes,
-                    &route.namespace,
-                    &gateway_key.namespace,
-                    &route_ns_labels,
-                )
-            })
-        }).count() as i64
+        attached_routes(store, ParentKind::Gateway, &gateway_key.namespace, &gateway_key.name, listener)
     }
 
     #[test]
@@ -2316,6 +2326,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             allowed_routes: crate::store::AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -2438,6 +2449,65 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
     }
 
+    /// attachedRoutes counts a route on a listener only when its accepted
+    /// parentRef selects that listener: the parent's kind (Gateway or
+    /// ListenerSet), sectionName and port all agree, and the listener's
+    /// allowedRoutes kinds admit it. ListenerSet listeners count TLSRoutes.
+    #[test]
+    fn test_attached_routes_honour_parent_kind_port_and_kinds() {
+        let pref = |kind: ParentKind, name: &str, port: Option<u16>| ParentRefState {
+            parent_kind: kind,
+            gateway_namespace: "default".into(),
+            gateway_name: name.into(),
+            section_name: None,
+            port,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        };
+        let tls_route = |parent: ParentRefState| crate::store::TLSRouteState {
+            namespace: "default".into(),
+            hostnames: vec!["echo.example.com".into()],
+            parent_refs: vec![parent],
+            backend_refs: vec![],
+            generation: 1,
+            resolved_reason: "ResolvedRefs".into(),
+        };
+        let http_route = |parent: ParentRefState| HTTPRouteState {
+            namespace: "default".into(),
+            hostnames: vec![],
+            parent_refs: vec![parent],
+            rules: vec![],
+            generation: 1,
+        };
+        let tls = crate::store::ListenerState::accepted("tls", 8443, "TLS", Some("echo.example.com"));
+        let http = crate::store::ListenerState::accepted("http", 80, "HTTP", None);
+        let mut grpc_only = crate::store::ListenerState::accepted("grpc-only", 8080, "HTTP", None);
+        grpc_only.allowed_routes.kinds = Some(vec!["GRPCRoute".into()]);
+        let key = |n: &str| NamespacedName { namespace: "default".into(), name: n.into() };
+
+        let cases = vec![
+            ("TLS on its port", Some(pref(ParentKind::Gateway, "gw", Some(8443))), None, ParentKind::Gateway, "gw", &tls, 1),
+            ("TLS on another port", Some(pref(ParentKind::Gateway, "gw", Some(9443))), None, ParentKind::Gateway, "gw", &tls, 0),
+            ("TLS on a ListenerSet of the same name", Some(pref(ParentKind::ListenerSet, "gw", None)), None, ParentKind::Gateway, "gw", &tls, 0),
+            ("TLS on a ListenerSet listener", Some(pref(ParentKind::ListenerSet, "ls", None)), None, ParentKind::ListenerSet, "ls", &tls, 1),
+            ("HTTP on a ListenerSet of the same name", None, Some(pref(ParentKind::ListenerSet, "gw", None)), ParentKind::Gateway, "gw", &http, 0),
+            ("HTTP on another port", None, Some(pref(ParentKind::Gateway, "gw", Some(81))), ParentKind::Gateway, "gw", &http, 0),
+            ("HTTP", None, Some(pref(ParentKind::Gateway, "gw", None)), ParentKind::Gateway, "gw", &http, 1),
+            ("HTTP where kinds allow only GRPCRoute", None, Some(pref(ParentKind::Gateway, "gw", None)), ParentKind::Gateway, "gw", &grpc_only, 0),
+        ];
+        for (name, tls_parent, http_parent, parent_kind, parent_name, listener, want) in cases {
+            let store = ConfigStore::new();
+            if let Some(p) = tls_parent {
+                store.tls_routes.insert(key("r"), tls_route(p));
+            }
+            if let Some(p) = http_parent {
+                store.http_routes.insert(key("r"), http_route(p));
+            }
+            assert_eq!(attached_routes(&store, parent_kind, "default", parent_name, listener), want, "{name}");
+        }
+    }
+
     #[test]
     fn test_attached_routes_rejected_route_not_counted() {
         // Conformance: InvalidCrossNamespaceParentRef
@@ -2460,6 +2530,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             allowed_routes: crate::store::AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -2504,41 +2575,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
     }
 
-    /// Count TLS routes attached to a specific listener (test helper).
-    fn count_attached_tls_routes_for_listener(
-        store: &ConfigStore,
-        gateway_key: &NamespacedName,
-        listener: &crate::store::ListenerState,
-    ) -> i64 {
-        store.tls_routes.iter().filter(|entry| {
-            let route = entry.value();
-            route.parent_refs.iter().any(|pr| {
-                if pr.gateway_namespace != gateway_key.namespace
-                    || pr.gateway_name != gateway_key.name
-                    || !pr.accepted
-                {
-                    return false;
-                }
-                if let Some(ref sn) = pr.section_name {
-                    return sn == &listener.name;
-                }
-                if listener.protocol != "TLS" {
-                    return false;
-                }
-                // Hostname intersection
-                if let Some(ref lh) = listener.hostname
-                    && !route.hostnames.is_empty()
-                        && !route.hostnames.iter().any(|rh| {
-                            crate::reconcilers::tls_route::hostname_matches_pub(lh, rh)
-                        })
-                    {
-                        return false;
-                    }
-                true
-            })
-        }).count() as i64
-    }
-
     #[test]
     fn test_tls_attached_routes_mixed_termination_per_listener() {
         // Conformance: TLSRouteMixedTerminationSameNamespace
@@ -2564,6 +2600,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             allowed_routes: crate::store::AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: Some("Terminate".to_string()),
@@ -2581,6 +2618,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             allowed_routes: crate::store::AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: Some("Passthrough".to_string()),
@@ -2644,14 +2682,14 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
         // Terminate listener should have 1 attached route (tls.example.com only)
         assert_eq!(
-            count_attached_tls_routes_for_listener(&store, &gw_key, &listener_terminate),
+            count_attached_routes_for_listener(&store, &gw_key, &listener_terminate),
             1,
             "Terminate listener (tls.example.com) should have 1 attached route"
         );
 
         // Passthrough listener should have 1 attached route (abc.example.com only)
         assert_eq!(
-            count_attached_tls_routes_for_listener(&store, &gw_key, &listener_passthrough),
+            count_attached_routes_for_listener(&store, &gw_key, &listener_passthrough),
             1,
             "Passthrough listener (abc.example.com) should have 1 attached route"
         );

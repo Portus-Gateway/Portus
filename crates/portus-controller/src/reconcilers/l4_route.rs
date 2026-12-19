@@ -14,7 +14,7 @@
 
 use super::{is_reference_allowed, ReconcileContext, ReconcileError, CONTROLLER_NAME};
 use crate::gateway_types::{L4RouteRule, ParentReference, RouteParentStatus, TCPRoute, UDPRoute};
-use crate::reconcilers::http_route::namespace_allowed;
+use crate::reconcilers::http_route::allowed_routes_admit;
 use crate::status;
 use crate::store::{
     BackendRefState, RouteKind, ConfigStore, L4RouteState, NamespacedName, ParentKind, ParentRefState,
@@ -95,6 +95,7 @@ fn bind_to_parents_l4(
     route_ns_labels: &std::collections::BTreeMap<String, String>,
     store: &ConfigStore,
 ) -> Vec<ParentRefState> {
+    let route_kind = format!("{protocol}Route");
     let mut results = Vec::new();
 
     for pref in parent_refs {
@@ -144,7 +145,7 @@ fn bind_to_parents_l4(
 
         let allowed = |l: &&crate::store::ListenerState| {
             l.protocol == protocol
-                && namespace_allowed(&l.allowed_routes, route_namespace, &gw.namespace, route_ns_labels)
+                && allowed_routes_admit(&l.allowed_routes, &route_kind, route_namespace, &gw.namespace, route_ns_labels)
         };
         let (accepted, reject_reason) = if candidates.is_empty() {
             (false, Some("NoMatchingParent".to_string()))
@@ -436,6 +437,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: "All".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -615,6 +617,29 @@ mod tests {
     }
 
     // --- UDPRoute binds UDP listeners with the same rules, and only those ---
+
+    /// A listener's `allowedRoutes.kinds` is checked when a TCPRoute or a
+    /// UDPRoute attaches.
+    #[test]
+    fn test_l4_route_bind_honours_allowed_route_kinds() {
+        let cases: [(&str, Option<Vec<String>>, bool); 4] = [
+            ("TCP", None, true),
+            ("TCP", Some(vec!["TCPRoute".into()]), true),
+            ("TCP", Some(vec![]), false),
+            ("UDP", Some(vec!["TCPRoute".into()]), false),
+        ];
+        for (protocol, kinds, want) in cases {
+            let store = ConfigStore::new();
+            let mut listener = make_listener("l4", protocol, 5300, true);
+            listener.allowed_routes.kinds = kinds.clone();
+            store.gateways.insert(
+                NamespacedName { namespace: "default".into(), name: "gw".into() },
+                make_gateway("gw", "default", vec![listener]),
+            );
+            let p = bind_to_parents_l4(protocol, &[ParentReference { name: "gw".into(), ..Default::default() }], "default", &Default::default(), &store);
+            assert_eq!(p[0].accepted, want, "{protocol} on kinds {kinds:?}");
+        }
+    }
 
     #[test]
     fn test_udp_route_binds_udp_listeners_not_tcp_or_tls() {

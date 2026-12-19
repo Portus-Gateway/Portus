@@ -95,7 +95,7 @@ fn bind_grpc_to_parents(
                 gw.listeners.iter().any(|l| {
                     let proto_ok = l.protocol == "HTTP" || l.protocol == "HTTPS";
                     let section_ok = section_name.map(|sn| sn == l.name).unwrap_or(true);
-                    proto_ok && section_ok && l.accepted
+                    proto_ok && section_ok && l.accepted && l.allowed_routes.admits_kind("GRPCRoute")
                 })
             }
             None => false,
@@ -382,6 +382,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -533,6 +534,28 @@ mod tests {
         reconcile_grpc_route_inner(&route, &store).unwrap();
         assert!(store.grpc_routes.is_empty());
         assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1));
+    }
+
+    /// A listener's `allowedRoutes.kinds` is checked when a GRPCRoute attaches.
+    #[test]
+    fn test_grpc_route_bind_honours_allowed_route_kinds() {
+        for (kinds, want) in [(None, true), (Some(vec!["GRPCRoute".to_string()]), true), (Some(vec!["HTTPRoute".to_string()]), false)] {
+            let store = ConfigStore::new();
+            let mut listener = make_listener("http", "HTTP", true);
+            listener.allowed_routes.kinds = kinds.clone();
+            store.gateways.insert(
+                NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
+                make_gateway("my-gw", "default", vec![listener]),
+            );
+            let route = make_grpc_route(
+                "grpc-route",
+                "default",
+                vec![ParentReference { name: "my-gw".to_string(), ..Default::default() }],
+                vec![],
+                vec![],
+            );
+            assert_eq!(bind_grpc_to_parents(&route, "default", &store)[0].accepted, want, "kinds {kinds:?}");
+        }
     }
 
     #[test]

@@ -37,7 +37,7 @@ The chart creates:
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease and its leader label;
 - the mTLS **Secret** for the config stream (see below);
 - a post-upgrade **Job** (`migrate-storage`) that rewrites stored Portus objects at `v1beta1` (see [`api-policy.md`](api-policy.md));
-- with `aiGateway.enabled`, the **ledger** (Deployment, Service, PersistentVolumeClaim, admin token Secret); with `idp.enabled`, **portus-idp**;
+- with `aiGateway.enabled`, the **ledger** (Deployment, Service, admin token Secret, a PersistentVolumeClaim unless it stores in Postgres, a PodDisruptionBudget with two or more replicas); with `idp.enabled`, **portus-idp**;
 - with `monitoring.*.enabled`, ServiceMonitors, a PodMonitor and a PrometheusRule (see [Prometheus Operator](#prometheus-operator));
 - Portus's own **CRDs** (`portus-gateway.dev`): the policies (TrafficPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, ExtAuthPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy), GatewayParameters, the AI gateway's AIProvider, AIRoute and AIUsagePolicy, RequestFilter, and the identity provider's IdentityProvider, OIDCClient and Agent. They are chart templates, so `helm upgrade` upgrades them, and they carry `helm.sh/resource-policy: keep`, so `helm uninstall` leaves them (deleting a CRD deletes every object of its kind). `crds.install: false` leaves them to you. See [Upgrading](#upgrading).
 
@@ -283,6 +283,14 @@ through another replica then reaches every data plane within about 13 s: 3 s for
 replica to give up on the store, up to 4 s for it to leave the Service (a data plane that
 reconnects to it before then is refused and tries again), a reconnect within 5 s and the
 next refresh. Measured on k3d: 3.1 and 3.3 s (9.2 s with a 10 s readiness probe).
+
+A rollout or node drain loses nothing. On SIGTERM a replica ends its key streams at once
+(its data planes reconnect to another replica), fails `/readyz` and keeps serving syncs
+and usage for 5 s while the Service drains, then gives calls in flight up to 15 s more
+(20 s in all, inside the default 30 s grace period) and closes the store. A data plane resends
+a sync or usage batch whose answer it did not get, and the ledger applies each once.
+Measured on k3d with two replicas: a replica deleted under four request loops refused
+none, and the ledger's spend equalled tokens served.
 
 Restore with the ledger scaled to 0, then scale it back:
 
