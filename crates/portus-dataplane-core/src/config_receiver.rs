@@ -1447,8 +1447,9 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
     for (i, route) in config.routes.iter().enumerate() {
         // A route with no service is how the compiler marks a rule with no
         // valid backend (the data plane answers 500); a service on port 0 is
-        // a compiler bug.
-        if !route.service_name.is_empty() && route.port == 0 && route.weighted_backends.is_empty() {
+        // a compiler bug, except on a federated MCP route, which forwards to
+        // its members' ports and never to its own service.
+        if !route.service_name.is_empty() && route.port == 0 && route.weighted_backends.is_empty() && route.ai_federation.is_empty() {
             return Err(format!("route[{}] ({}): port is 0", i, route.service_name));
         }
 
@@ -6661,6 +6662,27 @@ mod tests {
         let result = validate_config(&config);
         assert!(result.is_err(), "port 0 should be rejected");
         assert!(result.unwrap_err().contains("port is 0"));
+    }
+
+    /// A federated MCP route fans out to its members' own ports: its
+    /// synthetic provider service has none, so port 0 is not a compiler bug.
+    #[test]
+    fn test_validate_config_accepts_federated_route_without_port() {
+        let config = CompiledConfig {
+            schema_version: "1.0.0".into(),
+            version: 1,
+            routes: vec![RouteConfig {
+                host: "tools.example.com".into(),
+                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                service_name: "aiprovider/default/fed".into(),
+                port: 0,
+                ai_dialect: "mcp".into(),
+                ai_federation: "default/fed".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(validate_config(&config).is_ok(), "{:?}", validate_config(&config));
     }
 
     #[test]
