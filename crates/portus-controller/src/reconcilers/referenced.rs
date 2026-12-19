@@ -1157,6 +1157,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         assert_eq!(backend_tls_ca_refs(&store, &policies), HashSet::from([key("apps", "ca")]));

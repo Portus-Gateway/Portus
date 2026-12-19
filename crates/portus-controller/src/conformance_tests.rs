@@ -474,6 +474,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
     }
@@ -561,6 +562,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -711,6 +713,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -820,6 +823,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -906,6 +910,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -961,6 +966,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1010,6 +1016,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1066,6 +1073,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1121,6 +1129,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1177,6 +1186,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1238,6 +1248,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1279,6 +1290,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1343,6 +1355,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1426,6 +1439,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1507,6 +1521,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1596,6 +1611,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1703,6 +1719,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1786,6 +1803,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1908,6 +1926,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1980,6 +1999,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2014,6 +2034,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2079,6 +2100,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2177,6 +2199,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2349,6 +2372,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2405,6 +2429,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2448,6 +2473,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2617,6 +2643,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2667,6 +2694,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2776,6 +2804,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2953,6 +2982,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3164,6 +3194,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3203,6 +3234,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3254,6 +3286,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3327,6 +3360,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(store, ns, backend_name, 8080, &["10.0.0.1"]);
@@ -3580,6 +3614,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(store, ns, backend_name, backend_port, &["10.0.0.1"]);
@@ -3640,6 +3675,7 @@ mod tests {
                     rule("/retry/code-all-attempts-2", vec![500, 502, 503, 504], 2),
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(&store, "gateway-conformance-infra", "infra-backend-v3", 8080, &["10.0.0.3"]);
@@ -3698,6 +3734,7 @@ mod tests {
                     rule("/retry-on-connection-errors", "infra-backend-connection-error", vec![], 100),
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(&store, ns, "infra-backend-v3", 8080, &["10.0.0.3"]);
@@ -3891,6 +3928,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(&store, "default", "backend-svc", 8080, &["10.0.0.1"]);
@@ -4068,6 +4106,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(&store, "default", "svc-b", 8080, &["10.0.0.2"]);
@@ -4307,6 +4346,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6131,6 +6171,7 @@ fn insert_http_route_multi_parent(
                 retry: None,
             }],
             generation: 1,
+            creation_timestamp: None,
         },
     );
 }

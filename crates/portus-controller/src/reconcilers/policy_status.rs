@@ -311,7 +311,7 @@ mod tests {
         store.gateways.insert(nn("infra", "gw"), GatewayState { namespace: "infra".into(), name: "gw".into(), ..Default::default() });
         store.http_routes.insert(
             nn("apps", "web"),
-            HTTPRouteState { namespace: "apps".into(), hostnames: vec![], parent_refs: parents, rules: vec![], generation: 1 },
+            HTTPRouteState { namespace: "apps".into(), hostnames: vec![], parent_refs: parents, rules: vec![], generation: 1, creation_timestamp: None },
         );
         store
     }

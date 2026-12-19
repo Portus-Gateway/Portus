@@ -9,7 +9,7 @@ use portus_types::*;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
 use crate::store::{
-    ConfigStore, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState,
+    ConfigStore, GatewayState, GRPCRouteState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState,
     NamespacedName, PolicyTargetKey, ServiceKey, L4RouteState, TLSRouteState,
 };
 
@@ -271,9 +271,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // AIRoutes are HTTPRoutes whose matches include body fields and whose
     // backends are provider hosts; they go through the same compile loop.
     http_routes.extend(ai_routes_as_http_routes(store));
-    let grpc_routes: Vec<(NamespacedName, _)> = store.grpc_routes.iter()
+    http_routes.sort_by(|(ka, a), (kb, b)| route_precedence((&a.creation_timestamp, ka), (&b.creation_timestamp, kb)));
+    let mut grpc_routes: Vec<(NamespacedName, GRPCRouteState)> = store.grpc_routes.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
+    grpc_routes.sort_by(|(ka, a), (kb, b)| route_precedence((&a.creation_timestamp, ka), (&b.creation_timestamp, kb)));
     let tls_routes: Vec<(NamespacedName, TLSRouteState)> = store.tls_routes.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
@@ -1222,6 +1224,26 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     }
 }
 
+/// Oldest first; a route without a timestamp sorts last.
+fn oldest_first(a: &Option<Time>, b: &Option<Time>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => x.0.cmp(&y.0),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Gateway API precedence across routes: of rules with identical matches,
+/// the oldest route's wins, then the first by namespace/name. Routes compile
+/// in this order and the dataplane's stable sort keeps it among equals.
+fn route_precedence(
+    (a_created, a): (&Option<Time>, &NamespacedName),
+    (b_created, b): (&Option<Time>, &NamespacedName),
+) -> std::cmp::Ordering {
+    oldest_first(a_created, b_created).then_with(|| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)))
+}
+
 /// Every key set `routes` and `listeners` verify tokens with, each once,
 /// sorted, with the keys the controller last fetched (empty when it has
 /// none yet: those tokens are refused).
@@ -1386,16 +1408,10 @@ fn compile_l4_routes(
             }
         }
     }
-    // Oldest first; routes without a timestamp sort last.
     candidates.sort_by(|a, b| {
         a.listener_key
             .cmp(&b.listener_key)
-            .then_with(|| match (&a.created, &b.created) {
-                (Some(x), Some(y)) => x.0.cmp(&y.0),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
+            .then_with(|| oldest_first(&a.created, &b.created))
             .then_with(|| a.route_name.cmp(&b.route_name))
     });
     candidates.dedup_by(|later, earlier| later.listener_key == earlier.listener_key);
@@ -2011,6 +2027,7 @@ fn ai_routes_as_http_routes(store: &ConfigStore) -> Vec<(NamespacedName, HTTPRou
                     parent_refs: ar.parent_refs,
                     rules,
                     generation: ar.generation,
+                    creation_timestamp: None,
                 },
             )
         })
@@ -2649,6 +2666,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2902,7 +2920,7 @@ mod tests {
                 hostnames: vec!["mcp.example.com".into()],
                 parent_refs: vec![parent.clone()],
                 rules: vec![AIRouteRuleState {
-                    matches: vec![HTTPRouteMatchState { path: Some(("/".into(), "PathPrefix".into())), headers: vec![], method: None, query_params: vec![] }],
+                    matches: vec![HTTPRouteMatchState { path: Some(("/".into(), "Prefix".into())), headers: vec![], method: None, query_params: vec![] }],
                     backend_refs: vec![],
                     provider: NamespacedName { namespace: "default".into(), name: "fed".into() },
                     filters: vec![],
@@ -3044,7 +3062,7 @@ mod tests {
                     hostnames: vec![host.into()],
                     parent_refs: vec![parent.clone()],
                     rules: vec![AIRouteRuleState {
-                        matches: vec![HTTPRouteMatchState { path: Some(("/".into(), "PathPrefix".into())), headers: vec![], method: None, query_params: vec![] }],
+                        matches: vec![HTTPRouteMatchState { path: Some(("/".into(), "Prefix".into())), headers: vec![], method: None, query_params: vec![] }],
                         backend_refs: vec![],
                         provider: NamespacedName { namespace: "default".into(), name: provider.into() },
                         filters: vec![],
@@ -3119,6 +3137,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3171,6 +3190,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3221,6 +3241,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3270,6 +3291,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3312,6 +3334,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3425,6 +3448,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3496,6 +3520,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3559,6 +3584,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3608,6 +3634,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3663,6 +3690,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3713,6 +3741,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3762,6 +3791,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4782,6 +4812,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         store.notify_change();
@@ -4884,6 +4915,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4943,6 +4975,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4989,6 +5022,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5043,6 +5077,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5098,6 +5133,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5245,6 +5281,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5292,6 +5329,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5347,6 +5385,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5471,6 +5510,7 @@ mod tests {
                 retry: None,
             }],
             generation: 1,
+            creation_timestamp: None,
         }
     }
 
@@ -6016,6 +6056,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6116,6 +6157,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6159,6 +6201,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6225,6 +6268,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6531,6 +6575,7 @@ mod tests {
             }],
             rules: vec![],
             generation: 1,
+            creation_timestamp: None,
         };
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
@@ -6724,6 +6769,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6766,6 +6812,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6816,6 +6863,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6876,6 +6924,7 @@ mod tests {
                     ],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8022,6 +8071,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8057,6 +8107,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8584,6 +8635,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8726,6 +8778,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -9112,6 +9165,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
     }
@@ -9851,5 +9905,68 @@ mod tests {
         store.notify_change();
         tokio::time::sleep(COMPILE_DEBOUNCE * 2).await;
         assert!(!rx_a.has_changed().expect("alive"), "an identical recompile sends nothing");
+    }
+
+    /// R-65: rules with identical matches in different routes go to the
+    /// oldest route, then the first by namespace/name. Names run against age
+    /// and the newest is inserted first, so neither insertion nor name order
+    /// passes.
+    #[test]
+    fn identical_matches_across_routes_compile_oldest_route_first() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+        let created = |s: Option<i64>| s.map(|s| Time(k8s_openapi::jiff::Timestamp::from_second(s).unwrap()));
+        // (name, created), newest first; expected order is oldest first, a
+        // tie by name, an untimed route last.
+        let routes = [("a-newest", Some(3_000)), ("b-middle", Some(2_000)), ("e-untimed", None), ("d-tie", Some(1_000)), ("c-oldest", Some(1_000))];
+        let expected = ["c-oldest", "d-tie", "b-middle", "a-newest", "e-untimed"];
+        let backend = |name: &str| BackendRefState { namespace: "default".into(), name: name.into(), port: 80, weight: 1, filters: vec![] };
+
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        for (name, ts) in routes {
+            store.http_routes.insert(
+                NamespacedName { namespace: "default".into(), name: name.into() },
+                HTTPRouteState {
+                    namespace: "default".into(),
+                    hostnames: vec!["same.example.com".into()],
+                    parent_refs: vec![parent.clone()],
+                    rules: vec![HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState { path: Some(("/".into(), "Prefix".into())), headers: vec![], method: None, query_params: vec![] }],
+                        filters: vec![],
+                        backend_refs: vec![backend(name)],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    }],
+                    generation: 1,
+                    creation_timestamp: created(ts),
+                },
+            );
+            store.grpc_routes.insert(
+                NamespacedName { namespace: "default".into(), name: name.into() },
+                GRPCRouteState {
+                    namespace: "default".into(),
+                    hostnames: vec!["grpc.example.com".into()],
+                    parent_refs: vec![parent.clone()],
+                    rules: vec![GRPCRouteRuleState {
+                        matches: vec![GRPCRouteMatchState { service: Some("svc.Echo".into()), method: None, match_type: "Exact".into(), headers: vec![] }],
+                        backend_refs: vec![backend(name)],
+                    }],
+                    generation: 1,
+                    creation_timestamp: created(ts),
+                },
+            );
+        }
+
+        let config = compile_config(&store);
+        for host in ["same.example.com", "grpc.example.com"] {
+            let order: Vec<&str> = config
+                .routes
+                .iter()
+                .filter(|r| r.host == host)
+                .map(|r| r.service_name.strip_prefix("default/").unwrap())
+                .collect();
+            assert_eq!(order, expected, "{host}");
+        }
     }
 }

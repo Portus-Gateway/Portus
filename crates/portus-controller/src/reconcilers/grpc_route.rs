@@ -219,6 +219,7 @@ pub fn reconcile_grpc_route_inner(
         parent_refs,
         rules,
         generation,
+        creation_timestamp: route.metadata.creation_timestamp.clone(),
     };
 
     super::store_route(store, &store.grpc_routes, RouteKind::Grpc, key, state);

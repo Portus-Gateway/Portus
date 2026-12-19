@@ -847,6 +847,7 @@ pub async fn reconcile_http_route(
         parent_refs,
         rules,
         generation,
+        creation_timestamp: route.metadata.creation_timestamp.clone(),
     };
 
     let accepted_count = route_state.parent_refs.iter().filter(|pr| pr.accepted).count();

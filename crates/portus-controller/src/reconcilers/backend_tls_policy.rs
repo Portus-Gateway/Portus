@@ -812,6 +812,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -914,6 +915,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         assert_eq!(find_ancestor_gateways(&policy, &store), vec![("ns".to_string(), "gw-26".to_string())]);

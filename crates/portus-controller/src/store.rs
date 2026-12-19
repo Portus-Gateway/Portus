@@ -1087,6 +1087,9 @@ pub struct HTTPRouteState {
     pub parent_refs: Vec<ParentRefState>,
     pub rules: Vec<HTTPRouteRuleState>,
     pub generation: i64,
+    /// Rules with identical matches in two routes go to the older one
+    /// (Gateway API); ties are broken by namespace/name.
+    pub creation_timestamp: Option<Time>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1205,6 +1208,8 @@ pub struct GRPCRouteState {
     pub parent_refs: Vec<ParentRefState>,
     pub rules: Vec<GRPCRouteRuleState>,
     pub generation: i64,
+    /// As for [`HTTPRouteState::creation_timestamp`].
+    pub creation_timestamp: Option<Time>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

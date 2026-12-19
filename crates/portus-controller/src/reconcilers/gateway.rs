@@ -2373,6 +2373,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![parent.clone()],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2385,6 +2386,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![parent.clone()],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2397,6 +2399,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![parent.clone()],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2409,6 +2412,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![parent.clone()],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2426,6 +2430,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![rejected_parent],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2479,6 +2484,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             parent_refs: vec![parent],
             rules: vec![],
             generation: 1,
+            creation_timestamp: None,
         };
         let tls = crate::store::ListenerState::accepted("tls", 8443, "TLS", Some("echo.example.com"));
         let http = crate::store::ListenerState::accepted("http", 80, "HTTP", None);
@@ -2565,6 +2571,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 }],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 

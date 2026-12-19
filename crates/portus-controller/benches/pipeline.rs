@@ -101,6 +101,7 @@ fn add_http_route(
             parent_refs: vec![parent.clone()],
             rules,
             generation: 1,
+            creation_timestamp: None,
         },
     );
 }

@@ -538,7 +538,7 @@ mod tests {
         };
         store.gateways.insert(gw.clone(), GatewayState { name: "shared".into(), namespace: "portus".into(), listeners: vec![listener("http", 80, "HTTP"), listener("https", 443, "HTTPS"), listener("admin", 8443, "HTTPS")], ..Default::default() });
         let parent = ParentRefState { parent_kind: ParentKind::Gateway, gateway_namespace: "portus".into(), gateway_name: "shared".into(), section_name: Some("https".into()), port: None, accepted: true, resolved_refs: true, reject_reason: None };
-        store.http_routes.insert(NamespacedName { namespace: "portus".into(), name: "idp-corp".into() }, HTTPRouteState { namespace: "portus".into(), hostnames: vec!["login.example.com".into()], parent_refs: vec![parent], rules: Vec::new(), generation: 1 });
+        store.http_routes.insert(NamespacedName { namespace: "portus".into(), name: "idp-corp".into() }, HTTPRouteState { namespace: "portus".into(), hostnames: vec!["login.example.com".into()], parent_refs: vec![parent], rules: Vec::new(), generation: 1, creation_timestamp: None });
         let (status, reason, message) = condition(&bound).unwrap();
         assert_eq!((status.as_str(), reason.as_str()), ("False", "NotRequested"));
         assert_eq!(message, "certificateBound: true, but Gateway portus/shared port 443 serves the issuer without client-certificate validation, so the Agent's pods present no certificate and every login is refused with a 401. Set spec.tls.frontend (default, or perPort for that port) on the Gateway");
