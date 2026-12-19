@@ -10,10 +10,52 @@
 /// verifies positive AND negative matching cases.
 #[cfg(test)]
 mod tests {
-    use crate::compiler::compile_config;
     use crate::store::*;
     use crate::test_support::*;
     use portus_types::*;
+
+    // -----------------------------------------------------------------------
+    // Compiling, checked against the recorded output
+    // -----------------------------------------------------------------------
+
+    /// Every config these tests compile, by test name and call number: its
+    /// `config_fingerprint` and a hash of its routes in order (the fingerprint
+    /// ignores order, the dataplane does not). Recorded from the compiler
+    /// before it was split into per-kind functions (R-46), so a refactor that
+    /// changes what compiles fails here. After an intended change, regenerate
+    /// it: `PORTUS_RECORD_COMPILES=$PWD/crates/portus-controller/src/conformance_compiles.txt`
+    /// (emptied first) with `--test-threads=1`.
+    const RECORDED_COMPILES: &str = include_str!("conformance_compiles.txt");
+
+    thread_local! {
+        static COMPILES_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn compile_config(store: &ConfigStore) -> CompiledConfig {
+        use prost::Message;
+        use std::hash::{Hash, Hasher};
+        let config = crate::compiler::compile_config(store);
+        let test = std::thread::current().name().unwrap_or_default().to_string();
+        let call = COMPILES_IN_TEST.with(|n| {
+            n.set(n.get() + 1);
+            n.get()
+        });
+        let mut routes = std::collections::hash_map::DefaultHasher::new();
+        for r in &config.routes {
+            r.encode_to_vec().hash(&mut routes);
+        }
+        let line = format!("{test} {call} {:016x} {:016x}", crate::compiler::config_fingerprint(&config), routes.finish());
+        if let Ok(path) = std::env::var("PORTUS_RECORD_COMPILES") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("record file");
+            writeln!(f, "{line}").expect("record");
+        } else {
+            let key = format!("{test} {call} ");
+            let recorded = RECORDED_COMPILES.lines().find(|l| l.starts_with(&key));
+            assert_eq!(recorded, Some(line.as_str()), "compiled output differs from the recorded one");
+        }
+        config
+    }
 
     // -----------------------------------------------------------------------
     // Matching with the dataplane's router
