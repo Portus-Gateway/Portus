@@ -240,7 +240,8 @@ the keys already fetched. The controller therefore needs network access to each 
 
 A route has one authentication policy: when several target it, BasicAuthPolicy wins over
 ApiKeyAuthPolicy, which wins over JWTAuthPolicy, even when the winner does not resolve
-and refuses everything. A policy left out this way on its own target reports
+and refuses everything, and whatever level each targets: a BasicAuthPolicy on a Gateway
+beats a JWTAuthPolicy on a route served there. A policy left out this way reports
 `Accepted: False`, reason `Conflicted`, naming the policy that wins. AIRoutes take OAuth tokens through their
 own `auth.jwt` ([ai-gateway.md](ai-gateway.md)).
 

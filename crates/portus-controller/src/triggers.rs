@@ -489,8 +489,12 @@ pub fn policies_for<K: PolicyRefs>(event: &Event, policies: &[Arc<K>]) -> Vec<Ob
         match event {
             Event::Programmed(_) => true,
             Event::Policy { kind, key, target } => {
-                p.target() == *target
-                    && ((*kind == K::KIND && key_of(p) != *key) || crate::reconcilers::policy_common::outranks(kind, K::KIND))
+                let outranked = crate::reconcilers::policy_common::outranks(kind, K::KIND);
+                // A higher kind on a Gateway may shadow a lower kind on any
+                // route served there; which routes those are needs the store,
+                // so every lower-kind policy re-runs (auth policies are few).
+                (outranked && target.kind == "Gateway")
+                    || (p.target() == *target && ((*kind == K::KIND && key_of(p) != *key) || outranked))
             }
             Event::Secret(key) => p.referenced().is_some_and(|(kind, r)| kind == "Secret" && r == *key),
             Event::ReferenceGrant { namespace } => p.referenced().is_some_and(|(_, r)| r.namespace == *namespace),
@@ -985,6 +989,9 @@ mod tests {
         assert_eq!(names(policies_for(&basic_changed, std::slice::from_ref(&jwt))), vec!["apps/jwt"]);
         let jwt_changed = Event::Policy { kind: "JWTAuthPolicy", key: nn("apps", "y"), target };
         assert!(policies_for(&jwt_changed, &policies).is_empty(), "a lower kind never shadows a higher one");
+        let gateway = PolicyTargetKey { group: "gateway.networking.k8s.io".into(), kind: "Gateway".into(), namespace: "infra".into(), name: "gw".into(), section_name: None };
+        let gateway_basic = Event::Policy { kind: "BasicAuthPolicy", key: nn("infra", "x"), target: gateway };
+        assert_eq!(names(policies_for(&gateway_basic, std::slice::from_ref(&jwt))), vec!["apps/jwt"], "a Gateway-level higher kind re-runs route-level lower kinds");
     }
 
     #[test]

@@ -679,10 +679,13 @@ async fn auth_policies_synced(
     jwt: &kube::runtime::reflector::Store<JWTAuthPolicy>,
     ext: &kube::runtime::reflector::Store<ExtAuthPolicy>,
 ) -> Result<(), kube::runtime::reflector::store::WriterDropped> {
-    basic.wait_until_ready().await?;
-    api_key.wait_until_ready().await?;
-    jwt.wait_until_ready().await?;
-    ext.wait_until_ready().await?;
+    let warn = |m: String| log::warn!("{m}");
+    tokio::try_join!(
+        ready_or_warn("BasicAuthPolicy", basic.wait_until_ready(), warn),
+        ready_or_warn("APIKeyAuthPolicy", api_key.wait_until_ready(), warn),
+        ready_or_warn("JWTAuthPolicy", jwt.wait_until_ready(), warn),
+        ready_or_warn("ExtAuthPolicy", ext.wait_until_ready(), warn),
+    )?;
     fn keys<K: kube::Resource<DynamicType = ()> + Clone + 'static>(r: &kube::runtime::reflector::Store<K>) -> Vec<crate::store::NamespacedName> {
         live_names(r).into_iter().map(|(namespace, name)| crate::store::NamespacedName { namespace, name }).collect()
     }
@@ -697,6 +700,23 @@ async fn auth_policies_synced(
             log::warn!("first compile still waiting for auth policies to reach the store ({}s)", polls / 10);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits for `kind`'s reflector to finish its initial list, calling `warn`
+/// every 30 s until it has, so a gate that never opens is never silent.
+async fn ready_or_warn<F>(kind: &str, ready: F, mut warn: impl FnMut(String)) -> Result<(), kube::runtime::reflector::store::WriterDropped>
+where
+    F: std::future::Future<Output = Result<(), kube::runtime::reflector::store::WriterDropped>>,
+{
+    tokio::pin!(ready);
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), &mut ready).await {
+            Ok(result) => return result,
+            Err(_) => warn(format!(
+                "first compile waiting: {kind} has not finished its initial list; check that its CRD is installed and that the controller's RBAC allows list and watch on it"
+            )),
+        }
     }
 }
 
@@ -910,4 +930,25 @@ where
             None => false,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first-compile gate names the kind it waits for while it waits,
+    /// not only once it is ready.
+    #[tokio::test(start_paused = true)]
+    async fn the_auth_gate_warns_while_a_kind_has_not_listed() {
+        let warned = std::cell::RefCell::new(Vec::new());
+        let (listed, ready) = tokio::sync::oneshot::channel::<()>();
+        let wait = ready_or_warn("JWTAuthPolicy", async move { ready.await.map_err(|_| unreachable!("sender kept")) }, |m| warned.borrow_mut().push(m));
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(61), &mut wait).await.is_err(), "not listed yet");
+        assert_eq!(warned.borrow().len(), 2, "one warning per 30 s");
+        assert!(warned.borrow()[0].contains("JWTAuthPolicy") && warned.borrow()[0].contains("CRD"), "{:?}", warned.borrow());
+        listed.send(()).unwrap();
+        assert!(wait.await.is_ok());
+        assert_eq!(warned.borrow().len(), 2, "no warning once listed");
+    }
 }

@@ -8671,6 +8671,40 @@ mod tests {
         assert!(matches!(compile_config(&store).routes[0].auth.as_ref().and_then(|a| a.auth_type.as_ref()), Some(auth_config::AuthType::BasicAuth(b)) if b.credentials.is_empty()));
     }
 
+    /// A Gateway-level BasicAuthPolicy beats a route-level JWTAuthPolicy on
+    /// the routes it covers (Basic is applied first): the route policy says so.
+    #[test]
+    fn test_a_gateway_auth_policy_shadowing_a_route_policy_is_reported() {
+        use crate::policy_types::*;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        let jwt = JWTAuthPolicy {
+            metadata: ObjectMeta { name: Some("jwt".into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() },
+            spec: JWTAuthPolicySpec {
+                target_ref: PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None },
+                jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "https://dex.example.com".into(), ..Default::default() }] },
+            },
+            status: None,
+        };
+        // (Gateway policy's sectionName, shadowed?): the route is served on listener "http".
+        for (section, shadowed) in [(None, true), (Some("http"), true), (Some("admin"), false)] {
+            let store = empty_store();
+            let parent = setup_default_gateway(&store);
+            insert_prefix_route(&store, &parent, "api", "api.example.com");
+            basic_auth_on(&store, "gw-basic", "Gateway", "test-gw", section);
+            let conditions = crate::reconcilers::jwt_auth_policy::reconcile_inner(&jwt, &store).unwrap();
+            let accepted = conditions.iter().find(|c| c.type_ == "Accepted").unwrap();
+            let route_auth = compile_config(&store).routes[0].auth.clone().and_then(|a| a.auth_type);
+            if shadowed {
+                assert_eq!((accepted.status.as_str(), accepted.reason.as_str()), ("False", "Conflicted"), "section {section:?}");
+                assert!(accepted.message.contains("BasicAuthPolicy default/gw-basic"), "{}", accepted.message);
+                assert!(matches!(route_auth, Some(auth_config::AuthType::BasicAuth(_))), "section {section:?}");
+            } else {
+                assert_eq!(accepted.status, "True", "section {section:?}: {}", accepted.message);
+                assert!(matches!(route_auth, Some(auth_config::AuthType::Jwt(_))), "section {section:?}");
+            }
+        }
+    }
+
     /// An empty value in an API key Secret is never a key; the policy's
     /// status names the skipped entry by its data key, never its value.
     #[test]

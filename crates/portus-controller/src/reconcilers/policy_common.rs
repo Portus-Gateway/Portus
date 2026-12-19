@@ -173,17 +173,65 @@ pub fn outranks(a: &str, b: &str) -> bool {
     matches!((rank(a), rank(b)), (Some(a), Some(b)) if a < b)
 }
 
-/// The attached policy of a higher-precedence authentication kind on the
-/// same `target` as a `kind` policy, as "Kind namespace/name".
+/// The attached policy of a higher-precedence authentication kind that wins
+/// over a `kind` policy on `target`, as "Kind namespace/name on <where>":
+/// one on the same target, or for a route target, one on a Gateway the route
+/// is served on (the compiler applies the higher kind first, whatever level
+/// it targets).
 pub fn shadowed_by(store: &ConfigStore, kind: &str, target: &PolicyTargetKey) -> Option<String> {
-    fn attached<S: PolicyState>(map: &DashMap<NamespacedName, S>, target: &PolicyTargetKey) -> Option<NamespacedName> {
-        map.iter().find(|e| e.value().accepted() && e.value().target() == target).map(|e| e.key().clone())
+    fn find<S: PolicyState>(map: &DashMap<NamespacedName, S>, covers: impl Fn(&PolicyTargetKey) -> bool) -> Option<NamespacedName> {
+        map.iter().find(|e| e.value().accepted() && covers(e.value().target())).map(|e| e.key().clone())
     }
+    let gateways = route_gateways(store, target);
+    // A Gateway policy with a sectionName covers the route only where the
+    // route is served on that listener.
+    let on_gateway = |t: &PolicyTargetKey| {
+        t.kind == "Gateway"
+            && gateways.iter().any(|(ns, name, listeners)| {
+                t.namespace == *ns && t.name == *name && t.section_name.as_ref().is_none_or(|s| listeners.contains(s))
+            })
+    };
     let higher = [
-        ("BasicAuthPolicy", attached(&store.basic_auth_policies, target)),
-        ("APIKeyAuthPolicy", attached(&store.api_key_auth_policies, target)),
+        ("BasicAuthPolicy", find(&store.basic_auth_policies, |t| t == target), find(&store.basic_auth_policies, on_gateway)),
+        ("APIKeyAuthPolicy", find(&store.api_key_auth_policies, |t| t == target), find(&store.api_key_auth_policies, on_gateway)),
     ];
-    higher.into_iter().filter(|(k, _)| outranks(k, kind)).find_map(|(k, key)| key.map(|key| format!("{k} {key}")))
+    higher.into_iter().filter(|(k, ..)| outranks(k, kind)).find_map(|(k, same, gateway)| match (same, gateway) {
+        (Some(key), _) => Some(format!("{k} {key} on the same target")),
+        (None, Some(key)) => Some(format!("{k} {key} on a Gateway this route is served on")),
+        (None, None) => None,
+    })
+}
+
+/// For an HTTPRoute or GRPCRoute target: each Gateway it is attached to, with
+/// the names of the listeners it is served on there (none through a
+/// ListenerSet, whose listeners no Gateway sectionName names).
+fn route_gateways(store: &ConfigStore, target: &PolicyTargetKey) -> Vec<(String, String, Vec<String>)> {
+    let key = NamespacedName { namespace: target.namespace.clone(), name: target.name.clone() };
+    let parents = match target.kind.as_str() {
+        "HTTPRoute" => store.http_routes.get(&key).map(|r| r.parent_refs.clone()),
+        "GRPCRoute" => store.grpc_routes.get(&key).map(|r| r.parent_refs.clone()),
+        _ => None,
+    };
+    parents
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            let parent = NamespacedName { namespace: p.gateway_namespace.clone(), name: p.gateway_name.clone() };
+            match p.parent_kind {
+                crate::store::ParentKind::Gateway => {
+                    let listeners = store.gateways.get(&parent)?.listeners.iter()
+                        .map(|l| l.name.clone())
+                        .filter(|l| p.section_name.as_ref().is_none_or(|s| s == l))
+                        .collect();
+                    Some((parent.namespace, parent.name, listeners))
+                }
+                crate::store::ParentKind::ListenerSet => {
+                    let gw = store.listener_sets.get(&parent)?.parent_gateway.clone();
+                    Some((gw.namespace, gw.name, Vec::new()))
+                }
+            }
+        })
+        .collect()
 }
 
 /// `Accepted=False, Conflicted` for a policy another authentication kind
@@ -193,7 +241,7 @@ pub fn shadowed_condition(winner: &str, generation: i64) -> Condition {
         "Accepted",
         false,
         "Conflicted",
-        &format!("{winner} on the same target takes precedence (a route takes one of BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, in that order); this policy is not applied there"),
+        &format!("{winner} takes precedence (a route takes one of BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, in that order); this policy is not applied there"),
         generation,
     )
 }
