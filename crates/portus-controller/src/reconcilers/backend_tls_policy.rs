@@ -50,7 +50,7 @@ fn resolve_ca_cert(
         name: ca_ref.name.clone(),
     };
 
-    match store.config_maps.get(&cm_key) {
+    match store.referenced.config_maps.get(&cm_key) {
         Some(secret_state) => {
             // Look for ca.crt key in the data
             if let Some(ca_pem) = secret_state.data.get("ca.crt") {
@@ -178,10 +178,10 @@ pub fn reconcile_inner(
             accepted: resolved_refs_ok, // Only accept if refs resolved
         };
 
-        store.backend_tls_policies.insert(my_key.clone(), state);
+        store.policies.backend_tls_policies.insert(my_key.clone(), state);
 
         if resolved_refs_ok {
-            resolve_conflicts(&my_key, &target, &store.backend_tls_policies);
+            resolve_conflicts(&my_key, &target, &store.policies.backend_tls_policies);
         }
     }
 
@@ -191,7 +191,7 @@ pub fn reconcile_inner(
         name: name.to_string(),
     };
     let accepted = store
-        .backend_tls_policies
+        .policies.backend_tls_policies
         .get(&my_key)
         .map(|s| s.accepted)
         .unwrap_or(false);
@@ -228,7 +228,7 @@ pub fn reconcile_inner(
             name: target.name.clone(),
             section_name: target.section_name.clone(),
         };
-        let winner_msg = find_winner_key(&target_key, &my_key, &store.backend_tls_policies)
+        let winner_msg = find_winner_key(&target_key, &my_key, &store.policies.backend_tls_policies)
             .map(|k| format!("Older BackendTLSPolicy {} takes precedence", k))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         conditions.push(status::build_condition(
@@ -264,7 +264,7 @@ pub fn find_ancestor_gateways(
         .collect();
 
     let mut ancestors: Vec<(String, String)> = Vec::new();
-    for entry in store.http_routes.iter() {
+    for entry in store.routes.http_routes.iter() {
         let route = entry.value();
         let references_target = route.rules.iter().any(|rule| {
             rule.backend_refs.iter().any(|br| {
@@ -289,7 +289,7 @@ pub fn find_ancestor_gateways(
     // many Gateways in the cluster that blew past the API's 16-ancestor cap and
     // the status write was rejected (422) until the 300 s requeue.
     if ancestors.is_empty() {
-        for entry in store.gateways.iter() {
+        for entry in store.gw.gateways.iter() {
             let gw = entry.value();
             if gw.namespace == namespace {
                 ancestors.push((gw.namespace.clone(), gw.name.clone()));
@@ -314,7 +314,7 @@ pub async fn reconcile_backend_tls_policy(
     }
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.backend_tls_policies,
+        &ctx.store.policies.backend_tls_policies,
         "BackendTLSPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -455,7 +455,7 @@ mod tests {
     fn make_ca_configmap(store: &ConfigStore, ns: &str, name: &str, ca_pem: &str) {
         let mut data = HashMap::new();
         data.insert("ca.crt".to_string(), ca_pem.to_string());
-        store.config_maps.insert(
+        store.referenced.config_maps.insert(
             NamespacedName {
                 namespace: ns.to_string(),
                 name: name.to_string(),
@@ -553,7 +553,7 @@ mod tests {
     fn test_malformed_ca_cert_ref_rejected() {
         let store = ConfigStore::new();
         // Add configmap with empty data (no ca.crt key)
-        store.config_maps.insert(
+        store.referenced.config_maps.insert(
             NamespacedName { namespace: "default".to_string(), name: "malformed-ca".to_string() },
             SecretState { data: HashMap::new() },
         );
@@ -629,8 +629,8 @@ mod tests {
         // Verify store state
         let old_key = NamespacedName { namespace: "default".to_string(), name: "policy-old".to_string() };
         let new_key = NamespacedName { namespace: "default".to_string(), name: "policy-new".to_string() };
-        assert!(store.backend_tls_policies.get(&old_key).unwrap().accepted);
-        assert!(!store.backend_tls_policies.get(&new_key).unwrap().accepted);
+        assert!(store.policies.backend_tls_policies.get(&old_key).unwrap().accepted);
+        assert!(!store.policies.backend_tls_policies.get(&new_key).unwrap().accepted);
     }
 
     // -----------------------------------------------------------------------
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(conditions[0].status, "True");
 
         let key = NamespacedName { namespace: "default".to_string(), name: "san-dns".to_string() };
-        let state = store.backend_tls_policies.get(&key).unwrap();
+        let state = store.policies.backend_tls_policies.get(&key).unwrap();
         assert_eq!(state.subject_alt_names.len(), 1);
         assert_eq!(state.subject_alt_names[0].san_type, "Hostname");
         assert_eq!(state.subject_alt_names[0].value, "abc.example.com");
@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(conditions[0].status, "True");
 
         let key = NamespacedName { namespace: "default".to_string(), name: "san-uri".to_string() };
-        let state = store.backend_tls_policies.get(&key).unwrap();
+        let state = store.policies.backend_tls_policies.get(&key).unwrap();
         assert_eq!(state.subject_alt_names[0].san_type, "URI");
         assert_eq!(state.subject_alt_names[0].value, "spiffe://abc.example.com/test-identity");
     }
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(conditions[0].status, "True");
 
         let key = NamespacedName { namespace: "default".to_string(), name: "multi-san".to_string() };
-        let state = store.backend_tls_policies.get(&key).unwrap();
+        let state = store.policies.backend_tls_policies.get(&key).unwrap();
         assert_eq!(state.subject_alt_names.len(), 2);
     }
 
@@ -767,7 +767,7 @@ mod tests {
         let store = ConfigStore::new();
 
         // Two gateways
-        store.gateways.insert(
+        store.gw.gateways.insert(
             NamespacedName { namespace: "ns".to_string(), name: "gw-a".to_string() },
             GatewayState {
                 name: "gw-a".to_string(), namespace: "ns".to_string(),
@@ -776,7 +776,7 @@ mod tests {
             allowed_listener_match_labels: Vec::new(),
         },
         );
-        store.gateways.insert(
+        store.gw.gateways.insert(
             NamespacedName { namespace: "ns".to_string(), name: "gw-b".to_string() },
             GatewayState {
                 name: "gw-b".to_string(), namespace: "ns".to_string(),
@@ -787,7 +787,7 @@ mod tests {
         );
 
         // HTTPRoute attached to gw-a, referencing "target-svc"
-        store.http_routes.insert(
+        store.routes.http_routes.insert(
             NamespacedName { namespace: "ns".to_string(), name: "route-1".to_string() },
             HTTPRouteState {
                 namespace: "ns".to_string(),
@@ -830,7 +830,7 @@ mod tests {
 
         let store = ConfigStore::new();
 
-        store.gateways.insert(
+        store.gw.gateways.insert(
             NamespacedName { namespace: "ns".to_string(), name: "gw-x".to_string() },
             GatewayState {
                 name: "gw-x".to_string(), namespace: "ns".to_string(),
@@ -841,7 +841,7 @@ mod tests {
         );
 
         // A Gateway in another namespace is never an ancestor.
-        store.gateways.insert(
+        store.gw.gateways.insert(
             NamespacedName { namespace: "elsewhere".to_string(), name: "gw-far".to_string() },
             GatewayState {
                 name: "gw-far".to_string(), namespace: "elsewhere".to_string(),
@@ -870,7 +870,7 @@ mod tests {
         let store = ConfigStore::new();
         for i in 0..27 {
             let name = format!("gw-{i:02}");
-            store.gateways.insert(
+            store.gw.gateways.insert(
                 NamespacedName { namespace: "ns".to_string(), name: name.clone() },
                 GatewayState {
                     name, namespace: "ns".to_string(),
@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(names[0], "gw-00");
 
         // Route-derived ancestors are exact even when many Gateways exist.
-        store.http_routes.insert(
+        store.routes.http_routes.insert(
             NamespacedName { namespace: "ns".to_string(), name: "route".to_string() },
             HTTPRouteState {
                 namespace: "ns".to_string(),

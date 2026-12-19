@@ -140,7 +140,7 @@ pub fn reconcile_inner(policy: &TrafficPolicy, store: &ConfigStore) -> Result<Ve
         policy.metadata.namespace.as_deref().ok_or_else(|| ReconcileError::MissingField("metadata.namespace".into()))?;
     let generation = policy.metadata.generation.unwrap_or(0);
     let key = NamespacedName { namespace: namespace.into(), name: name.into() };
-    let before = store.traffic_policies.get(&key).map(|s| s.clone());
+    let before = store.policies.traffic_policies.get(&key).map(|s| s.clone());
 
     let validated = validate(namespace, &policy.spec);
     let after = validated.as_ref().ok().map(|p| TrafficPolicyState {
@@ -155,11 +155,11 @@ pub fn reconcile_inner(policy: &TrafficPolicy, store: &ConfigStore) -> Result<Ve
     if before != after {
         match &after {
             Some(state) => {
-                store.traffic_policies.insert(key.clone(), state.clone());
+                store.policies.traffic_policies.insert(key.clone(), state.clone());
                 store.notify_change();
             }
             None => {
-                store.remove_and_notify(&store.traffic_policies, &key);
+                store.remove_and_notify(&store.policies.traffic_policies, &key);
             }
         }
         publish_targets(store, &key, before.as_ref());
@@ -194,7 +194,7 @@ pub fn reconcile_inner(policy: &TrafficPolicy, store: &ConfigStore) -> Result<Ve
 /// Drop a deleted TrafficPolicy and wake its siblings. Returns whether it was stored.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.into(), name: name.into() };
-    match store.remove_and_notify(&store.traffic_policies, &key) {
+    match store.remove_and_notify(&store.policies.traffic_policies, &key) {
         Some((_, gone)) => {
             publish_targets(store, &key, Some(&gone));
             true
@@ -342,7 +342,7 @@ mod tests {
         let store = ConfigStore::new();
         let p = policy("bad", 100, timeouts_on(vec![route_ref("a"), route_ref("b")], "soon"));
         let out = reconcile_inner(&p, &store).unwrap();
-        assert!(store.traffic_policies.is_empty());
+        assert!(store.policies.traffic_policies.is_empty());
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|t| accepted(t) == ("False", "Invalid")));
     }
@@ -392,8 +392,8 @@ mod tests {
     fn turning_invalid_removes_the_policy_from_what_the_compiler_reads() {
         let store = ConfigStore::new();
         reconcile_inner(&policy("p", 100, timeouts_on(vec![route_ref("a")], "1s")), &store).unwrap();
-        assert_eq!(store.traffic_policies.len(), 1);
+        assert_eq!(store.policies.traffic_policies.len(), 1);
         reconcile_inner(&policy("p", 100, timeouts_on(vec![route_ref("a")], "nope")), &store).unwrap();
-        assert!(store.traffic_policies.is_empty());
+        assert!(store.policies.traffic_policies.is_empty());
     }
 }

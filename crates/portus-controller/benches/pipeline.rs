@@ -24,7 +24,7 @@ fn setup_gateway_with_hostname(
         namespace: ns.to_string(),
         name: name.to_string(),
     };
-    store.gateways.insert(
+    store.gw.gateways.insert(
         key,
         GatewayState {
             name: name.to_string(),
@@ -69,7 +69,7 @@ fn add_endpoints(store: &ConfigStore, ns: &str, svc: &str, port: u16, addrs: &[&
         name: svc.to_string(),
         port,
     };
-    store.endpoints.insert(
+    store.services.endpoints.insert(
         key,
         addrs
             .iter()
@@ -93,7 +93,7 @@ fn add_http_route(
         namespace: ns.to_string(),
         name: name.to_string(),
     };
-    store.http_routes.insert(
+    store.routes.http_routes.insert(
         key,
         HTTPRouteState {
             namespace: ns.to_string(),

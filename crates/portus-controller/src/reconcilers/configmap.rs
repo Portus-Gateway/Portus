@@ -11,7 +11,7 @@ impl Cached for ConfigMap {
     const KIND: &'static str = "ConfigMap";
 
     fn cache(store: &ConfigStore) -> &DashMap<NamespacedName, SecretState> {
-        &store.config_maps
+        &store.referenced.config_maps
     }
 
     fn data(&self) -> SecretState {
@@ -23,7 +23,7 @@ impl Cached for ConfigMap {
     /// nothing refreshes. The policy's next reconcile fetches the CA again.
     fn forgotten(store: &ConfigStore, key: &NamespacedName) {
         let mut cleared = Vec::new();
-        for mut policy in store.backend_tls_policies.iter_mut() {
+        for mut policy in store.policies.backend_tls_policies.iter_mut() {
             if policy.key().namespace == key.namespace && policy.ca_refs.contains(&key.name) && !policy.ca_cert_pem.is_empty() {
                 policy.ca_cert_pem.clear();
                 cleared.push(policy.key().to_string());

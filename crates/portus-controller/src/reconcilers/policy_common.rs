@@ -149,7 +149,7 @@ pub fn auth_secret(
         ));
     }
     let key = NamespacedName { namespace: secret_namespace.to_string(), name: secret_name.to_string() };
-    match store.secrets.get(&key) {
+    match store.referenced.secrets.get(&key) {
         Some(secret) => Ok(secret.data.clone()),
         None => Err(("InvalidSecret", format!("Secret {secret_namespace}/{secret_name} not found; every request is refused (401) until it exists"))),
     }
@@ -192,8 +192,8 @@ pub fn shadowed_by(store: &ConfigStore, kind: &str, target: &PolicyTargetKey) ->
             })
     };
     let higher = [
-        ("BasicAuthPolicy", find(&store.basic_auth_policies, |t| t == target), find(&store.basic_auth_policies, on_gateway)),
-        ("APIKeyAuthPolicy", find(&store.api_key_auth_policies, |t| t == target), find(&store.api_key_auth_policies, on_gateway)),
+        ("BasicAuthPolicy", find(&store.policies.basic_auth_policies, |t| t == target), find(&store.policies.basic_auth_policies, on_gateway)),
+        ("APIKeyAuthPolicy", find(&store.policies.api_key_auth_policies, |t| t == target), find(&store.policies.api_key_auth_policies, on_gateway)),
     ];
     higher.into_iter().filter(|(k, ..)| outranks(k, kind)).find_map(|(k, same, gateway)| match (same, gateway) {
         (Some(key), _) => Some(format!("{k} {key} on the same target")),
@@ -208,8 +208,8 @@ pub fn shadowed_by(store: &ConfigStore, kind: &str, target: &PolicyTargetKey) ->
 fn route_gateways(store: &ConfigStore, target: &PolicyTargetKey) -> Vec<(String, String, Vec<String>)> {
     let key = NamespacedName { namespace: target.namespace.clone(), name: target.name.clone() };
     let parents = match target.kind.as_str() {
-        "HTTPRoute" => store.http_routes.get(&key).map(|r| r.parent_refs.clone()),
-        "GRPCRoute" => store.grpc_routes.get(&key).map(|r| r.parent_refs.clone()),
+        "HTTPRoute" => store.routes.http_routes.get(&key).map(|r| r.parent_refs.clone()),
+        "GRPCRoute" => store.routes.grpc_routes.get(&key).map(|r| r.parent_refs.clone()),
         _ => None,
     };
     parents
@@ -219,14 +219,14 @@ fn route_gateways(store: &ConfigStore, target: &PolicyTargetKey) -> Vec<(String,
             let parent = NamespacedName { namespace: p.gateway_namespace.clone(), name: p.gateway_name.clone() };
             match p.parent_kind {
                 crate::store::ParentKind::Gateway => {
-                    let listeners = store.gateways.get(&parent)?.listeners.iter()
+                    let listeners = store.gw.gateways.get(&parent)?.listeners.iter()
                         .map(|l| l.name.clone())
                         .filter(|l| p.section_name.as_ref().is_none_or(|s| s == l))
                         .collect();
                     Some((parent.namespace, parent.name, listeners))
                 }
                 crate::store::ParentKind::ListenerSet => {
-                    let gw = store.listener_sets.get(&parent)?.parent_gateway.clone();
+                    let gw = store.gw.listener_sets.get(&parent)?.parent_gateway.clone();
                     Some((gw.namespace, gw.name, Vec::new()))
                 }
             }

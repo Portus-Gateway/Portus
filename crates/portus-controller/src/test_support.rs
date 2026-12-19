@@ -60,6 +60,6 @@ pub fn gateway_parent(ns: &str, gw: &str, section: Option<&str>) -> ParentRefSta
 /// Stores Gateway `ns/name` with one accepted HTTP listener on port 80 (no
 /// hostname, same-namespace routes) and returns a parentRef to it.
 pub fn setup_gateway_no_hostname(store: &ConfigStore, ns: &str, name: &str) -> ParentRefState {
-    store.gateways.insert(nn(ns, name), make_gateway(name, ns, vec![listener("http", "HTTP", 80, None, "Same")]));
+    store.gw.gateways.insert(nn(ns, name), make_gateway(name, ns, vec![listener("http", "HTTP", 80, None, "Same")]));
     gateway_parent(ns, name, None)
 }

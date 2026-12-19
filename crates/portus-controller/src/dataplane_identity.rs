@@ -186,7 +186,7 @@ async fn renew_due(client: &kube::Client, store: &crate::store::ConfigStore, sou
         let (Some(namespace), Some(gateway), Some(uid)) = (gw.metadata.namespace.as_deref(), gw.metadata.name.as_deref(), gw.metadata.uid.as_deref()) else {
             continue;
         };
-        if !store.gateways.contains_key(&crate::store::NamespacedName { namespace: namespace.into(), name: gateway.into() }) {
+        if !store.gw.gateways.contains_key(&crate::store::NamespacedName { namespace: namespace.into(), name: gateway.into() }) {
             continue;
         }
         let name = object_name(gateway, uid);
@@ -341,7 +341,7 @@ mod tests {
         let client = kube::Client::new(svc, "default");
         let store = crate::store::ConfigStore::new();
         for ns in ["immutable", "good"] {
-            store.gateways.insert(crate::store::NamespacedName { namespace: ns.into(), name: "gw".into() }, Default::default());
+            store.gw.gateways.insert(crate::store::NamespacedName { namespace: ns.into(), name: "gw".into() }, Default::default());
         }
 
         let renewed = renew_due(&client, &store, "portus", "portus-grpc-tls", DAY).await.unwrap();

@@ -837,7 +837,7 @@ pub fn service_has_ready_endpoints(store: &crate::store::ConfigStore, svc: &Serv
         return false;
     };
     store
-        .endpoints
+        .services.endpoints
         .iter()
         .any(|e| e.key().namespace == ns && e.key().name == name && !e.value().is_empty())
 }
@@ -1569,12 +1569,12 @@ pub(crate) mod tests {
         };
         assert!(!service_has_ready_endpoints(&store, &svc), "no EndpointSlice seen yet");
         // A slice with zero ready addresses (pod still starting) is not enough.
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey { namespace: "infra".into(), name: "portus-gw-abcdef12".into(), port: 443 },
             vec![],
         );
         assert!(!service_has_ready_endpoints(&store, &svc));
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey { namespace: "infra".into(), name: "portus-gw-abcdef12".into(), port: 443 },
             vec![portus_types::BackendEndpoint { address: "10.42.0.9".into(), port: 443 }],
         );

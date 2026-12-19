@@ -122,7 +122,7 @@ pub fn idp_key_set(issuer: &str) -> String {
 /// Whether an IdentityProvider in `namespace` serves `issuer`: only then do
 /// its keys serve objects in `namespace` that name the issuer.
 fn served_here(store: &ConfigStore, namespace: &str, issuer: &str) -> bool {
-    store.idp_issuers.get(issuer).is_some_and(|k| k.namespace == namespace)
+    store.idp.idp_issuers.get(issuer).is_some_and(|k| k.namespace == namespace)
 }
 
 /// The key set an object in `namespace` naming `source` verifies tokens
@@ -152,7 +152,7 @@ pub fn next_refresh(store: &ConfigStore, namespace: &str, sources: &[KeySource<'
     sources
         .iter()
         .filter_map(|&source| {
-            let k = store.issuer_keys.get(&key_set(store, namespace, source))?;
+            let k = store.policies.issuer_keys.get(&key_set(store, namespace, source))?;
             (k.failures > 0).then(|| retry_after(k.failures).saturating_sub(k.fetched_at.elapsed()).max(Duration::from_secs(1)))
         })
         .fold(REFRESH_INTERVAL, Duration::min)
@@ -161,15 +161,15 @@ pub fn next_refresh(store: &ConfigStore, namespace: &str, sources: &[KeySource<'
 /// Every fetched key set some object in the store names.
 fn referenced_key_sets(store: &ConfigStore) -> HashSet<String> {
     let mut wanted = HashSet::new();
-    for p in store.jwt_auth_policies.iter() {
+    for p in store.policies.jwt_auth_policies.iter() {
         wanted.extend(p.providers.iter().map(|j| key_set(store, &p.key().namespace, (&j.issuer, j.jwks_uri.as_deref()))));
     }
-    for f in store.request_filters.iter() {
+    for f in store.policies.request_filters.iter() {
         if let RequestFilterState::Jwt(providers) = f.value() {
             wanted.extend(providers.iter().map(|j| key_set(store, &f.key().namespace, (&j.issuer, j.jwks_uri.as_deref()))));
         }
     }
-    for r in store.ai_routes.iter() {
+    for r in store.ai.ai_routes.iter() {
         if let Some(j) = r.jwt.as_ref().filter(|j| !j.issuer.is_empty()) {
             wanted.insert(key_set(store, &r.key().namespace, (&j.issuer, None)));
         }
@@ -198,7 +198,7 @@ async fn refresh_with(store: &ConfigStore, namespace: &str, sources: &[KeySource
             continue;
         }
         let id = key_set(store, namespace, (issuer, jwks_uri));
-        if store.issuer_keys.get(&id).is_some_and(|k| k.fetched_at.elapsed() < retry_after(k.failures)) {
+        if store.policies.issuer_keys.get(&id).is_some_and(|k| k.fetched_at.elapsed() < retry_after(k.failures)) {
             continue;
         }
         let fetched = portus_types::jwks::fetch(client, issuer, jwks_uri).await;
@@ -213,7 +213,7 @@ fn record_fetch(store: &ConfigStore, namespace: &str, id: &str, issuer: &str, fe
     if served_here(store, namespace, issuer) {
         return;
     }
-    let previous = store.issuer_keys.get(id).map(|e| e.clone());
+    let previous = store.policies.issuer_keys.get(id).map(|e| e.clone());
     if previous.is_none()
         && let Err(cap) = make_room(store, namespace)
     {
@@ -234,7 +234,7 @@ fn record_fetch(store: &ConfigStore, namespace: &str, id: &str, issuer: &str, fe
         }
     };
     let changed = previous.as_ref().map(|prev| &prev.jwks_json) != Some(&state.jwks_json);
-    store.issuer_keys.insert(id.to_string(), state);
+    store.policies.issuer_keys.insert(id.to_string(), state);
     if changed {
         store.notify_change();
     }
@@ -242,10 +242,10 @@ fn record_fetch(store: &ConfigStore, namespace: &str, id: &str, issuer: &str, fe
 
 /// Which cap stops `namespace` from holding one more key set, if one does.
 fn cap_reached(store: &ConfigStore, namespace: &str) -> Option<String> {
-    let mine = store.issuer_keys.iter().filter(|e| e.key().strip_prefix(namespace).is_some_and(|rest| rest.starts_with(' '))).count();
+    let mine = store.policies.issuer_keys.iter().filter(|e| e.key().strip_prefix(namespace).is_some_and(|rest| rest.starts_with(' '))).count();
     if mine >= MAX_KEY_SETS_PER_NAMESPACE {
         Some(format!("namespace {namespace} already holds {MAX_KEY_SETS_PER_NAMESPACE} key sets (the per-namespace cap)"))
-    } else if store.issuer_keys.len() >= MAX_KEY_SETS {
+    } else if store.policies.issuer_keys.len() >= MAX_KEY_SETS {
         Some(format!("the controller already holds {MAX_KEY_SETS} key sets (the global cap)"))
     } else {
         None
@@ -260,8 +260,8 @@ fn make_room(store: &ConfigStore, namespace: &str) -> Result<(), String> {
         return Ok(());
     }
     let wanted = referenced_key_sets(store);
-    store.issuer_keys.retain(|id, _| id.starts_with("IdentityProvider ") || wanted.contains(id));
-    if store.issuer_keys.len() >= MAX_KEY_SETS {
+    store.policies.issuer_keys.retain(|id, _| id.starts_with("IdentityProvider ") || wanted.contains(id));
+    if store.policies.issuer_keys.len() >= MAX_KEY_SETS {
         evict_for_fair_share(store, namespace);
     }
     cap_reached(store, namespace).map_or(Ok(()), Err)
@@ -273,7 +273,7 @@ fn make_room(store: &ConfigStore, namespace: &str) -> Result<(), String> {
 fn evict_for_fair_share(store: &ConfigStore, namespace: &str) {
     let fetched_in = |id: &str| id.split_once(' ').map(|(ns, _)| ns.to_string()).filter(|_| !id.starts_with("IdentityProvider "));
     let mut held: HashMap<String, usize> = HashMap::new();
-    for e in store.issuer_keys.iter() {
+    for e in store.policies.issuer_keys.iter() {
         if let Some(ns) = fetched_in(e.key()) {
             *held.entry(ns).or_default() += 1;
         }
@@ -284,10 +284,10 @@ fn evict_for_fair_share(store: &ConfigStore, namespace: &str) {
         return;
     }
     let Some(most) = held.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(ns, _)| ns.clone()) else { return };
-    let stalest = store.issuer_keys.iter().filter(|e| fetched_in(e.key()).as_ref() == Some(&most)).min_by_key(|e| e.fetched_at).map(|e| e.key().clone());
+    let stalest = store.policies.issuer_keys.iter().filter(|e| fetched_in(e.key()).as_ref() == Some(&most)).min_by_key(|e| e.fetched_at).map(|e| e.key().clone());
     if let Some(id) = stalest {
         log::warn!("key store full: dropping key set {id:?} of namespace {most} (holding the most) for namespace {namespace}; its tokens are refused until it fits again");
-        store.issuer_keys.remove(&id);
+        store.policies.issuer_keys.remove(&id);
         store.notify_change();
     }
 }
@@ -297,7 +297,7 @@ pub(crate) fn keys_condition(store: &ConfigStore, namespace: &str, sources: &[Ke
     let mut missing = Vec::new();
     let mut stale = Vec::new();
     for &(issuer, jwks_uri) in sources {
-        match store.issuer_keys.get(&key_set(store, namespace, (issuer, jwks_uri))) {
+        match store.policies.issuer_keys.get(&key_set(store, namespace, (issuer, jwks_uri))) {
             Some(k) if k.jwks_json.is_some() => {
                 if let Some(e) = &k.error {
                     stale.push(format!("{issuer}: {e}"));
@@ -339,7 +339,7 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
     // An invalid spec stays attached with no issuers, so its routes refuse
     // every token; only losing a conflict detaches a policy.
     let validated = validate(&policy.spec);
-    store.jwt_auth_policies.insert(
+    store.policies.jwt_auth_policies.insert(
         my_key.clone(),
         JwtAuthPolicyState {
             target: target.clone(),
@@ -349,11 +349,11 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
             accepted: true,
         },
     );
-    resolve_conflicts(&my_key, &target, &store.jwt_auth_policies);
-    let accepted = store.jwt_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
+    resolve_conflicts(&my_key, &target, &store.policies.jwt_auth_policies);
+    let accepted = store.policies.jwt_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
     store.notify_change();
     if !accepted {
-        let winner = find_winner_key(&target, &my_key, &store.jwt_auth_policies)
+        let winner = find_winner_key(&target, &my_key, &store.policies.jwt_auth_policies)
             .map(|k| format!("Older JWTAuthPolicy {k} takes precedence"))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         return Ok(vec![status::build_condition("Accepted", false, "Conflicted", &winner, generation)]);
@@ -385,7 +385,7 @@ pub async fn reconcile_jwt_auth_policy(policy: Arc<JWTAuthPolicy>, ctx: Arc<Reco
     }
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.jwt_auth_policies,
+        &ctx.store.policies.jwt_auth_policies,
         "JWTAuthPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -489,7 +489,7 @@ mod tests {
 
     /// Pretend the last fetch of key set `id` was a minute ago.
     fn age(store: &ConfigStore, id: &str) {
-        store.issuer_keys.alter(id, |_, mut k| {
+        store.policies.issuer_keys.alter(id, |_, mut k| {
             k.fetched_at = Instant::now() - MIN_REFETCH;
             k
         });
@@ -528,7 +528,7 @@ mod tests {
             let accepted = condition(&conditions, "Accepted");
             assert_eq!((accepted.status.as_str(), accepted.reason.as_str()), ("False", "Invalid"), "{why}");
             assert!(accepted.message.contains(why), "{} should mention {why}", accepted.message);
-            let stored = store.jwt_auth_policies.iter().next().unwrap().clone();
+            let stored = store.policies.jwt_auth_policies.iter().next().unwrap().clone();
             assert!(stored.accepted && stored.providers.is_empty(), "{why}: attached with no issuers");
         }
     }
@@ -546,11 +546,11 @@ mod tests {
         assert_eq!(condition(&conditions, "Accepted").status, "True");
         let keys = condition(&conditions, "ResolvedRefs");
         assert_eq!((keys.status.as_str(), keys.reason.as_str()), ("False", "JWKSUnavailable"));
-        let state = store.jwt_auth_policies.iter().next().unwrap().clone();
+        let state = store.policies.jwt_auth_policies.iter().next().unwrap().clone();
         assert_eq!(state.providers[0].issuer, "https://dex.example.com", "trailing slash dropped");
         assert_eq!(state.providers[0].claim_to_headers, vec![("sub".to_string(), "x-user".to_string())]);
 
-        store.issuer_keys.insert("default https://dex.example.com ".into(), held(Some(JWKS), Some("GET …: HTTP 503")));
+        store.policies.issuer_keys.insert("default https://dex.example.com ".into(), held(Some(JWKS), Some("GET …: HTTP 503")));
         let conditions = reconcile_inner(&make_policy("p", vec![provider("https://dex.example.com")]), &store).unwrap();
         let keys = condition(&conditions, "ResolvedRefs");
         assert_eq!(keys.status, "True");
@@ -580,7 +580,7 @@ mod tests {
         let id = format!("default {base} ");
 
         refresh_with(&store, "default", &[(&base, None)], &client).await;
-        let held = store.issuer_keys.get(&id).unwrap().clone();
+        let held = store.policies.issuer_keys.get(&id).unwrap().clone();
         assert_eq!(held.jwks_json.as_deref(), Some(JWKS), "no discovery document: <issuer>/keys");
         assert!(held.error.is_none());
         let after_first = hits.load(std::sync::atomic::Ordering::SeqCst);
@@ -591,14 +591,14 @@ mod tests {
         routes.lock().unwrap().clear();
         age(&store, &id);
         refresh_with(&store, "default", &[(&base, None)], &client).await;
-        let held = store.issuer_keys.get(&id).unwrap().clone();
+        let held = store.policies.issuer_keys.get(&id).unwrap().clone();
         assert_eq!(held.jwks_json.as_deref(), Some(JWKS), "a failed refresh keeps the previous keys");
         assert_eq!((held.error.as_deref(), held.failures), (Some("JWKS fetch failed (HTTP 4xx)"), 1), "status shows the class, not the URL");
 
         // A new jwksUri is its own key set: when it fails it has no keys.
         let elsewhere = format!("{base}/elsewhere");
         refresh_with(&store, "default", &[(&base, Some(&elsewhere))], &client).await;
-        assert!(store.issuer_keys.get(&format!("default {base} {elsewhere}")).unwrap().jwks_json.is_none());
+        assert!(store.policies.issuer_keys.get(&format!("default {base} {elsewhere}")).unwrap().jwks_json.is_none());
     }
 
     /// R-6: two namespaces naming one issuer with different JWKS URIs hold
@@ -614,43 +614,43 @@ mod tests {
         refresh_with(&store, "team-a", &[(&base, Some(&a_uri))], &client).await;
         refresh_with(&store, "team-b", &[(&base, Some(&b_uri))], &client).await;
         let a_set = key_set(&store, "team-a", (&base, Some(&a_uri)));
-        assert_eq!(store.issuer_keys.get(&a_set).unwrap().jwks_json.as_deref(), Some(JWKS), "B's jwksUri does not replace A's keys");
-        assert_eq!(store.issuer_keys.get(&key_set(&store, "team-b", (&base, Some(&b_uri)))).unwrap().jwks_json.as_deref(), Some(OTHER));
+        assert_eq!(store.policies.issuer_keys.get(&a_set).unwrap().jwks_json.as_deref(), Some(JWKS), "B's jwksUri does not replace A's keys");
+        assert_eq!(store.policies.issuer_keys.get(&key_set(&store, "team-b", (&base, Some(&b_uri)))).unwrap().jwks_json.as_deref(), Some(OTHER));
 
         // Same issuer and URI, another namespace: another set, fetched on its own.
         routes.lock().unwrap()[0].2 = OTHER.to_string();
         refresh_with(&store, "team-c", &[(&base, Some(&a_uri))], &client).await;
         assert_ne!(key_set(&store, "team-c", (&base, Some(&a_uri))), a_set);
-        assert_eq!(store.issuer_keys.get(&a_set).unwrap().jwks_json.as_deref(), Some(JWKS), "team-c's fetch leaves team-a's keys alone");
+        assert_eq!(store.policies.issuer_keys.get(&a_set).unwrap().jwks_json.as_deref(), Some(JWKS), "team-c's fetch leaves team-a's keys alone");
     }
 
     fn name(store: &ConfigStore, namespace: &str, policy: &str, issuer: &str) {
         let state = JwtAuthPolicyState { target: target(), providers: validate(&make_policy("p", vec![provider(issuer)]).spec).unwrap(), generation: 1, creation_timestamp: None, accepted: true };
-        store.jwt_auth_policies.insert(NamespacedName { namespace: namespace.into(), name: policy.into() }, state);
+        store.policies.jwt_auth_policies.insert(NamespacedName { namespace: namespace.into(), name: policy.into() }, state);
     }
 
     #[test]
     fn the_key_store_is_bounded_and_drops_sets_nobody_names_first() {
         let store = ConfigStore::new();
         for i in 0..MAX_KEY_SETS {
-            store.issuer_keys.insert(format!("old https://gone-{i}.example.com "), held(Some(JWKS), None));
+            store.policies.issuer_keys.insert(format!("old https://gone-{i}.example.com "), held(Some(JWKS), None));
         }
         name(&store, "default", "p", "https://dex.example.com");
-        store.issuer_keys.insert(idp_key_set("https://login.example.com"), held(Some(JWKS), None));
+        store.policies.issuer_keys.insert(idp_key_set("https://login.example.com"), held(Some(JWKS), None));
         record_fetch(&store, "default", "default https://dex.example.com ", "https://dex.example.com", Ok(JWKS.into()));
-        assert_eq!(store.issuer_keys.len(), 2, "unnamed sets dropped, the IdentityProvider's kept, the new one stored");
-        assert!(store.issuer_keys.contains_key("default https://dex.example.com "));
+        assert_eq!(store.policies.issuer_keys.len(), 2, "unnamed sets dropped, the IdentityProvider's kept, the new one stored");
+        assert!(store.policies.issuer_keys.contains_key("default https://dex.example.com "));
 
         // Full of sets objects name, spread so no namespace is at its own cap.
         for i in 0..MAX_KEY_SETS {
             let (namespace, issuer) = (format!("ns-{}", i % 16), format!("https://named-{i}.example.com"));
             name(&store, &namespace, &format!("p{i}"), &issuer);
-            store.issuer_keys.insert(format!("{namespace} {issuer} "), held(Some(JWKS), None));
+            store.policies.issuer_keys.insert(format!("{namespace} {issuer} "), held(Some(JWKS), None));
         }
         name(&store, "ns-0", "late", "https://one-too-many.example.com");
         record_fetch(&store, "ns-0", "ns-0 https://one-too-many.example.com ", "https://one-too-many.example.com", Ok(JWKS.into()));
-        assert!(!store.issuer_keys.contains_key("ns-0 https://one-too-many.example.com "), "full of named sets, at its fair share: refused");
-        assert!(store.issuer_keys.len() <= MAX_KEY_SETS + 2);
+        assert!(!store.policies.issuer_keys.contains_key("ns-0 https://one-too-many.example.com "), "full of named sets, at its fair share: refused");
+        assert!(store.policies.issuer_keys.len() <= MAX_KEY_SETS + 2);
         let missing = keys_condition(&store, "ns-0", &[("https://one-too-many.example.com", None)], 1);
         assert!(missing.message.contains("the global cap"), "{}", missing.message);
     }
@@ -667,13 +667,13 @@ mod tests {
         }
         name(&store, "greedy", "more", "https://more.example.com");
         record_fetch(&store, "greedy", "greedy https://more.example.com ", "https://more.example.com", Ok(JWKS.into()));
-        assert!(!store.issuer_keys.contains_key("greedy https://more.example.com "));
+        assert!(!store.policies.issuer_keys.contains_key("greedy https://more.example.com "));
         let refused = keys_condition(&store, "greedy", &[("https://more.example.com", None)], 1);
         assert!(refused.message.contains("namespace greedy already holds 32 key sets (the per-namespace cap)"), "{}", refused.message);
 
         name(&store, "modest", "p", "https://dex.example.com");
         record_fetch(&store, "modest", "modest https://dex.example.com ", "https://dex.example.com", Ok(JWKS.into()));
-        assert!(store.issuer_keys.contains_key("modest https://dex.example.com "), "another namespace still gets its keys");
+        assert!(store.policies.issuer_keys.contains_key("modest https://dex.example.com "), "another namespace still gets its keys");
     }
 
     /// The review of S-3 (round 2): eight namespaces at their own cap fill
@@ -687,22 +687,22 @@ mod tests {
             for i in 0..MAX_KEY_SETS_PER_NAMESPACE {
                 let (namespace, issuer) = (format!("ns-{n}"), format!("https://named-{i}.example.com"));
                 name(&store, &namespace, &format!("p{i}"), &issuer);
-                store.issuer_keys.insert(format!("{namespace} {issuer} "), held(Some(JWKS), None));
+                store.policies.issuer_keys.insert(format!("{namespace} {issuer} "), held(Some(JWKS), None));
             }
         }
         let stalest = "ns-0 https://named-5.example.com ";
-        store.issuer_keys.get_mut(stalest).unwrap().fetched_at = Instant::now().checked_sub(Duration::from_secs(3_600)).unwrap();
-        assert_eq!(store.issuer_keys.len(), MAX_KEY_SETS);
+        store.policies.issuer_keys.get_mut(stalest).unwrap().fetched_at = Instant::now().checked_sub(Duration::from_secs(3_600)).unwrap();
+        assert_eq!(store.policies.issuer_keys.len(), MAX_KEY_SETS);
 
         name(&store, "ninth", "p", "https://dex.example.com");
         record_fetch(&store, "ninth", "ninth https://dex.example.com ", "https://dex.example.com", Ok(JWKS.into()));
-        assert!(store.issuer_keys.contains_key("ninth https://dex.example.com "), "the ninth namespace gets its keys");
-        assert!(!store.issuer_keys.contains_key(stalest), "the stalest set of the namespace holding the most went");
-        assert_eq!(store.issuer_keys.len(), MAX_KEY_SETS);
+        assert!(store.policies.issuer_keys.contains_key("ninth https://dex.example.com "), "the ninth namespace gets its keys");
+        assert!(!store.policies.issuer_keys.contains_key(stalest), "the stalest set of the namespace holding the most went");
+        assert_eq!(store.policies.issuer_keys.len(), MAX_KEY_SETS);
 
         record_fetch(&store, "ns-0", stalest, "https://named-5.example.com", Ok(JWKS.into()));
-        assert!(!store.issuer_keys.contains_key(stalest), "31 is over 256 / 9: no taking it back");
-        assert!(store.issuer_keys.contains_key("ninth https://dex.example.com "));
+        assert!(!store.policies.issuer_keys.contains_key(stalest), "31 is over 256 / 9: no taking it back");
+        assert!(store.policies.issuer_keys.contains_key("ninth https://dex.example.com "));
     }
 
     /// R-6 (review): an IdentityProvider's keys serve only its own
@@ -714,13 +714,13 @@ mod tests {
         let (base, _, hits) = issuer(vec![("/a", 200, JWKS.to_string())]).await;
         let a_uri = format!("{base}/a");
         let store = ConfigStore::new();
-        store.idp_issuers.insert(base.clone(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
-        store.issuer_keys.insert(idp_key_set(&base), held(Some(IDP), None));
+        store.idp.idp_issuers.insert(base.clone(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        store.policies.issuer_keys.insert(idp_key_set(&base), held(Some(IDP), None));
 
         refresh_with(&store, "team-a", &[(&base, Some(&a_uri))], &client()).await;
         let a_set = key_set(&store, "team-a", (&base, Some(&a_uri)));
         assert_eq!(a_set, format!("team-a {base} {a_uri}"), "not the IdentityProvider's set");
-        assert_eq!(store.issuer_keys.get(&a_set).unwrap().jwks_json.as_deref(), Some(JWKS), "A's own keys");
+        assert_eq!(store.policies.issuer_keys.get(&a_set).unwrap().jwks_json.as_deref(), Some(JWKS), "A's own keys");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // In its own namespace the IdentityProvider's keys serve, unfetched.
@@ -736,12 +736,12 @@ mod tests {
         // must not replace them with nothing (every token would be refused).
         let store = ConfigStore::new();
         let issuer = "https://login.example.com";
-        store.idp_issuers.insert(issuer.into(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
-        store.issuer_keys.insert(idp_key_set(issuer), held(Some(JWKS), None));
+        store.idp.idp_issuers.insert(issuer.into(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        store.policies.issuer_keys.insert(idp_key_set(issuer), held(Some(JWKS), None));
         record_fetch(&store, "portus", "portus https://login.example.com ", issuer, Err(refused().await));
-        let held = store.issuer_keys.get(&idp_key_set(issuer)).unwrap().clone();
+        let held = store.policies.issuer_keys.get(&idp_key_set(issuer)).unwrap().clone();
         assert_eq!((held.jwks_json.as_deref(), held.error), (Some(JWKS), None));
-        assert_eq!(store.issuer_keys.len(), 1);
+        assert_eq!(store.policies.issuer_keys.len(), 1);
     }
 
     /// The review of S-3: a failed fetch is retried after 10 s, doubling to
@@ -757,11 +757,11 @@ mod tests {
         record_fetch(&store, "default", id, "https://dex.example.com", Err(refused().await));
         assert!(next_refresh(&store, "default", &sources) <= Duration::from_secs(10), "first failure: again within 10 s");
         record_fetch(&store, "default", id, "https://dex.example.com", Err(refused().await));
-        let k = store.issuer_keys.get(id).unwrap().clone();
+        let k = store.policies.issuer_keys.get(id).unwrap().clone();
         assert_eq!((k.failures, k.error.as_deref()), (2, Some("JWKS fetch failed (refused: https only (http only to *.svc), no link-local or metadata address, at most 3 https redirects)")));
         assert!(next_refresh(&store, "default", &sources) > Duration::from_secs(10));
         record_fetch(&store, "default", id, "https://dex.example.com", Ok(JWKS.into()));
-        assert_eq!(store.issuer_keys.get(id).unwrap().failures, 0);
+        assert_eq!(store.policies.issuer_keys.get(id).unwrap().failures, 0);
     }
 
     /// The review of S-3: `ResolvedRefs` names the failure's class, never the
@@ -782,6 +782,6 @@ mod tests {
         let (base, _, _) = issuer(vec![("/.well-known/openid-configuration", 200, format!(r#"{{"jwks_uri":"{keys_base}/certs"}}"#))]).await;
         let store = ConfigStore::new();
         refresh_with(&store, "default", &[(&base, None)], &client()).await;
-        assert_eq!(store.issuer_keys.get(&format!("default {base} ")).unwrap().jwks_json.as_deref(), Some(JWKS));
+        assert_eq!(store.policies.issuer_keys.get(&format!("default {base} ")).unwrap().jwks_json.as_deref(), Some(JWKS));
     }
 }

@@ -242,7 +242,7 @@ fn fingerprint(s: &OAuth2Settings, client: &ClientCredentials) -> [u8; 32] {
 
 fn client_of(store: &ConfigStore, namespace: &str, s: &OAuth2Settings) -> Result<ClientCredentials, String> {
     let secret = store
-        .secrets
+        .referenced.secrets
         .get(&NamespacedName { namespace: namespace.to_string(), name: s.secret_name.clone() })
         .ok_or_else(|| format!("Secret {namespace}/{} not found", s.secret_name))?;
     let get = |k: &str| secret.data.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
@@ -358,13 +358,13 @@ pub fn render_metrics() -> String {
 
 /// Record what status shows; publish only when it changed.
 fn set_status(store: &ConfigStore, key: &NamespacedName, status: AICredentialStatus) {
-    if store.ai_credential_status.get(key).is_some_and(|s| *s == status) {
+    if store.ai.ai_credential_status.get(key).is_some_and(|s| *s == status) {
         return;
     }
-    store.ai_credential_status.insert(key.clone(), status);
+    store.ai.ai_credential_status.insert(key.clone(), status);
     // With no token held, routes answer 503 with the last error: compile
     // again so they say the current one.
-    if !store.ai_provider_tokens.contains_key(key) {
+    if !store.ai.ai_provider_tokens.contains_key(key) {
         store.notify_change();
     }
     store.publish(Event::AIProviderCredential(key.clone()));
@@ -373,10 +373,10 @@ fn set_status(store: &ConfigStore, key: &NamespacedName, status: AICredentialSta
 /// Drop a token that has expired: the provider's routes answer 503 until a
 /// new one is minted.
 fn drop_if_expired(store: &ConfigStore, key: &NamespacedName, now: u64) {
-    let expired = store.ai_provider_tokens.get(key).is_some_and(|t| now >= t.expires_at);
-    if expired && store.remove_and_notify(&store.ai_provider_tokens, key).is_some() {
+    let expired = store.ai.ai_provider_tokens.get(key).is_some_and(|t| now >= t.expires_at);
+    if expired && store.remove_and_notify(&store.ai.ai_provider_tokens, key).is_some() {
         log::warn!("AIProvider {}/{}: its token expired and no new one could be minted; requests answer 503", key.namespace, key.name);
-        if let Some(mut s) = store.ai_credential_status.get(key).map(|s| s.clone()) {
+        if let Some(mut s) = store.ai.ai_credential_status.get(key).map(|s| s.clone()) {
             s.expires_at = None;
             set_status(store, key, s);
         }
@@ -388,7 +388,7 @@ fn drop_if_expired(store: &ConfigStore, key: &NamespacedName, now: u64) {
 /// one if needed (unless backing off). Concurrent callers share one fetch.
 pub async fn ensure(store: &ConfigStore, key: &NamespacedName, settings: &OAuth2Settings) {
     let label = format!("{}/{}", key.namespace, key.name);
-    let cell = store.ai_minters.map.entry(key.clone()).or_default().clone();
+    let cell = store.ai.ai_minters.map.entry(key.clone()).or_default().clone();
     let mut m = cell.lock().await;
     let now = unix_now();
     m.touched = now;
@@ -396,7 +396,7 @@ pub async fn ensure(store: &ConfigStore, key: &NamespacedName, settings: &OAuth2
         Ok(c) => c,
         Err(e) => {
             // Nothing to fetch with; a token already held stays until it expires.
-            let mut s = store.ai_credential_status.get(key).map(|s| s.clone()).unwrap_or_default();
+            let mut s = store.ai.ai_credential_status.get(key).map(|s| s.clone()).unwrap_or_default();
             s.last_error = Some(e);
             set_status(store, key, s);
             drop_if_expired(store, key, now);
@@ -409,15 +409,15 @@ pub async fn ensure(store: &ConfigStore, key: &NamespacedName, settings: &OAuth2
             log::info!("AIProvider {label}: credential settings or client Secret changed; minting a new token");
         }
         *m = Minter { fingerprint: fp, touched: now, ..Minter::default() };
-        if store.remove_and_notify(&store.ai_provider_tokens, key).is_some() {
-            if let Some(mut s) = store.ai_credential_status.get(key).map(|s| s.clone()) {
+        if store.remove_and_notify(&store.ai.ai_provider_tokens, key).is_some() {
+            if let Some(mut s) = store.ai.ai_credential_status.get(key).map(|s| s.clone()) {
                 s.expires_at = None;
                 set_status(store, key, s);
             }
             store.publish(Event::AIProviderCredential(key.clone()));
         }
     }
-    let held = store.ai_provider_tokens.contains_key(key);
+    let held = store.ai.ai_provider_tokens.contains_key(key);
     if held && !refresh_due(m.issued_at, m.expires_at, now) {
         return;
     }
@@ -427,7 +427,7 @@ pub async fn ensure(store: &ConfigStore, key: &NamespacedName, settings: &OAuth2
     }
     let result = mint(&mut m, settings, &client, &label).await;
     let now = unix_now();
-    let previous = store.ai_credential_status.get(key).map(|s| s.clone()).unwrap_or_default();
+    let previous = store.ai.ai_credential_status.get(key).map(|s| s.clone()).unwrap_or_default();
     match result {
         Ok(fetched) => {
             let secs = lifetime(&fetched, now);
@@ -438,7 +438,7 @@ pub async fn ensure(store: &ConfigStore, key: &NamespacedName, settings: &OAuth2
             m.refresh_token = fetched.refresh_token;
             count(&label, false);
             store.insert_and_notify(
-                &store.ai_provider_tokens,
+                &store.ai.ai_provider_tokens,
                 key.clone(),
                 MintedToken { value: fetched.access_token, client_id: client.id.clone(), expires_at: m.expires_at },
             );
@@ -478,16 +478,16 @@ pub async fn ensure(store: &ConfigStore, key: &NamespacedName, settings: &OAuth2
 /// Forget everything about `key`'s minted credential: the provider is gone
 /// or no longer mints.
 pub fn forget(store: &ConfigStore, key: &NamespacedName) {
-    store.ai_minters.map.remove(key);
-    store.ai_credential_status.remove(key);
-    store.remove_and_notify(&store.ai_provider_tokens, key);
+    store.ai.ai_minters.map.remove(key);
+    store.ai.ai_credential_status.remove(key);
+    store.remove_and_notify(&store.ai.ai_provider_tokens, key);
 }
 
 /// One pass over every provider that mints: refresh what is due, drop what
 /// expired, forget providers that stopped minting.
 pub async fn refresh_all(store: &ConfigStore) {
     let wanted: Vec<(NamespacedName, OAuth2Settings)> = store
-        .ai_providers
+        .ai.ai_providers
         .iter()
         .filter_map(|e| match e.value().credential.as_ref().map(|c| &c.source) {
             Some(AICredentialSource::OAuth2(s)) => Some((e.key().clone(), s.clone())),
@@ -499,7 +499,7 @@ pub async fn refresh_all(store: &ConfigStore) {
     // A reconcile mints before its provider lands in the store: leave
     // minters that were just used.
     let stale: Vec<NamespacedName> = store
-        .ai_minters
+        .ai.ai_minters
         .map
         .iter()
         .filter(|e| !keep.contains(e.key()))
@@ -628,7 +628,7 @@ mod tests {
     }
 
     fn set_client(store: &ConfigStore, id: &str, secret: &str) {
-        store.secrets.insert(
+        store.referenced.secrets.insert(
             NamespacedName { namespace: "apps".into(), name: "tools-client".into() },
             SecretState { data: [("client_id".to_string(), id.to_string()), ("client_secret".to_string(), secret.to_string())].into_iter().collect() },
         );
@@ -648,12 +648,12 @@ mod tests {
 
     /// Pretend the held token was minted `ago` seconds earlier than it was.
     async fn age_token(store: &ConfigStore, by: u64) {
-        let cell = store.ai_minters.map.get(&key()).unwrap().clone();
+        let cell = store.ai.ai_minters.map.get(&key()).unwrap().clone();
         let mut m = cell.lock().await;
         m.issued_at -= by;
         m.expires_at -= by;
         m.next_attempt = m.next_attempt.saturating_sub(by);
-        if let Some(mut t) = store.ai_provider_tokens.get_mut(&key()) {
+        if let Some(mut t) = store.ai.ai_provider_tokens.get_mut(&key()) {
             t.expires_at -= by;
         }
     }
@@ -739,10 +739,10 @@ mod tests {
         assert!(req.contains("grant_type=client_credentials&scope=mcp+read"), "{req}");
         let basic = basic_auth(&ClientCredentials { id: "svc-a".into(), secret: "s3cret".into() });
         assert!(req.to_ascii_lowercase().contains(&format!("authorization: {}", basic.to_ascii_lowercase())), "{req}");
-        let token = store.ai_provider_tokens.get(&key()).unwrap().clone();
+        let token = store.ai.ai_provider_tokens.get(&key()).unwrap().clone();
         assert_eq!((token.value.as_str(), token.client_id.as_str()), ("tok-1", "svc-a"));
         assert!(token.expires_at >= unix_now() + 3590);
-        let status = store.ai_credential_status.get(&key()).unwrap().clone();
+        let status = store.ai.ai_credential_status.get(&key()).unwrap().clone();
         assert_eq!((status.client_id.as_str(), status.last_error.as_ref(), status.consecutive_failures), ("svc-a", None, 0));
         assert!(status.last_fetch_time.is_some() && status.expires_at.is_some());
         assert!(!format!("{token:?}").contains("tok-1"), "Debug never shows the token");
@@ -765,12 +765,12 @@ mod tests {
         ensure(&store, &key(), &s).await;
         age_token(&store, 2900).await;
         ensure(&store, &key(), &s).await;
-        assert_eq!(store.ai_provider_tokens.get(&key()).unwrap().value, "tok-2");
+        assert_eq!(store.ai.ai_provider_tokens.get(&key()).unwrap().value, "tok-2");
         age_token(&store, 2900).await;
         ensure(&store, &key(), &s).await;
         assert_eq!(mock.count(), 4, "a refused refresh_token falls back to client credentials at once");
-        assert_eq!(store.ai_provider_tokens.get(&key()).unwrap().value, "tok-3");
-        assert_eq!(store.ai_credential_status.get(&key()).unwrap().last_error, None);
+        assert_eq!(store.ai.ai_provider_tokens.get(&key()).unwrap().value, "tok-3");
+        assert_eq!(store.ai.ai_credential_status.get(&key()).unwrap().last_error, None);
     }
 
     #[tokio::test]
@@ -782,8 +782,8 @@ mod tests {
         age_token(&store, 3000).await;
         ensure(&store, &key(), &s).await;
         assert_eq!(mock.count(), 2);
-        assert_eq!(store.ai_provider_tokens.get(&key()).unwrap().value, "tok-1", "still valid: kept");
-        let status = store.ai_credential_status.get(&key()).unwrap().clone();
+        assert_eq!(store.ai.ai_provider_tokens.get(&key()).unwrap().value, "tok-1", "still valid: kept");
+        let status = store.ai.ai_credential_status.get(&key()).unwrap().clone();
         assert_eq!((status.last_error.as_deref(), status.consecutive_failures), (Some("temporarily_unavailable (HTTP 503)"), 1));
         assert!(status.expires_at.is_some(), "the held token's expiry is still reported");
         ensure(&store, &key(), &s).await;
@@ -791,8 +791,8 @@ mod tests {
         age_token(&store, 700).await;
         ensure(&store, &key(), &s).await;
         assert_eq!(mock.count(), 3);
-        assert!(store.ai_provider_tokens.get(&key()).is_none(), "expired and not replaced: dropped, so requests answer 503");
-        let status = store.ai_credential_status.get(&key()).unwrap().clone();
+        assert!(store.ai.ai_provider_tokens.get(&key()).is_none(), "expired and not replaced: dropped, so requests answer 503");
+        let status = store.ai.ai_credential_status.get(&key()).unwrap().clone();
         assert_eq!((status.consecutive_failures, status.expires_at), (2, None));
     }
 
@@ -814,7 +814,7 @@ mod tests {
         age_token(&store, 10).await;
         ensure(&store, &key(), &s).await;
         assert_eq!(mock.count(), 3);
-        assert_eq!(store.ai_provider_tokens.get(&key()).unwrap().value, "tok-2", "the same refresh token worked on the retry");
+        assert_eq!(store.ai.ai_provider_tokens.get(&key()).unwrap().value, "tok-2", "the same refresh token worked on the retry");
         assert!(FetchError::Http(429).is_transient() && !FetchError::OAuth { status: 400, code: "invalid_grant".into() }.is_transient());
     }
 
@@ -824,11 +824,11 @@ mod tests {
         let store = store_with_client("svc-a", "old");
         let s = settings(&mock.url);
         ensure(&store, &key(), &s).await;
-        assert!(store.ai_credential_status.get(&key()).unwrap().expires_at.is_some());
+        assert!(store.ai.ai_credential_status.get(&key()).unwrap().expires_at.is_some());
         set_client(&store, "svc-a", "wrong");
         store.take_dirty();
         ensure(&store, &key(), &s).await;
-        let status = store.ai_credential_status.get(&key()).unwrap().clone();
+        let status = store.ai.ai_credential_status.get(&key()).unwrap().clone();
         assert_eq!((status.expires_at, status.last_error.as_deref()), (None, Some("invalid_client (HTTP 401)")), "the dropped token's expiry is not reported");
         assert!(store.take_dirty(), "the config is compiled again so the 503 names the current error");
     }
@@ -838,8 +838,8 @@ mod tests {
         let mock = mock_as(|_, _| (401, r#"{"error":"invalid_client","error_description":"bad secret s3cret"}"#.into())).await;
         let store = store_with_client("svc-a", "s3cret");
         ensure(&store, &key(), &settings(&mock.url)).await;
-        assert!(store.ai_provider_tokens.get(&key()).is_none());
-        let status = store.ai_credential_status.get(&key()).unwrap().clone();
+        assert!(store.ai.ai_provider_tokens.get(&key()).is_none());
+        let status = store.ai.ai_credential_status.get(&key()).unwrap().clone();
         assert_eq!(status.last_error.as_deref(), Some("invalid_client (HTTP 401)"));
         assert!(!format!("{status:?}").contains("s3cret"), "the description (and anything in it) is never kept");
         assert!(render_metrics().contains("portus_controller_ai_credential_fetch_failures_total{provider=\"apps/tools-prod\"}"));
@@ -855,11 +855,11 @@ mod tests {
         let store = store_with_client("svc-a", "old");
         let s = settings(&mock.url);
         ensure(&store, &key(), &s).await;
-        assert_eq!(store.ai_provider_tokens.get(&key()).unwrap().value, "tok-old");
+        assert_eq!(store.ai.ai_provider_tokens.get(&key()).unwrap().value, "tok-old");
         set_client(&store, "svc-a", "new");
         ensure(&store, &key(), &s).await;
         assert_eq!(mock.count(), 2, "not due, but the Secret changed");
-        assert_eq!(store.ai_provider_tokens.get(&key()).unwrap().value, "tok-new");
+        assert_eq!(store.ai.ai_provider_tokens.get(&key()).unwrap().value, "tok-new");
         let mut changed = s.clone();
         changed.scopes = vec!["mcp".into()];
         ensure(&store, &key(), &changed).await;
@@ -872,7 +872,7 @@ mod tests {
         let store = ConfigStore::new();
         ensure(&store, &key(), &settings(&mock.url)).await;
         assert_eq!(mock.count(), 0);
-        assert_eq!(store.ai_credential_status.get(&key()).unwrap().last_error.as_deref(), Some("Secret apps/tools-client not found"));
+        assert_eq!(store.ai.ai_credential_status.get(&key()).unwrap().last_error.as_deref(), Some("Secret apps/tools-client not found"));
     }
 
     #[tokio::test]
@@ -893,7 +893,7 @@ mod tests {
         s.token_url = None;
         s.issuer = Some(format!("{}/", mock.url));
         ensure(&store, &key(), &s).await;
-        assert_eq!(store.ai_provider_tokens.get(&key()).map(|t| t.value.clone()), Some("tok-d".into()));
+        assert_eq!(store.ai.ai_provider_tokens.get(&key()).map(|t| t.value.clone()), Some("tok-d".into()));
         age_token(&store, 500).await;
         ensure(&store, &key(), &s).await;
         assert_eq!(mock.count(), 3, "discovery once, then two token requests");
@@ -915,14 +915,14 @@ mod tests {
             members: Vec::new(),
             generation: 1,
         };
-        store.ai_providers.insert(key(), provider);
+        store.ai.ai_providers.insert(key(), provider);
         refresh_all(&store).await;
-        assert!(store.ai_provider_tokens.contains_key(&key()));
-        store.ai_providers.remove(&key());
+        assert!(store.ai.ai_provider_tokens.contains_key(&key()));
+        store.ai.ai_providers.remove(&key());
         refresh_all(&store).await;
-        assert!(store.ai_provider_tokens.contains_key(&key()), "just used: kept for a reconcile in flight");
-        store.ai_minters.map.get(&key()).unwrap().lock().await.touched -= IDLE_FORGET_SECS + 1;
+        assert!(store.ai.ai_provider_tokens.contains_key(&key()), "just used: kept for a reconcile in flight");
+        store.ai.ai_minters.map.get(&key()).unwrap().lock().await.touched -= IDLE_FORGET_SECS + 1;
         refresh_all(&store).await;
-        assert!(!store.ai_provider_tokens.contains_key(&key()) && !store.ai_credential_status.contains_key(&key()));
+        assert!(!store.ai.ai_provider_tokens.contains_key(&key()) && !store.ai.ai_credential_status.contains_key(&key()));
     }
 }

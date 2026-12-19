@@ -97,7 +97,7 @@ pub fn reconcile_inner(policy: &AIUsagePolicy, store: &ConfigStore) -> Result<Ve
 
     let (accepted, reason, message) = match normalise(policy) {
         Ok(Normalised { unit, limit, window, per, fail_open, fallback_model, overflow_limit }) => {
-            store.ai_usage_policies.insert(
+            store.ai.ai_usage_policies.insert(
                 my_key.clone(),
                 AIUsagePolicyState {
                     target: target.clone(),
@@ -113,19 +113,19 @@ pub fn reconcile_inner(policy: &AIUsagePolicy, store: &ConfigStore) -> Result<Ve
                     accepted: true,
                 },
             );
-            resolve_conflicts(&my_key, &target, &store.ai_usage_policies);
-            let won = store.ai_usage_policies.get(&my_key).map(|s| s.accepted).unwrap_or(false);
+            resolve_conflicts(&my_key, &target, &store.ai.ai_usage_policies);
+            let won = store.ai.ai_usage_policies.get(&my_key).map(|s| s.accepted).unwrap_or(false);
             if won {
                 (true, "Accepted", "Policy accepted".to_string())
             } else {
-                let msg = find_winner_key(&target, &my_key, &store.ai_usage_policies)
+                let msg = find_winner_key(&target, &my_key, &store.ai.ai_usage_policies)
                     .map(|k| format!("Older AIUsagePolicy {k} takes precedence"))
                     .unwrap_or_else(|| "Conflicted with another policy".to_string());
                 (false, "Conflicted", msg)
             }
         }
         Err(e) => {
-            store.ai_usage_policies.remove(&my_key);
+            store.ai.ai_usage_policies.remove(&my_key);
             (false, "Invalid", e)
         }
     };
@@ -137,7 +137,7 @@ pub fn reconcile_inner(policy: &AIUsagePolicy, store: &ConfigStore) -> Result<Ve
 pub async fn reconcile_ai_usage_policy(policy: Arc<AIUsagePolicy>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.ai_usage_policies,
+        &ctx.store.ai.ai_usage_policies,
         "AIUsagePolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -227,7 +227,7 @@ mod tests {
         first.metadata.creation_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(k8s_openapi::jiff::Timestamp::from_second(1000).unwrap()));
         let c = reconcile_inner(&first, &store).unwrap();
         assert_eq!((c[0].type_.as_str(), c[0].status.as_str()), ("Accepted", "True"));
-        let state = store.ai_usage_policies.get(&NamespacedName { namespace: "llm".into(), name: "cap".into() }).unwrap().clone();
+        let state = store.ai.ai_usage_policies.get(&NamespacedName { namespace: "llm".into(), name: "cap".into() }).unwrap().clone();
         assert_eq!((state.limit, state.unit.as_str(), state.window.as_str(), state.per.as_str(), state.fail_open, state.accepted), (500, "TOKENS", "MONTHLY", "KEY", false, true));
 
         let mut second = policy("cap2", "Daily", None, None, 900);
@@ -237,6 +237,6 @@ mod tests {
 
         let c = reconcile_inner(&policy("bad", "Weekly", None, None, 1), &store).unwrap();
         assert_eq!(c[0].reason, "Invalid");
-        assert!(store.ai_usage_policies.get(&NamespacedName { namespace: "llm".into(), name: "bad".into() }).is_none());
+        assert!(store.ai.ai_usage_policies.get(&NamespacedName { namespace: "llm".into(), name: "bad".into() }).is_none());
     }
 }

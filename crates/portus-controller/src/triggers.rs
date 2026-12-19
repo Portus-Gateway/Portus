@@ -321,7 +321,7 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
                 .iter()
                 .filter_map(|(kind, key)| match kind {
                     ParentKind::Gateway => Some(key.clone()),
-                    ParentKind::ListenerSet => store.listener_sets.get(key).map(|ls| ls.parent_gateway.clone()),
+                    ParentKind::ListenerSet => store.gw.listener_sets.get(key).map(|ls| ls.parent_gateway.clone()),
                 })
                 .collect();
             keys.sort();
@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn gateways_follow_class_acks_listener_sets_and_routes() {
         let store = ConfigStore::new();
-        store.listener_sets.insert(
+        store.gw.listener_sets.insert(
             nn("infra", "ls"),
             ListenerSetState {
                 name: "ls".into(),

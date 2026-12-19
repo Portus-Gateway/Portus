@@ -124,7 +124,7 @@ async fn ensure_with<K: Cached>(
     let key = key(namespace, name);
     let asked = Instant::now();
     store
-        .wanted_data
+        .referenced.wanted_data
         .entry((K::KIND, key.clone()))
         .and_modify(|w| w.asked = asked)
         .or_insert(Wanted { asked, watch_wrote: None });
@@ -136,7 +136,7 @@ async fn ensure_with<K: Cached>(
         Ok(None) => return Ok(()),
         Err(e) => {
             schedule_retry::<K>(store, &key, &e);
-            store.fetch_retry_added.send_replace(());
+            store.referenced.fetch_retry_added.send_replace(());
             return Err(e);
         }
     };
@@ -144,7 +144,7 @@ async fn ensure_with<K: Cached>(
     // that lock (`watch_writes`), so either this sees the record or the
     // watch's own write lands after this one and replaces it.
     if let dashmap::Entry::Vacant(slot) = K::cache(store).entry(key.clone()) {
-        let raced = store.wanted_data.get(&(K::KIND, key.clone())).and_then(|w| w.watch_wrote).is_some_and(|at| at >= asked);
+        let raced = store.referenced.wanted_data.get(&(K::KIND, key.clone())).and_then(|w| w.watch_wrote).is_some_and(|at| at >= asked);
         if !raced {
             slot.insert(obj.data());
             store.notify_change();
@@ -157,7 +157,7 @@ async fn ensure_with<K: Cached>(
 /// Record that the watch is about to write `key`'s data, for any [`ensure`]
 /// whose GET is in flight.
 fn watch_writes<K: Cached>(store: &ConfigStore, key: &NamespacedName) {
-    if let Some(mut wanted) = store.wanted_data.get_mut(&(K::KIND, key.clone())) {
+    if let Some(mut wanted) = store.referenced.wanted_data.get_mut(&(K::KIND, key.clone())) {
         wanted.watch_wrote = Some(Instant::now());
     }
 }
@@ -177,7 +177,7 @@ fn stub<K: Cached>(key: &NamespacedName, deleted: bool) -> K {
 
 /// Whether the store must follow `key`'s data.
 fn needed<K: Cached>(store: &ConfigStore, refs: &HashSet<NamespacedName>, key: &NamespacedName) -> bool {
-    K::cache(store).contains_key(key) || refs.contains(key) || store.wanted_data.contains_key(&(K::KIND, key.clone()))
+    K::cache(store).contains_key(key) || refs.contains(key) || store.referenced.wanted_data.contains_key(&(K::KIND, key.clone()))
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -187,7 +187,7 @@ fn backoff(attempt: u32) -> Duration {
 /// Fetch `key` again after the backoff for its next attempt.
 fn schedule_retry<K: Cached>(store: &ConfigStore, key: &NamespacedName, error: &kube::Error) {
     let now = tokio::time::Instant::now();
-    let mut retry = store.fetch_retries.entry((K::KIND, key.clone())).or_insert(FetchRetry { attempt: 0, due: now });
+    let mut retry = store.referenced.fetch_retries.entry((K::KIND, key.clone())).or_insert(FetchRetry { attempt: 0, due: now });
     retry.attempt += 1;
     let delay = backoff(retry.attempt);
     retry.due = now + delay;
@@ -204,7 +204,7 @@ async fn bounded<K>(fetch: impl Future<Output = Result<Option<K>, kube::Error>>)
 /// `key` no longer exists: drop its data and any retry. Returns whether data
 /// was dropped.
 fn gone<K: Cached>(store: &ConfigStore, key: &NamespacedName) -> bool {
-    store.fetch_retries.remove(&(K::KIND, key.clone()));
+    store.referenced.fetch_retries.remove(&(K::KIND, key.clone()));
     watch_writes::<K>(store, key);
     let removed = store.remove_and_notify(K::cache(store), key).is_some();
     if removed {
@@ -235,7 +235,7 @@ where
         .into_iter()
         .filter_map(|(key, answer)| match answer {
             Ok(Some(obj)) => {
-                store.fetch_retries.remove(&(K::KIND, key.clone()));
+                store.referenced.fetch_retries.remove(&(K::KIND, key.clone()));
                 watch_writes::<K>(store, &key);
                 let written = store.insert_and_notify(K::cache(store), key.clone(), obj.data());
                 if written {
@@ -319,7 +319,7 @@ where
     let mut to_fetch: Vec<NamespacedName> = to_fetch.into_iter().collect();
     let now = tokio::time::Instant::now();
     for key in to_fetch.split_off(to_fetch.len().min(FETCH_CONCURRENCY)) {
-        store.fetch_retries.entry((K::KIND, key)).and_modify(|r| r.due = now).or_insert(FetchRetry { attempt: 0, due: now });
+        store.referenced.fetch_retries.entry((K::KIND, key)).and_modify(|r| r.due = now).or_insert(FetchRetry { attempt: 0, due: now });
     }
     changed.extend(fetch_all(store, to_fetch, fetch).await);
     changed
@@ -327,7 +327,7 @@ where
 
 /// When `K`'s next retry is due.
 fn next_retry<K: Cached>(store: &ConfigStore) -> Option<tokio::time::Instant> {
-    store.fetch_retries.iter().filter(|e| e.key().0 == K::KIND).map(|e| e.due).min()
+    store.referenced.fetch_retries.iter().filter(|e| e.key().0 == K::KIND).map(|e| e.due).min()
 }
 
 /// Fetch again the [`FETCH_CONCURRENCY`] objects whose retries are most
@@ -341,11 +341,11 @@ where
 {
     let now = tokio::time::Instant::now();
     let mut due: Vec<(tokio::time::Instant, NamespacedName)> =
-        store.fetch_retries.iter().filter(|e| e.key().0 == K::KIND && e.due <= now).map(|e| (e.due, e.key().1.clone())).collect();
+        store.referenced.fetch_retries.iter().filter(|e| e.key().0 == K::KIND && e.due <= now).map(|e| (e.due, e.key().1.clone())).collect();
     due.sort_unstable_by_key(|(at, _)| *at);
     let (keys, unneeded): (Vec<_>, Vec<_>) = due.into_iter().map(|(_, k)| k).partition(|k| needed::<K>(store, refs, k));
     for key in unneeded {
-        store.fetch_retries.remove(&(K::KIND, key));
+        store.referenced.fetch_retries.remove(&(K::KIND, key));
     }
     fetch_all(store, keys.into_iter().take(FETCH_CONCURRENCY).collect(), fetch).await
 }
@@ -416,7 +416,7 @@ impl<K: Cached> Watched<K> {
     /// Returns how many cached entries were dropped.
     pub fn prune_unreferenced(&self, store: &ConfigStore) -> usize {
         let refs = (self.refs)(store);
-        store.wanted_data.retain(|(kind, k), w| *kind != K::KIND || w.asked.elapsed() < WANTED_GRACE || refs.contains(k));
+        store.referenced.wanted_data.retain(|(kind, k), w| *kind != K::KIND || w.asked.elapsed() < WANTED_GRACE || refs.contains(k));
         self.stale(store, &refs).iter().filter(|k| drop_if_stale::<K>(store, &refs, k)).count()
     }
 
@@ -443,7 +443,7 @@ impl<K: Cached> Watched<K> {
 }
 
 fn needed_beyond_cache<K: Cached>(store: &ConfigStore, refs: &HashSet<NamespacedName>, key: &NamespacedName) -> bool {
-    refs.contains(key) || store.wanted_data.contains_key(&(K::KIND, key.clone()))
+    refs.contains(key) || store.referenced.wanted_data.contains_key(&(K::KIND, key.clone()))
 }
 
 /// Drop `key`'s data if, at the moment of removal, nothing references or
@@ -495,7 +495,7 @@ pub fn watch<K: Cached, const N: usize>(client: &kube::Client, store: Arc<Config
         };
         let mut events = std::pin::pin!(events.ready_chunks(EVENT_BATCH));
         let mut relist = None;
-        let mut retry_added = store.fetch_retry_added.subscribe();
+        let mut retry_added = store.referenced.fetch_retry_added.subscribe();
         loop {
             let next_retry = next_retry::<K>(&store);
             let backlog = dependents.iter().any(|d| !d.backlog.is_empty());
@@ -562,7 +562,7 @@ pub fn gateway_refs(gw: &crate::gateway_types::Gateway) -> (Vec<NamespacedName>,
 pub fn owned_gateway_refs(store: &ConfigStore, gateways: &[Arc<crate::gateway_types::Gateway>]) -> (HashSet<NamespacedName>, HashSet<NamespacedName>) {
     let mut secrets = HashSet::new();
     let mut config_maps = HashSet::new();
-    for gw in gateways.iter().filter(|gw| store.gateway_classes.contains_key(gw.spec.gateway_class_name.as_str())) {
+    for gw in gateways.iter().filter(|gw| store.gw.gateway_classes.contains_key(gw.spec.gateway_class_name.as_str())) {
         let (s, c) = gateway_refs(gw);
         secrets.extend(s);
         config_maps.extend(c);
@@ -639,7 +639,7 @@ mod tests {
     }
 
     fn reference(store: &ConfigStore, name: &str) {
-        store.basic_auth_policies.insert(
+        store.policies.basic_auth_policies.insert(
             key("ns", "policy"),
             BasicAuthPolicyState {
                 target: PolicyTargetKey::of("HTTPRoute", "ns", "route"),
@@ -654,7 +654,7 @@ mod tests {
     }
 
     fn value(store: &ConfigStore, name: &str) -> Option<String> {
-        store.secrets.get(&key("ns", name)).and_then(|s| s.data.get("k").cloned())
+        store.referenced.secrets.get(&key("ns", name)).and_then(|s| s.data.get("k").cloned())
     }
 
     /// The API server a watch event fetches from: counts GETs; answers from
@@ -687,7 +687,7 @@ mod tests {
     }
 
     fn retry_of(store: &ConfigStore, name: &str) -> Option<FetchRetry> {
-        store.fetch_retries.get(&("Secret", key("ns", name))).map(|r| *r)
+        store.referenced.fetch_retries.get(&("Secret", key("ns", name))).map(|r| *r)
     }
 
     /// S-2 on the cache: the Gateways and auth policies naming a Secret
@@ -739,10 +739,10 @@ mod tests {
                 Setup::Nothing => {}
                 Setup::Referenced => reference(&store, "s"),
                 Setup::Cached => {
-                    store.secrets.insert(key("ns", "s"), secret("s", "old").data());
+                    store.referenced.secrets.insert(key("ns", "s"), secret("s", "old").data());
                 }
                 Setup::Wanted => {
-                    store.wanted_data.insert(("Secret", key("ns", "s")), Wanted { asked: Instant::now(), watch_wrote: None });
+                    store.referenced.wanted_data.insert(("Secret", key("ns", "s")), Wanted { asked: Instant::now(), watch_wrote: None });
                 }
             }
             store.take_dirty();
@@ -802,7 +802,7 @@ mod tests {
     async fn a_secret_created_after_ensure_is_fetched() {
         let store = ConfigStore::new();
         ensure_with::<Secret>(&store, "ns", "s", std::future::ready(Ok(None))).await.expect("ensure");
-        assert!(store.secrets.is_empty());
+        assert!(store.referenced.secrets.is_empty());
         let cluster = Cluster::new(vec![secret("s", "v1")]);
         event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
         assert_eq!(value(&store, "s").as_deref(), Some("v1"));
@@ -815,7 +815,7 @@ mod tests {
     async fn a_failed_fetch_keeps_the_cached_copy_and_is_retried_until_it_succeeds() {
         let store = ConfigStore::new();
         reference(&store, "s");
-        store.secrets.insert(key("ns", "s"), secret("s", "good").data());
+        store.referenced.secrets.insert(key("ns", "s"), secret("s", "good").data());
         let cluster = Cluster::new(vec![secret("s", "rotated")]);
         cluster.down.store(true, Ordering::SeqCst);
         let refs = store.referenced_secrets();
@@ -835,16 +835,16 @@ mod tests {
         let handed = retry_due(&store, &refs, &cluster.fetch()).await;
         assert_eq!(handed.len(), 1, "dependents told of the rotation");
         assert_eq!(value(&store, "s").as_deref(), Some("rotated"));
-        assert!(store.fetch_retries.is_empty());
+        assert!(store.referenced.fetch_retries.is_empty());
 
         cluster.down.store(true, Ordering::SeqCst);
         event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
-        store.basic_auth_policies.clear();
-        store.secrets.clear();
+        store.policies.basic_auth_policies.clear();
+        store.referenced.secrets.clear();
         tokio::time::advance(RETRY_CAP).await;
         let gets = cluster.gets.load(Ordering::SeqCst);
         retry_due(&store, &HashSet::new(), &cluster.fetch()).await;
-        assert!(store.fetch_retries.is_empty(), "nothing needs it: retry dropped");
+        assert!(store.referenced.fetch_retries.is_empty(), "nothing needs it: retry dropped");
         assert_eq!(cluster.gets.load(Ordering::SeqCst), gets, "and not fetched");
     }
 
@@ -855,8 +855,8 @@ mod tests {
     async fn a_relist_drops_what_vanished_while_the_watch_was_down() {
         let store = ConfigStore::new();
         reference(&store, "s");
-        store.secrets.insert(key("ns", "s"), secret("s", "password").data());
-        store.secrets.insert(key("ns", "kept"), secret("kept", "x").data());
+        store.referenced.secrets.insert(key("ns", "s"), secret("s", "password").data());
+        store.referenced.secrets.insert(key("ns", "kept"), secret("kept", "x").data());
         let cluster = Cluster::new(vec![secret("kept", "x")]);
         let refs = refs_basic_auth();
         let mut relist = None;
@@ -877,7 +877,7 @@ mod tests {
     async fn a_retry_that_gets_a_404_drops_the_copy() {
         let store = ConfigStore::new();
         reference(&store, "s");
-        store.secrets.insert(key("ns", "s"), secret("s", "good").data());
+        store.referenced.secrets.insert(key("ns", "s"), secret("s", "good").data());
         let cluster = Cluster::new(vec![]);
         cluster.down.store(true, Ordering::SeqCst);
         event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
@@ -887,14 +887,14 @@ mod tests {
         let handed = retry_due(&store, &store.referenced_secrets(), &cluster.fetch()).await;
         assert_eq!(value(&store, "s"), None, "the copy is dropped");
         assert!(handed[0].metadata.deletion_timestamp.is_some(), "dependents told it is gone");
-        assert!(store.fetch_retries.is_empty());
+        assert!(store.referenced.fetch_retries.is_empty());
     }
 
     /// A reconcile's failed GET is retried by the watch like its own.
     #[tokio::test(start_paused = true)]
     async fn a_failed_ensure_is_retried_like_a_watch_fetch() {
         let store = ConfigStore::new();
-        let retry_added = store.fetch_retry_added.subscribe();
+        let retry_added = store.referenced.fetch_retry_added.subscribe();
         let failed = ensure_with::<Secret>(&store, "ns", "s", std::future::ready(Err(kube::Error::Service("api unreachable".into())))).await;
         assert!(failed.is_err(), "the reconcile sees the failure");
         assert_eq!(retry_of(&store, "s").map(|r| r.attempt), Some(1));
@@ -904,7 +904,7 @@ mod tests {
         tokio::time::advance(backoff(1)).await;
         retry_due(&store, &HashSet::new(), &cluster.fetch()).await;
         assert_eq!(value(&store, "s").as_deref(), Some("v1"), "fetched while the reconcile still wants it");
-        assert!(store.fetch_retries.is_empty());
+        assert!(store.referenced.fetch_retries.is_empty());
     }
 
     /// (c) A hung GET costs one timeout, and a round of retries takes at most
@@ -916,8 +916,8 @@ mod tests {
         let store = ConfigStore::new();
         let now = tokio::time::Instant::now();
         for (name, due) in (0..16).map(|i| (format!("hung-{i}"), now)).chain([("ok".to_string(), now - Duration::from_secs(1))]) {
-            store.wanted_data.insert(("Secret", key("ns", &name)), Wanted { asked: Instant::now(), watch_wrote: None });
-            store.fetch_retries.insert(("Secret", key("ns", &name)), FetchRetry { attempt: 1, due });
+            store.referenced.wanted_data.insert(("Secret", key("ns", &name)), Wanted { asked: Instant::now(), watch_wrote: None });
+            store.referenced.fetch_retries.insert(("Secret", key("ns", &name)), FetchRetry { attempt: 1, due });
         }
         let fetch = |_namespace: String, name: String| async move {
             if name.starts_with("hung") {
@@ -945,17 +945,17 @@ mod tests {
         let store = ConfigStore::new();
         let names: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
         for name in &names {
-            store.wanted_data.insert(("Secret", key("ns", name)), Wanted { asked: Instant::now(), watch_wrote: None });
+            store.referenced.wanted_data.insert(("Secret", key("ns", name)), Wanted { asked: Instant::now(), watch_wrote: None });
         }
         let cluster = Cluster::new(names.iter().map(|n| secret(n, "v")).collect());
         let batch = names.iter().map(|n| Ok(watcher::Event::Apply(meta::<Secret>(n)))).collect();
         let changed = on_batch(&store, &refs_basic_auth(), &mut None, batch, &cluster.fetch()).await;
         assert_eq!(changed.len(), FETCH_CONCURRENCY);
-        assert_eq!(store.fetch_retries.len(), 2, "the rest are queued");
+        assert_eq!(store.referenced.fetch_retries.len(), 2, "the rest are queued");
         assert_eq!(next_retry::<Secret>(&store), Some(tokio::time::Instant::now()), "due now");
         retry_due(&store, &HashSet::new(), &cluster.fetch()).await;
-        assert_eq!(store.secrets.len(), 10);
-        assert!(store.fetch_retries.is_empty());
+        assert_eq!(store.referenced.secrets.len(), 10);
+        assert!(store.referenced.fetch_retries.is_empty());
     }
 
     /// (b) A BackendTLSPolicy whose CA data is dropped loses its PEM: the
@@ -964,7 +964,7 @@ mod tests {
     fn a_dropped_ca_clears_the_policy_pem() {
         use k8s_openapi::api::core::v1::ConfigMap;
         let store = ConfigStore::new();
-        store.config_maps.insert(key("ns", "ca"), SecretState { data: [("ca.crt".to_string(), "PEM".to_string())].into() });
+        store.referenced.config_maps.insert(key("ns", "ca"), SecretState { data: [("ca.crt".to_string(), "PEM".to_string())].into() });
         let policy = |ca: &str| crate::store::BackendTLSPolicyState {
             target: PolicyTargetKey::of("Service", "ns", "api"),
             ca_cert_pem: "PEM".into(),
@@ -975,14 +975,14 @@ mod tests {
             creation_timestamp: None,
             accepted: true,
         };
-        store.backend_tls_policies.insert(key("ns", "uses-ca"), policy("ca"));
-        store.backend_tls_policies.insert(key("ns", "other"), policy("other-ca"));
+        store.policies.backend_tls_policies.insert(key("ns", "uses-ca"), policy("ca"));
+        store.policies.backend_tls_policies.insert(key("ns", "other"), policy("other-ca"));
         store.take_dirty();
         let (names, _writer) = reflector::store::<PartialObjectMeta<ConfigMap>>();
         let watched = Watched::<ConfigMap> { names, refs: Arc::new(|_| HashSet::new()) };
         assert_eq!(watched.prune_unreferenced(&store), 1);
-        assert_eq!(store.backend_tls_policies.get(&key("ns", "uses-ca")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some(""));
-        assert_eq!(store.backend_tls_policies.get(&key("ns", "other")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some("PEM"));
+        assert_eq!(store.policies.backend_tls_policies.get(&key("ns", "uses-ca")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some(""));
+        assert_eq!(store.policies.backend_tls_policies.get(&key("ns", "other")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some("PEM"));
         assert!(store.take_dirty(), "a compile follows");
     }
 
@@ -1013,18 +1013,18 @@ mod tests {
     fn prune_drops_data_nothing_references_or_wants() {
         let store = ConfigStore::new();
         for name in ["referenced", "wanted", "stale-want", "orphan"] {
-            store.secrets.insert(key("ns", name), secret(name, "x").data());
+            store.referenced.secrets.insert(key("ns", name), secret(name, "x").data());
         }
         reference(&store, "referenced");
-        store.wanted_data.insert(("Secret", key("ns", "wanted")), Wanted { asked: Instant::now(), watch_wrote: None });
-        store.wanted_data.insert(("Secret", key("ns", "stale-want")), Wanted { asked: Instant::now() - WANTED_GRACE, watch_wrote: None });
+        store.referenced.wanted_data.insert(("Secret", key("ns", "wanted")), Wanted { asked: Instant::now(), watch_wrote: None });
+        store.referenced.wanted_data.insert(("Secret", key("ns", "stale-want")), Wanted { asked: Instant::now() - WANTED_GRACE, watch_wrote: None });
         let (names, _writer) = reflector::store::<PartialObjectMeta<Secret>>();
         let watched = Watched::<Secret> { names, refs: refs_basic_auth() };
         assert_eq!(watched.prune_unreferenced(&store), 2);
-        let mut left: Vec<String> = store.secrets.iter().map(|e| e.key().name.clone()).collect();
+        let mut left: Vec<String> = store.referenced.secrets.iter().map(|e| e.key().name.clone()).collect();
         left.sort();
         assert_eq!(left, ["referenced", "wanted"]);
-        assert!(!store.wanted_data.contains_key(&("Secret", key("ns", "stale-want"))));
+        assert!(!store.referenced.wanted_data.contains_key(&("Secret", key("ns", "stale-want"))));
     }
 
     /// An `ensure` that lands between the prune choosing an entry and removing
@@ -1032,7 +1032,7 @@ mod tests {
     #[tokio::test]
     async fn prune_racing_ensure_keeps_the_entry() {
         let store = ConfigStore::new();
-        store.secrets.insert(key("ns", "s"), secret("s", "x").data());
+        store.referenced.secrets.insert(key("ns", "s"), secret("s", "x").data());
         let (names, _writer) = reflector::store::<PartialObjectMeta<Secret>>();
         let watched = Watched::<Secret> { names, refs: refs_basic_auth() };
         let refs = store.referenced_secrets();
@@ -1049,7 +1049,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_dependent_queue_backlogs_instead_of_blocking() {
         let store = ConfigStore::new();
-        store.secrets.insert(key("ns", "b"), secret("b", "x").data());
+        store.referenced.secrets.insert(key("ns", "b"), secret("b", "x").data());
         let (tx, mut rx) = mpsc::channel::<Secret>(1);
         let mut dependent = Dependent { tx, backlog: HashSet::new() };
         dependent.offer(secret("a", "x"));
@@ -1073,7 +1073,7 @@ mod tests {
             writer.apply_watcher_event(&watcher::Event::Apply(meta::<Secret>(name)));
         }
         reference(&store, "a");
-        store.secrets.insert(key("ns", "a"), secret("a", "x").data());
+        store.referenced.secrets.insert(key("ns", "a"), secret("a", "x").data());
         let watched = Watched::<Secret> { names, refs: refs_basic_auth() };
         let out = watched.render_metrics(&store);
         assert!(out.contains("\nportus_controller_secrets_cached 1\n"), "{out}");
@@ -1109,7 +1109,7 @@ mod tests {
     #[test]
     fn only_gateways_of_owned_classes_reference() {
         let store = ConfigStore::new();
-        store.gateway_classes.insert("portus".into(), crate::store::GatewayClassState { accepted: true, generation: 1, parameters: None });
+        store.gw.gateway_classes.insert("portus".into(), crate::store::GatewayClassState { accepted: true, generation: 1, parameters: None });
         let gateways = [Arc::new(gateway("portus")), Arc::new(gateway("other"))];
         let (secrets, config_maps) = owned_gateway_refs(&store, &gateways[1..]);
         assert!(secrets.is_empty() && config_maps.is_empty(), "other class");
@@ -1131,9 +1131,9 @@ mod tests {
         }))
         .expect("policy");
         let policies = [Arc::new(policy)];
-        store.service_port_map.insert(ServiceKey { namespace: "apps".into(), name: "api".into(), port: 443 }, 8443);
+        store.services.service_port_map.insert(ServiceKey { namespace: "apps".into(), name: "api".into(), port: 443 }, 8443);
         assert!(backend_tls_ca_refs(&store, &policies).is_empty(), "no route sends to the Service");
-        store.http_routes.insert(
+        store.routes.http_routes.insert(
             key("apps", "web"),
             HTTPRouteState {
                 namespace: "apps".into(),

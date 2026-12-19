@@ -159,9 +159,9 @@ pub async fn wait_listed<E>(kinds: Vec<ListWait<'_, E>>, report_every: Duration,
 /// (still catching up, or refusing it).
 fn dataplanes_behind(store: &ConfigStore) -> usize {
     store
-        .data_plane_applied
+        .compiled.data_plane_applied
         .iter()
-        .filter(|e| store.compiled_gateway_fingerprints.get(&e.gateway).is_none_or(|fp| *fp != e.fingerprint))
+        .filter(|e| store.compiled.compiled_gateway_fingerprints.get(&e.gateway).is_none_or(|fp| *fp != e.fingerprint))
         .count()
 }
 
@@ -323,9 +323,9 @@ mod tests {
     fn dataplanes_behind_counts_those_not_on_their_gateways_slice() {
         let store = ConfigStore::new();
         let gw = |name: &str| NamespacedName { namespace: "ns".into(), name: name.into() };
-        store.compiled_gateway_fingerprints.insert(gw("a"), 0xa);
+        store.compiled.compiled_gateway_fingerprints.insert(gw("a"), 0xa);
         for (node, gateway, fingerprint) in [("current", "a", 0xa), ("behind", "a", 0x1), ("no-slice", "b", 0xb)] {
-            store.data_plane_applied.insert((gw(gateway), node.into()), AppliedState { gateway: gw(gateway), fingerprint });
+            store.compiled.data_plane_applied.insert((gw(gateway), node.into()), AppliedState { gateway: gw(gateway), fingerprint });
         }
         assert_eq!(dataplanes_behind(&store), 2);
     }

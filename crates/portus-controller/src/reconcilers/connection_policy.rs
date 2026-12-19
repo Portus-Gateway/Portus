@@ -53,11 +53,11 @@ pub fn reconcile_inner(
         accepted: true,
     };
 
-    store.connection_policies.insert(my_key.clone(), state);
-    resolve_conflicts(&my_key, &target, &store.connection_policies);
+    store.policies.connection_policies.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.connection_policies);
 
     let accepted = store
-        .connection_policies
+        .policies.connection_policies
         .get(&my_key)
         .map(|s| s.accepted)
         .unwrap_or(false);
@@ -75,7 +75,7 @@ pub fn reconcile_inner(
             generation,
         ));
     } else {
-        let winner_msg = find_winner_key(&target, &my_key, &store.connection_policies)
+        let winner_msg = find_winner_key(&target, &my_key, &store.policies.connection_policies)
             .map(|k| format!("Older ConnectionPolicy {} takes precedence", k))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         conditions.push(status::build_condition(
@@ -98,7 +98,7 @@ pub async fn reconcile_connection_policy(
 ) -> Result<Action, ReconcileError> {
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.connection_policies,
+        &ctx.store.policies.connection_policies,
         "ConnectionPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
