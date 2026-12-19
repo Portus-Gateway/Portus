@@ -1175,13 +1175,18 @@ fn oldest_first(a: &Option<Time>, b: &Option<Time>) -> std::cmp::Ordering {
 }
 
 /// Gateway API precedence across routes: of rules with identical matches,
-/// the oldest route's wins, then the first by namespace/name. Routes compile
-/// in this order and the dataplane's stable sort keeps it among equals.
+/// the oldest route's wins, then the first by the string
+/// "{namespace}/{name}" (not the (namespace, name) pair: "team-b/y" comes
+/// before "team/x"). Routes compile in this order and the dataplane's stable
+/// sort keeps it among equals.
 fn route_precedence(
     (a_created, a): (&Option<Time>, &NamespacedName),
     (b_created, b): (&Option<Time>, &NamespacedName),
 ) -> std::cmp::Ordering {
-    oldest_first(a_created, b_created).then_with(|| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)))
+    fn joined(k: &NamespacedName) -> impl Iterator<Item = u8> + '_ {
+        k.namespace.bytes().chain(*b"/").chain(k.name.bytes())
+    }
+    oldest_first(a_created, b_created).then_with(|| joined(a).cmp(joined(b)))
 }
 
 /// Every key set `routes` and `listeners` verify tokens with, each once,
@@ -1967,7 +1972,7 @@ fn ai_routes_as_http_routes(store: &ConfigStore) -> Vec<(NamespacedName, HTTPRou
                     parent_refs: ar.parent_refs,
                     rules,
                     generation: ar.generation,
-                    creation_timestamp: None,
+                    creation_timestamp: ar.creation_timestamp,
                 },
             )
         })
@@ -2090,9 +2095,11 @@ fn compile_http_rule(
     portus_types::lower::lower_rule(&lowered, default_host, listener)
 }
 
-/// Compute an order-independent fingerprint for a CompiledConfig.
-/// Uses wrapping-add of per-element proto-encoded hashes so DashMap iteration
-/// order doesn't matter. Each hash is seeded by its field's proto number, so the
+/// Compute a fingerprint for a CompiledConfig.
+/// Routes are hashed in order: of two identical matches the earlier route
+/// serves (R-65), so a reorder is a change the data planes must receive.
+/// Every other field is order-independent (wrapping add of per-element
+/// proto-encoded hashes) so DashMap iteration order doesn't matter. Each hash is seeded by its field's proto number, so the
 /// same element in two fields of one type (a TCP and a UDP route) differs.
 /// The destructuring lists every field: one added to the proto without being
 /// fingerprinted here fails to compile, and a missed field is a config change
@@ -2106,6 +2113,15 @@ pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
         let mut h = DefaultHasher::new();
         field.hash(&mut h);
         bytes.hash(&mut h);
+        h.finish()
+    }
+
+    fn ordered<M: Message>(field: u32, items: &[M]) -> u64 {
+        let mut h = DefaultHasher::new();
+        field.hash(&mut h);
+        for m in items {
+            m.encode_to_vec().hash(&mut h);
+        }
         h.finish()
     }
 
@@ -2131,10 +2147,9 @@ pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
         // fingerprint: it never changes the content.
         ledger_grant: _,
     } = config;
-    // Order-independent: wrapping add of individual hashes.
     [
         hash_bytes(1, schema_version.as_bytes()),
-        sum(3, routes),
+        ordered(3, routes),
         sum(4, backends),
         sum(5, listeners),
         sum(7, tls_passthrough_routes),
@@ -2433,6 +2448,7 @@ mod tests {
                 jwt: Some(AIJwtState { issuer: String::new(), identity_provider: Some(idp.clone()), audience: "https://mcp.example.com/mcp".into(), tenant_claim: "groups".into(), tools_claim: Some("scope".into()), tools_any: false, scopes: "openid mcp".into(), groups_claim: "groups".into(), tools_by_group: vec![] }),
                 on_behalf_of: None,
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         let issuer = |c: &CompiledConfig| c.routes.iter().find(|r| r.host == "mcp.example.com").and_then(|r| r.ai_jwt.as_ref()).map(|j| j.issuer.clone());
@@ -2581,6 +2597,7 @@ mod tests {
                 jwt: Some(crate::store::AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: "portus".into(), tenant_claim: "groups".into(), tools_claim: Some("scope".into()), tools_any: false, scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: vec![("eng".into(), vec!["github.*".into()])] }),
                 on_behalf_of: Some(crate::store::AIOnBehalfOfState { header: "x-portus-on-behalf-of".into(), trusted_keys: vec!["default/hub".into()] }),
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2649,6 +2666,7 @@ mod tests {
                 jwt: None,
                 on_behalf_of: None,
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2791,6 +2809,7 @@ mod tests {
                     jwt: None,
                     on_behalf_of: None,
                     generation: 1,
+                    creation_timestamp: None,
                 },
             );
         }
@@ -9663,6 +9682,69 @@ mod tests {
                 .collect();
             assert_eq!(order, expected, "{host}");
         }
+    }
+
+    /// R-65: routes of equal age go in the order of the string
+    /// "{namespace}/{name}", which differs from the (namespace, name) tuple
+    /// order: "team-b/y" < "team/x" ('-' sorts before '/') though
+    /// "team" < "team-b".
+    #[test]
+    fn equal_ages_order_by_the_namespace_name_string() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+        let created = Some(Time(k8s_openapi::jiff::Timestamp::from_second(1_000).unwrap()));
+        let store = empty_store();
+        store.gw.gateways.insert(nn("infra", "gw"), make_gateway("gw", "infra", vec![listener("http", "HTTP", 80, None, "All")]));
+        for (ns, name) in [("team", "x"), ("team-b", "y")] {
+            store.routes.http.insert(nn(ns, name), HTTPRouteState {
+                namespace: ns.into(),
+                hostnames: vec!["same.example.com".into()],
+                parent_refs: vec![gateway_parent("infra", "gw", None)],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![HTTPRouteMatchState { path: Some(("/".into(), "Prefix".into())), headers: vec![], method: None, query_params: vec![] }],
+                    filters: vec![],
+                    backend_refs: vec![BackendRefState { namespace: ns.into(), name: name.into(), port: 80, weight: 1, filters: vec![] }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+                creation_timestamp: created.clone(),
+            });
+        }
+        let config = compile_config(&store);
+        let order: Vec<&str> = config.routes.iter().map(|r| r.service_name.as_str()).collect();
+        assert_eq!(order, ["team-b/y", "team/x"]);
+    }
+
+    /// R-65: an AIRoute competes with HTTPRoutes by its own age.
+    #[test]
+    fn an_airoute_keeps_its_creation_timestamp() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+        let created = Some(Time(k8s_openapi::jiff::Timestamp::from_second(1_000).unwrap()));
+        let store = empty_store();
+        store.ai.routes.insert(nn("default", "llm"), AIRouteState {
+            namespace: "default".into(),
+            hostnames: vec![],
+            parent_refs: vec![],
+            rules: vec![],
+            api_keys: false,
+            jwt: None,
+            on_behalf_of: None,
+            generation: 1,
+            creation_timestamp: created.clone(),
+        });
+        let routes = ai_routes_as_http_routes(&store);
+        assert_eq!(routes.iter().map(|(_, r)| r.creation_timestamp.clone()).collect::<Vec<_>>(), vec![created]);
+    }
+
+    /// R-65: route order decides which of two identical matches serves, so
+    /// a config that only reorders its routes is a different config.
+    #[test]
+    fn reordering_routes_changes_the_fingerprint() {
+        let route = |name: &str| RouteConfig { host: "same.example.com".into(), service_name: name.into(), ..Default::default() };
+        let config = |names: [&str; 2]| CompiledConfig { routes: names.map(route).to_vec(), ..Default::default() };
+        assert_eq!(config_fingerprint(&config(["a", "b"])), config_fingerprint(&config(["a", "b"])));
+        assert_ne!(config_fingerprint(&config(["a", "b"])), config_fingerprint(&config(["b", "a"])));
     }
 
     /// R-44: standalone mode and the controller lower a rule the same way.

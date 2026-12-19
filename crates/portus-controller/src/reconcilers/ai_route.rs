@@ -327,6 +327,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         jwt,
         on_behalf_of,
         generation,
+        creation_timestamp: route.metadata.creation_timestamp.clone(),
     };
 
     let reject = state.parent_refs.iter().find_map(|p| p.reject_reason.clone());

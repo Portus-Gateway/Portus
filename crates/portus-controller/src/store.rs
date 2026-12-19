@@ -911,6 +911,9 @@ pub struct AIRouteState {
     /// `auth.onBehalfOf`: header (lower-case) and the keys believed.
     pub on_behalf_of: Option<AIOnBehalfOfState>,
     pub generation: i64,
+    /// As for [`HTTPRouteState::creation_timestamp`]: an AIRoute competes
+    /// with HTTPRoutes for identical matches.
+    pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

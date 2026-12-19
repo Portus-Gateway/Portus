@@ -6195,23 +6195,53 @@ fn insert_http_route_multi_parent(
         assert_eq!(cc.key_pem, "CLIENT-KEY");
     }
 
-    /// R-65: of two routes with identical matches the older one serves,
-    /// whichever the store yields first. Each round is a fresh store, so a
+    /// R-65: of routes with identical matches the oldest serves, then the
+    /// first by the string "{namespace}/{name}"; a route with no timestamp
+    /// loses to every timestamped one. Each round is a fresh store, so a
     /// fresh hash seed and iteration order.
     #[test]
     fn identical_matches_the_older_route_serves() {
         use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
-        for _ in 0..16 {
-            let store = empty_store();
-            let parent = setup_gateway_no_hostname(&store, "default", "gw");
-            for (name, created) in [("newer", 2_000), ("older", 1_000)] {
-                insert_simple_http_route(&store, "default", name, parent.clone(), &["same.example.com"], "/", name, 80);
-                store.routes.http.get_mut(&NamespacedName { namespace: "default".into(), name: name.into() }).unwrap().creation_timestamp =
-                    Some(Time(k8s_openapi::jiff::Timestamp::from_second(created).unwrap()));
+        let at = |s: i64| Some(Time(k8s_openapi::jiff::Timestamp::from_second(s).unwrap()));
+        type Routes = &'static [(&'static str, &'static str, Option<i64>)];
+        // (case, gRPC?, (namespace, name, created)..., route that serves)
+        let cases: &[(&str, bool, Routes, &str)] = &[
+            ("older HTTPRoute", false, &[("default", "newer", Some(2_000)), ("default", "older", Some(1_000))], "default/older"),
+            // By the tuple ("team" < "team-b") team/x would win; by the
+            // string "team-b/y" < "team/x" ('-' sorts before '/').
+            ("tie on the namespace/name string", false, &[("team", "x", Some(1_000)), ("team-b", "y", Some(1_000))], "team-b/y"),
+            ("no timestamp loses", false, &[("default", "a-untimed", None), ("default", "z-timed", Some(1_000))], "default/z-timed"),
+            ("older GRPCRoute", true, &[("default", "newer", Some(2_000)), ("default", "older", Some(1_000))], "default/older"),
+        ];
+        let method_path = "/svc.Echo/Ping";
+        for (case, grpc, routes, want) in cases {
+            for _ in 0..16 {
+                let store = empty_store();
+                store.gw.gateways.insert(nn("infra", "gw"), make_gateway("gw", "infra", vec![listener("http", "HTTP", 80, None, "All")]));
+                let parent = gateway_parent("infra", "gw", None);
+                for (ns, name, created) in routes.iter() {
+                    let backend = BackendRefState { namespace: ns.to_string(), name: name.to_string(), port: 80, weight: 1, filters: vec![] };
+                    if *grpc {
+                        store.routes.grpc.insert(nn(ns, name), GRPCRouteState {
+                            namespace: ns.to_string(),
+                            hostnames: vec!["same.example.com".into()],
+                            parent_refs: vec![parent.clone()],
+                            rules: vec![GRPCRouteRuleState {
+                                matches: vec![GRPCRouteMatchState { service: Some("svc.Echo".into()), method: None, match_type: "Exact".into(), headers: vec![] }],
+                                backend_refs: vec![backend],
+                            }],
+                            generation: 1,
+                            creation_timestamp: created.and_then(at),
+                        });
+                    } else {
+                        insert_simple_http_route(&store, ns, name, parent.clone(), &["same.example.com"], "/", name, 80);
+                        store.routes.http.get_mut(&nn(ns, name)).unwrap().creation_timestamp = created.and_then(at);
+                    }
+                }
+                let config = compile_config(&store);
+                let m = match_request(&config, "same.example.com", method_path, "POST", &[]).expect("route");
+                assert_eq!(m.service_name(), *want, "{case}");
             }
-            let config = compile_config(&store);
-            let m = match_request(&config, "same.example.com", "/", "GET", &[]).expect("route");
-            assert_eq!(m.service_name(), "default/older");
         }
     }
 }
