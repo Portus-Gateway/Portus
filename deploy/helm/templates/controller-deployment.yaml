@@ -148,3 +148,31 @@ spec:
           secret:
             secretName: {{ include "portus-gateway.grpcTlsSecretName" . }}
       {{- end }}
+      {{- if gt (int .Values.controller.replicas) 1 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "portus-gateway.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: controller
+      {{- end }}
+{{- if gt (int .Values.controller.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "portus-gateway.fullname" . }}-controller
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "portus-gateway.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+{{- end }}
