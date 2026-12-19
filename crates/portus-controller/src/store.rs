@@ -40,6 +40,11 @@ pub struct ConfigStore {
     pub ext_auth_policies: DashMap<NamespacedName, ExtAuthPolicyState>,
     /// RequestFilters: the targets of listener filters' `extensionRef`.
     pub request_filters: DashMap<NamespacedName, RequestFilterState>,
+    /// GatewayParameters: a spec that passed validation, or why it did not.
+    pub gateway_parameters: DashMap<NamespacedName, Result<crate::policy_types::GatewayParametersSpec, String>>,
+    /// Whether the GatewayParameters cache has listed every object: see
+    /// `reconcilers::gateway_parameters::SyncState`.
+    pub gateway_parameters_sync: std::sync::atomic::AtomicU8,
     /// IdentityProviders, as portus-idp is to serve them.
     pub identity_providers: DashMap<NamespacedName, IdentityProviderState>,
     /// OIDCClients that are registered with an IdentityProvider.
@@ -164,6 +169,8 @@ pub enum Event {
     Service(NamespacedName),
     /// A RequestFilter changed or was removed.
     RequestFilter(NamespacedName),
+    /// A GatewayParameters changed or was removed; the Gateways using it re-run.
+    GatewayParameters(NamespacedName),
     /// An IdentityProvider changed or was removed; its OIDCClients re-run.
     IdentityProvider(NamespacedName),
     /// A Namespace's labels changed or the Namespace was removed.
@@ -247,6 +254,8 @@ impl ConfigStore {
             jwt_auth_policies: DashMap::new(),
             ext_auth_policies: DashMap::new(),
             request_filters: DashMap::new(),
+            gateway_parameters: DashMap::new(),
+            gateway_parameters_sync: std::sync::atomic::AtomicU8::new(0),
             identity_providers: DashMap::new(),
             oidc_clients: DashMap::new(),
             agents: DashMap::new(),
@@ -821,6 +830,9 @@ impl fmt::Display for NamespacedName {
 pub struct GatewayClassState {
     pub accepted: bool,
     pub generation: i64,
+    /// The GatewayParameters `parametersRef` names, or why it names none we
+    /// can use. None without a `parametersRef`.
+    pub parameters: Option<Result<NamespacedName, String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1496,14 +1508,14 @@ mod tests {
         let store = ConfigStore::new();
         assert!(store.take_dirty(), "starts dirty so the first compile happens");
         let key = NamespacedName { namespace: "ns".into(), name: "gc".into() };
-        let state = GatewayClassState { accepted: true, generation: 1 };
+        let state = GatewayClassState { accepted: true, generation: 1, parameters: None };
         assert!(store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(store.take_dirty());
         // Same value again: nothing written, compiler left alone.
         assert!(!store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(!store.take_dirty());
         // A different value is a change.
-        assert!(store.insert_and_notify(&store.gateway_classes, key.name, GatewayClassState { accepted: true, generation: 2 }));
+        assert!(store.insert_and_notify(&store.gateway_classes, key.name, GatewayClassState { accepted: true, generation: 2, parameters: None }));
         assert!(store.take_dirty());
     }
 
@@ -1605,6 +1617,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                parameters: None,
             },
         );
         assert_eq!(store.gateway_classes.len(), 1);

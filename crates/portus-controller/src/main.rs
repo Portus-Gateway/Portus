@@ -29,8 +29,8 @@ use crate::ai_types::{AIProvider, AIRoute, AIUsagePolicy};
 use crate::gateway_types::{GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute, UDPRoute};
 use crate::policy_types::{
     APIKeyAuthPolicy, BasicAuthPolicy, CircuitBreakerPolicy, ConnectionPolicy,
-    ExtAuthPolicy, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RequestBodySizeLimitPolicy, RequestFilter,
-    TrafficPolicy,
+    ExtAuthPolicy, GatewayParameters, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RequestBodySizeLimitPolicy,
+    RequestFilter, TrafficPolicy,
 };
 use crate::gateway_types::BackendTLSPolicy;
 use crate::reconcilers::backend_tls_policy::reconcile_backend_tls_policy;
@@ -153,9 +153,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the dependency is a Kubernetes object we do not otherwise reconcile in
     // order (ConfigMap, the dataplane's EndpointSlice), wrapped in
     // `cache_then` so the cache is written before the dependent runs.
+    // GatewayClass: re-run when the GatewayParameters its parametersRef names changes.
+    let gc_ctrl = spec_controller::<GatewayClass>(&client);
+    let gc_event_reader = gc_ctrl.store();
+    let gc_ctrl = gc_ctrl.reconcile_on(on_events(&ctx.store, gc_event_reader, |event, reader| match event {
+        Event::GatewayParameters(key) => reader
+            .state()
+            .iter()
+            .filter(|gc| reconcilers::gateway_parameters::class_uses(gc, key))
+            .map(|gc| ObjectRef::from_obj(gc.as_ref()))
+            .collect(),
+        _ => Vec::new(),
+    }));
     let gc_reader = spawn(
         "GatewayClass",
-        spec_controller::<GatewayClass>(&client),
+        gc_ctrl,
         reconcile_gateway_class,
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, _ns: Option<&str>, name: &str| reconcilers::gateway_class::forget(store, name))),
@@ -331,6 +343,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::request_filter::forget(store, ns.unwrap_or_default(), name))),
     );
+    // GatewayParameters: their Gateways re-run through Event::GatewayParameters.
+    let gp_reader = spawn(
+        "GatewayParameters",
+        controller::<GatewayParameters>(&client),
+        reconcilers::gateway_parameters::reconcile_gateway_parameters,
+        ctx.clone(),
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::gateway_parameters::forget(store, ns.unwrap_or_default(), name))),
+    );
+    tokio::spawn(reconcilers::gateway_parameters::mark_synced(
+        ctx.store.clone(),
+        gp_reader.clone(),
+        reconcilers::gateway_parameters::SYNC_DEADLINE,
+    ));
     // Portus as an OpenID provider: IdentityProviders (keys, issuer route)
     // and the OIDCClients registered with them; OIDCClients re-run when
     // their IdentityProvider changes. bundle_loop hands portus-idp the result.
@@ -478,6 +503,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             jwt_auth_policies: jwt_reader,
             ext_auth_policies: eap_reader,
             request_filters: rf_reader,
+            gateway_parameters: gp_reader,
             identity_providers: idp_reader,
             oidc_clients: oc_reader,
             agents: ag_reader,
@@ -656,6 +682,7 @@ struct PruneReaders {
     jwt_auth_policies: kube::runtime::reflector::Store<JWTAuthPolicy>,
     ext_auth_policies: kube::runtime::reflector::Store<ExtAuthPolicy>,
     request_filters: kube::runtime::reflector::Store<RequestFilter>,
+    gateway_parameters: kube::runtime::reflector::Store<GatewayParameters>,
     identity_providers: kube::runtime::reflector::Store<crate::idp_types::IdentityProvider>,
     oidc_clients: kube::runtime::reflector::Store<crate::idp_types::OIDCClient>,
     agents: kube::runtime::reflector::Store<crate::idp_types::Agent>,
@@ -840,6 +867,15 @@ impl PruneReaders {
         pruned += prune_map(&store.jwt_auth_policies, &live_names(&self.jwt_auth_policies), "JWTAuthPolicy");
         pruned += prune_map(&store.ext_auth_policies, &live_names(&self.ext_auth_policies), "ExtAuthPolicy");
         pruned += prune_map(&store.request_filters, &live_names(&self.request_filters), "RequestFilter");
+        // Not awaited with the rest: the kind may be unlistable (see
+        // `gateway_parameters::mark_synced`), which must not stop pruning.
+        if reconcilers::gateway_parameters::sync_state(store) == reconcilers::gateway_parameters::SyncState::Synced {
+            let live_params = live_names(&self.gateway_parameters);
+            let stale_params: Vec<_> = store.gateway_parameters.iter().map(|e| e.key().clone()).filter(|k| !live_params.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+            for k in stale_params {
+                pruned += usize::from(reconcilers::gateway_parameters::forget(store, &k.namespace, &k.name));
+            }
+        }
         // These two clean up after themselves (issuer keys, portus-idp's config).
         let live_idps = live_names(&self.identity_providers);
         let stale_idps: Vec<_> = store.identity_providers.iter().map(|e| e.key().clone()).filter(|k| !live_idps.contains(&(k.namespace.clone(), k.name.clone()))).collect();
