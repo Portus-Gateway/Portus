@@ -296,7 +296,7 @@ The dataplane exposes Prometheus metrics on port 9090 (configurable via `datapla
 | `proxy_request_duration_seconds` | Histogram | `host`, `protocol` | Request latency. Buckets: 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 5s, 30s |
 | `proxy_routes_loaded` | Gauge | -- | Number of routes in the current route map |
 | `proxy_endpoints_loaded` | Gauge | `service` | Number of endpoints per backend service |
-| `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config applied despite a failed validation check) |
+| `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config refused: it failed critical validation or has another schema major; the data plane keeps its last good config and reports the refusal to the controller) |
 | `proxy_tls_cert_expiry_seconds` | Gauge | -- | TLS certificate expiry as unix timestamp |
 | `proxy_upstream_connect_errors_total` | Counter | `service` | Upstream connection failures per service |
 | `proxy_rate_limit_rejected_total` | Counter | `host` | Rate limit rejections; the `host` label carries the route's backend service, matching `proxy_requests_total` |
@@ -316,6 +316,44 @@ The two most important operational metrics are `grpc_stream_connected` and `conf
 With the AI gateway on, also alert on `proxy_ledger_connected{stream="keys"} == 0` and on a growing `proxy_ledger_pending_records`. A ledger outage does not fail requests (usage is buffered, then the oldest is dropped and counted in `proxy_ledger_records_discarded_total`), so the metrics are where it shows. Keys issued while the ledger is unreachable do not reach the data plane.
 
 `proxy_tls_cert_expiry_seconds` is useful for certificate rotation monitoring. The dataplane hot-reloads TLS certs without restart -- the controller pushes new certs over the gRPC stream and the dataplane swaps them atomically via `ArcSwap`. But if the controller isn't sending updated certs, this metric will tell you how much time you have.
+
+### Controller probes and metrics
+
+The controller serves `/healthz`, `/readyz` and `/metrics` on port 8082 from the moment it starts, before leader election, and its Service exposes the port as `metrics`.
+
+- **`/readyz`** is 200 only on the leader, once every watched kind has listed and the first config has been compiled. A standby stays unready, so the controller Service sends the data planes only to the leader; `controller.replicas: 2` gives a warm standby that takes over within the 15 s Lease.
+- **`/healthz`** is 503 when a compile cycle has run for 60 s (a stalled compile loop); the kubelet then restarts the pod.
+- **`/metrics`** has per-kind reconcile counters and durations, minted-credential state and `portus_dataplanes_behind`: the data planes not running their Gateway's current config, because they are still catching up or because they refused it (`refused config` in the data plane's log, `refused config fingerprint` in the controller's).
+
+The data plane refuses a config that fails critical validation (a listener or backend on port 0, a duplicate route key, a route with paths and no host) or whose `schema_version` has another major. It keeps serving the last good config, counts the refusal in `proxy_watcher_errors_total{watcher="config_validation"}` and reports it to the controller. A different minor is logged and applied. The controller refuses a config stream from a data plane that sends no schema version or another major.
+
+### Prometheus Operator
+
+```yaml
+monitoring:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack  # whatever your Prometheus selects on
+  prometheusRule:
+    enabled: true
+```
+
+`serviceMonitor` installs ServiceMonitors for the controller, the ledger (with `aiGateway.enabled`) and portus-idp (with `idp.enabled`), and a PodMonitor for the dataplane pods of every Gateway, in any namespace. `prometheusRule` installs these alerts:
+
+| Alert | Fires when |
+|-------|------------|
+| `PortusDataplaneConfigStreamDown` | `grpc_stream_connected` is 0 for 5 min. The data plane keeps serving its last config; no changes reach it. |
+| `PortusDataplaneConfigBehind` | `portus_dataplanes_behind` is above 0 for 10 min: a data plane is not running its Gateway's current config. |
+| `PortusLedgerRecordsDropped` | `proxy_ledger_records_discarded_total` grew in the last 10 min. |
+| `PortusIdpRefreshTokenReuse` | `portus_idp_refreshes_total{result="reused"}` grew in the last 10 min: a refresh token was used twice and its family revoked. |
+| `PortusCertificateExpiringSoon` | `portus_cert_expiry_timestamp_seconds` is less than 7 days away. |
+
+Both need the `monitoring.coreos.com` CRDs in the cluster.
+
+### Logs
+
+Every binary (controller, dataplane, ledger, portus-idp) writes one JSON object per line to stderr when `LOG_FORMAT=json`, and plain text otherwise. The chart sets `logFormat: json` by default and passes it to every pod, the dataplanes included; `logFormat: text` switches back. The controller, ledger and portus-idp write `ts`, `level`, `target` and `msg`; the dataplane writes `timestamp`, `level`, `target` and `fields.message`. Levels come from `RUST_LOG`: `controller.logLevel` for the controller and portus-idp, `dataplane.logLevel` for the dataplanes and `aiGateway.ledger.logLevel` for the ledger.
 
 ### Tracing
 

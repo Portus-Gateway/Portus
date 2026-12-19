@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Prometheus Operator objects, off by default: `monitoring.serviceMonitor.enabled` installs ServiceMonitors for the controller, the ledger and portus-idp and a PodMonitor for every Gateway's dataplane pods; `monitoring.prometheusRule.enabled` installs alerts for a dataplane config stream down for 5 min, a dataplane behind its Gateway's config for 10 min, dropped ledger records, IdP refresh-token reuse and a certificate expiring within 7 days. The controller Service exposes port 8082 as `metrics`, and the controller's `/metrics` adds `portus_dataplanes_behind`.
+- JSON logs: every binary writes one JSON object per line when `LOG_FORMAT=json`. The chart's `logFormat` (default `json`) sets it on every pod, the dataplanes included. `aiGateway.ledger.logLevel` sets the ledger's level (it followed `controller.logLevel`).
+
+### Changed
+- The controller answers its probes from start, before leader election. `/readyz` is 503 on a standby and on the leader until every watched kind has listed and the first config is compiled, so with `controller.replicas: 2` the standby stays Running and unready and the data planes connect to the leader. `/healthz` is 503 once a compile cycle has run for 60 s. Before, `/readyz` and `/healthz` always answered 200 once bound, and a second replica, which never bound them, was restarted by its liveness probe for ever.
+- The controller compiles nothing until every watched kind has listed, so a restart no longer sends the data planes a config built from half-filled caches.
+- A data plane refuses a config that fails critical validation or carries another schema major: it keeps serving the last good config, counts the refusal in `proxy_watcher_errors_total{watcher="config_validation"}` and reports it to the controller, which logs it. Before, it applied the config anyway. A route with no backend (a rule whose backends are all invalid, answered with 500) is no longer counted as a validation failure.
+- The config schema is 1.1.0. A data plane logs a config of another minor and applies it.
+- **Breaking (config stream API):** the controller refuses a config stream whose `schema_version` is empty, as well as one of another major, and `ConfigRequest.last_applied_version` is removed (field 5 reserved; `last_applied_fingerprint` replaces it). 0.9.0 dataplanes send `1.0.0` and still connect while the upgrade rolls them.
+
 ## [0.9.0] - 2026-12-19
 
 ### Security
