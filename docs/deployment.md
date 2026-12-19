@@ -214,7 +214,7 @@ spec:
 | `controller.image.repository` | `ghcr.io/portus-gateway/controller` | Controller image |
 | `controller.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `controller.image.pullPolicy` | `IfNotPresent` | Image pull policy |
-| `controller.replicas` | `1` | Only the leader reconciles; extra replicas stand by. `strategy: Recreate` so an upgrade never leaves a new pod waiting on a Lease the old pod still holds |
+| `controller.replicas` | `2` | Only the leader reconciles and carries the `portus-gateway.dev/controller-leader` label the controller Service selects; the others stand by, Ready, and take over within the 15 s Lease. Two or more get a preferred anti-affinity on `kubernetes.io/hostname` and a PodDisruptionBudget (`minAvailable: 1`). `strategy: Recreate` |
 | `controller.resources` | 100m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `controller.grpcPort` | `50051` | Port the controller exposes for the config stream |
 | `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `portus_controller=debug`) |
@@ -380,7 +380,7 @@ The dataplane exposes Prometheus metrics on port 9090. The dataplane pods are an
 | `proxy_request_duration_seconds` | Histogram | `host`, `protocol` | Request latency. Buckets: 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 5s, 30s |
 | `proxy_routes_loaded` | Gauge | -- | Number of routes in the current route map |
 | `proxy_endpoints_loaded` | Gauge | `service` | Number of endpoints per backend service |
-| `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config applied despite a failed validation check) |
+| `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config refused: it failed critical validation or has another schema major; the data plane keeps its last good config and reports the refusal to the controller) |
 | `proxy_tls_cert_expiry_seconds` | Gauge | -- | TLS certificate expiry as unix timestamp |
 | `proxy_upstream_connect_errors_total` | Counter | `service` | Upstream connection failures per service |
 | `proxy_rate_limit_rejected_total` | Counter | `host` | Rate limit rejections; the `host` label carries the route's backend service, matching `proxy_requests_total` |
@@ -400,6 +400,47 @@ The two most important operational metrics are `grpc_stream_connected` and `conf
 With the AI gateway on, also alert on `proxy_ledger_connected{stream="keys"} == 0` and on a growing `proxy_ledger_pending_records`. A ledger outage does not fail requests (usage is buffered, then the oldest is dropped and counted in `proxy_ledger_records_discarded_total`), so the metrics are where it shows. Keys issued while the ledger is unreachable do not reach the data plane.
 
 `proxy_tls_cert_expiry_seconds` is useful for certificate rotation monitoring. The dataplane hot-reloads TLS certs without restart -- the controller pushes new certs over the gRPC stream and the dataplane swaps them atomically via `ArcSwap`. But if the controller isn't sending updated certs, this metric will tell you how much time you have.
+
+### Controller probes and metrics
+
+At start the controller asks the API server which Gateway API and Portus kinds it serves. A kind whose CRD is not installed counts as listed and empty and is logged once (`… is not served (its CRD is not installed); treating it as empty until it is`). The leader rediscovers every 60 s; when such a CRD appears it hands over the Lease and restarts to watch it. A CRD served only at another version than the controller reads is an error (`… serves v1alpha3 but this controller needs v1alpha2 …`), and the controller stays not Ready until the matching CRD bundle is installed. A kind that is served but has not listed is named in a warning every 30 s, and after 5 minutes the leader fails `/healthz`.
+
+The controller serves `/healthz`, `/readyz` and `/metrics` on port 8082 from the moment it starts, before leader election, and its Service exposes the port as `metrics`.
+
+- **`/readyz`** is 200 on a standby (it watches nothing) and on the leader once every watched kind has listed and the first config has been compiled, so `helm install --wait` and the controller PodDisruptionBudget work with two replicas.
+- **Leader label.** Every replica removes `portus-gateway.dev/controller-leader` from its own pod at start; the replica that wins the Lease sets it to `true`. The controller Service selects the label, so data planes and scrapes reach only the leader. A replica that has not renewed the Lease for 10 s (5 s before it expires) or finds it held by another exits, which drops its gRPC streams; the data planes reconnect to the new leader. The controller's Role may `patch` pods in its own namespace for this. The chart runs two replicas by default, so a new or rescheduled dataplane still gets its config when the leader's node is lost.
+- **`/healthz`** is 503 when a compile cycle has run for 60 s (a stalled compile loop); the kubelet then restarts the pod.
+- **`/metrics`** has per-kind reconcile counters and durations, minted-credential state and `portus_dataplanes_behind`: the data planes not running their Gateway's current config, because they are still catching up or because they refused it (`refused config` in the data plane's log, `refused config fingerprint` in the controller's).
+
+The data plane refuses a config that fails critical validation (a listener or backend on port 0, a route with paths and no host; a duplicate route key is only logged, since Gateway API lets identical matches coexist and the oldest wins) or whose `schema_version` has another major. It keeps serving the last good config, counts the refusal in `proxy_watcher_errors_total{watcher="config_validation"}` and reports it to the controller. A different minor is logged and applied. The controller refuses a config stream from a data plane that sends no schema version or another major.
+
+### Prometheus Operator
+
+```yaml
+monitoring:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack  # whatever your Prometheus selects on
+  prometheusRule:
+    enabled: true
+```
+
+`serviceMonitor` installs ServiceMonitors for the controller, the ledger (with `aiGateway.enabled`) and portus-idp (with `idp.enabled`), and a PodMonitor for the dataplane pods of every Gateway, in any namespace. `prometheusRule` installs these alerts:
+
+| Alert | Fires when |
+|-------|------------|
+| `PortusDataplaneConfigStreamDown` | `grpc_stream_connected` is 0 for 5 min. The data plane keeps serving its last config; no changes reach it. |
+| `PortusDataplaneConfigBehind` | `portus_dataplanes_behind` is above 0 for 10 min: a data plane is not running its Gateway's current config. |
+| `PortusLedgerRecordsDropped` | `proxy_ledger_records_discarded_total` grew in the last 10 min. |
+| `PortusIdpRefreshTokenReuse` | `portus_idp_refreshes_total{result="reused"}` grew in the last 10 min: a refresh token was used twice and its family revoked. |
+| `PortusCertificateExpiringSoon` | A listener certificate (`proxy_tls_cert_expiry_seconds`) or a gRPC certificate (`portus_cert_expiry_timestamp_seconds`) expires within 7 days; the alert's value is the time left. |
+
+Both need the `monitoring.coreos.com` CRDs in the cluster.
+
+### Logs
+
+Every binary (controller, dataplane, ledger, portus-idp) writes one JSON object per line to stderr when `LOG_FORMAT=json`, and plain text otherwise. The chart sets `logFormat: json` by default and passes it to every pod, the dataplanes included; `logFormat: text` switches back. Every line has `timestamp` (RFC 3339, UTC), `level`, `target` and `message`; dataplane lines may add `log.*` source fields. Levels come from `RUST_LOG`: `controller.logLevel` for the controller and portus-idp, `dataplane.logLevel` for the dataplanes and `aiGateway.ledger.logLevel` for the ledger.
 
 ### Tracing
 

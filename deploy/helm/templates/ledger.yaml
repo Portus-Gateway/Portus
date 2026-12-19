@@ -81,7 +81,9 @@ spec:
               protocol: TCP
           env:
             - name: RUST_LOG
-              value: {{ .Values.controller.logLevel }}
+              value: {{ .Values.aiGateway.ledger.logLevel | quote }}
+            - name: LOG_FORMAT
+              value: {{ .Values.logFormat | quote }}
             - name: LEDGER_GRPC_ADDR
               value: "0.0.0.0:{{ .Values.aiGateway.ledger.grpcPort }}"
             - name: LEDGER_HTTP_ADDR

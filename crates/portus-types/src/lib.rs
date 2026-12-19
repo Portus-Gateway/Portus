@@ -16,6 +16,13 @@ pub mod jwks;
 pub mod idp;
 #[cfg(feature = "mtls")]
 pub mod mtls;
+#[cfg(feature = "logging")]
+pub mod logging;
+
+/// The `CompiledConfig` schema the controller sends and the data plane
+/// expects. A different major is refused on both ends; a different minor is
+/// logged and accepted.
+pub const SCHEMA_VERSION: &str = "1.1.0";
 
 pub mod proto {
     pub mod portus {

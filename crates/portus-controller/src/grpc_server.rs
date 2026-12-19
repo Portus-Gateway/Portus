@@ -142,13 +142,12 @@ impl ConfigDistribution for ConfigServer {
             req.last_applied_fingerprint,
         );
 
-        // Validate schema version compatibility (major version must match)
-        let our_major = "1"; // hardcoded for Phase 6
-        let their_major = req.schema_version.split('.').next().unwrap_or("0");
-        if their_major != our_major && !req.schema_version.is_empty() {
+        let our_major = portus_types::SCHEMA_VERSION.split('.').next();
+        if req.schema_version.split('.').next() != our_major {
             return Err(Status::failed_precondition(format!(
-                "incompatible schema version: {} (expected major version {})",
-                req.schema_version, our_major
+                "schema version {:?} is incompatible with {}: run a data plane of this controller's release",
+                req.schema_version,
+                portus_types::SCHEMA_VERSION
             )));
         }
 
@@ -210,6 +209,15 @@ impl ConfigDistribution for ConfigServer {
         };
         Self::authorize(&request, &gateway)?;
         let report = request.into_inner();
+        if report.refused_fingerprint != 0 {
+            log::warn!(
+                "data plane {} (gateway {}) refused config fingerprint {:#x}: {}; it serves {:#x}",
+                report.node_id, gateway, report.refused_fingerprint, report.refused_reason, report.fingerprint
+            );
+            if report.fingerprint == 0 {
+                return Ok(Response::new(AppliedAck {}));
+            }
+        }
         if report.fingerprint == 0 {
             return Err(Status::invalid_argument("fingerprint must be non-zero"));
         }
@@ -291,8 +299,7 @@ mod tests {
         let request = signed(ConfigRequest {
             node_id: "test-node".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
-            last_applied_version: 0,
+            schema_version: portus_types::SCHEMA_VERSION.to_string(),
             last_applied_fingerprint: 0,
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
@@ -346,8 +353,7 @@ mod tests {
         let request = signed(ConfigRequest {
             node_id: "test-node".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
-            last_applied_version: 0,
+            schema_version: portus_types::SCHEMA_VERSION.to_string(),
             last_applied_fingerprint: 0x5150,
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
@@ -373,8 +379,7 @@ mod tests {
         let request = signed(ConfigRequest {
             node_id: "dp-a".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
-            last_applied_version: 0,
+            schema_version: portus_types::SCHEMA_VERSION.to_string(),
             last_applied_fingerprint: 0,
             gateway_namespace: "ns".to_string(),
             gateway_name: "a".to_string(),
@@ -436,8 +441,7 @@ mod tests {
         let request = signed(ConfigRequest {
             node_id: "dp-gone".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
-            last_applied_version: 0,
+            schema_version: portus_types::SCHEMA_VERSION.to_string(),
             last_applied_fingerprint: 0x77,
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
@@ -477,6 +481,7 @@ mod tests {
                 version: 3,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                ..Default::default()
             }))
             .await
             .unwrap();
@@ -490,6 +495,7 @@ mod tests {
                 version: 4,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                ..Default::default()
             }))
             .await
             .unwrap();
@@ -503,6 +509,7 @@ mod tests {
                 version: 5,
                 gateway_namespace: String::new(),
                 gateway_name: String::new(),
+                ..Default::default()
             }))
             .await
             .expect_err("rejected");
@@ -516,6 +523,7 @@ mod tests {
                 version: 4,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -570,6 +578,7 @@ mod tests {
             version: 1,
             gateway_namespace: "ns".into(),
             gateway_name: gateway.into(),
+            ..Default::default()
         };
 
         let Err(err) = client.stream_config(ask("b")).await else { panic!("A's certificate must not stream B's config") };
@@ -592,8 +601,7 @@ mod tests {
         let request = signed(ConfigRequest {
             node_id: "anon".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
-            last_applied_version: 0,
+            schema_version: portus_types::SCHEMA_VERSION.to_string(),
             last_applied_fingerprint: 0,
             gateway_namespace: String::new(),
             gateway_name: String::new(),
@@ -601,6 +609,50 @@ mod tests {
         let err = server.stream_config(request).await.err().expect("must be rejected");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(store.data_plane_applied.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stream_config_refuses_a_missing_or_other_major_schema_version() {
+        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let server = ConfigServer { tx, store: Arc::new(ConfigStore::new()), grants: test_grants() };
+        for (schema, refused) in [("", true), ("2.0.0", true), ("0.9.0", true), ("1.0.0", false), (portus_types::SCHEMA_VERSION, false)] {
+            let request = signed(ConfigRequest {
+                node_id: "dp".to_string(),
+                schema_version: schema.to_string(),
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+                ..Default::default()
+            });
+            match server.stream_config(request).await {
+                Ok(_) => assert!(!refused, "{schema:?} must be refused"),
+                Err(e) => {
+                    assert!(refused, "{schema:?} must be accepted: {e}");
+                    assert_eq!(e.code(), tonic::Code::FailedPrecondition, "{schema:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_report_applied_accepts_a_refusal_and_records_what_still_serves() {
+        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let store = Arc::new(ConfigStore::new());
+        let server = ConfigServer { tx, store: Arc::clone(&store), grants: test_grants() };
+        let refusal = |fingerprint| AppliedReport {
+            node_id: "dp-1".into(),
+            fingerprint,
+            gateway_namespace: "ns".into(),
+            gateway_name: "gw".into(),
+            refused_fingerprint: 0xbad,
+            refused_reason: "listener[0] (http): port is 0".into(),
+            ..Default::default()
+        };
+        // Refused before anything was applied: accepted, nothing recorded.
+        server.report_applied(signed(refusal(0))).await.unwrap();
+        assert!(store.data_plane_applied.get(&(gw("ns", "gw"), "dp-1".to_string())).is_none());
+        // Refused while serving 0xaa: 0xaa is what runs.
+        server.report_applied(signed(refusal(0xaa))).await.unwrap();
+        assert_eq!(store.data_plane_applied.get(&(gw("ns", "gw"), "dp-1".to_string())).unwrap().value().fingerprint, 0xaa);
     }
 
     fn ask(gateway: &str) -> ConfigRequest {

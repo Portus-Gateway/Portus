@@ -11,7 +11,7 @@ categories = ["network-programming"]
 
 [dependencies]
 sha2 = { workspace = true }
-portus-types = { path = "../portus-types", features = ["jwks", "idp", "mtls"] }
+portus-types = { path = "../portus-types", features = ["jwks", "idp", "mtls", "logging"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 tonic = { workspace = true }
 tokio = { workspace = true }
@@ -19,7 +19,6 @@ tokio-stream = { workspace = true }
 dashmap = { workspace = true }
 prost = { workspace = true }
 log = { workspace = true }
-env_logger = { workspace = true }
 futures = { workspace = true }
 kube = { workspace = true }
 k8s-openapi = { workspace = true }

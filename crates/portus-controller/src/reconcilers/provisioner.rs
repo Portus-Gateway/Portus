@@ -82,6 +82,8 @@ pub struct DataplaneTemplate {
     /// How long a data plane certificate is valid; renewed with a third left.
     pub cert_validity: std::time::Duration,
     pub log_level: String,
+    /// `LOG_FORMAT` for the pods: the controller's own, when set.
+    pub log_format: Option<String>,
     /// Emit one access-log line per request (`PORTUS_ACCESS_LOG` on the pods).
     pub access_log: bool,
     /// Proxy worker threads per pod (`DATAPLANE_THREADS`). None lets the
@@ -162,6 +164,7 @@ impl DataplaneTemplate {
                 .ok_or("PORTUS_GRPC_TLS_SECRET is not set: name the Secret with the gRPC CA (the Helm chart sets it)")?,
             cert_validity: cert_validity(var("PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS").as_deref())?,
             log_level: var("PORTUS_DATAPLANE_LOG_LEVEL").unwrap_or_else(|| "info".into()),
+            log_format: var("LOG_FORMAT"),
             access_log: var("PORTUS_DATAPLANE_ACCESS_LOG").is_some_and(|v| parse_bool(&v)),
             threads: var("PORTUS_DATAPLANE_THREADS").and_then(|v| v.trim().parse().ok()).filter(|n: &usize| *n > 0),
             ledger_addr: var("PORTUS_DATAPLANE_LEDGER_ADDR"),
@@ -581,6 +584,9 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         env("PORTUS_DRAIN_DELAY_SECONDS", &tpl.drain_delay_seconds.to_string()),
         env("PORTUS_TERMINATION_GRACE_SECONDS", &grace.to_string()),
     ];
+    if let Some(format) = &tpl.log_format {
+        envs.push(env("LOG_FORMAT", format));
+    }
     if let Some(threads) = tpl.threads {
         envs.push(env("DATAPLANE_THREADS", &threads.to_string()));
     }
@@ -1045,6 +1051,7 @@ pub(crate) mod tests {
             grpc_tls_secret: "portus-grpc-tls".into(),
             cert_validity: std::time::Duration::from_secs(86_400),
             log_level: "info".into(),
+            log_format: None,
             access_log: false,
             ledger_addr: None,
             tracing: None,
@@ -1485,10 +1492,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn explicit_threads_and_access_log_reach_the_pod_env() {
+    fn explicit_threads_access_log_and_log_format_reach_the_pod_env() {
         let mut t = tpl();
         t.threads = Some(8);
         t.access_log = true;
+        t.log_format = Some("json".into());
         let dep = desired_deployment(&gw(), &t);
         let envs: BTreeMap<String, String> = dep.spec.template.spec.unwrap().containers[0]
             .env
@@ -1499,6 +1507,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(envs["DATAPLANE_THREADS"], "8");
         assert_eq!(envs["PORTUS_ACCESS_LOG"], "true");
+        assert_eq!(envs["LOG_FORMAT"], "json");
     }
 
     fn pod_env(dep: Deployment) -> BTreeMap<String, String> {

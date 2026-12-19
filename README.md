@@ -396,7 +396,7 @@ helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway
 | Key | Default | Description |
 |-----|---------|-------------|
 | `controller.image.repository` / `.tag` | `ghcr.io/portus-gateway/controller` / chart `appVersion` | Controller image |
-| `controller.replicas` | `1` | Leader election via a Lease; extra replicas stand by |
+| `controller.replicas` | `2` | Leader election via a Lease; extra replicas stand by |
 | `controller.grpcPort` | `50051` | Config stream gRPC port |
 | `controller.logLevel` | `info` | `RUST_LOG` |
 | `controller.gatewayClassName` | `portus-gateway` | GatewayClass this controller accepts |

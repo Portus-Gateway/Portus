@@ -21,7 +21,8 @@ futures = { workspace = true }
 tokio = { workspace = true }
 prometheus = { workspace = true }
 log = { workspace = true }
-tracing-subscriber = { workspace = true }
+# json: LOG_FORMAT=json log lines.
+tracing-subscriber = { workspace = true, features = ["json"] }
 tracing-log = { workspace = true }
 mimalloc = { workspace = true }
 bytes = { workspace = true }

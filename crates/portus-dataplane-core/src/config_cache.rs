@@ -16,7 +16,7 @@ use portus_types::CompiledConfig;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-use crate::config_receiver::is_schema_compatible;
+use crate::config_receiver::{schema_skew, SchemaSkew};
 
 /// Largest encoded config kept. 1,000 routes and 100 certificates encode to
 /// about 1 MiB (`a_large_config_fits_the_cache_with_headroom`); a larger
@@ -177,7 +177,7 @@ pub fn load(path: &Path) -> Option<CompiledConfig> {
             return None;
         }
     };
-    if config.version == 0 || !is_schema_compatible(&config.schema_version) {
+    if config.version == 0 || schema_skew(&config.schema_version) == SchemaSkew::Incompatible {
         log::warn!(
             "ignoring the cached config at {}: version {} schema {:?} cannot be served",
             path.display(),

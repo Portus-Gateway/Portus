@@ -3109,7 +3109,6 @@ dependencies = [
  "base64 0.22.1",
  "criterion",
  "dashmap",
- "env_logger",
  "form_urlencoded",
  "futures",
  "http",
@@ -3222,7 +3221,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "deadpool-postgres",
- "env_logger",
  "futures",
  "http-body-util",
  "jsonwebtoken",
@@ -3253,7 +3251,6 @@ name = "portus-ledger"
 version = "0.9.0"
 dependencies = [
  "axum",
- "env_logger",
  "log",
  "portus-types",
  "rand",
@@ -3277,6 +3274,7 @@ dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "base64 0.22.1",
+ "env_logger",
  "hyper-util",
  "log",
  "prost",

@@ -585,7 +585,7 @@ fn listener_tls(
 pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<Compiled, String> {
     let mut out = Compiled {
         config: portus_types::CompiledConfig {
-            schema_version: "1.0.0".to_string(),
+            schema_version: portus_types::SCHEMA_VERSION.to_string(),
             version: 1,
             ..Default::default()
         },
@@ -1100,7 +1100,7 @@ listeners:
         let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
-        assert_eq!(compiled.schema_version, "1.0.0");
+        assert_eq!(compiled.schema_version, portus_types::SCHEMA_VERSION);
         assert_eq!(compiled.version, 1);
         assert_eq!(compiled.listeners.len(), 1);
         assert_eq!(compiled.listeners[0].port, 80);
