@@ -56,7 +56,7 @@ use crate::reconcilers::ip_allowlist_policy::reconcile_ip_allowlist_policy;
 use crate::reconcilers::traffic_policy::reconcile_traffic_policy;
 use crate::reconcilers::reference_grant::reconcile_reference_grant;
 use crate::reconcilers::request_body_size_limit_policy::reconcile_request_body_size_limit_policy;
-use crate::reconcilers::secret::{reconcile_inner as reconcile_secret_inner, reconcile_secret};
+use crate::reconcilers::secret::reconcile_secret;
 use crate::reconcilers::service::reconcile_service;
 use crate::reconcilers::l4_route::reconcile_l4_route;
 use crate::reconcilers::tls_route::reconcile_tls_route;
@@ -126,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // after writing it, and the controllers deriving status from that state
     // map the event to their objects. Kubernetes `watches` remain only where
     // the dependency is a Kubernetes object we do not otherwise reconcile in
-    // order (ConfigMap, Secret, the dataplane's EndpointSlice), wrapped in
+    // order (ConfigMap, the dataplane's EndpointSlice), wrapped in
     // `cache_then` so the cache is written before the dependent runs.
     let gc_reader = spawn(
         "GatewayClass",
@@ -137,15 +137,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Gateway: owns its provisioned Service/Deployment; re-run on the
-    // ConfigMaps/Secrets its spec.tls names and on the EndpointSlice of its
-    // dataplane Service (address publication); everything else (class, routes,
-    // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels) arrives
-    // as store events.
+    // ConfigMaps its spec.tls names and on the EndpointSlice of its dataplane
+    // Service (address publication); everything else (class, routes,
+    // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels,
+    // Secrets) arrives as store events.
     let gw_ctrl = spec_controller::<Gateway>(&client)
         .owns(Api::<Service>::all(client.clone()), Default::default())
         .owns(Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()), Default::default());
     let gw_reader_for_cm = gw_ctrl.store();
-    let gw_reader_for_secret = gw_ctrl.store();
     let gw_reader_for_events = gw_ctrl.store();
     let gw_reader_for_eps = gw_ctrl.store();
     let gw_event_store = ctx.store.clone();
@@ -158,20 +157,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .state()
                 .iter()
                 .filter(|gw| gateway_references_ca_config_map(gw, ns, name))
-                .map(|gw| ObjectRef::from_obj(gw.as_ref()))
-                .collect::<Vec<_>>()
-        }))
-        .watches(Api::<Secret>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_secret_inner, move |secret| {
-            let (Some(ns), Some(name)) = (secret.metadata.namespace.as_deref(), secret.metadata.name.as_deref()) else {
-                return Vec::new();
-            };
-            // The gRPC TLS material is copied into every Gateway's namespace, so
-            // rotating it re-provisions them all.
-            let tls_source = reconcilers::gateway::dataplane_template().is_grpc_tls_source(ns, name);
-            gw_reader_for_secret
-                .state()
-                .iter()
-                .filter(|gw| tls_source || gateway_references_client_cert_secret(gw, ns, name))
                 .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                 .collect::<Vec<_>>()
         }))
@@ -781,7 +766,7 @@ impl PruneReaders {
         pruned += prune_map(&store.ai_routes, &live_names(&self.ai_routes), "AIRoute");
         pruned += prune_map(&store.ai_usage_policies, &live_names(&self.ai_usage_policies), "AIUsagePolicy");
         // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory.
-        pruned += prune_map(&store.secrets, &live_names(&self.secrets), "Secret");
+        pruned += reconcilers::secret::prune(store, &live_names(&self.secrets));
         pruned += prune_map(&store.config_maps, &live_names(&self.config_maps), "ConfigMap");
         pruned += prune_endpoint_slices(store, &live_names(&self.endpoint_slices));
 
@@ -822,24 +807,6 @@ fn gateway_references_ca_config_map(gw: &Gateway, ns: &str, name: &str) -> bool 
                 && (r.kind.is_empty() || r.kind == "ConfigMap")
                 && r.namespace.as_deref().unwrap_or(gw_ns) == ns
         })
-}
-
-/// True when `gw.spec.tls.backend.clientCertificateRef` names Secret `ns/name`.
-fn gateway_references_client_cert_secret(gw: &Gateway, ns: &str, name: &str) -> bool {
-    let Some(r) = gw
-        .spec
-        .tls
-        .as_ref()
-        .and_then(|t| t.backend.as_ref())
-        .and_then(|b| b.client_certificate_ref.as_ref())
-    else {
-        return false;
-    };
-    let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
-    r.name == name
-        && r.group.as_deref().unwrap_or("").is_empty()
-        && r.kind.as_deref().unwrap_or("Secret") == "Secret"
-        && r.namespace.as_deref().unwrap_or(gw_ns) == ns
 }
 
 /// The controller shape shared by every route kind: its own watch plus the

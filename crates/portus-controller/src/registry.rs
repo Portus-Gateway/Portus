@@ -42,8 +42,8 @@ pub type Gone = Arc<dyn Fn(&ConfigStore, Option<&str>, &str) -> bool + Send + Sy
 /// A `watches` mapper that caches the watched object in the [`ConfigStore`]
 /// before naming the objects that depend on it.
 ///
-/// Dependents (a BackendTLSPolicy reading a CA ConfigMap, a Gateway reading a
-/// client-cert Secret) resolve their references from the store, and the
+/// Dependents (a BackendTLSPolicy or Gateway reading a CA ConfigMap) resolve
+/// their references from the store, and the
 /// controller that owns the cache runs on its own schedule. Without this the
 /// dependent reconcile can run first and see the previous contents; the
 /// conformance suite's "change the CA ConfigMap" step catches exactly that.

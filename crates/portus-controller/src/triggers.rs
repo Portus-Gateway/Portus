@@ -348,8 +348,36 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
             .filter(|gw| gateway_filters_use_request_filter(gw, key))
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
-        Event::Gateway(_) | Event::Policy { .. } | Event::IdentityProvider(_) | Event::AIProviderCredential(_) | Event::Secret(_) => Vec::new(),
+        Event::Secret(key) => {
+            // The gRPC TLS material is copied into every Gateway's namespace,
+            // so rotating it re-provisions them all.
+            let tls_source = crate::reconcilers::gateway::dataplane_template().is_grpc_tls_source(&key.namespace, &key.name);
+            gateways
+                .iter()
+                .filter(|gw| tls_source || gateway_references_client_cert_secret(gw, &key.namespace, &key.name))
+                .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+                .collect()
+        }
+        Event::Gateway(_) | Event::Policy { .. } | Event::IdentityProvider(_) | Event::AIProviderCredential(_) => Vec::new(),
     }
+}
+
+/// True when `gw.spec.tls.backend.clientCertificateRef` names Secret `ns/name`.
+fn gateway_references_client_cert_secret(gw: &Gateway, ns: &str, name: &str) -> bool {
+    let Some(r) = gw
+        .spec
+        .tls
+        .as_ref()
+        .and_then(|t| t.backend.as_ref())
+        .and_then(|b| b.client_certificate_ref.as_ref())
+    else {
+        return false;
+    };
+    let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
+    r.name == name
+        && r.group.as_deref().unwrap_or("").is_empty()
+        && r.kind.as_deref().unwrap_or("Secret") == "Secret"
+        && r.namespace.as_deref().unwrap_or(gw_ns) == ns
 }
 
 fn listener_set_parent(ls: &ListenerSet) -> NamespacedName {
@@ -806,6 +834,10 @@ mod tests {
             vec!["infra/mtls"]
         );
         assert!(gateways_for(&Event::ReferenceGrant { namespace: "infra".into() }, &gws, &store).is_empty());
+        // The Secret controller is the only writer of Secrets; a Gateway
+        // follows its backend client certificate through its event.
+        assert_eq!(names(gateways_for(&Event::Secret(nn("clients", "client")), &gws, &store)), vec!["infra/mtls"]);
+        assert!(gateways_for(&Event::Secret(nn("clients", "other")), &gws, &store).is_empty());
     }
 
     #[test]

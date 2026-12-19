@@ -7,7 +7,9 @@
 //!
 //! When a stored Secret changes, triggers recompilation so listeners and
 //! auth policies pick up new credentials, and publishes `Event::Secret` so
-//! the auth policies naming it re-run their status.
+//! the Gateways and auth policies naming it re-run. This controller is the
+//! only writer of `ConfigStore::secrets`: a second writer fed by another
+//! watch re-inserted Secrets from their delete events.
 
 use super::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, Event, NamespacedName, SecretState};
@@ -89,6 +91,17 @@ pub fn gone(store: &ConfigStore, namespace: Option<&str>, name: &str) -> bool {
     removed
 }
 
+/// Drop every stored Secret not in `live` (namespace, name), as [`gone`] does.
+pub fn prune(store: &ConfigStore, live: &std::collections::HashSet<(String, String)>) -> usize {
+    let stale: Vec<NamespacedName> =
+        store.secrets.iter().map(|e| e.key().clone()).filter(|k| !live.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+    for key in &stale {
+        gone(store, Some(&key.namespace), &key.name);
+        log::info!("pruned stale Secret {key} from store");
+    }
+    stale.len()
+}
+
 pub async fn reconcile_secret(
     secret: Arc<Secret>,
     ctx: Arc<ReconcileContext>,
@@ -138,6 +151,21 @@ mod tests {
         assert_eq!(events.try_recv().unwrap(), crate::store::Event::Secret(key));
         assert!(!gone(&store, Some("apps"), "creds"));
         assert!(events.try_recv().is_err(), "nothing removed, nothing published");
+    }
+
+    /// Prune drops Secrets Kubernetes no longer has and tells their
+    /// dependents, like any other removal.
+    #[test]
+    fn prune_removes_stale_secrets_and_publishes() {
+        let store = ConfigStore::new();
+        reconcile_inner(&make_secret("kept", "apps"), &store).unwrap();
+        reconcile_inner(&make_secret("gone", "apps"), &store).unwrap();
+        let mut events = store.events.subscribe();
+        let live = std::collections::HashSet::from([("apps".to_string(), "kept".to_string())]);
+        assert_eq!(prune(&store, &live), 1);
+        assert_eq!(events.try_recv().unwrap(), crate::store::Event::Secret(NamespacedName { namespace: "apps".into(), name: "gone".into() }));
+        assert!(events.try_recv().is_err());
+        assert_eq!(store.secrets.len(), 1);
     }
 
     fn make_gateway_with_tls_ref(
