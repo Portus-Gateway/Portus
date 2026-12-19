@@ -1,0 +1,105 @@
+{{- /*
+After every upgrade: rewrite each stored object of the multi-version Portus
+CRDs at the storage version and trim storedVersions, so a later release can
+stop serving v1alpha1. The Job stays until the next upgrade so its log can be
+read; its RBAC is deleted once it succeeds.
+*/}}
+{{- $name := printf "%s-migrate-storage" (include "portus-gateway.fullname" .) }}
+{{- $resources := list "agents" "aiproviders" "airoutes" "aiusagepolicies" "apikeyauthpolicies" "basicauthpolicies" "circuitbreakerpolicies" "connectionpolicies" "extauthpolicies" "healthcheckpolicies" "identityproviders" "ipallowlistpolicies" "jwtauthpolicies" "oidcclients" "requestbodysizelimitpolicies" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-upgrade
+    helm.sh/hook-weight: "-1"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-upgrade
+    helm.sh/hook-weight: "-1"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+rules:
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["list"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions/status"]
+    resourceNames:
+      {{- range $resources }}
+      - {{ . }}.portus-gateway.dev
+      {{- end }}
+    verbs: ["patch"]
+  - apiGroups: ["portus-gateway.dev"]
+    resources:
+      {{- range $resources }}
+      - {{ . }}
+      {{- end }}
+    verbs: ["list", "get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-upgrade
+    helm.sh/hook-weight: "-1"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate-storage
+  annotations:
+    helm.sh/hook: post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        {{- include "portus-gateway.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate-storage
+    spec:
+      serviceAccountName: {{ $name }}
+      restartPolicy: Never
+      securityContext:
+        {{- toYaml .Values.controller.securityContext | nindent 8 }}
+      containers:
+        - name: migrate-storage
+          image: {{ include "portus-gateway.controllerImage" . | quote }}
+          imagePullPolicy: {{ .Values.controller.image.pullPolicy }}
+          args: ["migrate-storage"]
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.controller.logLevel }}
+          securityContext:
+            {{- toYaml .Values.controller.containerSecurityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi

@@ -11,6 +11,7 @@ pub mod policy_types;
 pub mod reconcilers;
 pub mod status;
 pub mod registry;
+pub mod storage_migration;
 pub mod store;
 
 use std::sync::Arc;
@@ -82,6 +83,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut kube_config = kube::Config::infer().await?;
     kube_config.read_timeout = Some(std::time::Duration::from_secs(295));
     let client = kube::Client::try_from(kube_config)?;
+
+    if std::env::args().nth(1).as_deref() == Some("migrate-storage") {
+        if let Err(e) = storage_migration::run(client).await {
+            log::error!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     // --- Leader election: block until this instance holds the lease ---
     let leader_config = leader_election::LeaderElectionConfig::from_env()?;
