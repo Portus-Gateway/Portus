@@ -536,6 +536,27 @@ pub fn publish(store: &ConfigStore, key: &NamespacedName, state: IdentityProvide
     }
 }
 
+/// Why an `identityProviderRef` did not resolve, with the IdentityProviders
+/// that do exist: people reach for the portus-idp Deployment's name.
+pub fn not_found_message(store: &ConfigStore, missing: &NamespacedName) -> String {
+    let mut known: Vec<String> = store.identity_providers.iter().map(|e| e.key().to_string()).collect();
+    known.sort();
+    let known = if known.is_empty() { "none".to_string() } else { known.join(", ") };
+    format!(
+        "identityProviderRef names IdentityProvider {missing}, which does not exist or is not accepted; accepted IdentityProviders: {known}. The ref names an IdentityProvider object (kubectl get identityproviders -A), not the portus-idp Deployment"
+    )
+}
+
+/// An OIDCClient's or Agent's conditions when its `identityProviderRef`
+/// does not resolve: not accepted, and `ResolvedRefs=False` saying why.
+pub fn not_found_conditions(store: &ConfigStore, missing: &NamespacedName, generation: i64) -> Vec<Condition> {
+    let msg = not_found_message(store, missing);
+    vec![
+        status::build_condition("Accepted", false, "IdentityProviderNotFound", &msg, generation),
+        status::build_condition("ResolvedRefs", false, "IdentityProviderNotFound", &msg, generation),
+    ]
+}
+
 /// Eviction hook: the IdentityProvider is gone.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };

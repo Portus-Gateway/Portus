@@ -23,6 +23,8 @@ struct IssuerKeys {
     /// Subjects whose tokens issued before a cut-off (unix seconds) are
     /// refused (Agents with a revoked workload certificate).
     cutoffs: Vec<(Arc<str>, u64)>,
+    /// SHA-256 of the JWKS document the keys came from.
+    fingerprint: [u8; 32],
 }
 
 impl IssuerKeys {
@@ -84,6 +86,7 @@ impl Jwks {
                     keys,
                     denied: denied.iter().map(|d| Arc::from(d.as_str())).collect(),
                     cutoffs: cutoffs.iter().map(|(s, c)| (Arc::from(s.as_str()), *c)).collect(),
+                    fingerprint: Sha256::digest(json.as_bytes()).into(),
                 },
             );
         }
@@ -103,6 +106,11 @@ impl Jwks {
     /// Whether this set has keys for `issuer`.
     pub fn has(&self, issuer: &str) -> bool {
         self.issuers.contains_key(issuer)
+    }
+
+    /// SHA-256 of the JWKS document `issuer`'s keys came from; None without keys.
+    pub fn fingerprint(&self, issuer: &str) -> Option<[u8; 32]> {
+        self.issuers.get(issuer).map(|k| k.fingerprint)
     }
 }
 
@@ -130,13 +138,16 @@ pub fn verify_claims(token: &str, issuer: &str, audiences: &[impl ToString], jwk
     let keys = jwks.issuers.get(issuer)?;
     let mut validation = Validation::new(header.alg);
     validation.set_issuer(&[issuer]);
+    validation.validate_nbf = true;
     if audiences.is_empty() {
         validation.validate_aud = false;
+        validation.set_required_spec_claims(&["exp", "iss", "sub"]);
     } else {
         validation.set_audience(audiences);
+        // jsonwebtoken checks `aud` only when the token carries one: without
+        // this, a token with no `aud` would pass an audience requirement.
+        validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
     }
-    validation.validate_nbf = true;
-    validation.set_required_spec_claims(&["exp", "iss", "sub"]);
     let candidates = keys.keys.iter().filter(|(kid, alg, _)| {
         *alg == header.alg
             && match (&header.kid, kid) {

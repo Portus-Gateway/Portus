@@ -164,7 +164,8 @@ metadata: {name: claude, namespace: llm}
 spec:
   parentRefs: [{name: gateway}]
   hostnames: [llm.example.com]
-  requireApiKey: true
+  auth:
+    apiKeys: {}
   rules:
   - matches:
     - model: {type: Prefix, value: claude-}
@@ -222,9 +223,9 @@ metadata: {name: mcp, namespace: tools}
 spec:
   parentRefs: [{name: gateway}]
   hostnames: [mcp.example.com]
-  requireApiKey: true
   auth:
-    jwt: {issuer: https://dex.example.com, audience: portus}
+    apiKeys: {}
+    jwt: {issuer: https://dex.example.com, audience: portus, toolsClaim: scope}
   rules:
   - matches:
     - method: {type: Exact, value: tools/call}

@@ -35,7 +35,8 @@ metadata: {name: tools, namespace: agents}
 spec:
   parentRefs: [{name: portus}]
   hostnames: [mcp.example.com]
-  requireApiKey: true
+  auth:
+    apiKeys: {}
   rules:
   - matches: [{path: {type: PathPrefix, value: /mcp}}]
     providerRefs: [{name: tools}]

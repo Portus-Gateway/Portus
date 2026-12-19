@@ -89,6 +89,10 @@ pub trait RouteRefs: Resource<DynamicType = ()> + Clone + Send + Sync + 'static 
     fn parent_refs(&self) -> &[ParentReference];
     /// Services the rules reference; a ref without a namespace is in the route's.
     fn backend_services(&self) -> Vec<NamespacedName>;
+    /// IdentityProviders the route trusts; its `ResolvedRefs` follows them.
+    fn identity_providers(&self) -> Vec<NamespacedName> {
+        Vec::new()
+    }
 
     fn parents(&self) -> Vec<(ParentKind, NamespacedName)> {
         let ns = self.meta().namespace.clone().unwrap_or_default();
@@ -135,6 +139,11 @@ impl RouteRefs for crate::ai_types::AIRoute {
     fn backend_services(&self) -> Vec<NamespacedName> {
         // Providers are not Services; nothing to follow here.
         Vec::new()
+    }
+    fn identity_providers(&self) -> Vec<NamespacedName> {
+        let ns = self.meta().namespace.clone().unwrap_or_default();
+        let r = self.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()).and_then(|j| j.identity_provider_ref.as_ref());
+        r.map(|r| service_key(r.namespace.as_deref(), &r.name, &ns)).into_iter().collect()
     }
 }
 
@@ -215,7 +224,8 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
                 route.backend_services().iter().any(|s| s.namespace != ns && s.namespace == *namespace)
             }
             Event::Namespace(name) => ns == *name,
-            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) | Event::IdentityProvider(_) | Event::AIProviderCredential(_) => false,
+            Event::IdentityProvider(idp) => route.identity_providers().contains(idp),
+            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) | Event::AIProviderCredential(_) => false,
         }
     };
     routes.iter().filter(|r| affected(r)).map(|r| ObjectRef::from_obj(r.as_ref())).collect()
@@ -632,6 +642,26 @@ mod tests {
         // Events routes never depend on.
         assert!(routes_for(&Event::Programmed(nn("infra", "gw")), &routes).is_empty());
         assert!(routes_for(&Event::GatewayClass("portus".into()), &routes).is_empty());
+    }
+
+    #[test]
+    fn an_ai_route_follows_the_identity_provider_it_trusts() {
+        use crate::ai_types::{AIJwtSpec, AIRoute, AIRouteAuth, AIRouteSpec};
+        use crate::idp_types::IdentityProviderRef;
+        let ai = |name: &str, idp: Option<IdentityProviderRef>| {
+            Arc::new(AIRoute {
+                metadata: meta("apps", name),
+                spec: AIRouteSpec { auth: Some(AIRouteAuth { jwt: Some(AIJwtSpec { identity_provider_ref: idp, ..Default::default() }), ..Default::default() }), ..Default::default() },
+                status: None,
+            })
+        };
+        let routes = vec![
+            ai("cross-ns", Some(IdentityProviderRef { name: "corp".into(), namespace: Some("portus".into()) })),
+            ai("same-ns", Some(IdentityProviderRef { name: "corp".into(), namespace: None })),
+            ai("by-issuer", None),
+        ];
+        assert_eq!(names(routes_for(&Event::IdentityProvider(nn("portus", "corp")), &routes)), vec!["apps/cross-ns"]);
+        assert_eq!(names(routes_for(&Event::IdentityProvider(nn("apps", "corp")), &routes)), vec!["apps/same-ns"]);
     }
 
     fn gateway(ns: &str, name: &str, class: &str) -> Gateway {

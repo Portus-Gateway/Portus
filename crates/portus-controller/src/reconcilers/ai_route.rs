@@ -82,7 +82,8 @@ fn string_match(field: &str, m: &AIStringMatch) -> Result<(String, String), Stri
 }
 
 /// `auth.jwt` normalised: an `https://` (or `http://`) issuer without a
-/// trailing slash, claim names defaulted to `groups` and `scope`.
+/// trailing slash, the tenant and groups claims defaulted to `groups`. No
+/// tools claim is read unless `toolsClaim` names one.
 pub fn jwt_state(spec: &crate::ai_types::AIJwtSpec, route_namespace: &str) -> Result<AIJwtState, String> {
     let issuer = spec.issuer.trim().trim_end_matches('/');
     let identity_provider = match (&spec.identity_provider_ref, issuer.is_empty()) {
@@ -95,8 +96,8 @@ pub fn jwt_state(spec: &crate::ai_types::AIJwtSpec, route_namespace: &str) -> Re
         }
         _ => return Err("name exactly one of issuer and identityProviderRef".to_string()),
     };
-    let claim = |v: &Option<String>, default: &str| -> Result<String, String> {
-        let c = v.as_deref().map(str::trim).unwrap_or(default);
+    let claim = |v: Option<&str>, default: &str| -> Result<String, String> {
+        let c = v.map(str::trim).unwrap_or(default);
         if c.is_empty() || c.contains(|ch: char| ch.is_whitespace()) {
             return Err(format!("claim name {c:?} is invalid"));
         }
@@ -109,6 +110,14 @@ pub fn jwt_state(spec: &crate::ai_types::AIJwtSpec, route_namespace: &str) -> Re
     if scopes.iter().any(|s| s.contains(|ch: char| ch.is_whitespace() || ch == '"')) {
         return Err("scopes must not contain whitespace or quotes".to_string());
     }
+    let tools_any = match spec.tools.as_deref().map(str::trim) {
+        None => false,
+        Some("Any") if spec.tools_claim.is_some() || spec.tools_by_group.is_some() => {
+            return Err("tools: Any grants every tool, so it cannot be combined with toolsClaim or toolsByGroup".to_string())
+        }
+        Some("Any") => true,
+        Some(other) => return Err(format!("tools {other:?} is not Any")),
+    };
     let tools_by_group: Vec<(String, Vec<String>)> = spec
         .tools_by_group
         .iter()
@@ -122,10 +131,11 @@ pub fn jwt_state(spec: &crate::ai_types::AIJwtSpec, route_namespace: &str) -> Re
         issuer: issuer.to_string(),
         identity_provider,
         audience: spec.audience.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string),
-        tenant_claim: claim(&spec.tenant_claim, "groups")?,
-        tools_claim: claim(&spec.tools_claim, "scope")?,
+        tenant_claim: claim(spec.tenant_claim.as_deref(), "groups")?,
+        tools_claim: spec.tools_claim.as_deref().map(|c| claim(Some(c), "")).transpose()?,
+        tools_any,
         scopes: scopes.join(" "),
-        groups_claim: claim(&spec.groups_claim, "groups")?,
+        groups_claim: claim(spec.groups_claim.as_deref(), "groups")?,
         tools_by_group,
     })
 }
@@ -244,16 +254,26 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         rules.push(AIRouteRuleState { matches, backend_refs, provider, filters });
     }
 
+    // An auth.jwt that fails validation, or names a missing IdentityProvider,
+    // still authenticates the route: it compiles to a policy naming no issuer
+    // and accepting no key, so every request is refused with 401 instead of
+    // the route being served open or on half its credentials.
+    let mut jwt_invalid = false;
     let jwt = match route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()) {
         Some(j) => match jwt_state(j, namespace) {
             Ok(state) => Some(state),
             Err(e) => {
                 problems.push(format!("auth.jwt: {e}"));
-                None
+                jwt_invalid = true;
+                Some(AIJwtState::default())
             }
         },
         None => None,
     };
+    let missing_idp = jwt.as_ref().and_then(|j| j.identity_provider.as_ref()).filter(|k| !store.identity_providers.contains_key(*k)).cloned();
+    if let Some(k) = &missing_idp {
+        problems.push(format!("auth.jwt: {}", super::identity_provider::not_found_message(store, k)));
+    }
     let on_behalf_of = match route.spec.auth.as_ref().and_then(|a| a.on_behalf_of.as_ref()) {
         Some(o) => match on_behalf_of_state(o) {
             Ok(state) => Some(state),
@@ -271,7 +291,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         hostnames: route.spec.hostnames.clone(),
         parent_refs,
         rules,
-        require_api_key: route.spec.require_api_key,
+        api_keys: !jwt_invalid && missing_idp.is_none() && route.spec.auth.as_ref().is_some_and(|a| a.api_keys.is_some()),
         jwt,
         on_behalf_of,
         generation,
@@ -286,13 +306,30 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         generation,
     )];
     let problem_text = problems.join("; ");
+    let unresolved_reason = match (missing_idp.is_some(), jwt_invalid) {
+        (true, _) => "IdentityProviderNotFound",
+        (false, true) => "InvalidAuthJwt",
+        (false, false) => "BackendNotFound",
+    };
     conditions.push(status::build_condition(
         "ResolvedRefs",
         resolved,
-        if resolved { "ResolvedRefs" } else { "BackendNotFound" },
+        if resolved { "ResolvedRefs" } else { unresolved_reason },
         if resolved { "All providers resolved" } else { &problem_text },
         generation,
     ));
+    let mcp = state.rules.iter().any(|r| store.ai_providers.get(&r.provider).is_some_and(|p| p.kind.starts_with("mcp")));
+    if let Some(j) = state.jwt.as_ref().filter(|_| mcp && !jwt_invalid) {
+        let by_group = route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()).and_then(|s| s.tools_by_group.as_ref());
+        let (named, reason, message) = if j.tools_any || j.tools_claim.is_some() || by_group.is_some_and(|m| !m.is_empty()) {
+            (true, "Named", "auth.jwt names where tool grants come from")
+        } else if by_group.is_some() {
+            (false, "EmptyToolsByGroup", "auth.jwt.toolsByGroup is empty, so it grants no tool and every tools/call is refused: list tools per group in auth.jwt.toolsByGroup, or set auth.jwt.tools: Any (every authenticated caller may call every tool)")
+        } else {
+            (false, "NoToolSource", "auth.jwt names no tools source, so every tools/call is refused: set auth.jwt.toolsByGroup (tools per group), auth.jwt.toolsClaim (a token claim listing tools, such as scope) or auth.jwt.tools: Any (every authenticated caller may call every tool)")
+        };
+        conditions.push(status::build_condition("ToolGrants", named, reason, message, generation));
+    }
     let programmed = accepted && resolved && store.is_programmed();
     conditions.push(status::build_condition(
         "Programmed",
@@ -422,7 +459,6 @@ mod tests {
             spec: AIRouteSpec {
                 parent_refs: vec![ParentReference { name: "gw".into(), ..Default::default() }],
                 hostnames: vec!["llm.example.com".into()],
-                require_api_key: false,
                 auth: None,
                 rules,
             },
@@ -437,29 +473,104 @@ mod tests {
         gateway(&store);
         provider(&store, "anthropic");
         let mut r = route(vec![rule(None, None, &["anthropic"])]);
-        r.spec.require_api_key = true;
-        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com/".into(), identity_provider_ref: None, audience: Some("portus".into()), tenant_claim: None, tools_claim: Some("tools".into()), scopes: None, groups_claim: None, tools_by_group: None }), on_behalf_of: None });
+        r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: Some(AIJwtSpec { issuer: "https://dex.example.com/".into(), identity_provider_ref: None, audience: Some("portus".into()), tenant_claim: None, tools_claim: Some("tools".into()), scopes: None, groups_claim: None, tools_by_group: None, tools: None }), on_behalf_of: None });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(conditions[1].status, "True", "{}", conditions[1].message);
-        assert_eq!(state.jwt, Some(AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: Some("portus".into()), tenant_claim: "groups".into(), tools_claim: "tools".into(), scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: Vec::new() }));
+        assert_eq!(state.jwt, Some(AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: Some("portus".into()), tenant_claim: "groups".into(), tools_claim: Some("tools".into()), tools_any: false, scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: Vec::new() }));
         // Group map: trimmed, sorted by group, empty tool names dropped.
         let mut map = std::collections::BTreeMap::new();
         map.insert("ops".to_string(), vec!["fleet_report".to_string(), " ".to_string()]);
         map.insert("eng".to_string(), vec!["github.*".to_string()]);
-        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: Some("roles".into()), tools_by_group: Some(map) }), on_behalf_of: None });
+        r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: Some(AIJwtSpec { issuer: "https://dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: Some("roles".into()), tools_by_group: Some(map), tools: None }), on_behalf_of: None });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(conditions[1].status, "True", "{}", conditions[1].message);
         let j = state.jwt.unwrap();
         assert_eq!(j.groups_claim, "roles");
         assert_eq!(j.tools_by_group, vec![("eng".to_string(), vec!["github.*".to_string()]), ("ops".to_string(), vec!["fleet_report".to_string()])]);
-        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "https://dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: Some(vec!["openid".into(), "email".into(), "federated:id".into()]), groups_claim: None, tools_by_group: None }), on_behalf_of: None });
+        r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: Some(AIJwtSpec { issuer: "https://dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: Some(vec!["openid".into(), "email".into(), "federated:id".into()]), groups_claim: None, tools_by_group: None, tools: None }), on_behalf_of: None });
         let (state, _) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(state.jwt.unwrap().scopes, "openid email federated:id");
-        r.spec.auth = Some(AIRouteAuth { jwt: Some(AIJwtSpec { issuer: "dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: None, tools_by_group: None }), on_behalf_of: None });
+        r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: Some(AIJwtSpec { issuer: "dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: None, tools_by_group: None, tools: None }), on_behalf_of: None });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
-        assert_eq!(conditions[1].status, "False");
+        assert_eq!((conditions[1].status.as_str(), conditions[1].reason.as_str()), ("False", "InvalidAuthJwt"));
         assert!(conditions[1].message.contains("auth.jwt"), "{}", conditions[1].message);
-        assert!(state.jwt.is_none());
+        assert_eq!((state.jwt, state.api_keys), (Some(AIJwtState::default()), false), "a bad auth.jwt refuses every request, keys included");
+    }
+
+    #[test]
+    fn an_mcp_route_with_auth_jwt_names_its_tools_source_or_says_it_has_none() {
+        use crate::ai_types::{AIJwtSpec, AIRouteAuth};
+        let store = ConfigStore::new();
+        gateway(&store);
+        provider(&store, "anthropic");
+        provider(&store, "tools");
+        store.ai_providers.alter(&NamespacedName { namespace: "llm".into(), name: "tools".into() }, |_, mut p| {
+            p.kind = "mcp".into();
+            p
+        });
+        let jwt = |f: &dyn Fn(&mut AIJwtSpec)| {
+            let mut j = AIJwtSpec { issuer: "https://login.example.com".into(), ..Default::default() };
+            f(&mut j);
+            Some(AIRouteAuth { jwt: Some(j), ..Default::default() })
+        };
+        let grants = |provider: &str, auth: Option<AIRouteAuth>| {
+            let mut r = route(vec![rule(None, None, &[provider])]);
+            r.spec.auth = auth;
+            let (_, conditions) = reconcile_inner(&r, &store).unwrap();
+            conditions.into_iter().find(|c| c.type_ == "ToolGrants").map(|c| (c.status, c.reason, c.message))
+        };
+        let (status, reason, message) = grants("tools", jwt(&|_| {})).expect("an MCP route with auth.jwt reports its tools source");
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "NoToolSource"));
+        assert_eq!(message, "auth.jwt names no tools source, so every tools/call is refused: set auth.jwt.toolsByGroup (tools per group), auth.jwt.toolsClaim (a token claim listing tools, such as scope) or auth.jwt.tools: Any (every authenticated caller may call every tool)");
+        let eng: std::collections::BTreeMap<String, Vec<String>> = [("eng".to_string(), vec!["github.*".to_string()])].into_iter().collect();
+        for named in [jwt(&|j| j.tools_claim = Some("scope".into())), jwt(&|j| j.tools = Some("Any".into())), jwt(&|j| j.tools_by_group = Some(eng.clone()))] {
+            assert_eq!(grants("tools", named).map(|g| (g.0, g.1)), Some(("True".to_string(), "Named".to_string())));
+        }
+        let (status, reason, message) = grants("tools", jwt(&|j| j.tools_by_group = Some(Default::default()))).expect("reported");
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "EmptyToolsByGroup"));
+        assert_eq!(message, "auth.jwt.toolsByGroup is empty, so it grants no tool and every tools/call is refused: list tools per group in auth.jwt.toolsByGroup, or set auth.jwt.tools: Any (every authenticated caller may call every tool)");
+        assert_eq!(grants("anthropic", jwt(&|_| {})), None, "an LLM route calls no tools");
+        assert_eq!(grants("tools", Some(AIRouteAuth { api_keys: Some(Default::default()), ..Default::default() })), None, "keys carry their own tool lists");
+        let both = jwt(&|j| {
+            j.tools = Some("Any".into());
+            j.tools_claim = Some("scope".into());
+        });
+        let mut r = route(vec![rule(None, None, &["tools"])]);
+        r.spec.auth = both;
+        let (state, conditions) = reconcile_inner(&r, &store).unwrap();
+        assert!(conditions[1].message.contains("tools: Any grants every tool, so it cannot be combined with toolsClaim or toolsByGroup"), "{}", conditions[1].message);
+        assert_eq!(state.jwt, Some(AIJwtState::default()), "an invalid auth.jwt names no issuer, so every token is refused");
+    }
+
+    #[test]
+    fn a_ref_to_a_missing_identity_provider_lists_the_ones_that_exist() {
+        use crate::ai_types::{AIJwtSpec, AIRouteAuth};
+        use crate::idp_types::IdentityProviderRef;
+        use crate::store::IdentityProviderState;
+        let store = ConfigStore::new();
+        gateway(&store);
+        provider(&store, "anthropic");
+        store.identity_providers.insert(NamespacedName { namespace: "portus".into(), name: "corp".into() }, IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
+        let mut r = route(vec![rule(None, None, &["anthropic"])]);
+        let by_ref = |name: &str| Some(AIRouteAuth { jwt: Some(AIJwtSpec { identity_provider_ref: Some(IdentityProviderRef { name: name.into(), namespace: Some("portus".into()) }), ..Default::default() }), ..Default::default() });
+        r.spec.auth = by_ref("portus-idp");
+        let (_, conditions) = reconcile_inner(&r, &store).unwrap();
+        let resolved = &conditions[1];
+        assert_eq!((resolved.type_.as_str(), resolved.status.as_str(), resolved.reason.as_str()), ("ResolvedRefs", "False", "IdentityProviderNotFound"));
+        assert_eq!(resolved.message, "auth.jwt: identityProviderRef names IdentityProvider portus/portus-idp, which does not exist or is not accepted; accepted IdentityProviders: portus/corp. The ref names an IdentityProvider object (kubectl get identityproviders -A), not the portus-idp Deployment");
+        r.spec.auth = by_ref("corp");
+        assert_eq!(reconcile_inner(&r, &store).unwrap().1[1].status, "True");
+        // The IdentityProvider is deleted: the route's ResolvedRefs flips, and
+        // the missing IdP's reason wins over another unresolved ref.
+        assert!(crate::reconcilers::identity_provider::forget(&store, "portus", "corp"));
+        let resolved = reconcile_inner(&r, &store).unwrap().1.remove(1);
+        assert_eq!((resolved.status.as_str(), resolved.reason.as_str()), ("False", "IdentityProviderNotFound"));
+        // As with an invalid auth.jwt, a missing IdentityProvider refuses keys too.
+        r.spec.auth.as_mut().unwrap().api_keys = Some(Default::default());
+        assert!(!reconcile_inner(&r, &store).unwrap().0.api_keys);
+        r.spec.rules = vec![rule(None, None, &["anthropic", "gone"])];
+        let resolved = reconcile_inner(&r, &store).unwrap().1.remove(1);
+        assert_eq!((resolved.status.as_str(), resolved.reason.as_str()), ("False", "IdentityProviderNotFound"), "{}", resolved.message);
     }
 
     #[test]
@@ -483,20 +594,19 @@ mod tests {
         gateway(&store);
         provider(&store, "anthropic");
         let mut r = route(vec![rule(None, None, &["anthropic"])]);
-        r.spec.require_api_key = true;
-        r.spec.auth = Some(AIRouteAuth { jwt: None, on_behalf_of: Some(AIOnBehalfOfSpec { header: Some("X-Acting-User".into()), trusted_keys: vec!["team-a/hub".into(), " ".into(), "orchestrator".into()] }) });
+        r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: None, on_behalf_of: Some(AIOnBehalfOfSpec { header: Some("X-Acting-User".into()), trusted_keys: vec!["team-a/hub".into(), " ".into(), "orchestrator".into()] }) });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(conditions[1].status, "True", "{}", conditions[1].message);
         assert_eq!(state.on_behalf_of, Some(AIOnBehalfOfState { header: "x-acting-user".into(), trusted_keys: vec!["team-a/hub".into(), "orchestrator".into()] }));
-        r.spec.auth = Some(AIRouteAuth { jwt: None, on_behalf_of: Some(AIOnBehalfOfSpec { header: None, trusted_keys: vec!["hub".into()] }) });
+        r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: None, on_behalf_of: Some(AIOnBehalfOfSpec { header: None, trusted_keys: vec!["hub".into()] }) });
         let (state, _) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(state.on_behalf_of.unwrap().header, "x-portus-on-behalf-of", "default header");
-        r.spec.auth = Some(AIRouteAuth { jwt: None, on_behalf_of: Some(AIOnBehalfOfSpec { header: None, trusted_keys: vec![] }) });
+        r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: None, on_behalf_of: Some(AIOnBehalfOfSpec { header: None, trusted_keys: vec![] }) });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
         assert_eq!(conditions[1].status, "False");
         assert!(conditions[1].message.contains("trustedKeys"), "{}", conditions[1].message);
         assert!(state.on_behalf_of.is_none(), "nobody is trusted by default");
-        r.spec.auth = Some(AIRouteAuth { jwt: None, on_behalf_of: Some(AIOnBehalfOfSpec { header: Some("bad header".into()), trusted_keys: vec!["hub".into()] }) });
+        r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: None, on_behalf_of: Some(AIOnBehalfOfSpec { header: Some("bad header".into()), trusted_keys: vec!["hub".into()] }) });
         let (_, conditions) = reconcile_inner(&r, &store).unwrap();
         assert!(conditions[1].message.contains("header"), "{}", conditions[1].message);
     }

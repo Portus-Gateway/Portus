@@ -174,10 +174,7 @@ pub struct AIRouteSpec {
     pub parent_refs: Vec<ParentReference>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hostnames: Vec<String>,
-    /// Requests must present a Portus API key issued by the ledger.
-    #[serde(rename = "requireApiKey", default)]
-    pub require_api_key: bool,
-    /// Other credentials the route accepts in place of a Portus key.
+    /// The credentials the route accepts. A route that names none is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AIRouteAuth>,
     #[serde(default)]
@@ -186,6 +183,10 @@ pub struct AIRouteSpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AIRouteAuth {
+    /// Portus API keys issued by the ledger (`x-api-key` or
+    /// `Authorization: Bearer`). Present, even as `{}`: the route accepts them.
+    #[serde(rename = "apiKeys", default, skip_serializing_if = "Option::is_none")]
+    pub api_keys: Option<AIApiKeysSpec>,
     /// OAuth bearer tokens (JWTs) from one issuer, verified on the data
     /// plane against the issuer's JWKS, which the ledger fetches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +197,10 @@ pub struct AIRouteAuth {
     #[serde(rename = "onBehalfOf", default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<AIOnBehalfOfSpec>,
 }
+
+/// `auth.apiKeys`: no settings yet; its presence is the switch.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AIApiKeysSpec {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AIOnBehalfOfSpec {
@@ -227,9 +232,15 @@ pub struct AIJwtSpec {
     #[serde(rename = "tenantClaim", default, skip_serializing_if = "Option::is_none")]
     pub tenant_claim: Option<String>,
     /// Claim listing the MCP tools the subject may call (array or
-    /// space-separated string); default `scope`.
+    /// space-separated string), such as `scope` for MCP clients that step up.
+    /// Not read unless set.
     #[serde(rename = "toolsClaim", default, skip_serializing_if = "Option::is_none")]
     pub tools_claim: Option<String>,
+    /// `Any`: every authenticated subject may call every tool. An MCP route
+    /// names one tools source: this, `toolsClaim` or `toolsByGroup`; with
+    /// none, every `tools/call` is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<String>,
     /// Scopes MCP clients are told to request (protected-resource metadata
     /// `scopes_supported` and the 401 challenge); default
     /// `[openid, profile, email, groups]`. Dex behind an upstream connector
@@ -241,8 +252,7 @@ pub struct AIJwtSpec {
     pub groups_claim: Option<String>,
     /// MCP tools granted per group (exact names or `prefix.*`). A subject may
     /// call the union of the tools its groups grant and the tools its tools
-    /// claim lists; with a map in force, a subject granted nothing may call
-    /// no tool.
+    /// claim lists; a subject granted nothing may call no tool.
     #[serde(rename = "toolsByGroup", default, skip_serializing_if = "Option::is_none")]
     pub tools_by_group: Option<std::collections::BTreeMap<String, Vec<String>>>,
 }

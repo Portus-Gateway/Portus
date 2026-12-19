@@ -886,12 +886,12 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         }
     }
 
-    // AI routes that require a Portus API key: the synthesized routes are
+    // AI routes that accept Portus API keys: the synthesized routes are
     // recognised by their source name.
-    let key_required: std::collections::HashSet<(String, String)> = store
+    let api_keys: std::collections::HashSet<(String, String)> = store
         .ai_routes
         .iter()
-        .filter(|e| e.value().require_api_key)
+        .filter(|e| e.value().api_keys)
         .map(|e| (e.key().namespace.clone(), e.key().name.clone()))
         .collect();
     // AIUsagePolicy budgets: one accepted policy per AIRoute, attached to
@@ -940,7 +940,8 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     },
                     audience: j.audience.clone().unwrap_or_default(),
                     tenant_claim: j.tenant_claim.clone(),
-                    tools_claim: j.tools_claim.clone(),
+                    tools_claim: j.tools_claim.clone().unwrap_or_default(),
+                    tools_any: j.tools_any,
                     scopes: j.scopes.clone(),
                     groups_claim: j.groups_claim.clone(),
                     tools_by_group: j.tools_by_group.iter().map(|(group, tools)| portus_types::AiGroupTools { group: group.clone(), tools: tools.clone() }).collect(),
@@ -953,8 +954,8 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             continue;
         }
         let key = (source.namespace.clone(), source.name.clone());
-        if key_required.contains(&key) {
-            route.ai_key_required = true;
+        if api_keys.contains(&key) {
+            route.ai_api_keys = true;
         }
         if let Some(j) = jwts.get(&key) {
             route.ai_jwt = Some(j.clone());
@@ -2672,8 +2673,8 @@ mod tests {
                 hostnames: vec!["mcp.example.com".into()],
                 parent_refs: vec![parent],
                 rules: vec![AIRouteRuleState { matches: vec![], backend_refs: vec![], provider: NamespacedName { namespace: "default".into(), name: "mcp".into() }, filters: vec![] }],
-                require_api_key: true,
-                jwt: Some(AIJwtState { issuer: String::new(), identity_provider: Some(idp.clone()), audience: Some("https://mcp.example.com/mcp".into()), tenant_claim: "groups".into(), tools_claim: "scope".into(), scopes: "openid mcp".into(), groups_claim: "groups".into(), tools_by_group: vec![] }),
+                api_keys: true,
+                jwt: Some(AIJwtState { issuer: String::new(), identity_provider: Some(idp.clone()), audience: Some("https://mcp.example.com/mcp".into()), tenant_claim: "groups".into(), tools_claim: Some("scope".into()), tools_any: false, scopes: "openid mcp".into(), groups_claim: "groups".into(), tools_by_group: vec![] }),
                 on_behalf_of: None,
                 generation: 1,
             },
@@ -2737,6 +2738,41 @@ mod tests {
     }
 
     #[test]
+    fn an_ai_route_compiles_to_the_credentials_its_auth_names() {
+        use crate::store::AIProviderState;
+        let store = empty_store();
+        setup_default_gateway(&store);
+        let provider = AIProviderState { namespace: "default".into(), name: "tools".into(), kind: "mcp".into(), tls: false, host: "tools.default".into(), port: 8080, credential: None, session_affinity: false, members: Vec::new(), generation: 1 };
+        store.endpoints.insert(provider.service_key(), vec![BackendEndpoint { address: "10.0.0.7".into(), port: 8080 }]);
+        store.ai_providers.insert(NamespacedName { namespace: "default".into(), name: "tools".into() }, provider);
+        let compiled = |auth: &str| {
+            let yaml = format!("metadata: {{name: tools, namespace: default, generation: 1}}\nspec:\n  parentRefs: [{{name: test-gw}}]\n  hostnames: [mcp.example.com]\n  auth: {auth}\n  rules: [{{providerRefs: [{{name: tools}}]}}]\n");
+            let route: crate::ai_types::AIRoute = serde_saphyr::from_str(&yaml).expect("parses as an AIRoute");
+            let (state, _) = crate::reconcilers::ai_route::reconcile_inner(&route, &store).unwrap();
+            store.ai_routes.insert(NamespacedName { namespace: "default".into(), name: "tools".into() }, state);
+            let config = compile_config(&store);
+            let r = config.routes.iter().find(|r| r.host == "mcp.example.com").expect("compiled").clone();
+            (r.ai_api_keys, r.ai_jwt.map(|j| (j.tools_claim, j.tools_any)))
+        };
+        // auth.jwt alone: the route is authenticated by its JWT and accepts no key.
+        assert_eq!(compiled("{jwt: {issuer: 'https://login.example.com', toolsClaim: scope}}"), (false, Some(("scope".to_string(), false))));
+        assert_eq!(compiled("{jwt: {issuer: 'https://login.example.com', tools: Any}}"), (false, Some((String::new(), true))));
+        assert_eq!(compiled("{apiKeys: {}}"), (true, None), "Portus keys only");
+        assert_eq!(compiled("{apiKeys: {}, jwt: {issuer: 'https://login.example.com'}}"), (true, Some((String::new(), false))), "either credential; no tools claim unless named");
+        assert_eq!(compiled("{}"), (false, None), "names no credential: open");
+        // An auth.jwt that fails validation is not served open: it compiles to
+        // a policy with no issuer (every token refused) and drops the keys.
+        let config = |auth: &str| {
+            compiled(auth);
+            let c = compile_config(&store);
+            c.routes.iter().find(|r| r.host == "mcp.example.com").map(|r| (r.ai_api_keys, r.ai_jwt.as_ref().map(|j| j.issuer.clone())))
+        };
+        for invalid in ["{jwt: {issuer: 'https://login.example.com', tools: Any, toolsClaim: scope}}", "{apiKeys: {}, jwt: {issuer: 'https://login.example.com', tools: Some}}"] {
+            assert_eq!(config(invalid), Some((false, Some(String::new()))), "{invalid}");
+        }
+    }
+
+    #[test]
     fn ai_routes_compile_to_body_field_header_matches_with_provider_tls_and_credential() {
         use crate::store::{AICredentialState, AIProviderState, AIRouteRuleState, AIRouteState, SecretState, ServiceKey};
         let store = empty_store();
@@ -2785,8 +2821,8 @@ mod tests {
                     provider: NamespacedName { namespace: "default".into(), name: "anthropic".into() },
                     filters: vec![crate::store::HTTPFilterState::URLRewrite { hostname: None, path: Some("/mcp".into()), path_type: Some("ReplaceFullPath".into()) }],
                 }],
-                require_api_key: true,
-                jwt: Some(crate::store::AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: None, tenant_claim: "groups".into(), tools_claim: "scope".into(), scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: vec![("eng".into(), vec!["github.*".into()])] }),
+                api_keys: true,
+                jwt: Some(crate::store::AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: None, tenant_claim: "groups".into(), tools_claim: Some("scope".into()), tools_any: false, scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: vec![("eng".into(), vec!["github.*".into()])] }),
                 on_behalf_of: Some(crate::store::AIOnBehalfOfState { header: "x-portus-on-behalf-of".into(), trusted_keys: vec!["default/hub".into()] }),
                 generation: 1,
             },
@@ -2853,7 +2889,7 @@ mod tests {
                     provider: NamespacedName { namespace: "default".into(), name: "fed".into() },
                     filters: vec![],
                 }],
-                require_api_key: true,
+                api_keys: true,
                 jwt: None,
                 on_behalf_of: None,
                 generation: 1,
@@ -2882,7 +2918,7 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 2, "the LLM route and the federation route");
         let route = config.routes.iter().find(|r| r.host == "llm.example.com").expect("llm route");
-        assert!(route.ai_key_required);
+        assert!(route.ai_api_keys);
         assert_eq!(route.ai_jwt.as_ref().map(|j| (j.issuer.as_str(), j.audience.as_str(), j.tenant_claim.as_str(), j.tools_claim.as_str())), Some(("https://dex.example.com", "", "groups", "scope")));
         assert_eq!(route.ai_jwt.as_ref().map(|j| (j.groups_claim.as_str(), j.tools_by_group.iter().map(|g| (g.group.as_str(), g.tools.clone())).collect::<Vec<_>>())), Some(("groups", vec![("eng", vec!["github.*".to_string()])])));
         assert!(config.issuer_keys.is_empty(), "the ledger brings a non-Portus issuer's keys");
@@ -2983,7 +3019,7 @@ mod tests {
                         provider: NamespacedName { namespace: "default".into(), name: provider.into() },
                         filters: vec![],
                     }],
-                    require_api_key: false,
+                    api_keys: false,
                     jwt: None,
                     on_behalf_of: None,
                     generation: 1,

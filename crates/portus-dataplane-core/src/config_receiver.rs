@@ -597,13 +597,14 @@ pub fn build_listener_buckets_from_proto(
                     ai: crate::ai::usage::Dialect::parse(&spec.ai_dialect).map(|dialect| crate::router::AiBackend {
                         dialect,
                         provider: Arc::from(spec.ai_provider.as_str()),
-                        key_required: spec.ai_key_required,
+                        api_keys: spec.ai_api_keys,
                         session_affinity: spec.ai_session_affinity,
                         jwt: spec.ai_jwt.as_ref().map(|j| crate::ai::jwt::JwtPolicy {
                             issuer: Arc::from(j.issuer.as_str()),
                             audience: Some(j.audience.as_str()).filter(|a| !a.is_empty()).map(Arc::from),
                             tenant_claim: Arc::from(j.tenant_claim.as_str()),
-                            tools_claim: Arc::from(j.tools_claim.as_str()),
+                            tools_claim: Some(j.tools_claim.as_str()).filter(|c| !c.is_empty()).map(Arc::from),
+                            tools_any: j.tools_any,
                             scopes: Arc::from(j.scopes.as_str()),
                             groups_claim: Arc::from(if j.groups_claim.is_empty() { "groups" } else { j.groups_claim.as_str() }),
                             tools_by_group: Arc::from(j.tools_by_group.iter().map(|g| (g.group.clone(), g.tools.clone())).collect::<Vec<_>>()),
@@ -2296,6 +2297,46 @@ mod tests {
         let feds = super::build_federations_from_proto(&[portus_types::McpFederation { name: "apps/fed".into(), members: vec![member("no token"), member("")] }]);
         let fed = feds.get("apps/fed").unwrap();
         assert_eq!(fed.members.iter().map(|m| m.unavailable.as_deref()).collect::<Vec<_>>(), vec![Some("no token"), None]);
+    }
+
+    #[test]
+    fn an_ai_route_naming_any_credential_refuses_a_request_without_one() {
+        use crate::router::Credential;
+        let route = |api_keys: bool, jwt: bool| RouteConfig {
+            host: "tools.example.com".to_string(),
+            paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+            service_name: "aiprovider/apps/tools".to_string(),
+            port: 443,
+            ai_dialect: "mcp".to_string(),
+            ai_provider: "tools".to_string(),
+            ai_api_keys: api_keys,
+            ai_jwt: jwt.then(|| portus_types::AiJwt { issuer: "https://login.example.com".into(), tools_claim: "scope".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let ai = |r: RouteConfig| {
+            let (map, _, _) = build_route_map_from_proto(&[r], HashMap::new(), &HashMap::new(), &HashMap::new());
+            map.get("tools.example.com").unwrap().match_path("/mcp").unwrap().ai.clone().unwrap()
+        };
+        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl";
+        let key = "portus_sk_0123456789abcdef0123456789abcdef01234567";
+        // (api keys, jwt) -> what no credential, a Portus key and a JWT are checked as
+        for ((api_keys, with_jwt), want) in [
+            ((false, true), [Credential::Missing, Credential::Missing, Credential::Jwt]),
+            ((true, false), [Credential::ApiKey, Credential::ApiKey, Credential::ApiKey]),
+            ((true, true), [Credential::ApiKey, Credential::ApiKey, Credential::Jwt]),
+            ((false, false), [Credential::Open, Credential::Open, Credential::Open]),
+        ] {
+            let backend = ai(route(api_keys, with_jwt));
+            assert_eq!([backend.credential(None), backend.credential(Some(key)), backend.credential(Some(jwt))], want, "apiKeys {api_keys}, jwt {with_jwt}");
+        }
+        // The 401 names what the route accepts.
+        let says = |api_keys, jwt| ai(route(api_keys, jwt)).unauthenticated_message();
+        assert!(says(false, true).contains("bearer token") && !says(false, true).contains("API key"), "{}", says(false, true));
+        assert!(says(true, true).contains("Portus API key") && says(true, true).contains("bearer token"), "{}", says(true, true));
+        assert_eq!(says(true, false), "invalid or missing Portus API key");
+        let jwt_only = ai(route(false, true));
+        assert_eq!(jwt_only.jwt.as_ref().and_then(|j| j.tools_claim.as_deref()), Some("scope"));
+        assert!(!jwt_only.jwt.unwrap().tools_any);
     }
 
     #[test]

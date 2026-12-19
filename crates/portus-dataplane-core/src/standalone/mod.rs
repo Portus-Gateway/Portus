@@ -844,7 +844,7 @@ pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<C
                     gateway_name: String::new(),
                     ai_dialect: String::new(),
                     ai_provider: String::new(),
-                    ai_key_required: false,
+                    ai_api_keys: false,
                     ai_budget: None,
                     ai_session_affinity: false,
                     ai_jwt: None,

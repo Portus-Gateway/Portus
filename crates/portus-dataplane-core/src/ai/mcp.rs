@@ -27,7 +27,7 @@ pub fn tool_name(params: &[u8]) -> Option<String> {
 /// A JSON-RPC error object, the shape an MCP client surfaces to its user.
 /// `id` is the request's id as JSON text (`"abc"`, `7`) or `null`.
 pub fn error_body(id: Option<&str>, code: i32, message: &str) -> String {
-    let message = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string());
+    let message = serde_json::Value::from(message);
     format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{code},"message":{message}}}}}"#, id.unwrap_or("null"))
 }
 

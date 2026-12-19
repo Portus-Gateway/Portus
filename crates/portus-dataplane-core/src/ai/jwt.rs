@@ -22,8 +22,11 @@ pub struct JwtPolicy {
     /// a string claim, or the first string of an array claim).
     pub tenant_claim: Arc<str>,
     /// Claim listing the MCP tools the subject may call: an array of
-    /// strings or a space-separated string (OAuth `scope` style).
-    pub tools_claim: Arc<str>,
+    /// strings or a space-separated string (OAuth `scope` style). None: no
+    /// claim grants tools.
+    pub tools_claim: Option<Arc<str>>,
+    /// `tools: Any`: every subject may call every tool.
+    pub tools_any: bool,
     /// Scopes a client should request from the issuer, space-separated:
     /// advertised as `scopes_supported` in the protected-resource metadata
     /// and in the 401 challenge.
@@ -32,13 +35,13 @@ pub struct JwtPolicy {
     pub groups_claim: Arc<str>,
     /// MCP tools granted per group. A subject may call the union of the
     /// tools mapped from its groups and the tools its tools claim lists.
-    /// When the map is non-empty, a subject that ends up with no tools is
-    /// refused every `tools/call`.
+    /// Unless `tools_any`, a subject that ends up with no tools is refused
+    /// every `tools/call`.
     pub tools_by_group: Arc<[(String, Vec<String>)]>,
 }
 
-/// The allow-list entry that matches no tool: what a subject gets when the
-/// group map is in force and grants it nothing.
+/// The allow-list entry that matches no tool: what a subject gets when
+/// nothing grants it a tool.
 pub const NO_TOOLS: &str = "(none)";
 
 /// The `WWW-Authenticate` value a 401 carries on a route that accepts
@@ -65,7 +68,7 @@ pub fn challenge_header(scheme: &str, host: &str, path: &str, policy: &JwtPolicy
 /// quoted.
 pub fn step_up_header(scheme: &str, host: &str, path: &str, policy: &JwtPolicy, held: &[String], tool: &str) -> Option<String> {
     let quotable = |s: &str| !s.is_empty() && !s.contains(|c: char| c == '"' || c == '\\' || c.is_whitespace() || c.is_control());
-    if policy.tools_claim.as_ref() != "scope" || !quotable(tool) {
+    if policy.tools_claim.as_deref() != Some("scope") || !quotable(tool) {
         return None;
     }
     let mut scopes: Vec<&str> = policy.scopes.split_whitespace().collect();
@@ -118,29 +121,30 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
         Some(serde_json::Value::Array(a)) => a.first().and_then(|v| v.as_str()).unwrap_or(""),
         _ => "",
     };
-    let mut tools: Vec<String> = match claims.get(policy.tools_claim.as_ref()) {
+    let claimed: Vec<String> = match policy.tools_claim.as_deref().and_then(|c| claims.get(c)) {
         Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
         Some(serde_json::Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
         _ => Vec::new(),
     };
-    if !policy.tools_by_group.is_empty() {
-        let groups: Vec<&str> = match claims.get(policy.groups_claim.as_ref()) {
-            Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).collect(),
-            Some(serde_json::Value::String(s)) => vec![s.as_str()],
-            _ => Vec::new(),
-        };
-        for (group, granted) in policy.tools_by_group.iter() {
-            if groups.contains(&group.as_str()) {
-                for t in granted {
-                    if !tools.contains(t) {
-                        tools.push(t.clone());
-                    }
+    let groups: Vec<String> = match claims.get(policy.groups_claim.as_ref()) {
+        _ if policy.tools_by_group.is_empty() => Vec::new(),
+        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    let mut tools = claimed.clone();
+    for (group, granted) in policy.tools_by_group.iter() {
+        if groups.contains(group) {
+            for t in granted {
+                if !tools.contains(t) {
+                    tools.push(t.clone());
                 }
             }
         }
-        if tools.is_empty() {
-            tools.push(NO_TOOLS.to_string());
-        }
+    }
+    // An empty allow-list means any tool, which only `tools: Any` grants.
+    if tools.is_empty() && !policy.tools_any {
+        tools.push(NO_TOOLS.to_string());
     }
     // The name people read in the ledger: an address or username when the
     // token has one, else the opaque subject (dex's `sub` is a protobuf).
@@ -170,8 +174,40 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
             Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
             _ => Arc::from(Vec::new()),
         },
+        grants_seen: Some(Arc::new(GrantsSeen { tools_claim: claimed, groups })),
     };
     Some(Verified { info, exp, chain: crate::jwt::acting_chain(&claims), iat: crate::jwt::issued_at(&claims), binding: Binding::of(&claims) })
+}
+
+/// What a token's tools claim and groups claim held, so a refusal can say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantsSeen {
+    pub tools_claim: Vec<String>,
+    /// Read only when the route maps groups to tools.
+    pub groups: Vec<String>,
+}
+
+/// Why a verified token may not call `tool`: what granted it which tools,
+/// and the setting that grants more. Names claim values, never the token.
+pub fn tool_refusal(policy: &JwtPolicy, info: &KeyInfo, tool: &str) -> String {
+    let granted = |list: &[String]| list.is_empty() || super::keys::tool_allowed(list, tool);
+    if granted(&info.allowed_tools) {
+        return format!("tool {tool} is outside this agent's tools: the token's agent_tools claim holds [{}], set by the Agent's spec.tools", info.tool_ceiling.join(", "));
+    }
+    let seen = info.grants_seen.as_deref();
+    let mut found = Vec::new();
+    if let Some(claim) = &policy.tools_claim {
+        found.push(format!("claim {claim:?} (auth.jwt.toolsClaim) holds [{}]", seen.map(|s| s.tools_claim.join(", ")).unwrap_or_default()));
+    }
+    if !policy.tools_by_group.is_empty() {
+        let groups = seen.map(|s| s.groups.as_slice()).unwrap_or_default();
+        let mapped: Vec<&str> = policy.tools_by_group.iter().filter(|(g, _)| groups.contains(g)).flat_map(|(_, t)| t.iter().map(String::as_str)).collect();
+        found.push(format!("groups [{}] (claim {:?}) are granted [{}] by auth.jwt.toolsByGroup", groups.join(", "), policy.groups_claim, mapped.join(", ")));
+    }
+    if found.is_empty() {
+        return format!("tool {tool} is refused: this route's auth.jwt names no tools source; set auth.jwt.toolsByGroup, auth.jwt.toolsClaim or auth.jwt.tools: Any");
+    }
+    format!("tool {tool} is not granted to this token: {}", found.join("; "))
 }
 
 /// A stable id for (issuer, subject) that fits the ledger's signed 64-bit
@@ -196,7 +232,32 @@ struct Verified {
     binding: Binding,
 }
 
-/// Verified tokens by hash, until they expire.
+/// What a cache entry is keyed by: the token and every input that decided
+/// whether and how it verified (the route's policy and the issuer's keys), so
+/// a token verified for one route or config is never reused by another.
+fn cache_key(token: &str, policy: &JwtPolicy, keys: Option<[u8; 32]>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    let mut field = |b: &[u8]| {
+        h.update((b.len() as u64).to_be_bytes());
+        h.update(b);
+    };
+    field(token.as_bytes());
+    field(policy.issuer.as_bytes());
+    field(policy.audience.as_deref().map_or(&[0xff][..], str::as_bytes));
+    field(policy.tenant_claim.as_bytes());
+    field(policy.tools_claim.as_deref().map_or(&[0xff][..], str::as_bytes));
+    field(&[u8::from(policy.tools_any)]);
+    field(policy.groups_claim.as_bytes());
+    for (group, tools) in policy.tools_by_group.iter() {
+        field(group.as_bytes());
+        tools.iter().for_each(|t| field(t.as_bytes()));
+        field(&[0xff]);
+    }
+    field(keys.as_ref().map_or(&[][..], |k| &k[..]));
+    h.finalize().into()
+}
+
+/// Verified tokens by token, route policy and issuer keys, until they expire.
 pub struct TokenCache {
     entries: DashMap<[u8; 32], Verified>,
     cap: usize,
@@ -212,7 +273,7 @@ impl TokenCache {
     /// remembered. Denied subjects and the certificate binding are checked on
     /// every call.
     pub fn get_or_verify(&self, token: &str, client_cert: Option<&str>, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) -> Option<KeyInfo> {
-        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let hash = cache_key(token, policy, jwks.fingerprint(&policy.issuer));
         if let Some(hit) = self.entries.get(&hash) {
             if hit.exp > now_unix_secs {
                 let usable = !jwks.denies(&policy.issuer, &hit.chain, hit.iat) && hit.binding.holds(client_cert);
@@ -250,7 +311,8 @@ mod tests {
             issuer: Arc::from("https://dex.example.com"),
             audience: aud.map(Arc::from),
             tenant_claim: Arc::from("groups"),
-            tools_claim: Arc::from("scope"),
+            tools_claim: Some(Arc::from("scope")),
+            tools_any: false,
             scopes: Arc::from("openid profile email groups"),
             groups_claim: Arc::from("groups"),
             tools_by_group: Arc::from(Vec::new()),
@@ -282,14 +344,67 @@ mod tests {
         let info = verify(&mint(serde_json::json!(["sales"]), None), &p, &set, now()).unwrap().0;
         assert_eq!(super::super::keys::check_access(&info, super::super::keys::Access::ToolCall(Some("echo"))), Err(super::super::keys::Refusal::ToolNotAllowed));
         assert_eq!(super::super::keys::check_access(&info, super::super::keys::Access::Other), Ok(()), "tools/list and initialize still work");
-        // Without a map the claim alone decides, and no claim means any tool.
-        assert!(verify(&mint(serde_json::json!(["sales"]), None), &policy(None), &set, now()).unwrap().0.allowed_tools.is_empty());
+        // Without a map the claim alone decides, and a token without the claim gets nothing.
+        assert_eq!(verify(&mint(serde_json::json!(["sales"]), None), &policy(None), &set, now()).unwrap().0.allowed_tools.to_vec(), vec![NO_TOOLS]);
+    }
+
+    #[test]
+    fn a_route_grants_tools_only_from_the_source_it_names() {
+        use super::super::keys::{check_access, Access, Refusal};
+        let (key, jwks) = issuer_keys("k1");
+        let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
+        let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":"u","exp":now()+600,"scope":"openid email deploy","groups":["eng"]}));
+        let call = |p: &JwtPolicy, tool: &str| check_access(&verify(&t, p, &set, now()).unwrap().0, Access::ToolCall(Some(tool)));
+        let none = JwtPolicy { tools_claim: None, ..policy(None) };
+        assert_eq!(call(&none, "deploy"), Err(Refusal::ToolNotAllowed), "no source: scope is not read");
+        assert_eq!(check_access(&verify(&t, &none, &set, now()).unwrap().0, Access::Other), Ok(()), "tools/list and initialize still work");
+        assert_eq!(call(&policy(None), "deploy"), Ok(()), "toolsClaim: scope");
+        assert_eq!(call(&JwtPolicy { tools_any: true, ..none.clone() }, "anything"), Ok(()), "tools: Any");
+    }
+
+    #[test]
+    fn a_delegated_call_needs_both_the_user_s_group_grant_and_the_agent_s_tools() {
+        use super::super::keys::{check_access, Access, Refusal};
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://dex.example.com";
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let p = JwtPolicy { tools_claim: None, tools_by_group: Arc::from(vec![("readers".to_string(), vec!["github.read*".to_string()])]), ..policy(None) };
+        let t = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"u-1","exp":now()+60,"groups":["readers"],"agent_tools":["github.*"],"act":{"sub":"agent:apps/helper"}}));
+        let info = verify(&t, &p, &set, now()).unwrap().0;
+        assert_eq!(check_access(&info, Access::ToolCall(Some("github.read_issue"))), Ok(()));
+        assert_eq!(check_access(&info, Access::ToolCall(Some("github.write"))), Err(Refusal::ToolNotAllowed), "the Agent may, the user was never granted it");
+        let unmapped = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"u-2","exp":now()+60,"groups":["sales"],"agent_tools":["github.*"],"act":{"sub":"agent:apps/helper"}}));
+        assert_eq!(check_access(&verify(&unmapped, &p, &set, now()).unwrap().0, Access::ToolCall(Some("github.read_issue"))), Err(Refusal::ToolNotAllowed), "agent_tools grants nothing");
+    }
+
+    #[test]
+    fn a_refused_tool_names_what_granted_the_token_its_tools_and_the_setting() {
+        use super::super::keys::Refusal;
+        use super::super::usage::Dialect;
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://dex.example.com";
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let t = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"u","exp":now()+60,"scope":"openid email","groups":["sales"]}));
+        let body = |p: &JwtPolicy, tool: &str| {
+            let info = verify(&t, p, &set, now()).unwrap().0;
+            let reply = Refusal::ToolNotAllowed.reply_with(Dialect::Mcp, &tool_refusal(p, &info, tool), Some("7"));
+            let v: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+            v["error"]["message"].as_str().unwrap().to_string()
+        };
+        assert_eq!(body(&policy(None), "deploy"), r#"tool deploy is not granted to this token: claim "scope" (auth.jwt.toolsClaim) holds [openid, email]"#);
+        let groups = JwtPolicy { tools_by_group: Arc::from(vec![("eng".to_string(), vec!["deploy".to_string()])]), ..policy(None) };
+        assert!(body(&groups, "deploy").ends_with(r#"; groups [sales] (claim "groups") are granted [] by auth.jwt.toolsByGroup"#), "{}", body(&groups, "deploy"));
+        assert!(body(&JwtPolicy { tools_claim: None, ..policy(None) }, "deploy").contains("names no tools source; set auth.jwt.toolsByGroup, auth.jwt.toolsClaim or auth.jwt.tools: Any"));
+        let delegated = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"u","exp":now()+60,"scope":"github.*","agent_tools":["github.read*"],"act":{"sub":"agent:apps/helper"}}));
+        let info = verify(&delegated, &policy(None), &set, now()).unwrap().0;
+        assert_eq!(tool_refusal(&policy(None), &info, "github.write"), "tool github.write is outside this agent's tools: the token's agent_tools claim holds [github.read*], set by the Agent's spec.tools");
+        assert!(!body(&policy(None), "deploy").contains(&t), "never the token");
     }
 
     #[test]
     fn a_refused_tool_asks_for_the_union_of_scopes_only_where_scope_grants_tools() {
         let mut p = policy(None);
-        p.tools_claim = Arc::from("scope");
+        p.tools_claim = Some(Arc::from("scope"));
         p.scopes = Arc::from("openid mcp");
         let held = vec!["mcp".to_string(), "search".to_string(), NO_TOOLS.to_string()];
         assert_eq!(
@@ -297,7 +412,7 @@ mod tests {
             Some(r#"Bearer realm="portus", error="insufficient_scope", scope="openid mcp search deploy", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp""#)
         );
         assert_eq!(step_up_header("https", "h", "/", &p, &[], "bad\"name"), None, "a tool name that cannot be quoted");
-        p.tools_claim = Arc::from("tools");
+        p.tools_claim = Some(Arc::from("tools"));
         assert_eq!(step_up_header("https", "h", "/", &p, &[], "deploy"), None, "more scope would not help");
     }
 
@@ -383,8 +498,11 @@ mod tests {
         assert_eq!(check_access(&info, Access::ToolCall(Some("echo"))), Err(Refusal::ToolNotAllowed));
         let unscoped = token(&key, "k1", serde_json::json!({"iss":iss,"sub":"agent:apps/helper","aud":"portus","exp":now()+60,"agent_tools":["echo"]}));
         let (info, _) = verify(&unscoped, &policy(Some("portus")), &set, now()).unwrap();
+        assert_eq!(check_access(&info, Access::ToolCall(Some("echo"))), Err(Refusal::ToolNotAllowed), "no scope grants nothing; agent_tools only narrows");
+        let any = JwtPolicy { tools_claim: None, tools_any: true, ..policy(Some("portus")) };
+        let (info, _) = verify(&unscoped, &any, &set, now()).unwrap();
         assert_eq!(check_access(&info, Access::ToolCall(Some("echo"))), Ok(()));
-        assert_eq!(check_access(&info, Access::ToolCall(Some("other"))), Err(Refusal::ToolNotAllowed), "the ceiling applies with no scope at all");
+        assert_eq!(check_access(&info, Access::ToolCall(Some("other"))), Err(Refusal::ToolNotAllowed), "the ceiling applies under tools: Any");
     }
 
     #[test]
@@ -409,11 +527,14 @@ mod tests {
         let (key, jwks) = issuer_keys("k1");
         let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
         let cache = TokenCache::new(2);
-        let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":"carol","exp":now()+3}));
+        let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":"carol","aud":"portus","exp":now()+3}));
         assert_eq!(cache.get_or_verify(&t, None, &policy(None), &set, now()).unwrap().name.as_ref(), "carol");
         assert_eq!(cache.len(), 1);
-        // A hit needs no keys at all.
-        assert!(cache.get_or_verify(&t, None, &policy(None), &Jwks::default(), now()).is_some());
+        assert!(cache.get_or_verify(&t, None, &policy(None), &set, now()).is_some());
+        assert_eq!(cache.len(), 1, "the repeat is a hit");
+        // The entry is for those keys: with the issuer's keys gone it is not used.
+        assert!(cache.get_or_verify(&t, None, &policy(None), &Jwks::default(), now()).is_none());
+        assert!(cache.get_or_verify(&t, None, &policy(Some("other")), &set, now()).is_none(), "nor by a policy with another audience");
         // Past exp the entry is dropped and re-verification fails on exp.
         assert!(cache.get_or_verify(&t, None, &policy(None), &set, now() + 4).is_none());
         assert!(cache.is_empty());
