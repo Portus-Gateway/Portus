@@ -868,6 +868,8 @@ mod tests {
         let resolved = conds.iter().find(|c| c.type_ == "ResolvedRefs").unwrap();
         assert_eq!(resolved.status, "False");
         assert_eq!(resolved.reason, "InvalidRouteKinds");
+        // No kind it names is supported, so no route may bind it.
+        assert_eq!(state.listeners[0].allowed_routes.kinds, Some(vec![]));
     }
 
     #[test]

@@ -80,7 +80,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A TLS Passthrough listener with a hostname and no TLSRoute dropped every connection on every port of its Gateway, plain HTTP included, until a TLSRoute attached. It now claims only its own port, where a connection whose SNI it matches is still refused.
 - The data plane keyed TLS listeners by hostname alone, so one hostname on two TLS ports became one listener on the first route's port. Listeners are keyed by (hostname, port); a TLS listener whose port is 0 or out of range is skipped and logged.
 - A TLSRoute bound only to the first matching TLS listener of its first resolving parent, ignored `parentRef.port`, and never bound through a ListenerSet. It now binds to every TLS listener each accepted parentRef selects (sectionName, port, hostname, `allowedRoutes`), Gateway and ListenerSet parents alike.
-- A TCP and a TLS listener on one Gateway port both report `Conflicted: True` with reason `ProtocolConflict`. Before, the TCP listener silently took every connection.
+- Listeners that share a Gateway port with a TCP listener (HTTP, HTTPS or TLS), and the TCP listener itself, are all refused: `Accepted: False` and `Conflicted: True` with reason `ProtocolConflict`, nothing on that port is served, and the Gateway reports `ListenersNotValid` (Gateway API v1.7). Before, all were accepted and the TCP listener silently took every connection.
+- A listener's `allowedRoutes.kinds` now limits which routes attach, for every route kind. Before, a listener reporting `InvalidRouteKinds` still bound routes of any kind its protocol carries. An AIRoute attaches only to listeners that leave `kinds` unset.
+- `allowedRoutes.namespaces.selector` now evaluates `matchExpressions` (`In`, `NotIn`, `Exists`, `DoesNotExist`; any other operator matches no namespace). Before, a selector with only `matchExpressions` admitted routes from every namespace.
+- A listener's `attachedRoutes` counts a route only where its parentRef's kind (Gateway or ListenerSet), sectionName and port select that listener and `allowedRoutes` admits it; ListenerSet listeners count TLSRoutes too.
+- A TLSRoute backend port that does not fit in 16 bits serves nothing, with a warning, instead of wrapping onto another port.
 
 ### Removed
 - Plaintext gRPC: `grpcTls.enabled` and `GRPC_TLS_INSECURE` are gone. The controller, the ledger and the dataplanes refuse to start without `GRPC_TLS_CA`, `GRPC_TLS_CERT` and `GRPC_TLS_KEY`.

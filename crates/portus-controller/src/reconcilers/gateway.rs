@@ -1999,10 +1999,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             namespaces: None,
             kinds: ks.iter().map(|k| RouteGroupKind { group: None, kind: k.to_string() }).collect(),
         };
-        let cases: [(&str, Option<AllowedRoutes>, Option<Vec<String>>); 4] = [
+        let cases = [
             ("unset", None, None),
-            ("GRPCRoute only", Some(kinds(&["GRPCRoute"])), Some(vec!["GRPCRoute".into()])),
-            ("one invalid", Some(kinds(&["HTTPRoute", "TLSRoute"])), Some(vec!["HTTPRoute".into()])),
+            ("GRPCRoute only", Some(kinds(&["GRPCRoute"])), Some(vec!["GRPCRoute".to_string()])),
+            ("one invalid", Some(kinds(&["HTTPRoute", "TLSRoute"])), Some(vec!["HTTPRoute".to_string()])),
             ("all invalid", Some(kinds(&["TCPRoute"])), Some(vec![])),
         ];
         let store = make_store_with_class();
@@ -2483,7 +2483,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         grpc_only.allowed_routes.kinds = Some(vec!["GRPCRoute".into()]);
         let key = |n: &str| NamespacedName { namespace: "default".into(), name: n.into() };
 
-        let cases: Vec<(&str, Option<ParentRefState>, Option<ParentRefState>, ParentKind, &str, &crate::store::ListenerState, i64)> = vec![
+        let cases = vec![
             ("TLS on its port", Some(pref(ParentKind::Gateway, "gw", Some(8443))), None, ParentKind::Gateway, "gw", &tls, 1),
             ("TLS on another port", Some(pref(ParentKind::Gateway, "gw", Some(9443))), None, ParentKind::Gateway, "gw", &tls, 0),
             ("TLS on a ListenerSet of the same name", Some(pref(ParentKind::ListenerSet, "gw", None)), None, ParentKind::Gateway, "gw", &tls, 0),

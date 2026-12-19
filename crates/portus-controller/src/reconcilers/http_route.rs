@@ -1030,7 +1030,7 @@ mod tests {
         let prod: std::collections::BTreeMap<String, String> = [("env".to_string(), "prod".to_string())].into();
         let dev: std::collections::BTreeMap<String, String> = [("env".to_string(), "dev".to_string())].into();
         let none = std::collections::BTreeMap::new();
-        let cases: Vec<(&str, Option<LabelSelector>, &std::collections::BTreeMap<String, String>, bool)> = vec![
+        let cases = vec![
             ("In match", Some(exprs(vec![req("env", "In", &["prod", "stage"])])), &prod, true),
             ("In miss", Some(exprs(vec![req("env", "In", &["prod"])])), &dev, false),
             ("In absent", Some(exprs(vec![req("env", "In", &["prod"])])), &none, false),
