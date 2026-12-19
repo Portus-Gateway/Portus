@@ -1041,7 +1041,7 @@ async fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> R
         Err(r) => return r,
     };
     let Some(token) = form.get("token") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "token is required") };
-    let result = if let Ok(claims) = jwt::verify(p, token, "at+jwt") {
+    let result = if let Ok(claims) = jwt::verify(p, token, jwt::Accept::Live("at+jwt")) {
         match claims.get("jti").and_then(Value::as_str) {
             Some(jti) if claims.get("client_id").and_then(Value::as_str) == Some(client_id.as_str()) => {
                 METRICS.revocations.with_label_values(&["access_token"]).inc();
@@ -1111,7 +1111,7 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
         Ok(q) => q,
         Err(e) => return refuse(&e),
     };
-    let hint = match q.get("id_token_hint").map(|t| jwt::verify_hint(p, t)) {
+    let hint = match q.get("id_token_hint").map(|t| jwt::verify(p, t, jwt::Accept::Hint)) {
         None => None,
         Some(Ok(c)) => Some(c),
         Some(Err(_)) => return refuse("The logout request carries an ID token this issuer did not sign."),
@@ -1243,7 +1243,7 @@ async fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Metho
         }
     };
     let now = now();
-    let Ok(claims) = jwt::verify(p, &token, "at+jwt") else { return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token") };
+    let Ok(claims) = jwt::verify(p, &token, jwt::Accept::Live("at+jwt")) else { return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token") };
     let grant = match claims.get("jti").and_then(Value::as_str) {
         Some(j) => app.store.grant(j, now).await.ok().flatten(),
         None => None,
@@ -1570,14 +1570,14 @@ mod tests {
         let (status, tokens) = exchange(&h, &q["code"], "").await;
         assert_eq!(status, StatusCode::OK, "{tokens}");
         let p = h.app.runtime.load().providers[0].clone();
-        let id = jwt::verify(&p, tokens["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let id = jwt::verify(&p, tokens["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
         assert_eq!((id["sub"].as_str(), id["aud"].as_str(), id["nonce"].as_str()), (Some("alice"), Some("notes.notes"), Some("n-1")));
         assert_eq!(id["email"], "alice@example.com");
         assert_eq!(id["groups"], json!(["notes-users", "staff"]), "groups scope releases groups");
         assert!(id.get("secret_claim").is_none(), "only standard claims pass through");
         assert!(id.get("phone_number").is_none(), "no phone scope");
         let access = tokens["access_token"].as_str().unwrap();
-        let at = jwt::verify(&p, access, "at+jwt").unwrap();
+        let at = jwt::verify(&p, access, jwt::Accept::Live("at+jwt")).unwrap();
         assert_eq!((at["aud"].as_str(), at["client_id"].as_str()), (Some("notes.notes"), Some("notes.notes")));
 
         let (status, _, body) = h.send(Method::GET, "/userinfo", &[("authorization", format!("Bearer {access}"))], "").await;
@@ -1828,12 +1828,12 @@ mod tests {
 
         let first = offline_tokens(&h, alice()).await;
         let p = h.app.runtime.load().providers[0].clone();
-        let id1 = jwt::verify(&p, first["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let id1 = jwt::verify(&p, first["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
         let (status, second) = refresh(&h, &rt(&first), "&scope=openid%20email%20offline_access").await;
         assert_eq!(status, StatusCode::OK, "{second}");
         assert_ne!(rt(&second), rt(&first), "rotated");
         assert_eq!(second["scope"], "openid email offline_access");
-        let id2 = jwt::verify(&p, second["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let id2 = jwt::verify(&p, second["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
         for k in ["iss", "sub", "aud", "azp", "auth_time"] {
             assert_eq!(id1[k], id2[k], "{k} is kept across a refresh");
         }
@@ -2035,7 +2035,7 @@ mod tests {
         let (status, next) = refresh(&h, &rt(&tokens), "").await;
         assert_eq!(status, StatusCode::OK, "{next}");
         let p = h.app.runtime.load().providers[0].clone();
-        assert_eq!(jwt::verify(&p, next["id_token"].as_str().unwrap(), "JWT").unwrap()["email"], "alice@new.example.com");
+        assert_eq!(jwt::verify(&p, next["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap()["email"], "alice@new.example.com");
 
         h.ctl.lock().unwrap().claims = Some(json!({ "sub": "alice", "groups": ["staff"] }));
         let (status, err) = refresh(&h, &rt(&next), "").await;
@@ -2229,8 +2229,8 @@ mod tests {
         let wiki: Value = serde_json::from_str(&wiki).unwrap();
 
         let p = h.app.runtime.load().providers[0].clone();
-        let id = jwt::verify(&p, notes["id_token"].as_str().unwrap(), "JWT").unwrap();
-        let wiki_id = jwt::verify(&p, wiki["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let id = jwt::verify(&p, notes["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
+        let wiki_id = jwt::verify(&p, wiki["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
         let sid = id["sid"].as_str().expect("the ID token carries sid").to_string();
         assert_eq!(wiki_id["sid"], json!(sid), "one browser session, one sid");
         let cookie = session.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap();
@@ -2251,7 +2251,7 @@ mod tests {
         assert_eq!(received[0].0, "/notes/bcl");
         let token = &received[0].1;
         assert!(!token.contains(cookie));
-        let claims = jwt::verify(&p, token, "logout+jwt").expect("signed by the issuer, typ logout+jwt");
+        let claims = jwt::verify(&p, token, jwt::Accept::Live("logout+jwt")).expect("signed by the issuer, typ logout+jwt");
         assert_eq!((claims["aud"].as_str(), claims["sub"].as_str(), claims["sid"].as_str()), (Some("notes.notes"), Some("alice"), Some(sid.as_str())));
         assert_eq!(claims["events"], json!({ "http://schemas.openid.net/event/backchannel-logout": {} }));
         assert!(claims["iat"].is_u64() && claims["jti"].is_string() && claims.get("nonce").is_none(), "{claims}");
@@ -2326,7 +2326,7 @@ mod tests {
         let _ = std::fs::remove_file(&db);
         assert_eq!(got.len(), 1, "{got:?}");
         let p = a.app.runtime.load().providers[0].clone();
-        let claims = jwt::verify(&p, &got[0].1, "logout+jwt").unwrap();
+        let claims = jwt::verify(&p, &got[0].1, jwt::Accept::Live("logout+jwt")).unwrap();
         assert_eq!(claims["sid"], json!(public_sid(session_id(&session))));
     }
 
@@ -2404,7 +2404,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let tokens: Value = serde_json::from_str(&body).unwrap();
         let p = h.app.runtime.load().providers[0].clone();
-        let at = jwt::verify(&p, tokens["access_token"].as_str().unwrap(), "at+jwt").unwrap();
+        let at = jwt::verify(&p, tokens["access_token"].as_str().unwrap(), jwt::Accept::Live("at+jwt")).unwrap();
         assert_eq!((at["aud"].as_str(), at["scope"].as_str()), (Some("https://mcp.example.com/mcp"), Some("openid mcp:tools")));
 
         // Agreed already: straight to a code. More scopes, or prompt=consent: asked again.

@@ -1014,7 +1014,7 @@ mod tests {
             api_keys: true,
             budget: None,
             session_affinity: true,
-            jwt: Some(crate::ai::jwt::JwtPolicy { issuer: Arc::from("https://dex.example.com"), audience: None, tenant_claim: Arc::from("groups"), tools_claim: Some(Arc::from("scope")), tools_any: false, scopes: Arc::from("openid profile email groups"), groups_claim: Arc::from("groups"), tools_by_group: Arc::from(Vec::new()) }),
+            jwt: Some(crate::ai::jwt::JwtPolicy { issuer: Arc::from("https://dex.example.com"), key_set: Arc::from("https://dex.example.com"), audience: Arc::from("portus"), tenant_claim: Arc::from("groups"), tools_claim: Some(Arc::from("scope")), tools_any: false, scopes: Arc::from("openid profile email groups"), groups_claim: Arc::from("groups"), tools_by_group: Arc::from(Vec::new()) }),
             on_behalf_of: None,
             federation: None,
             upstream_unavailable: None,
@@ -1216,6 +1216,7 @@ mod tests {
         snap.jwks = Arc::new(crate::jwt::Jwks::from_entries([("https://dex.example.com", jwks.as_str())]));
         let auth = Arc::new(crate::jwt::JwtAuth::new(vec![crate::jwt::Provider {
             issuer: Arc::from("https://dex.example.com"),
+            key_set: Arc::from("https://dex.example.com"),
             audiences: vec!["api".into()],
             claim_headers: vec![("sub".into(), HeaderName::from_static("x-user"))],
         }]));
@@ -1266,11 +1267,11 @@ mod tests {
         // A token without the claim still removes the client's copy.
         let auth_no_sub_header = crate::jwt::JwtAuth::new(vec![crate::jwt::Provider {
             issuer: Arc::from("https://dex.example.com"),
-            audiences: vec![],
+            key_set: Arc::from("https://dex.example.com"),
+            audiences: vec!["api".into()],
             claim_headers: vec![("email".into(), HeaderName::from_static("x-user"))],
         }]);
         let set = auth_no_sub_header.authenticate(Some(format!("Bearer {t}").as_bytes()), None, &snap.jwks, now()).unwrap();
-        assert!(auth_no_sub_header.authenticate(Some(format!("Bearer {no_aud}").as_bytes()), None, &snap.jwks, now()).is_ok(), "no audience configured: a token without aud passes");
         let mut upstream = headers.clone();
         HeaderMutations { add: Arc::clone(&NO_HEADERS), set, remove: Arc::clone(&auth_no_sub_header.owned_headers) }.apply(&mut upstream);
         assert!(!upstream.contains_key("x-user"));

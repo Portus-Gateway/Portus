@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+- JWT keys are held per (namespace of the object naming the issuer, issuer, JWKS URI). Before, the controller held one key set per issuer, so a JWTAuthPolicy or RequestFilter in any namespace that named the same issuer with its own `jwksUri` replaced the keys every other namespace's routes verified with. Present in 0.9.0 and earlier.
+- The controller fetches a JWKS (or discovery document) only over https, or plain http to a `*.svc` / `*.svc.cluster.local` Service; reads at most 1 MiB; follows at most 3 redirects, each to https; and never connects to a link-local or cloud metadata address (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `fd00:ec2::254`). It holds at most 256 key sets.
+- A JWT surface with no audience accepted any token. JWTAuthPolicy and RequestFilter `jwt` `audiences`, and AIRoute `auth.jwt.audience`, are now required (by the CRD schema and by the controller), and the data plane refuses every token on a provider compiled without one.
+- An AIRoute without `auth` was served open. It is now `Accepted: False`, reason `AuthRequired`, and not served; `auth: {none: {}}` serves a route open.
+
 ### Added
 - CI (`.github/workflows/ci.yml`): `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every pull request and push to `main`. A release tag builds no image until it passes.
 - Released images carry an SBOM and a provenance attestation, and each image's manifest list is signed with cosign (keyless, the release workflow's GitHub OIDC identity); `release.yml` shows the `cosign verify` command. The attestations sit in each image index as extra `unknown/unknown` platform entries (the way buildx stores them); container runtimes skip them, and they show in `docker buildx imagetools inspect` and on the GHCR package page.
@@ -19,11 +25,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Every Dockerfile in `deploy/docker` needs `--build-arg WORKTREE="$PWD"` (`make build` passes it): each checkout gets its own cargo target cache, so a build from one worktree can no longer ship another worktree's binary.
 - An ExtAuthPolicy whose `extAuth.path`, or a listener `ExternalAuth` filter whose `http.path`, is not a valid URI path is refused when applied (`Accepted: False`, reason `Invalid` or `InvalidListenerFilter`) instead of failing every request.
 - A BackendTLSPolicy with `subjectAltNames` whose CA certificates cannot be used refuses every connection to the backend; before, the connection was verified against the CA and SNI only, without the subjectAltNames check.
+- AIRoute `auth.jwt` keys come from the controller, like every other JWT surface's: the controller fetches the issuer's JWKS (OpenID discovery, then `<issuer>/keys`) for the route's namespace. The ledger no longer fetches JWKS (`LEDGER_JWT_ISSUERS` is gone) and its key snapshot no longer carries issuers. A route whose keys cannot be fetched reports `ResolvedRefs: False`, reason `JWKSUnavailable`.
+- portus-idp checks the tokens it issued with one `verify` (live tokens of a type, or an expired-or-not `id_token_hint`); `jsonwebtoken` is one workspace dependency.
 
 ### Fixed
 - An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.
 - A data plane whose clock read before 1970 panicked while applying a config; it now logs the error and keeps the last config time it recorded.
 - Errors that were dropped are logged: a backend CA certificate rustls refuses, a connection that ends with an error, and metric registration failures.
+
+### Migration
+- Remove `aiGateway.jwt.issuers` from your values; AIRoute issuers need no listing. The controller must reach each AIRoute issuer over https (or http to an in-cluster Service).
+- Add `audiences` to every JWTAuthPolicy and RequestFilter `jwt` provider, and `audience` to every AIRoute `auth.jwt`. Existing objects without one stay stored but are not accepted (JWTAuthPolicy, RequestFilter: `Accepted: False`, reason `Invalid`; AIRoute: every token refused, `ResolvedRefs: False`, reason `InvalidAuthJwt`) until it is added.
+- Add `auth` to every AIRoute; a route meant to be open says `auth: {none: {}}`.
+- A JWKS URI or issuer on plain http outside the cluster, behind a redirect to http, or larger than 1 MiB is no longer fetched; serve it over https.
 
 ## [0.9.0] - 2026-12-19
 

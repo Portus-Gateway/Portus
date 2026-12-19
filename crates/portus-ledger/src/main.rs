@@ -22,7 +22,6 @@
 
 mod budget;
 mod events;
-mod jwks;
 mod keys;
 mod store;
 
@@ -167,8 +166,6 @@ struct Shared {
     admin_token: Option<String>,
     /// Serve the usage reads without the admin token.
     open_reads: bool,
-    /// OAuth issuers' JWKS as last fetched, attached to every key snapshot.
-    jwks: std::sync::Mutex<Vec<portus_types::proto::portus::ledger::v1::JwksEntry>>,
 }
 
 impl Shared {
@@ -186,10 +183,9 @@ impl Shared {
     /// persisted by the store, so a restarted ledger never republishes a
     /// number a data plane has already seen.
     async fn publish_keys(&self) -> Result<(), String> {
-        let mut snapshot = self.run(Op::NextKeySnapshot).await?;
-        snapshot.issuers = self.jwks.lock().map(|j| j.clone()).unwrap_or_default();
+        let snapshot = self.run(Op::NextKeySnapshot).await?;
         self.key_version.store(snapshot.version, Ordering::Relaxed);
-        log::info!("key snapshot v{}: {} live keys, {} OAuth issuers", snapshot.version, snapshot.keys.len(), snapshot.issuers.len());
+        log::info!("key snapshot v{}: {} live keys", snapshot.version, snapshot.keys.len());
         // send_replace, not send: `send` leaves the value untouched when no
         // data plane is connected, and the next one to connect would get a
         // stale snapshot.
@@ -693,33 +689,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::thread::Builder::new().name("ledger-storage".into()).spawn(move || storage_thread(store, ops_rx))?;
     let (keys_tx, _keys_rx) = watch::channel(Arc::new(initial));
     let initial_version = keys_tx.borrow().version;
-    let shared = Arc::new(Shared { ops: ops_tx, stats: Stats::default(), keys: keys_tx, key_version: AtomicU64::new(initial_version), admin_token, open_reads, jwks: std::sync::Mutex::new(Vec::new()) });
+    let shared = Arc::new(Shared { ops: ops_tx, stats: Stats::default(), keys: keys_tx, key_version: AtomicU64::new(initial_version), admin_token, open_reads });
     if shared.admin_token.is_none() {
         log::warn!("LEDGER_ADMIN_TOKEN is not set; the key admin API is disabled");
-    }
-    // OAuth issuers: fetch their JWKS now and every few minutes; a change
-    // goes out in a new key snapshot.
-    let issuers = jwks::issuers_from_env(&std::env::var("LEDGER_JWT_ISSUERS").unwrap_or_default());
-    if !issuers.is_empty() {
-        log::info!("OAuth issuers: {}", issuers.join(", "));
-        let refresher = Arc::clone(&shared);
-        tokio::spawn(async move {
-            let client = jwks::client();
-            let mut tick = tokio::time::interval(jwks::REFRESH_INTERVAL);
-            loop {
-                tick.tick().await;
-                let current = refresher.jwks.lock().map(|j| j.clone()).unwrap_or_default();
-                let fresh = jwks::refresh(&client, &issuers, &current).await;
-                if fresh != current {
-                    if let Ok(mut j) = refresher.jwks.lock() {
-                        *j = fresh;
-                    }
-                    if let Err(e) = refresher.publish_keys().await {
-                        log::warn!("publishing JWKS: {e}");
-                    }
-                }
-            }
-        });
     }
 
     let listener = tokio::net::TcpListener::bind(&http_addr).await?;
@@ -801,7 +773,6 @@ mod tests {
             key_version: AtomicU64::new(1),
             admin_token: Some("secret-admin".into()),
             open_reads: false,
-            jwks: std::sync::Mutex::new(Vec::new()),
         });
         (router(Arc::clone(&shared)), shared)
     }
@@ -840,10 +811,10 @@ mod tests {
         assert_eq!(call(&app, "GET", "/metrics", None, None).await.0, StatusCode::OK, "metrics stay open");
         assert_eq!(call(&app, "GET", "/healthz", None, None).await.0, StatusCode::OK);
         // No admin token configured: the reads are closed, not open.
-        let closed = Arc::new(Shared { ops: shared.ops.clone(), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, key_version: AtomicU64::new(1), admin_token: None, open_reads: false, jwks: std::sync::Mutex::new(Vec::new()) });
+        let closed = Arc::new(Shared { ops: shared.ops.clone(), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, key_version: AtomicU64::new(1), admin_token: None, open_reads: false });
         assert_eq!(call(&router(closed), "GET", "/v1/summary", None, None).await.0, StatusCode::FORBIDDEN);
         // The explicit opt-out serves them to anyone.
-        let open = Arc::new(Shared { ops: shared.ops.clone(), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, key_version: AtomicU64::new(1), admin_token: None, open_reads: true, jwks: std::sync::Mutex::new(Vec::new()) });
+        let open = Arc::new(Shared { ops: shared.ops.clone(), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, key_version: AtomicU64::new(1), admin_token: None, open_reads: true });
         assert_eq!(call(&router(open), "GET", "/export.jsonl", None, None).await.0, StatusCode::OK);
     }
 

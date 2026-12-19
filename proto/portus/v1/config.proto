@@ -64,8 +64,8 @@ message CompiledConfig {
   // with namespaced tool names. Routes reference one by RouteConfig.ai_federation.
   repeated McpFederation mcp_federations = 13;
 
-  // Public keys of every issuer a JWTAuthPolicy on these routes trusts,
-  // fetched by the controller. Routes name issuers in JwtProvider.issuer.
+  // Every key set the routes and listener filters here verify tokens with,
+  // fetched by the controller. JwtProvider.key_set and AiJwt.key_set name one.
   repeated IssuerKeys issuer_keys = 14;
 
   // Phase 9: populated when Policy CRDs are implemented
@@ -192,7 +192,7 @@ message RouteConfig {
   string ai_provider = 37;
   // Portus API keys the ledger issued are accepted (validated locally
   // against the key snapshot the ledger pushes). With ai_jwt set too, either
-  // credential is accepted; with neither, the route is open.
+  // credential is accepted; with neither, the route is open (`auth.none`).
   bool ai_api_keys = 38;
   // Token budget from an AIUsagePolicy targeting the route.
   optional AiBudget ai_budget = 39;
@@ -291,9 +291,10 @@ message BackendEndpoint {
 // AI gateway: a token budget the data plane enforces with grants from the
 // ledger. `window` is HOURLY | DAILY | MONTHLY (fixed, UTC); `per` is
 // KEY | TENANT | ROUTE, the subject each counter belongs to.
-// An AIRoute's `auth.jwt`: tokens from `issuer` (and for `audience` when
-// set) are verified against the issuer's JWKS from the key snapshot; the
-// tenant and the MCP tool list come from the named claims.
+// An AIRoute's `auth.jwt`: tokens from `issuer` for `audience` are verified
+// against the key set `key_set` (CompiledConfig.issuer_keys); an empty
+// audience refuses every token. The tenant and the MCP tool list come from
+// the named claims.
 // auth.onBehalfOf: a trusted caller (a hub, an orchestrator) names the
 // user it acts for in `header`; the gateway records that user as the
 // subject and can budget per subject. Only keys named in trusted_keys are
@@ -338,6 +339,7 @@ message AiJwt {
   string groups_claim = 7;    // default "groups"
   // Every subject may call every tool (`tools: Any`).
   bool tools_any = 8;
+  string key_set = 9;         // IssuerKeys.key_set
 }
 message AiGroupTools {
   string group = 1;
@@ -453,9 +455,10 @@ message JwtAuthConfig {
 }
 
 message JwtProvider {
-  string issuer = 1;                 // keys in CompiledConfig.issuer_keys
-  repeated string audiences = 2;     // any-of; empty = not checked
+  string issuer = 1;
+  repeated string audiences = 2;     // any-of; empty refuses every token
   repeated JwtClaimHeader claim_to_headers = 3;
+  string key_set = 4;                // IssuerKeys.key_set
 }
 
 // Copy a verified claim into a request header for the backend.
@@ -483,8 +486,9 @@ message ExtAuthConfig {
   bool gateway_style = 9;
 }
 
-// One issuer's JWKS document as the controller fetched it; empty when it
-// could not be fetched (tokens from that issuer are refused).
+// One key set: an issuer's JWKS document as the controller fetched it for
+// one (namespace, issuer, JWKS URI), or as a Portus IdentityProvider serves
+// it; empty when it could not be fetched (its tokens are refused).
 message IssuerKeys {
   string issuer = 1;
   string jwks_json = 2;
@@ -496,6 +500,8 @@ message IssuerKeys {
   // with a revoked workload certificate, as `sub` or anywhere in the `act`
   // chain. Only for issuers the controller serves.
   repeated SubjectCutoff revoked_before = 4;
+  // What providers name to use these keys; unique in the config.
+  string key_set = 5;
 }
 
 message SubjectCutoff {

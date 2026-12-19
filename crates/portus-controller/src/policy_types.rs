@@ -245,7 +245,8 @@ pub struct JwtSpec {
 pub struct JwtProviderSpec {
     /// The `iss` claim tokens carry, an http(s) URL.
     pub issuer: String,
-    /// Accepted `aud` values (any one); empty accepts any audience.
+    /// Accepted `aud` values (any one); at least one is required, and a token
+    /// without a matching `aud` is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audiences: Vec<String>,
     /// Where the issuer publishes its keys; found by OpenID discovery when unset.
@@ -517,6 +518,33 @@ mod crd_manifest_tests {
                 let label = &crd["metadata"]["labels"]["gateway.networking.k8s.io/policy"];
                 assert_eq!(label, if on_gateway { "Inherited" } else { "Direct" }, "{file}");
             }
+        }
+    }
+
+    /// R-11: every JWT surface requires its audience in the schema, so the
+    /// API server refuses an object that leaves it out (and an AIRoute's
+    /// `auth` can say `none` instead of being open by omission).
+    #[test]
+    fn jwt_audiences_are_required_by_the_schema() {
+        let manifests = manifests();
+        let versions = |file: &str| -> Vec<serde_json::Value> {
+            let crd = &manifests.iter().find(|(f, _)| f == file).unwrap_or_else(|| panic!("{file}")).1;
+            crd["spec"]["versions"].as_array().unwrap().iter().map(|v| v["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"].clone()).collect()
+        };
+        let required = |schema: &serde_json::Value, field: &str| schema["required"].as_array().is_some_and(|r| r.iter().any(|f| f == field));
+        for file in ["jwtauthpolicy.yaml", "requestfilter.yaml"] {
+            for spec in versions(file) {
+                let provider = &spec["jwt"]["properties"]["providers"]["items"];
+                assert!(required(provider, "audiences"), "{file}: providers[].audiences required");
+                assert_eq!(provider["properties"]["audiences"]["minItems"], 1, "{file}");
+                assert_eq!(provider["properties"]["audiences"]["items"]["minLength"], 1, "{file}");
+            }
+        }
+        for spec in versions("airoute.yaml") {
+            let jwt = &spec["auth"]["properties"]["jwt"];
+            assert!(required(jwt, "audience"), "airoute.yaml: auth.jwt.audience required");
+            assert_eq!(jwt["properties"]["audience"]["minLength"], 1);
+            assert_eq!(spec["auth"]["properties"]["none"]["type"], "object", "airoute.yaml: auth.none");
         }
     }
 

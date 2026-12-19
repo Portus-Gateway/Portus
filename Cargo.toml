@@ -53,6 +53,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 arrayvec = "0.7"
 regex = "1"
 hashbrown = "0.17"
+# Every JWT surface (data plane verifier, portus-idp, tests) on one version.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 
 [profile.release]
 opt-level = 3

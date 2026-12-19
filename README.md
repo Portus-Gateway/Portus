@@ -245,7 +245,7 @@ spec:
 - **Per-key tool allow lists** (`allowed_tools`, exact or `prefix.*`) and **call budgets**
   (`budget.calls`), with refusals as JSON-RPC errors on 200 so clients keep their session.
 - **OAuth.** With `auth.jwt`, bearer tokens from an issuer such as dex are accepted in place of a
-  Portus key: the ledger fetches the issuer's JWKS, the data plane verifies tokens locally and caches
+  Portus key: the controller fetches the issuer's JWKS, the data plane verifies tokens locally and caches
   them by hash, the subject's groups become the tenant and a scope claim can gate tools. The host
   publishes `/.well-known/oauth-protected-resource`, which is how MCP clients find the login.
 - **Claude Code**: `claude mcp add --transport http github https://mcp.example.com/mcp --header "Authorization: Bearer …"`.
@@ -348,7 +348,7 @@ dropped Pingora.
                     ┌──────────▼───────────────────────┐        ┌──────────────────┐
                     │       portus-controller           │        │  portus-ledger   │
                     │  Reconcilers → ConfigStore        │        │  keys · budgets  │
-                    │       → compile_config()          │        │  usage · JWKS    │
+                    │       → compile_config()          │        │  usage           │
                     │       → CompiledConfig (proto)    │        └───────┬──────────┘
                     └──────────┬───────────────────────┘                │ snapshots, syncs,
                                │ gRPC stream (mTLS)                     │ usage batches (mTLS)
@@ -376,7 +376,7 @@ prefix first, header, method and query matches as tiebreakers. Config updates sw
 exits.
 
 The **ledger** (opt-in with the AI gateway) issues keys, keeps budgets as a shared counter the data
-planes sync every second, stores usage in SQLite and fetches OAuth issuers' JWKS. It pushes
+planes sync every second and stores usage in SQLite. It pushes
 snapshots down and receives usage batches up; it is never on the request path.
 
 The **proto schema** (`proto/portus/v1/`) is the contract between the three: listeners, routes,
@@ -418,7 +418,6 @@ helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway
 | `aiGateway.ledger.webhook.url` | `""` | POST budget-threshold and refusal events here (at least once, HMAC-signed with `webhook.secretName`) |
 | `idp.enabled` | `false` | Deploy portus-idp, the OpenID provider for `IdentityProvider` objects ([`docs/identity-provider.md`](docs/identity-provider.md)) |
 | `idp.storage.size` | `1Gi` | PersistentVolumeClaim for portus-idp's sessions, codes and issued tokens |
-| `aiGateway.jwt.issuers` | `[]` | OAuth issuers whose tokens `AIRoute.auth.jwt` may accept; the ledger fetches their JWKS every 5 minutes |
 
 Full reference: [`docs/deployment.md`](docs/deployment.md). Policies: [`docs/policies.md`](docs/policies.md).
 AI gateway and MCP: [`docs/ai-gateway.md`](docs/ai-gateway.md). What is supported, planned and not
@@ -450,7 +449,7 @@ The workspace contains five crates:
 | `portus-controller` | `crates/portus-controller` | Kubernetes controller: reconcilers, config store, compiler, gRPC server |
 | `portus-dataplane-core` | `crates/portus-dataplane-core` | Network-stack-independent data plane: config receiver, route matching, policies, endpoint pools, TLS material, SNI mux, L4/UDP proxies, AI and MCP logic, metrics |
 | `portus-dataplane` | `crates/portus-dataplane` | The data plane binary: the core served on Rama |
-| `portus-ledger` | `crates/portus-ledger` | The AI gateway's companion: keys, budgets, usage store, JWKS refresh |
+| `portus-ledger` | `crates/portus-ledger` | The AI gateway's companion: keys, budgets, usage store |
 | `portus-types` | `crates/portus-types` | Protobuf-generated types shared by all three |
 
 Release builds use `opt-level = 3`, fat LTO, single codegen unit, and `panic = abort`.

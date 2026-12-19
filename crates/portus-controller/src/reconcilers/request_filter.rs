@@ -14,7 +14,7 @@ use kube::api::Api;
 use kube::runtime::controller::Action;
 use serde_json::json;
 
-use super::jwt_auth_policy::{http_client, keys_condition, refresh_issuer_keys, validate_jwt, REFRESH_INTERVAL};
+use super::jwt_auth_policy::{keys_condition, refresh_key_sets, sources, validate_jwt, REFRESH_INTERVAL};
 use super::policy_common::{is_header_name, RESERVED_HEADERS};
 use super::{ReconcileContext, ReconcileError};
 use crate::policy_types::{RequestFilter, RequestFilterSpec};
@@ -57,7 +57,7 @@ pub fn reconcile_inner(filter: &RequestFilter, store: &ConfigStore) -> Result<Ve
         _ => status::build_condition("Accepted", true, "Accepted", "RequestFilter accepted", generation),
     }];
     if let RequestFilterState::Jwt(providers) = &state {
-        conditions.push(keys_condition(store, providers, generation));
+        conditions.push(keys_condition(store, namespace, &sources(providers), generation));
     }
     if store.insert_and_notify(&store.request_filters, key.clone(), state) {
         store.publish(Event::RequestFilter(key));
@@ -76,8 +76,8 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
 }
 
 pub async fn reconcile_request_filter(filter: Arc<RequestFilter>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
-    if let Some(Ok(providers)) = filter.spec.jwt.as_ref().map(validate_jwt) {
-        refresh_issuer_keys(&ctx.store, &providers, http_client()).await;
+    if let (Some(Ok(providers)), Some(namespace)) = (filter.spec.jwt.as_ref().map(validate_jwt), filter.metadata.namespace.as_deref()) {
+        refresh_key_sets(&ctx.store, namespace, &sources(&providers)).await;
     }
     let desired_conditions = reconcile_inner(&filter, &ctx.store)?;
     let name = filter.metadata.name.as_deref().unwrap_or_default();
@@ -120,6 +120,7 @@ mod tests {
             jwt: Some(JwtSpec {
                 providers: vec![JwtProviderSpec {
                     issuer: "https://dex.example.com".into(),
+                    audiences: vec!["api".into()],
                     claim_to_headers: vec![ClaimToHeader { claim: "tenant".into(), header: header.into() }],
                     ..Default::default()
                 }],

@@ -142,11 +142,6 @@ aiGateway:
         memory: 64Mi
       limits:
         memory: 512Mi
-  # OAuth issuers whose bearer tokens AIRoutes may accept (AIRoute
-  # spec.auth.jwt.issuer must be one of them). The ledger fetches each
-  # issuer's JWKS every 5 minutes and pushes it to the data planes.
-  jwt:
-    issuers: []
 
 # OpenID Connect provider. Off by default. When enabled the chart deploys
 # portus-idp, which serves every IdentityProvider (discovery, keys, login,

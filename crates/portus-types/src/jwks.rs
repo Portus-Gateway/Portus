@@ -1,12 +1,22 @@
-//! Fetching an OAuth issuer's public keys (JWKS), shared by the controller
-//! (JWTAuthPolicy) and the ledger (AI routes). The issuer is discovered
-//! through its OpenID configuration (`/.well-known/openid-configuration` →
-//! `jwks_uri`, falling back to `<issuer>/keys`, dex's path) unless the
-//! caller names the JWKS URI itself.
+//! Fetching an OAuth issuer's public keys (JWKS) for the controller, the
+//! one place Portus fetches them. The issuer is discovered through its
+//! OpenID configuration (`/.well-known/openid-configuration` → `jwks_uri`,
+//! falling back to `<issuer>/keys`, dex's path) unless the caller names the
+//! JWKS URI itself.
+//!
+//! The URLs come from user objects, so every fetch goes through
+//! [`JwksClient`]: https only (plain http only to in-cluster Service names),
+//! at most [`MAX_BODY_BYTES`] read, at most [`MAX_REDIRECTS`] redirects, each
+//! to https, and never to a link-local or cloud metadata address.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most of a discovery document or JWKS that is read.
+pub const MAX_BODY_BYTES: usize = 1 << 20;
+/// The most redirects one fetch follows.
+pub const MAX_REDIRECTS: usize = 3;
 
 /// The `jwks_uri` of an OpenID configuration document.
 pub fn jwks_uri_from_discovery(doc: &str) -> Option<String> {
@@ -18,28 +28,140 @@ pub fn looks_like_jwks(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| v.get("keys")?.as_array().map(|a| !a.is_empty())).unwrap_or(false)
 }
 
+/// Link-local and cloud metadata addresses: never fetched, because a JWKS
+/// URL is attacker-influenced and these hand out node credentials.
+pub fn forbidden_ip(ip: IpAddr) -> bool {
+    const ALIBABA_METADATA: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+    const AWS_METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4 == ALIBABA_METADATA,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => forbidden_ip(IpAddr::V4(v4)),
+            None => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6 == AWS_METADATA_V6,
+        },
+    }
+}
+
+/// Whether `url` may be fetched: https, or http to a Service name inside the
+/// cluster (`*.svc`, `*.svc.cluster.local`); never to an address
+/// [`forbidden_ip`] refuses.
+pub fn check_url(url: &reqwest::Url) -> Result<(), String> {
+    let host = url.host_str().ok_or_else(|| format!("{url} has no host"))?.to_ascii_lowercase();
+    if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok_and(forbidden_ip) {
+        return Err(format!("{url}: link-local and cloud metadata addresses are never fetched"));
+    }
+    let host = host.trim_end_matches('.');
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if host.ends_with(".svc") || host.ends_with(".svc.cluster.local") => Ok(()),
+        "http" => Err(format!("{url}: keys are fetched over https (plain http only from a *.svc or *.svc.cluster.local Service)")),
+        other => Err(format!("{url}: scheme {other} is not https")),
+    }
+}
+
+/// Whether to follow the redirect to `next`, `previous` being the URLs
+/// already requested (the first is the original, not a redirect).
+pub fn check_redirect(next: &reqwest::Url, previous: usize) -> Result<(), String> {
+    if previous > MAX_REDIRECTS {
+        return Err(format!("more than {MAX_REDIRECTS} redirects"));
+    }
+    if next.scheme() != "https" {
+        return Err(format!("redirect to {next}: redirects must stay on https"));
+    }
+    check_url(next)
+}
+
+/// Resolves names as the system does, and refuses a name that resolves to
+/// any address [`forbidden_ip`] refuses (a public name pointing at the
+/// metadata service, or rebound to it).
+struct NoMetadataResolver;
+
+impl reqwest::dns::Resolve for NoMetadataResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if let Some(bad) = addrs.iter().find(|a| forbidden_ip(a.ip())) {
+                return Err(format!("{host} resolves to {}, a link-local or cloud metadata address", bad.ip()).into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// The HTTP client every JWKS fetch uses: the limits in the module doc,
+/// the fetch timeout, no proxy (a proxy would resolve names past the
+/// address check), and the bundled roots of [`client_builder`].
+#[derive(Clone)]
+pub struct JwksClient(reqwest::Client);
+
+impl JwksClient {
+    pub fn new() -> Result<Self, String> {
+        Self::resolving(&[])
+    }
+
+    /// As [`Self::new`], with `names` resolved to fixed addresses (tests
+    /// serve keys from a loopback server under a `*.svc` name).
+    pub fn resolving(names: &[(&str, SocketAddr)]) -> Result<Self, String> {
+        let redirects = reqwest::redirect::Policy::custom(|attempt| match check_redirect(attempt.url(), attempt.previous().len()) {
+            Ok(()) => attempt.follow(),
+            Err(e) => attempt.error(e),
+        });
+        let builder = client_builder().timeout(FETCH_TIMEOUT).no_proxy().redirect(redirects).dns_resolver(NoMetadataResolver);
+        let builder = names.iter().fold(builder, |b, (name, addr)| b.resolve(name, *addr));
+        builder.build().map(Self).map_err(|e| format!("building the JWKS client: {e}"))
+    }
+
+    /// GET `url` within the limits; the body as text.
+    async fn get(&self, url: &str) -> Result<String, String> {
+        let parsed = reqwest::Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
+        check_url(&parsed)?;
+        let mut resp = self.0.get(parsed).send().await.map_err(|e| format!("GET {url}: {}", error_chain(&e)))?;
+        if !resp.status().is_success() {
+            return Err(format!("GET {url}: HTTP {}", resp.status()));
+        }
+        let too_big = || format!("GET {url}: the answer is larger than {MAX_BODY_BYTES} bytes");
+        if resp.content_length().is_some_and(|n| n > MAX_BODY_BYTES as u64) {
+            return Err(too_big());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("reading {url}: {}", error_chain(&e)))? {
+            if body.len() + chunk.len() > MAX_BODY_BYTES {
+                return Err(too_big());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).map_err(|_| format!("{url} did not answer UTF-8 text"))
+    }
+}
+
+/// An error with its sources: reqwest puts the reason (a refused redirect,
+/// a refused address) in the source.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(&format!(": {s}"));
+        source = s.source();
+    }
+    out
+}
+
 /// Fetch one issuer's JWKS from `jwks_uri`, or by discovery when it is
 /// `None`; the error says what failed.
-pub async fn fetch(client: &reqwest::Client, issuer: &str, jwks_uri: Option<&str>) -> Result<String, String> {
+pub async fn fetch(client: &JwksClient, issuer: &str, jwks_uri: Option<&str>) -> Result<String, String> {
     let issuer = issuer.trim_end_matches('/');
     let jwks_uri = match jwks_uri {
         Some(uri) => uri.to_string(),
-        None => {
-            let discovery = format!("{issuer}/.well-known/openid-configuration");
-            match client.get(&discovery).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let doc = resp.text().await.map_err(|e| format!("reading {discovery}: {e}"))?;
-                    jwks_uri_from_discovery(&doc).unwrap_or_else(|| format!("{issuer}/keys"))
-                }
-                _ => format!("{issuer}/keys"),
+        None => match client.get(&format!("{issuer}/.well-known/openid-configuration")).await {
+            Ok(doc) => jwks_uri_from_discovery(&doc).unwrap_or_else(|| format!("{issuer}/keys")),
+            Err(e) => {
+                log::debug!("issuer {issuer}: discovery failed ({e}), trying {issuer}/keys");
+                format!("{issuer}/keys")
             }
-        }
+        },
     };
-    let resp = client.get(&jwks_uri).send().await.map_err(|e| format!("GET {jwks_uri}: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("GET {jwks_uri}: HTTP {}", resp.status()));
-    }
-    let body = resp.text().await.map_err(|e| format!("reading {jwks_uri}: {e}"))?;
+    let body = client.get(&jwks_uri).await?;
     if !looks_like_jwks(&body) {
         return Err(format!("{jwks_uri} did not return a JWKS"));
     }
@@ -76,6 +198,99 @@ mod tests {
         assert!(looks_like_jwks(r#"{"keys":[{"kty":"RSA","n":"x","e":"AQAB"}]}"#));
         assert!(!looks_like_jwks(r#"{"keys":[]}"#));
         assert!(!looks_like_jwks("<html>"));
+    }
+
+    /// R-7: which URLs, redirects and addresses a JWKS fetch accepts.
+    #[test]
+    fn fetches_are_https_or_in_cluster_and_never_reach_metadata_addresses() {
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        let urls: &[(&str, bool)] = &[
+            ("https://dex.example.com/keys", true),
+            ("https://10.0.0.7/keys", true),
+            ("http://dex.example.com/keys", false),
+            ("http://dex.auth.svc/keys", true),
+            ("http://dex.auth.svc:5556/keys", true),
+            ("http://dex.auth.svc.cluster.local/keys", true),
+            ("http://DEX.AUTH.SVC.CLUSTER.LOCAL./keys", true),
+            ("http://dex.auth.svc.evil.example.com/keys", false),
+            ("http://10.0.0.7/keys", false),
+            ("ftp://dex.example.com/keys", false),
+            ("file:///etc/keys", false),
+            ("https://169.254.169.254/latest/meta-data", false),
+            ("https://169.254.170.2/v2/credentials", false),
+            ("https://100.100.100.200/latest/meta-data", false),
+            ("https://[fe80::1]/keys", false),
+            ("https://[fd00:ec2::254]/latest/meta-data", false),
+            ("https://[::ffff:169.254.169.254]/keys", false),
+        ];
+        for (u, ok) in urls {
+            assert_eq!(check_url(&url(u)).is_ok(), *ok, "{u}: {:?}", check_url(&url(u)));
+        }
+        // (next URL, URLs requested so far including the original)
+        let redirects: &[(&str, usize, bool)] = &[
+            ("https://keys.example.com/a", 1, true),
+            ("https://keys.example.com/a", 3, true),
+            ("https://keys.example.com/a", 4, false),
+            ("http://keys.example.com/a", 1, false),
+            ("http://dex.auth.svc/keys", 1, false),
+            ("https://169.254.169.254/", 1, false),
+        ];
+        for (u, previous, ok) in redirects {
+            assert_eq!(check_redirect(&url(u), *previous).is_ok(), *ok, "{u} after {previous}");
+        }
+        let ips: &[(&str, bool)] = &[("169.254.0.1", true), ("10.0.0.1", false), ("127.0.0.1", false), ("8.8.8.8", false), ("fe80::abcd", true), ("febf::1", true), ("fec0::1", false), ("2001:db8::1", false)];
+        for (ip, bad) in ips {
+            assert_eq!(forbidden_ip(ip.parse().unwrap()), *bad, "{ip}");
+        }
+    }
+
+    /// A loopback server answering every request with `answer`, reachable
+    /// as `jwks.test.svc` through the returned client.
+    async fn serve(answer: String) -> (JwksClient, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        (JwksClient::resolving(&[("jwks.test.svc", addr)]).unwrap(), format!("http://jwks.test.svc:{}", addr.port()))
+    }
+
+    #[tokio::test]
+    async fn a_jwks_larger_than_the_cap_is_refused_with_or_without_a_length() {
+        let jwks = r#"{"keys":[{"kty":"RSA","n":"x","e":"AQAB"}]}"#;
+        let (client, base) = serve(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{jwks}", jwks.len())).await;
+        assert_eq!(fetch(&client, "https://issuer.example.com", Some(&format!("{base}/keys"))).await.unwrap(), jwks);
+        let big = format!(r#"{{"keys":[{{"kty":"RSA","n":"{}","e":"AQAB"}}]}}"#, "x".repeat(MAX_BODY_BYTES));
+        let (client, base) = serve(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{big}", big.len())).await;
+        let err = fetch(&client, "https://issuer.example.com", Some(&format!("{base}/keys"))).await.unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+        let (client, base) = serve(format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{big}")).await;
+        let err = fetch(&client, "https://issuer.example.com", Some(&format!("{base}/keys"))).await.unwrap_err();
+        assert!(err.contains("larger than"), "streamed without a length: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_off_https_is_not_followed() {
+        let (client, base) = serve("HTTP/1.1 302 Found\r\nlocation: http://jwks.test.svc/keys\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()).await;
+        let err = fetch(&client, "https://issuer.example.com", Some(&format!("{base}/keys"))).await.unwrap_err();
+        assert!(err.contains("redirects must stay on https"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_jwks_uri_outside_the_rules_is_never_requested() {
+        let client = JwksClient::new().unwrap();
+        for uri in ["http://keys.example.com/keys", "https://169.254.169.254/keys"] {
+            let err = fetch(&client, "https://issuer.example.com", Some(uri)).await.unwrap_err();
+            assert!(err.starts_with(uri), "{uri}: {err}");
+        }
     }
 
     #[test]

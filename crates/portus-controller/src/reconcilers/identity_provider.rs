@@ -30,6 +30,7 @@ use portus_types::idp::{self, IdpConfig, Provider, SigningKey, Upstream};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::jwt_auth_policy::idp_key_set;
 use super::{ReconcileContext, ReconcileError};
 use crate::idp_types::{AllowedClients, IdentityProvider, IdentityProviderSpec};
 use crate::status;
@@ -521,13 +522,14 @@ pub fn publish(store: &ConfigStore, key: &NamespacedName, state: IdentityProvide
         && prev != state.issuer
     {
         store.idp_issuers.remove(&prev);
-        store.remove_and_notify(&store.issuer_keys, &prev);
+        store.remove_and_notify(&store.issuer_keys, &idp_key_set(&prev));
     }
     store.idp_issuers.insert(state.issuer.clone(), key.clone());
-    let keys_changed = store.issuer_keys.get(&state.issuer).map(|k| k.jwks_json.clone()) != Some(jwks.clone());
+    let set = idp_key_set(&state.issuer);
+    let keys_changed = store.issuer_keys.get(&set).map(|k| k.jwks_json.clone()) != Some(jwks.clone());
     if keys_changed {
         let error = if jwks.is_none() { Some(format!("IdentityProvider {key} is not serving")) } else { None };
-        store.issuer_keys.insert(state.issuer.clone(), IssuerKeysState { jwks_uri: None, jwks_json: jwks, error, fetched_at: std::time::Instant::now() });
+        store.issuer_keys.insert(set, IssuerKeysState { issuer: state.issuer.clone(), jwks_json: jwks, error, fetched_at: std::time::Instant::now() });
         store.notify_change();
     }
     if store.insert_and_notify(&store.identity_providers, key.clone(), state) {
@@ -562,7 +564,7 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
     let Some((_, gone)) = store.remove_and_notify(&store.identity_providers, &key) else { return false };
     store.idp_issuers.remove(&gone.issuer);
-    store.remove_and_notify(&store.issuer_keys, &gone.issuer);
+    store.remove_and_notify(&store.issuer_keys, &idp_key_set(&gone.issuer));
     store.idp_changed.notify_one();
     store.publish(Event::IdentityProvider(key));
     true
@@ -1085,7 +1087,7 @@ mod tests {
         let key = NamespacedName { namespace: "portus".into(), name: "corp".into() };
         let mut rx = store.events.subscribe();
         publish(&store, &key, state("https://login.example.com", vec![generate_key(1, 1).unwrap()]));
-        let held = store.issuer_keys.get("https://login.example.com").unwrap().clone();
+        let held = store.issuer_keys.get(&idp_key_set("https://login.example.com")).unwrap().clone();
         assert!(held.jwks_json.as_deref().is_some_and(portus_types::jwks::looks_like_jwks));
         assert_eq!(store.idp_issuers.get("https://login.example.com").map(|k| k.clone()), Some(key.clone()));
         assert_eq!(rx.try_recv().unwrap(), Event::IdentityProvider(key.clone()));
@@ -1094,10 +1096,10 @@ mod tests {
         let mut down = state("https://login.example.com", Vec::new());
         down.provider = None;
         publish(&store, &key, down);
-        assert!(store.issuer_keys.get("https://login.example.com").unwrap().jwks_json.is_none());
+        assert!(store.issuer_keys.get(&idp_key_set("https://login.example.com")).unwrap().jwks_json.is_none());
 
         assert!(forget(&store, "portus", "corp"));
-        assert!(store.issuer_keys.get("https://login.example.com").is_none());
+        assert!(store.issuer_keys.get(&idp_key_set("https://login.example.com")).is_none());
         assert!(store.idp_issuers.is_empty());
     }
 

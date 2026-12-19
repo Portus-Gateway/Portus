@@ -174,7 +174,9 @@ pub struct AIRouteSpec {
     pub parent_refs: Vec<ParentReference>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hostnames: Vec<String>,
-    /// The credentials the route accepts. A route that names none is open.
+    /// The credentials the route accepts; `none: {}` serves it open. A
+    /// route without `auth` is not served (`Accepted: False`, reason
+    /// `AuthRequired`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AIRouteAuth>,
     #[serde(default)]
@@ -188,9 +190,13 @@ pub struct AIRouteAuth {
     #[serde(rename = "apiKeys", default, skip_serializing_if = "Option::is_none")]
     pub api_keys: Option<AIApiKeysSpec>,
     /// OAuth bearer tokens (JWTs) from one issuer, verified on the data
-    /// plane against the issuer's JWKS, which the ledger fetches.
+    /// plane against the issuer's JWKS, which the controller fetches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt: Option<AIJwtSpec>,
+    /// No credential: the route is open to anyone who can reach it. Not
+    /// combined with any other field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none: Option<AIAuthNoneSpec>,
     /// A trusted caller (a hub, an orchestrator holding one key for many
     /// users) names the user it acts for in a header; the gateway records
     /// that user as the subject and can budget per subject.
@@ -201,6 +207,10 @@ pub struct AIRouteAuth {
 /// `auth.apiKeys`: no settings yet; its presence is the switch.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AIApiKeysSpec {}
+
+/// `auth.none`: no settings; its presence opens the route.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AIAuthNoneSpec {}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AIOnBehalfOfSpec {
@@ -216,18 +226,18 @@ pub struct AIOnBehalfOfSpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AIJwtSpec {
-    /// The token's `iss`, an `https://` URL the ledger is configured with
-    /// (`aiGateway.jwt.issuers`). Exactly one of `issuer` and
+    /// The token's `iss`, an `https://` URL; the controller fetches its keys
+    /// by OpenID discovery. Exactly one of `issuer` and
     /// `identityProviderRef`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub issuer: String,
     /// A Portus IdentityProvider instead of `issuer`: its tokens are verified
-    /// with the keys the controller holds, with no fetch by the ledger.
+    /// with the keys the controller holds, with no fetch.
     #[serde(rename = "identityProviderRef", default, skip_serializing_if = "Option::is_none")]
     pub identity_provider_ref: Option<crate::idp_types::IdentityProviderRef>,
-    /// Required `aud` when set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audience: Option<String>,
+    /// The `aud` a token must carry. Required.
+    #[serde(default)]
+    pub audience: String,
     /// Claim naming the tenant; default `groups` (first entry of an array).
     #[serde(rename = "tenantClaim", default, skip_serializing_if = "Option::is_none")]
     pub tenant_claim: Option<String>,
