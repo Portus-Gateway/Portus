@@ -569,15 +569,13 @@ fn evaluate_gateway(
                                 namespace: cert_ns.to_string(),
                                 name: cert_ref.name.clone(),
                             };
-                            let secret_entry = store.secrets.get(&secret_key);
-                            if secret_entry.is_none() {
+                            let Some(secret_data) = store.secrets.get(&secret_key) else {
                                 resolved_refs = false;
                                 resolved_refs_reason = "InvalidCertificateRef";
                                 resolved_refs_message = "Referenced Secret not found";
                                 break;
-                            }
+                            };
                             // Validate that the PEM data in the Secret is well-formed
-                            let secret_data = &secret_entry.unwrap();
                             let cert_pem = secret_data.data.get("tls.crt").map(|v| v.as_str()).unwrap_or("");
                             let key_pem = secret_data.data.get("tls.key").map(|v| v.as_str()).unwrap_or("");
                             let cert_valid = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
@@ -927,15 +925,12 @@ pub async fn reconcile_gateway(
                             .get(&route.namespace)
                             .map(|v| v.value().clone())
                             .unwrap_or_default();
-                        if !crate::reconcilers::http_route::namespace_allowed(
+                        crate::reconcilers::http_route::namespace_allowed(
                             &li.allowed_routes,
                             &route.namespace,
                             &gateway_key.namespace,
                             &route_ns_labels,
-                        ) {
-                            return false;
-                        }
-                        true
+                        )
                     } else {
                         false
                     }
@@ -956,10 +951,7 @@ pub async fn reconcile_gateway(
                         return sn == listener_name;
                     }
                     if let Some(li) = listener_info {
-                        if li.protocol != "HTTP" && li.protocol != "HTTPS" {
-                            return false;
-                        }
-                        true
+                        li.protocol == "HTTP" || li.protocol == "HTTPS"
                     } else {
                         false
                     }
@@ -2014,15 +2006,12 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     .get(&route.namespace)
                     .map(|v| v.value().clone())
                     .unwrap_or_default();
-                if !crate::reconcilers::http_route::namespace_allowed(
+                crate::reconcilers::http_route::namespace_allowed(
                     &listener.allowed_routes,
                     &route.namespace,
                     &gateway_key.namespace,
                     &route_ns_labels,
-                ) {
-                    return false;
-                }
-                true
+                )
             })
         }).count() as i64
     }

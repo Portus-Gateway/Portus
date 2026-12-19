@@ -104,6 +104,7 @@ async fn watch_secret(app: Arc<App>, namespace: String, name: String) -> Result<
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    portus_types::panic::abort_on_uncaught_panic();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 

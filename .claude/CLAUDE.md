@@ -106,8 +106,10 @@ TAG="dev-$(date +%s)"
 # Build dev images. BuildKit cache mounts keep the cargo registry and target dir
 # between builds: a code change rebuilds only the changed crates (seconds to a few
 # minutes warm; ~30 min cold). Never pass --no-cache unless the cache is suspect.
-docker build -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
-docker build -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
+# WORKTREE gives each checkout its own target cache (about 4 GB each; `make
+# disk-prune` drops caches unused for 72 h), so no build ships another worktree's binary.
+docker build --build-arg WORKTREE="$PWD" -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
+docker build --build-arg WORKTREE="$PWD" -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
 
 # Import to k3d
 mise exec -- k3d image import portus-gateway/controller:$TAG portus-gateway/dataplane:$TAG -c portus-local

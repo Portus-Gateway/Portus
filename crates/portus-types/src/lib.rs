@@ -1,3 +1,5 @@
+pub mod panic;
+
 #[cfg(feature = "jwks")]
 pub mod jwks;
 #[cfg(feature = "idp")]

@@ -142,6 +142,14 @@ pub fn is_http_url(s: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/') && !rest.contains(char::is_whitespace))
 }
 
+/// Whether `path` can start the path of an authorization check request: it
+/// begins with `/` and holds only RFC 3986 path and query characters, all of
+/// which the data plane's URI parser takes. A path that fails here would fail
+/// every request that uses it.
+pub fn is_uri_path(path: &str) -> bool {
+    path.starts_with('/') && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%/?".contains(&b))
+}
+
 /// RFC 9110 token characters.
 pub fn is_header_name(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))

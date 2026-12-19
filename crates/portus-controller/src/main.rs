@@ -68,6 +68,7 @@ use crate::triggers::{ai_providers_for, backend_tls_policies_for, gateways_for, 
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    portus_types::panic::abort_on_uncaught_panic();
     // Install rustls crypto provider before any TLS operations (required by tonic TLS feature)
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -564,18 +565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut buf = [0u8; 512];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                    let response = if req.starts_with("GET /healthz") || req.starts_with("GET /readyz") {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
-                    } else if req.starts_with("GET /metrics") {
-                        let body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics();
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    } else {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
-                    };
+                    let response = health_response(req);
                     let _ = stream.write_all(response.as_bytes()).await;
                 });
             }
@@ -890,4 +880,26 @@ where
             None => false,
         }
     })
+}
+
+/// The health port's answer to a raw HTTP request head.
+fn health_response(req: &str) -> String {
+    if req.starts_with("GET /healthz") || req.starts_with("GET /readyz") {
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+    } else if req.starts_with("GET /metrics") {
+        let body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics() + &crate::compiler::render_metrics();
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
+    } else {
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    #[test]
+    fn metrics_serve_the_compile_panic_counter() {
+        let answer = super::health_response("GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("\nportus_controller_compile_panics_total "), "{answer}");
+    }
 }

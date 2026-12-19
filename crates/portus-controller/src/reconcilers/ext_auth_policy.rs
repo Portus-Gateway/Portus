@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use super::policy_common::{find_winner_key, is_header_name, resolve_conflicts, RESERVED_HEADERS};
+use super::policy_common::{find_winner_key, is_header_name, is_uri_path, resolve_conflicts, RESERVED_HEADERS};
 use super::{is_reference_allowed_from, ReconcileContext, ReconcileError};
 use crate::policy_types::{ExtAuthPolicy, ExtAuthPolicySpec};
 use crate::status;
@@ -30,8 +30,8 @@ pub fn validate(spec: &ExtAuthPolicySpec, namespace: &str, target: PolicyTargetK
         return Err("extAuth.backendRef.port must be 1-65535".to_string());
     }
     let path = e.path.clone().unwrap_or_else(|| "/".to_string());
-    if !path.starts_with('/') || path.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return Err(format!("extAuth.path {path:?} must start with / and contain no spaces"));
+    if !is_uri_path(&path) {
+        return Err(format!("extAuth.path {path:?} must start with / and be a valid URI path (no spaces, quotes or #)"));
     }
     let timeout_ms = e.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
@@ -214,6 +214,8 @@ mod tests {
             (ExtAuthSpec { backend_ref: ServiceBackendRef { name: String::new(), ..spec("a", None).backend_ref }, ..spec("a", None) }, "name is required"),
             (ExtAuthSpec { path: Some("check".into()), ..spec("a", None) }, "must start with /"),
             (ExtAuthSpec { path: Some("/a b".into()), ..spec("a", None) }, "must start with /"),
+            (ExtAuthSpec { path: Some("/a\"b".into()), ..spec("a", None) }, "valid URI path"),
+            (ExtAuthSpec { path: Some("/a#b".into()), ..spec("a", None) }, "valid URI path"),
             (ExtAuthSpec { timeout_ms: Some(0), ..spec("a", None) }, "timeoutMs"),
             (ExtAuthSpec { timeout_ms: Some(120_000), ..spec("a", None) }, "timeoutMs"),
             (ExtAuthSpec { request_headers: vec!["bad header".into()], ..spec("a", None) }, "not a valid header name"),
