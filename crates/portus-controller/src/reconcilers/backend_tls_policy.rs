@@ -170,6 +170,7 @@ pub fn reconcile_inner(
         let state = BackendTLSPolicyState {
             target: target.clone(),
             ca_cert_pem: ca_cert_pem.clone(),
+            ca_refs: validation.ca_certificate_refs.iter().map(|r| r.name.clone()).collect(),
             hostname: validation.hostname.clone(),
             subject_alt_names: subject_alt_names.clone(),
             generation,

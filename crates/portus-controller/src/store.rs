@@ -79,6 +79,12 @@ pub struct ConfigStore {
     /// `referenced::ensure`: their watch events fetch data even before the
     /// referencing state is stored.
     pub wanted_data: DashMap<(&'static str, NamespacedName), Wanted>,
+    /// Secrets and ConfigMaps (by kind) whose last fetch failed: their kind's
+    /// watch fetches them again when `due`.
+    pub fetch_retries: DashMap<(&'static str, NamespacedName), FetchRetry>,
+    /// Signalled when a reconcile's `ensure` schedules a retry, so the watch
+    /// recomputes when it next has one due.
+    pub fetch_retry_added: tokio::sync::watch::Sender<()>,
     /// Gateway-wide TLS settings (`spec.tls`), keyed by Gateway. Written by the
     /// Gateway reconciler next to `gateways`; absent = no mTLS on that Gateway.
     pub gateway_tls: DashMap<NamespacedName, GatewayTlsState>,
@@ -289,6 +295,8 @@ impl ConfigStore {
             gateway_slices: DashMap::new(),
             compiled_services: RwLock::new(HashSet::new()),
             compiling: AtomicBool::new(false),
+            fetch_retries: DashMap::new(),
+            fetch_retry_added: tokio::sync::watch::channel(()).0,
             change_notify: Notify::new(),
             dirty: AtomicBool::new(true),
             events: broadcast::channel(EVENT_CAPACITY).0,
@@ -620,6 +628,14 @@ pub struct Wanted {
     /// When the watch last wrote or removed the object's data: a GET that
     /// started before then returned a copy at least as old.
     pub watch_wrote: Option<Instant>,
+}
+
+/// A Secret's or ConfigMap's fetch that failed: how many times in a row,
+/// and when the next one is due.
+#[derive(Debug, Clone, Copy)]
+pub struct FetchRetry {
+    pub attempt: u32,
+    pub due: tokio::time::Instant,
 }
 
 /// One Gateway's config stream: the slice its data planes run and how many
@@ -1473,7 +1489,11 @@ pub struct HealthCheckPolicyState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendTLSPolicyState {
     pub target: PolicyTargetKey,
+    /// The resolved CA bundle; empty once a CA ConfigMap's data is dropped
+    /// (the compile then denies the backend until the policy fetches it again).
     pub ca_cert_pem: String,
+    /// The CA ConfigMaps (in the policy's namespace) the PEM came from.
+    pub ca_refs: Vec<String>,
     pub hostname: String,
     pub subject_alt_names: Vec<SubjectAltNameState>,
     pub generation: i64,

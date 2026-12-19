@@ -19,11 +19,16 @@
 //! returns, so the compile that first sees the reference also sees the data,
 //! or finds it missing and fails closed.
 //!
-//! A fetch that fails keeps the cached copy (the last one the API server
-//! served) and is retried with backoff until it succeeds or nothing needs the
-//! object any more.
+//! A fetch that fails, a reconcile's or the watch's, keeps the cached copy
+//! (the last one the API server served) and is retried with backoff until it
+//! succeeds or nothing needs the object any more. Every GET is bounded, and
+//! the watch runs its GETs a few at a time, so a hung key costs one timeout.
+//!
+//! After a relist (the watch restarting) only objects that still exist are
+//! listed; the data of every cached object the list did not return is
+//! dropped, as a delete would.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
@@ -40,7 +45,7 @@ use kube::{Api, Resource};
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
-use crate::store::{ConfigStore, NamespacedName, SecretState, Wanted};
+use crate::store::{ConfigStore, FetchRetry, NamespacedName, SecretState, Wanted};
 
 /// A kind whose data is cached for the objects Portus references.
 pub trait Cached:
@@ -51,6 +56,9 @@ pub trait Cached:
     fn cache(store: &ConfigStore) -> &DashMap<NamespacedName, SecretState>;
     /// The data the store keeps for this object.
     fn data(&self) -> SecretState;
+    /// Called after `key`'s cached data was dropped (deleted, or nothing
+    /// references it any more): state built from it must stop being used.
+    fn forgotten(_store: &ConfigStore, _key: &NamespacedName) {}
 }
 
 /// Every object of a kind that Portus references. Evaluated once per batch of
@@ -66,6 +74,13 @@ pub const WANTED_GRACE: Duration = Duration::from_secs(120);
 /// first delay up to the cap.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_CAP: Duration = Duration::from_secs(30);
+
+/// Bound on one GET of an object's data: a hung API call fails as a timeout
+/// and is retried.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// GETs the watch runs at once (a batch's fetches, or the retries due).
+const FETCH_CONCURRENCY: usize = 8;
 
 /// Dependent controllers' queue of changed objects. A full queue never stalls
 /// the watch: the overflow waits in that dependent's backlog.
@@ -111,7 +126,15 @@ async fn ensure_with<K: Cached>(
     if K::cache(store).contains_key(&key) {
         return Ok(());
     }
-    let Some(obj) = fetch.await? else { return Ok(()) };
+    let obj = match bounded(fetch).await {
+        Ok(Some(obj)) => obj,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            schedule_retry::<K>(store, &key, &e);
+            store.fetch_retry_added.send_replace(());
+            return Err(e);
+        }
+    };
     // Decided under the slot's lock: the watch records its write before taking
     // that lock (`watch_writes`), so either this sees the record or the
     // watch's own write lands after this one and replaces it.
@@ -151,89 +174,83 @@ fn needed<K: Cached>(store: &ConfigStore, refs: &HashSet<NamespacedName>, key: &
     K::cache(store).contains_key(key) || refs.contains(key) || store.wanted_data.contains_key(&(K::KIND, key.clone()))
 }
 
-/// An object whose last fetch failed, and when to try again.
-struct Retry {
-    attempt: u32,
-    due: tokio::time::Instant,
-}
-
-/// Objects to fetch again: at most one entry per object the store follows.
-type Retries = HashMap<NamespacedName, Retry>;
-
 fn backoff(attempt: u32) -> Duration {
     RETRY_FIRST.saturating_mul(1 << attempt.saturating_sub(1).min(5)).min(RETRY_CAP)
 }
 
-/// Fetch `key` and write what the API server answered. A failure keeps the
-/// cached copy and schedules a retry. Returns the object to hand to the
-/// dependents, if the store changed.
-async fn refresh<K, F, Fut>(store: &ConfigStore, retries: &mut Retries, key: NamespacedName, fetch: &F) -> Option<K>
+/// Fetch `key` again after the backoff for its next attempt.
+fn schedule_retry<K: Cached>(store: &ConfigStore, key: &NamespacedName, error: &kube::Error) {
+    let now = tokio::time::Instant::now();
+    let mut retry = store.fetch_retries.entry((K::KIND, key.clone())).or_insert(FetchRetry { attempt: 0, due: now });
+    retry.attempt += 1;
+    let delay = backoff(retry.attempt);
+    retry.due = now + delay;
+    log::warn!("{} {key}: fetching its data failed (attempt {}): {error}; keeping the cached copy, retrying in {delay:?}", K::KIND, retry.attempt);
+}
+
+/// `fetch` cut at [`FETCH_TIMEOUT`].
+async fn bounded<K>(fetch: impl Future<Output = Result<Option<K>, kube::Error>>) -> Result<Option<K>, kube::Error> {
+    tokio::time::timeout(FETCH_TIMEOUT, fetch)
+        .await
+        .unwrap_or_else(|_| Err(kube::Error::Service(format!("no answer within {FETCH_TIMEOUT:?}").into())))
+}
+
+/// `key` no longer exists: drop its data and any retry. Returns whether data
+/// was dropped.
+fn gone<K: Cached>(store: &ConfigStore, key: &NamespacedName) -> bool {
+    store.fetch_retries.remove(&(K::KIND, key.clone()));
+    watch_writes::<K>(store, key);
+    let removed = store.remove_and_notify(K::cache(store), key).is_some();
+    if removed {
+        K::forgotten(store, key);
+    }
+    removed
+}
+
+/// Fetch `keys`, [`FETCH_CONCURRENCY`] at a time, and write what the API
+/// server answered. A failure keeps the cached copy and schedules a retry.
+/// Returns the objects to hand to the dependents.
+async fn fetch_all<K, F, Fut>(store: &ConfigStore, keys: Vec<NamespacedName>, fetch: &F) -> Vec<K>
 where
     K: Cached,
     F: Fn(String, String) -> Fut,
     Fut: Future<Output = Result<Option<K>, kube::Error>>,
 {
-    match fetch(key.namespace.clone(), key.name.clone()).await {
-        Ok(Some(obj)) => {
-            retries.remove(&key);
-            watch_writes::<K>(store, &key);
-            store.insert_and_notify(K::cache(store), key, obj.data()).then_some(obj)
-        }
-        Ok(None) => {
-            retries.remove(&key);
-            watch_writes::<K>(store, &key);
-            store.remove_and_notify(K::cache(store), &key);
-            Some(stub(&key, true))
-        }
-        Err(e) => {
-            let retry = retries.entry(key.clone()).or_insert(Retry { attempt: 0, due: tokio::time::Instant::now() });
-            retry.attempt += 1;
-            let delay = backoff(retry.attempt);
-            retry.due = tokio::time::Instant::now() + delay;
-            log::warn!("{} {key}: fetching its data failed (attempt {}): {e}; keeping the cached copy, retrying in {delay:?}", K::KIND, retry.attempt);
-            None
-        }
-    }
+    let answers: Vec<(NamespacedName, Result<Option<K>, kube::Error>)> = futures::stream::iter(keys)
+        .map(|key| async move {
+            let answer = bounded(fetch(key.namespace.clone(), key.name.clone())).await;
+            (key, answer)
+        })
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .collect()
+        .await;
+    answers
+        .into_iter()
+        .filter_map(|(key, answer)| match answer {
+            Ok(Some(obj)) => {
+                store.fetch_retries.remove(&(K::KIND, key.clone()));
+                watch_writes::<K>(store, &key);
+                store.insert_and_notify(K::cache(store), key, obj.data()).then_some(obj)
+            }
+            Ok(None) => {
+                gone::<K>(store, &key);
+                Some(stub(&key, true))
+            }
+            Err(e) => {
+                schedule_retry::<K>(store, &key, &e);
+                None
+            }
+        })
+        .collect()
 }
 
-/// Apply one watch event to the store. Returns the object to hand to the
-/// dependent controllers, if any.
-async fn on_event<K, F, Fut>(
-    store: &ConfigStore,
-    refs: &HashSet<NamespacedName>,
-    retries: &mut Retries,
-    event: watcher::Event<PartialObjectMeta<K>>,
-    fetch: &F,
-) -> Option<K>
-where
-    K: Cached,
-    F: Fn(String, String) -> Fut,
-    Fut: Future<Output = Result<Option<K>, kube::Error>>,
-{
-    let (meta, applied) = match event {
-        watcher::Event::Apply(m) | watcher::Event::InitApply(m) => (m.metadata, true),
-        watcher::Event::Delete(m) => (m.metadata, false),
-        watcher::Event::Init | watcher::Event::InitDone => return None,
-    };
-    let (Some(namespace), Some(name)) = (meta.namespace, meta.name) else { return None };
-    let key = key(&namespace, &name);
-    if !applied {
-        retries.remove(&key);
-        watch_writes::<K>(store, &key);
-        let removed = store.remove_and_notify(K::cache(store), &key).is_some();
-        return (removed || refs.contains(&key)).then(|| stub(&key, true));
-    }
-    if !needed::<K>(store, refs, &key) {
-        return None;
-    }
-    refresh(store, retries, key, fetch).await
-}
-
-/// Apply a batch of watch events, evaluating the references once.
+/// Apply a batch of watch events, evaluating the references once: deletes at
+/// once, in order, then the fetches. `relist` holds what the current relist
+/// has returned so far.
 async fn on_batch<K, F, Fut>(
     store: &ConfigStore,
     refs: &References,
-    retries: &mut Retries,
+    relist: &mut Option<HashSet<NamespacedName>>,
     batch: Vec<Result<watcher::Event<PartialObjectMeta<K>>, watcher::Error>>,
     fetch: &F,
 ) -> Vec<K>
@@ -243,35 +260,75 @@ where
     Fut: Future<Output = Result<Option<K>, kube::Error>>,
 {
     let refs = refs(store);
+    let mut to_fetch = HashSet::new();
     let mut changed = Vec::new();
+    let mut deleted = |key: NamespacedName, to_fetch: &mut HashSet<NamespacedName>| {
+        to_fetch.remove(&key);
+        if gone::<K>(store, &key) || refs.contains(&key) {
+            changed.push(stub(&key, true));
+        }
+    };
     for event in batch {
-        match event {
-            Ok(event) => changed.extend(on_event(store, &refs, retries, event, fetch).await),
-            Err(e) => log::warn!("{} watch error: {e}", K::KIND),
+        let (meta, listed) = match event {
+            Err(e) => {
+                log::warn!("{} watch error: {e}", K::KIND);
+                continue;
+            }
+            Ok(watcher::Event::Init) => {
+                *relist = Some(HashSet::new());
+                continue;
+            }
+            Ok(watcher::Event::InitDone) => {
+                let Some(listed) = relist.take() else { continue };
+                let vanished: Vec<NamespacedName> = K::cache(store).iter().map(|e| e.key().clone()).filter(|k| !listed.contains(k)).collect();
+                for key in vanished {
+                    log::info!("{} {key}: not in the relist; dropping its data", K::KIND);
+                    deleted(key, &mut to_fetch);
+                }
+                continue;
+            }
+            Ok(watcher::Event::Delete(m)) => {
+                if let (Some(namespace), Some(name)) = (m.metadata.namespace, m.metadata.name) {
+                    deleted(key(&namespace, &name), &mut to_fetch);
+                }
+                continue;
+            }
+            Ok(watcher::Event::InitApply(m)) => (m.metadata, true),
+            Ok(watcher::Event::Apply(m)) => (m.metadata, false),
+        };
+        let (Some(namespace), Some(name)) = (meta.namespace, meta.name) else { continue };
+        let key = key(&namespace, &name);
+        if listed && let Some(seen) = relist.as_mut() {
+            seen.insert(key.clone());
+        }
+        if needed::<K>(store, &refs, &key) {
+            to_fetch.insert(key);
         }
     }
+    changed.extend(fetch_all(store, to_fetch.into_iter().collect(), fetch).await);
     changed
+}
+
+/// When `K`'s next retry is due.
+fn next_retry<K: Cached>(store: &ConfigStore) -> Option<tokio::time::Instant> {
+    store.fetch_retries.iter().filter(|e| e.key().0 == K::KIND).map(|e| e.due).min()
 }
 
 /// Fetch again every object whose retry is due; drop the retries of objects
 /// nothing needs any more.
-async fn retry_due<K, F, Fut>(store: &ConfigStore, refs: &HashSet<NamespacedName>, retries: &mut Retries, fetch: &F) -> Vec<K>
+async fn retry_due<K, F, Fut>(store: &ConfigStore, refs: &HashSet<NamespacedName>, fetch: &F) -> Vec<K>
 where
     K: Cached,
     F: Fn(String, String) -> Fut,
     Fut: Future<Output = Result<Option<K>, kube::Error>>,
 {
     let now = tokio::time::Instant::now();
-    let due: Vec<NamespacedName> = retries.iter().filter(|(_, r)| r.due <= now).map(|(k, _)| k.clone()).collect();
-    let mut changed = Vec::new();
-    for key in due {
-        if !needed::<K>(store, refs, &key) {
-            retries.remove(&key);
-            continue;
-        }
-        changed.extend(refresh(store, retries, key, fetch).await);
+    let due: Vec<NamespacedName> = store.fetch_retries.iter().filter(|e| e.key().0 == K::KIND && e.due <= now).map(|e| e.key().1.clone()).collect();
+    let (keys, unneeded): (Vec<_>, Vec<_>) = due.into_iter().partition(|k| needed::<K>(store, refs, k));
+    for key in unneeded {
+        store.fetch_retries.remove(&(K::KIND, key));
     }
-    changed
+    fetch_all(store, keys, fetch).await
 }
 
 /// A dependent controller's queue. Objects that do not fit wait, by name, in
@@ -371,6 +428,7 @@ fn drop_if_stale<K: Cached>(store: &ConfigStore, refs: &HashSet<NamespacedName>,
     let dropped = K::cache(store).remove_if(key, |k, _| !needed_beyond_cache::<K>(store, refs, k)).is_some();
     if dropped {
         log::info!("dropped the data of {} {key}: nothing references it", K::KIND);
+        K::forgotten(store, key);
     }
     dropped
 }
@@ -410,16 +468,18 @@ pub fn watch<K: Cached, const N: usize>(client: &kube::Client, store: Arc<Config
             async move { api.get_opt(&name).await }
         };
         let mut events = std::pin::pin!(events.ready_chunks(EVENT_BATCH));
-        let mut retries = Retries::new();
+        let mut relist = None;
+        let mut retry_added = store.fetch_retry_added.subscribe();
         loop {
-            let next_retry = retries.values().map(|r| r.due).min();
+            let next_retry = next_retry::<K>(&store);
             let backlog = dependents.iter().any(|d| !d.backlog.is_empty());
             let changed = tokio::select! {
                 batch = events.next() => {
                     let Some(batch) = batch else { break };
-                    on_batch(&store, &task_refs, &mut retries, batch, &fetch).await
+                    on_batch(&store, &task_refs, &mut relist, batch, &fetch).await
                 }
-                () = sleep_until(next_retry), if next_retry.is_some() => retry_due(&store, &task_refs(&store), &mut retries, &fetch).await,
+                () = sleep_until(next_retry), if next_retry.is_some() => retry_due(&store, &task_refs(&store), &fetch).await,
+                Ok(()) = retry_added.changed() => Vec::new(),
                 () = tokio::time::sleep(BACKLOG_POLL), if backlog => Vec::new(),
             };
             for dependent in &mut dependents {
@@ -596,8 +656,12 @@ mod tests {
         }
     }
 
-    async fn event(store: &ConfigStore, retries: &mut Retries, event: watcher::Event<PartialObjectMeta<Secret>>, cluster: &Cluster) -> Option<Secret> {
-        on_event(store, &store.referenced_secrets(), retries, event, &cluster.fetch()).await
+    async fn event(store: &ConfigStore, event: watcher::Event<PartialObjectMeta<Secret>>, cluster: &Cluster) -> Option<Secret> {
+        on_batch(store, &refs_basic_auth(), &mut None, vec![Ok(event)], &cluster.fetch()).await.pop()
+    }
+
+    fn retry_of(store: &ConfigStore, name: &str) -> Option<FetchRetry> {
+        store.fetch_retries.get(&("Secret", key("ns", name))).map(|r| *r)
     }
 
     /// R-21: which watch events fetch, write the store (wake the compiler) and
@@ -633,7 +697,7 @@ mod tests {
             store.take_dirty();
             let cluster = Cluster::new(vec![secret("s", "new")]);
             let ev = if applied { watcher::Event::Apply(meta::<Secret>("s")) } else { watcher::Event::Delete(meta::<Secret>("s")) };
-            let handed = event(&store, &mut Retries::new(), ev, &cluster).await;
+            let handed = event(&store, ev, &cluster).await;
             assert_eq!(cluster.gets.load(Ordering::SeqCst), gets, "{case}: fetches");
             assert_eq!(store.take_dirty(), dirty, "{case}: compiles");
             assert_eq!(handed.is_some(), dirty, "{case}: dependents told");
@@ -659,7 +723,7 @@ mod tests {
         let mut reconcile = std::pin::pin!(reconcile);
         assert!(futures::poll!(&mut reconcile).is_pending(), "GET in flight");
         let cluster = Cluster::new(vec![secret("s", "v2")]);
-        event(&store, &mut Retries::new(), watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
+        event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
         assert_eq!(cluster.gets.load(Ordering::SeqCst), 1, "the wanted key passes the watch filter");
         tx.send(Some(secret("s", "v1"))).expect("send");
         reconcile.await.expect("ensure");
@@ -675,7 +739,7 @@ mod tests {
         let reconcile = ensure_with(&store, "ns", "s", async move { Ok(rx.await.expect("sent")) });
         let mut reconcile = std::pin::pin!(reconcile);
         assert!(futures::poll!(&mut reconcile).is_pending(), "GET in flight");
-        event(&store, &mut Retries::new(), watcher::Event::Delete(meta::<Secret>("s")), &Cluster::new(vec![])).await;
+        event(&store, watcher::Event::Delete(meta::<Secret>("s")), &Cluster::new(vec![])).await;
         tx.send(Some(secret("s", "v1"))).expect("send");
         reconcile.await.expect("ensure");
         assert_eq!(value(&store, "s"), None, "the deleted Secret stays gone");
@@ -689,7 +753,7 @@ mod tests {
         ensure_with::<Secret>(&store, "ns", "s", std::future::ready(Ok(None))).await.expect("ensure");
         assert!(store.secrets.is_empty());
         let cluster = Cluster::new(vec![secret("s", "v1")]);
-        event(&store, &mut Retries::new(), watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
+        event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
         assert_eq!(value(&store, "s").as_deref(), Some("v1"));
     }
 
@@ -703,35 +767,145 @@ mod tests {
         store.secrets.insert(key("ns", "s"), secret("s", "good").data());
         let cluster = Cluster::new(vec![secret("s", "rotated")]);
         cluster.down.store(true, Ordering::SeqCst);
-        let mut retries = Retries::new();
         let refs = store.referenced_secrets();
 
-        assert!(event(&store, &mut retries, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await.is_none());
+        assert!(event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await.is_none());
         assert_eq!(value(&store, "s").as_deref(), Some("good"), "the cached copy stays");
-        assert!(retry_due(&store, &refs, &mut retries, &cluster.fetch()).await.is_empty());
+        assert!(retry_due(&store, &refs, &cluster.fetch()).await.is_empty());
         assert_eq!(cluster.gets.load(Ordering::SeqCst), 1, "no retry before its backoff");
 
         tokio::time::advance(backoff(1)).await;
-        assert!(retry_due(&store, &refs, &mut retries, &cluster.fetch()).await.is_empty(), "still down");
-        assert_eq!(retries[&key("ns", "s")].attempt, 2);
+        assert!(retry_due(&store, &refs, &cluster.fetch()).await.is_empty(), "still down");
+        assert_eq!(retry_of(&store, "s").map(|r| r.attempt), Some(2));
         assert_eq!(value(&store, "s").as_deref(), Some("good"));
 
         cluster.down.store(false, Ordering::SeqCst);
         tokio::time::advance(backoff(2)).await;
-        let handed = retry_due(&store, &refs, &mut retries, &cluster.fetch()).await;
+        let handed = retry_due(&store, &refs, &cluster.fetch()).await;
         assert_eq!(handed.len(), 1, "dependents told of the rotation");
         assert_eq!(value(&store, "s").as_deref(), Some("rotated"));
-        assert!(retries.is_empty());
+        assert!(store.fetch_retries.is_empty());
 
         cluster.down.store(true, Ordering::SeqCst);
-        event(&store, &mut retries, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
+        event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
         store.basic_auth_policies.clear();
         store.secrets.clear();
         tokio::time::advance(RETRY_CAP).await;
         let gets = cluster.gets.load(Ordering::SeqCst);
-        retry_due(&store, &HashSet::new(), &mut retries, &cluster.fetch()).await;
-        assert!(retries.is_empty(), "nothing needs it: retry dropped");
+        retry_due(&store, &HashSet::new(), &cluster.fetch()).await;
+        assert!(store.fetch_retries.is_empty(), "nothing needs it: retry dropped");
         assert_eq!(cluster.gets.load(Ordering::SeqCst), gets, "and not fetched");
+    }
+
+    /// (e) A relist returns only what still exists: the data of a cached
+    /// Secret that was deleted while the watch was down is dropped once the
+    /// list is complete, referenced or not, and the dependents are told.
+    #[tokio::test]
+    async fn a_relist_drops_what_vanished_while_the_watch_was_down() {
+        let store = ConfigStore::new();
+        reference(&store, "s");
+        store.secrets.insert(key("ns", "s"), secret("s", "password").data());
+        store.secrets.insert(key("ns", "kept"), secret("kept", "x").data());
+        let cluster = Cluster::new(vec![secret("kept", "x")]);
+        let refs = refs_basic_auth();
+        let mut relist = None;
+        let listing = vec![Ok(watcher::Event::Init), Ok(watcher::Event::InitApply(meta::<Secret>("kept")))];
+        on_batch(&store, &refs, &mut relist, listing, &cluster.fetch()).await;
+        assert_eq!(value(&store, "s").as_deref(), Some("password"), "nothing dropped before the list is complete");
+        store.take_dirty();
+        let handed = on_batch(&store, &refs, &mut relist, vec![Ok(watcher::Event::InitDone)], &cluster.fetch()).await;
+        assert_eq!(value(&store, "s"), None, "the revoked credential is gone");
+        assert_eq!(value(&store, "kept").as_deref(), Some("x"));
+        assert!(store.take_dirty(), "a compile follows");
+        let names: Vec<_> = handed.iter().map(|s| (s.metadata.name.clone(), s.metadata.deletion_timestamp.is_some())).collect();
+        assert_eq!(names, [(Some("s".to_string()), true)]);
+    }
+
+    /// A retry that finds the object deleted drops the cached copy.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_gets_a_404_drops_the_copy() {
+        let store = ConfigStore::new();
+        reference(&store, "s");
+        store.secrets.insert(key("ns", "s"), secret("s", "good").data());
+        let cluster = Cluster::new(vec![]);
+        cluster.down.store(true, Ordering::SeqCst);
+        event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
+        assert_eq!(value(&store, "s").as_deref(), Some("good"));
+        cluster.down.store(false, Ordering::SeqCst);
+        tokio::time::advance(backoff(1)).await;
+        let handed = retry_due(&store, &store.referenced_secrets(), &cluster.fetch()).await;
+        assert_eq!(value(&store, "s"), None, "the copy is dropped");
+        assert!(handed[0].metadata.deletion_timestamp.is_some(), "dependents told it is gone");
+        assert!(store.fetch_retries.is_empty());
+    }
+
+    /// A reconcile's failed GET is retried by the watch like its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_ensure_is_retried_like_a_watch_fetch() {
+        let store = ConfigStore::new();
+        let retry_added = store.fetch_retry_added.subscribe();
+        let failed = ensure_with::<Secret>(&store, "ns", "s", std::future::ready(Err(kube::Error::Service("api unreachable".into())))).await;
+        assert!(failed.is_err(), "the reconcile sees the failure");
+        assert_eq!(retry_of(&store, "s").map(|r| r.attempt), Some(1));
+        assert_eq!(retry_added.has_changed().ok(), Some(true), "the watch is woken to schedule it");
+        assert_eq!(next_retry::<Secret>(&store), Some(tokio::time::Instant::now() + backoff(1)));
+        let cluster = Cluster::new(vec![secret("s", "v1")]);
+        tokio::time::advance(backoff(1)).await;
+        retry_due(&store, &HashSet::new(), &cluster.fetch()).await;
+        assert_eq!(value(&store, "s").as_deref(), Some("v1"), "fetched while the reconcile still wants it");
+        assert!(store.fetch_retries.is_empty());
+    }
+
+    /// (c) A hung GET costs one timeout, and due retries run a bounded number
+    /// at a time: 16 hung keys take two rounds of the timeout, and the key
+    /// that answers is not held up.
+    #[tokio::test(start_paused = true)]
+    async fn hung_fetches_are_cut_and_retries_run_a_few_at_a_time() {
+        let store = ConfigStore::new();
+        let now = tokio::time::Instant::now();
+        let names: Vec<String> = (0..16).map(|i| format!("hung-{i}")).chain(["ok".to_string()]).collect();
+        for name in &names {
+            store.wanted_data.insert(("Secret", key("ns", name)), Wanted { asked: Instant::now(), watch_wrote: None });
+            store.fetch_retries.insert(("Secret", key("ns", name)), FetchRetry { attempt: 1, due: now });
+        }
+        let fetch = |_namespace: String, name: String| async move {
+            if name.starts_with("hung") {
+                std::future::pending::<()>().await;
+            }
+            Ok(Some(secret(&name, "v")))
+        };
+        tokio::time::timeout(Duration::from_secs(3600), retry_due::<Secret, _, _>(&store, &HashSet::new(), &fetch)).await.expect("every GET is bounded");
+        assert_eq!(now.elapsed(), FETCH_TIMEOUT * 2, "16 hung GETs, 8 at a time");
+        assert_eq!(value(&store, "ok").as_deref(), Some("v"));
+        assert!((0..16).all(|i| retry_of(&store, &format!("hung-{i}")).is_some_and(|r| r.attempt == 2)), "each hung key retried later");
+    }
+
+    /// (b) A BackendTLSPolicy whose CA data is dropped loses its PEM: the
+    /// compile denies the backend until the policy fetches the CA again.
+    #[test]
+    fn a_dropped_ca_clears_the_policy_pem() {
+        use k8s_openapi::api::core::v1::ConfigMap;
+        let store = ConfigStore::new();
+        store.config_maps.insert(key("ns", "ca"), SecretState { data: [("ca.crt".to_string(), "PEM".to_string())].into() });
+        let policy = |ca: &str| crate::store::BackendTLSPolicyState {
+            target: PolicyTargetKey::of("Service", "ns", "api"),
+            ca_cert_pem: "PEM".into(),
+            ca_refs: vec![ca.into()],
+            hostname: "api".into(),
+            subject_alt_names: vec![],
+            generation: 1,
+            creation_timestamp: None,
+            accepted: true,
+        };
+        store.backend_tls_policies.insert(key("ns", "uses-ca"), policy("ca"));
+        store.backend_tls_policies.insert(key("ns", "other"), policy("other-ca"));
+        store.take_dirty();
+        let (names, _writer) = reflector::store::<PartialObjectMeta<ConfigMap>>();
+        let watched = Watched::<ConfigMap> { names, refs: Arc::new(|_| HashSet::new()) };
+        assert_eq!(watched.prune_unreferenced(&store), 1);
+        assert_eq!(store.backend_tls_policies.get(&key("ns", "uses-ca")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some(""));
+        assert_eq!(store.backend_tls_policies.get(&key("ns", "other")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some("PEM"));
+        assert!(store.take_dirty(), "a compile follows");
     }
 
     #[test]
@@ -752,7 +926,7 @@ mod tests {
         });
         let cluster = Cluster::new(vec![secret("a", "x")]);
         let batch = ["a", "b", "c"].map(|n| Ok(watcher::Event::Apply(meta::<Secret>(n)))).into();
-        let changed = on_batch(&store, &refs, &mut Retries::new(), batch, &cluster.fetch()).await;
+        let changed = on_batch(&store, &refs, &mut None, batch, &cluster.fetch()).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(changed.len(), 1, "only the referenced one fetched");
     }

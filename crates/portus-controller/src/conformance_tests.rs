@@ -4169,6 +4169,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-test", "btls"),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".to_string(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4339,6 +4340,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-host-mismatch-test", "btls"),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".to_string(),
+                ca_refs: vec![],
                 hostname: "mismatch.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4401,6 +4403,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target(ns, "backendtlspolicy-nonexistent-test"),
                 ca_cert_pem: String::new(), // no cert resolved
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4462,6 +4465,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target(ns, "backendtlspolicy-invalid-kind-test"),
                 ca_cert_pem: String::new(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4507,6 +4511,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA1\n-----END CERTIFICATE-----".to_string(),
+                ca_refs: vec![],
                 hostname: "other.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4523,6 +4528,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA2\n-----END CERTIFICATE-----".to_string(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4573,6 +4579,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
                 ca_cert_pem: "CA1".to_string(),
+                ca_refs: vec![],
                 hostname: "other.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4589,6 +4596,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
                 ca_cert_pem: "CA2".to_string(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4650,6 +4658,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
                 ca_cert_pem: "CA-section".to_string(),
+                ca_refs: vec![],
                 hostname: "other.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4664,6 +4673,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
                 ca_cert_pem: "CA-all".to_string(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4720,6 +4730,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-san-dns-test", "btls"),
                 ca_cert_pem: "CA-PEM".to_string(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![SubjectAltNameState {
                     san_type: "Hostname".to_string(),
@@ -4767,6 +4778,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-san-uri-test", "btls"),
                 ca_cert_pem: "CA-PEM".to_string(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![SubjectAltNameState {
                     san_type: "URI".to_string(),
@@ -4813,6 +4825,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-multiple-sans-test", "btls"),
                 ca_cert_pem: "CA-PEM".to_string(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![
                     SubjectAltNameState {
@@ -4857,6 +4870,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target(ns, "other-service"),
                 ca_cert_pem: "CA".to_string(),
+                ca_refs: vec![],
                 hostname: "example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -4900,6 +4914,7 @@ mod tests {
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backend-svc", "grpc"),
                 ca_cert_pem: "CA".to_string(),
+                ca_refs: vec![],
                 hostname: "example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -6158,6 +6173,7 @@ fn insert_http_route_multi_parent(
                     section_name: None,
                 },
                 ca_cert_pem: "BACKEND-CA".to_string(),
+                ca_refs: vec![],
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,

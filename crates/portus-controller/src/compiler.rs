@@ -1167,6 +1167,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             .service_port_names
             .get(key)
             .map(|v| v.value().clone());
+        let ca_unresolved;
         let backend_tls = {
             let mut section_match: Option<&crate::store::BackendTLSPolicyState> = None;
             let mut service_wide: Option<&crate::store::BackendTLSPolicyState> = None;
@@ -1194,6 +1195,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             }
             // sectionName match takes precedence over service-wide
             let winner = section_match.or(service_wide);
+            // A policy whose CA data was dropped denies the backend (no
+            // endpoints) until its reconcile fetches the CA again.
+            ca_unresolved = winner.is_some_and(|p| p.ca_cert_pem.is_empty());
             winner.map(|p| BackendTlsConfig {
                 ca_cert_pem: p.ca_cert_pem.clone(),
                 hostname: p.hostname.clone(),
@@ -1207,7 +1211,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         backends.push(BackendGroup {
             service_name: backend_id(&key.namespace, &key.name),
             port: key.port as u32,
-            endpoints,
+            endpoints: if ca_unresolved { Vec::new() } else { endpoints },
             health_check,
             backend_tls,
         });
@@ -3909,6 +3913,7 @@ mod tests {
                 section_name: Some(section.to_string()),
             },
             ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".to_string(),
+            ca_refs: vec![],
             hostname: "abc.example.com".to_string(),
             subject_alt_names: vec![],
             generation: 1,
@@ -3926,6 +3931,77 @@ mod tests {
         let config = compile_config(&store);
         let group = config.backends.iter().find(|b| b.service_name == "default/btls-backend").expect("backend group");
         assert!(group.backend_tls.is_none());
+    }
+
+    fn route_to_svc(store: &ConfigStore) {
+        let parent = setup_default_gateway(store);
+        store.http_routes.insert(
+            NamespacedName { namespace: "default".into(), name: "r".into() },
+            make_http_route("default", vec!["a.example.com"], vec![parent], "/", "svc"),
+        );
+    }
+
+    fn svc_endpoints(config: &CompiledConfig) -> Option<Vec<u32>> {
+        config.backends.iter().find(|b| b.service_name == "default/svc").map(|b| b.endpoints.iter().map(|e| e.port).collect())
+    }
+
+    /// (b) A BackendTLSPolicy whose CA data was dropped (empty PEM) denies its
+    /// backend instead of reaching it without the CA.
+    #[test]
+    fn a_backend_tls_policy_without_its_ca_denies_the_backend() {
+        let store = empty_store();
+        route_to_svc(&store);
+        store.endpoints.insert(
+            ServiceKey { namespace: "default".into(), name: "svc".into(), port: 8080 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+        );
+        let policy = |pem: &str| crate::store::BackendTLSPolicyState {
+            target: PolicyTargetKey { group: String::new(), kind: "Service".into(), namespace: "default".into(), name: "svc".into(), section_name: None },
+            ca_cert_pem: pem.into(),
+            ca_refs: vec!["ca".into()],
+            hostname: "svc".into(),
+            subject_alt_names: vec![],
+            generation: 1,
+            creation_timestamp: None,
+            accepted: true,
+        };
+        let name = NamespacedName { namespace: "default".into(), name: "btls".into() };
+        store.backend_tls_policies.insert(name.clone(), policy("PEM"));
+        assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![8080]));
+        store.backend_tls_policies.insert(name, policy(""));
+        assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![]), "denied until the CA is fetched again");
+    }
+
+    /// A route that names a Service before the Service exists compiles once
+    /// it appears: the compiled config already has the backend, so the
+    /// Service and its endpoints wake the compiler.
+    #[test]
+    fn a_route_naming_a_service_before_it_exists_compiles_once_it_appears() {
+        use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+        let store = empty_store();
+        route_to_svc(&store);
+        let config = compile_config(&store);
+        assert_eq!(svc_endpoints(&config), Some(vec![]), "no Service yet");
+        *store.compiled_services.write().expect("lock") = compiled_services(&config);
+        store.take_dirty();
+
+        let service = Service {
+            metadata: kube::api::ObjectMeta { name: Some("svc".into()), namespace: Some("default".into()), ..Default::default() },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort { port: 8080, target_port: Some(IntOrString::Int(9090)), ..Default::default() }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::reconcilers::service::reconcile_service_inner(&service, &store).expect("reconcile");
+        assert!(store.take_dirty(), "the Service's arrival compiles");
+        assert!(store.endpoints_matter(&NamespacedName { namespace: "default".into(), name: "svc".into() }), "its endpoints will too");
+        store.endpoints.insert(
+            ServiceKey { namespace: "default".into(), name: "svc".into(), port: 9090 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 9090 }],
+        );
+        assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![9090]));
     }
 
     #[test]
