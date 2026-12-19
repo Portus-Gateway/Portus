@@ -15,7 +15,7 @@ use crate::gateway_types::ParentReference;
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
-    version = "v1alpha1",
+    version = "v1beta1",
     kind = "IdentityProvider",
     plural = "identityproviders",
     namespaced,
@@ -201,7 +201,7 @@ pub struct IdentityProviderStatus {
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
-    version = "v1alpha1",
+    version = "v1beta1",
     kind = "OIDCClient",
     plural = "oidcclients",
     namespaced,
@@ -230,6 +230,15 @@ pub struct OIDCClientSpec {
     /// Where RP-initiated logout may return the browser to (exact match).
     #[serde(rename = "postLogoutRedirectURIs", default, skip_serializing_if = "Vec::is_empty")]
     pub post_logout_redirect_uris: Vec<String>,
+    /// Where portus-idp POSTs a logout token when a user who signed in to
+    /// this client logs out (OpenID Connect Back-Channel Logout 1.0): an
+    /// absolute `https://` URI without a fragment, or `http://` only to a
+    /// Service inside the cluster (`*.svc` or `*.svc.cluster.local`); a host
+    /// name, never an IP address. An `https` receiver needs a publicly
+    /// trusted certificate unless the chart's `idp.backchannelLogout.caSecret`
+    /// names its CA.
+    #[serde(rename = "backchannelLogoutURI", default, skip_serializing_if = "Option::is_none")]
+    pub backchannel_logout_uri: Option<String>,
     /// Hand a logged-in user to an Agent: exchange a user token issued to
     /// this client for one the Agent can exchange to act for the user.
     #[serde(rename = "tokenExchange", default, skip_serializing_if = "Option::is_none")]
@@ -248,7 +257,7 @@ pub struct ClientTokenExchange {
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
-    version = "v1alpha1",
+    version = "v1beta1",
     kind = "Agent",
     plural = "agents",
     namespaced,

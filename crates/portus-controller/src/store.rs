@@ -701,7 +701,8 @@ pub struct AIRouteState {
     pub hostnames: Vec<String>,
     pub parent_refs: Vec<ParentRefState>,
     pub rules: Vec<AIRouteRuleState>,
-    pub require_api_key: bool,
+    /// `auth.apiKeys`: Portus API keys are accepted.
+    pub api_keys: bool,
     /// `auth.jwt`, normalised (claims defaulted).
     pub jwt: Option<AIJwtState>,
     /// `auth.onBehalfOf`: header (lower-case) and the keys believed.
@@ -716,7 +717,7 @@ pub struct AIOnBehalfOfState {
 }
 
 /// An AIRoute's OAuth acceptance as the compiler needs it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AIJwtState {
     /// Empty when `identity_provider` names the issuer.
     pub issuer: String,
@@ -724,7 +725,10 @@ pub struct AIJwtState {
     pub identity_provider: Option<NamespacedName>,
     pub audience: Option<String>,
     pub tenant_claim: String,
-    pub tools_claim: String,
+    /// None: no claim grants tools.
+    pub tools_claim: Option<String>,
+    /// `tools: Any`: every subject may call every tool.
+    pub tools_any: bool,
     /// Space-separated.
     pub scopes: String,
     pub groups_claim: String,

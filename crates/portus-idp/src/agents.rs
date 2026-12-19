@@ -155,7 +155,7 @@ struct Issue<'a> {
     workload: Option<&'a Workload>,
 }
 
-fn issue(app: &App, p: &ProviderRt, i: Issue, now: u64) -> Response {
+async fn issue(app: &App, p: &ProviderRt, i: Issue<'_>, now: u64) -> Response {
     let jti = random_token();
     let exp = now + i.ttl;
     let mut claims = json!({ "iss": p.cfg.issuer, "sub": i.sub, "aud": i.audience, "client_id": i.client_id, "iat": now, "exp": exp, "jti": jti });
@@ -181,10 +181,10 @@ fn issue(app: &App, p: &ProviderRt, i: Issue, now: u64) -> Response {
     }
     let token = match jwt::sign(p, "at+jwt", &claims, now) {
         Ok(t) => t,
-        Err(e) => return server_error(p, &e),
+        Err(e) => return server_error(p, &e.into()),
     };
     let stored = Grant { provider: p.cfg.key.clone(), scope: i.scope.clone(), claims: with_sub(&i.user, i.sub), expires: exp };
-    if let Err(e) = app.store.put_grant(&jti, &stored, None) {
+    if let Err(e) = app.store.put_grant(&jti, &stored, None).await {
         return server_error(p, &e);
     }
     let chain = act_chain(&claims);
@@ -278,12 +278,12 @@ fn agent_audience<'a>(agent: &'a Agent, form: &'a HashMap<String, String>) -> Re
     let target = match form.get("resource") {
         Some(r) => r.as_str(),
         None if agent.audiences.len() == 1 => agent.audiences[0].as_str(),
-        None => return Err(token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource is required: this Agent has several audiences")),
+        None => return Err(token_error(StatusCode::BAD_REQUEST, "invalid_target", &format!("resource is required: {} has several audiences ({}); name one", agent.id, agent.audiences.join(", ")))),
     };
     if agent.audiences.iter().any(|a| a == target) {
         Ok(target)
     } else {
-        Err(token_error(StatusCode::BAD_REQUEST, "invalid_target", &format!("{target} is not one of {}'s audiences", agent.id)))
+        Err(token_error(StatusCode::BAD_REQUEST, "invalid_target", &format!("resource {target} is not one of {}'s audiences ({}): request one of them, or add it to the Agent's spec.audiences", agent.id, agent.audiences.join(", "))))
     }
 }
 
@@ -305,8 +305,13 @@ fn delegated_scope(requested: Option<&str>, granted: Option<&str>, max: &[String
     let user_only = |s: &str| s == "openid" || s == "offline_access";
     match requested {
         Some(r) => {
-            if let Some(bad) = r.split(' ').find(|s| !within(s) || user_only(s)) {
-                return Err(token_error(StatusCode::BAD_REQUEST, "invalid_scope", &format!("scope {bad} is beyond what this token may carry")));
+            if let Some(bad) = r.split(' ').find(|s| user_only(s)) {
+                return Err(token_error(StatusCode::BAD_REQUEST, "invalid_scope", &format!("scope {bad} is for a user's own login, never a token acting for them")));
+            }
+            if let Some(bad) = r.split(' ').find(|s| !within(s)) {
+                let held = granted.map_or("any scope".to_string(), |g| format!("[{}]", g.split(' ').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")));
+                let ceiling = if max.is_empty() { "no limit".to_string() } else { format!("[{}]", max.join(", ")) };
+                return Err(token_error(StatusCode::BAD_REQUEST, "invalid_scope", &format!("scope {bad} is beyond what this token may carry: the subject token grants {held} and the Agent's delegation.maxScopes allows {ceiling}")));
             }
             Ok(r.to_string())
         }
@@ -314,13 +319,19 @@ fn delegated_scope(requested: Option<&str>, granted: Option<&str>, max: &[String
     }
 }
 
+fn not_delegating(agent: &Agent) -> String {
+    format!("{} may not act for users: set delegation.enabled on the Agent (its IdentityProvider's allowedDelegation must admit its namespace)", agent.id)
+}
+
 /// The Agent may act for this user.
 fn may_delegate<'a>(agent: &'a Agent, user: &Value) -> Result<&'a portus_types::idp::Delegation, Response> {
     let Some(d) = agent.delegation.as_ref() else {
-        return Err(token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &format!("{} may not act for users", agent.id)));
+        return Err(token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &not_delegating(agent)));
     };
-    if !d.groups.is_empty() && !groups(user).iter().any(|g| d.groups.iter().any(|a| a == g)) {
-        return Err(token_error(StatusCode::BAD_REQUEST, "invalid_grant", &format!("{} may not act for this user (delegation.groups)", agent.id)));
+    let user_groups = groups(user);
+    if !d.groups.is_empty() && !user_groups.iter().any(|g| d.groups.iter().any(|a| a == g)) {
+        let msg = format!("{} may not act for this user: the user's groups ({}) include none of the Agent's delegation.groups ({})", agent.id, user_groups.join(", "), d.groups.join(", "));
+        return Err(token_error(StatusCode::BAD_REQUEST, "invalid_grant", &msg));
     }
     Ok(d)
 }
@@ -332,11 +343,11 @@ pub async fn client_credentials(app: &App, p: &ProviderRt, form: &HashMap<String
     };
     let now = now();
     match caller {
-        Caller::Client(c) if c.secret_sha256.is_none() => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "client_credentials needs a Confidential client"),
+        Caller::Client(c) if c.secret_sha256.is_none() => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "client_credentials needs a Confidential client: this OIDCClient's clientType is Public"),
         Caller::Client(c) => {
             let audience = form.get("resource").map_or(c.client_id.as_str(), String::as_str);
             let user = json!({ "sub": c.client_id });
-            issue(app, p, Issue { grant: "client_credentials", sub: &c.client_id, client_id: &c.client_id, audience, scope, ttl: p.cfg.access_ttl_secs, user, extra: Map::new(), typed: false, workload: None }, now)
+            issue(app, p, Issue { grant: "client_credentials", sub: &c.client_id, client_id: &c.client_id, audience, scope, ttl: p.cfg.access_ttl_secs, user, extra: Map::new(), typed: false, workload: None }, now).await
         }
         Caller::Agent { agent, workload } => {
             let audience = match agent_audience(agent, form) {
@@ -348,7 +359,7 @@ pub async fn client_credentials(app: &App, p: &ProviderRt, form: &HashMap<String
                 extra.insert("agent_tools".into(), json!(agent.tools));
             }
             let user = json!({ "sub": agent.id });
-            issue(app, p, Issue { grant: "client_credentials", sub: &agent.id, client_id: &agent.id, audience, scope, ttl: agent.token_ttl_secs, user, extra, typed: false, workload: Some(workload) }, now)
+            issue(app, p, Issue { grant: "client_credentials", sub: &agent.id, client_id: &agent.id, audience, scope, ttl: agent.token_ttl_secs, user, extra, typed: false, workload: Some(workload) }, now).await
         }
     }
 }
@@ -358,10 +369,10 @@ pub async fn client_credentials(app: &App, p: &ProviderRt, form: &HashMap<String
 pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>, caller: &Caller) -> Response {
     let (agent, workload) = match caller {
         Caller::Agent { agent, workload } => (agent, workload),
-        Caller::Client(c) => return handoff(app, p, form, c),
+        Caller::Client(c) => return handoff(app, p, form, c).await,
     };
     if agent.delegation.is_none() {
-        return token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &format!("{} may not act for users", agent.id));
+        return token_error(StatusCode::BAD_REQUEST, "unauthorized_client", &not_delegating(agent));
     }
     let bad = |why: &str| {
         log::info!("{}: exchange by {} refused: {why}", p.cfg.key, agent.id);
@@ -378,7 +389,11 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
     }
     let now = now();
     let Ok(claims) = jwt::verify(p, subject, "at+jwt") else { return bad("subject_token is not a live token from this issuer") };
-    let Some(user_grant) = claims.get("jti").and_then(Value::as_str).and_then(|j| app.store.grant(j, now).ok().flatten()) else {
+    let user_grant = match claims.get("jti").and_then(Value::as_str) {
+        Some(j) => app.store.grant(j, now).await.ok().flatten(),
+        None => None,
+    };
+    let Some(user_grant) = user_grant else {
         return bad("subject_token was revoked");
     };
     let aud_is_agent = match claims.get("aud") {
@@ -387,7 +402,15 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
         _ => false,
     };
     if !aud_is_agent {
-        return bad(&format!("subject_token is not for {}", agent.id));
+        let aud = match claims.get("aud") {
+            Some(Value::String(a)) => a.clone(),
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+            _ => "(none)".to_string(),
+        };
+        return bad(&format!(
+            "subject_token's aud is {aud}, not {id}: the token passed to {id} must be requested with resource={id}, which the Agent or client requesting it must list in its audiences",
+            id = agent.id
+        ));
     }
     let sub = claims.get("sub").and_then(Value::as_str).unwrap_or_default();
     if sub.starts_with("agent:") {
@@ -436,14 +459,14 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
     if let Some(by) = claims.get("handoff_by").filter(|v| v.is_string()) {
         extra.insert("handoff_by".into(), by.clone());
     }
-    issue(app, p, Issue { grant: "token_exchange", sub, client_id: &agent.id, audience, scope, ttl, user: user_grant.claims, extra, typed: true, workload: Some(workload) }, now)
+    issue(app, p, Issue { grant: "token_exchange", sub, client_id: &agent.id, audience, scope, ttl, user: user_grant.claims, extra, typed: true, workload: Some(workload) }, now).await
 }
 
 /// RFC 8693 for a Confidential client with `exchange_agents`: a user token
 /// issued to the client becomes one whose audience is an Agent, which that
 /// Agent can then exchange to act for the user. The client hands the user
 /// over; it is not an actor, so the chain reads user → Agent.
-fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client) -> Response {
+async fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client) -> Response {
     if c.secret_sha256.is_none() || c.exchange_agents.is_empty() {
         return token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "this client may not exchange tokens (OIDCClient tokenExchange)");
     }
@@ -459,7 +482,11 @@ fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client
     }
     let now = now();
     let Ok(claims) = jwt::verify(p, subject, "at+jwt") else { return bad("subject_token is not a live token from this issuer") };
-    let Some(user_grant) = claims.get("jti").and_then(Value::as_str).and_then(|j| app.store.grant(j, now).ok().flatten()) else {
+    let user_grant = match claims.get("jti").and_then(Value::as_str) {
+        Some(j) => app.store.grant(j, now).await.ok().flatten(),
+        None => None,
+    };
+    let Some(user_grant) = user_grant else {
         return bad("subject_token was revoked");
     };
     if claims.get("client_id").and_then(Value::as_str) != Some(c.client_id.as_str()) {
@@ -482,7 +509,7 @@ fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client
         Some(a) if named && a.delegation.is_some() => a,
         _ => {
             log::info!("{}: exchange by {} refused: {target} is not an enabled, delegating Agent in its tokenExchange.agents", p.cfg.key, c.client_id);
-            return token_error(StatusCode::BAD_REQUEST, "invalid_target", "resource is not an Agent this client may hand users to");
+            return token_error(StatusCode::BAD_REQUEST, "invalid_target", &format!("resource {target} is not an Agent this client may hand users to: it must be an enabled Agent with delegation.enabled, named in this OIDCClient's tokenExchange.agents"));
         }
     };
     let scope = match delegated_scope(form.get("scope").map(String::as_str), Some(claims.get("scope").and_then(Value::as_str).unwrap_or_default()), &[]) {
@@ -499,7 +526,7 @@ fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &Client
     // Not an actor (act is for Agents and their depth), but named: tokens
     // down the chain say which client handed the user over.
     let extra = Map::from_iter([("handoff_by".to_string(), json!(c.client_id))]);
-    issue(app, p, Issue { grant: "token_exchange", sub, client_id: &c.client_id, audience: target, scope, ttl, user: user_grant.claims, extra, typed: true, workload: None }, now)
+    issue(app, p, Issue { grant: "token_exchange", sub, client_id: &c.client_id, audience: target, scope, ttl, user: user_grant.claims, extra, typed: true, workload: None }, now).await
 }
 
 /// JWT bearer with an ID-JAG from the upstream: a token for the user it
@@ -529,7 +556,7 @@ pub async fn id_jag(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
         form.entry("resource".into()).or_insert_with(|| r.to_string());
     }
     let exp = jag.get("exp").and_then(Value::as_u64).unwrap_or(now);
-    match app.store.use_assertion(&format!("{}|{}", s("iss"), s("jti")), exp + 60) {
+    match app.store.use_assertion(&format!("{}|{}", s("iss"), s("jti")), exp + 60).await {
         Ok(true) => {}
         Ok(false) => return bad("the assertion was already used"),
         Err(e) => return server_error(p, &e),
@@ -538,7 +565,7 @@ pub async fn id_jag(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
     let user = with_sub(&Value::Object(user_claims(&jag, &p.cfg.groups_claim)), &sub);
     let granted = jag.get("scope").and_then(Value::as_str);
     match caller {
-        Caller::Client(c) if c.secret_sha256.is_none() => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "an ID-JAG needs a Confidential client or an Agent"),
+        Caller::Client(c) if c.secret_sha256.is_none() => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "an ID-JAG needs a Confidential client or an Agent: this OIDCClient's clientType is Public"),
         Caller::Client(c) => {
             if !in_allowed_groups(c, &user) {
                 return bad("the user is not in the client's allowedGroups");
@@ -549,7 +576,7 @@ pub async fn id_jag(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
             };
             let audience = form.get("resource").map_or(c.client_id.as_str(), String::as_str);
             let ttl = p.cfg.access_ttl_secs;
-            issue(app, p, Issue { grant: "id_jag", sub: &sub, client_id: &c.client_id, audience, scope, ttl, user, extra: Map::new(), typed: true, workload: None }, now)
+            issue(app, p, Issue { grant: "id_jag", sub: &sub, client_id: &c.client_id, audience, scope, ttl, user, extra: Map::new(), typed: true, workload: None }, now).await
         }
         Caller::Agent { agent, workload } => {
             let delegation = match may_delegate(agent, &user) {
@@ -568,7 +595,7 @@ pub async fn id_jag(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
             if !agent.tools.is_empty() {
                 extra.insert("agent_tools".into(), json!(agent.tools));
             }
-            issue(app, p, Issue { grant: "id_jag", sub: &sub, client_id: &agent.id, audience, scope, ttl: agent.token_ttl_secs, user, extra, typed: true, workload: Some(workload) }, now)
+            issue(app, p, Issue { grant: "id_jag", sub: &sub, client_id: &agent.id, audience, scope, ttl: agent.token_ttl_secs, user, extra, typed: true, workload: Some(workload) }, now).await
         }
     }
 }

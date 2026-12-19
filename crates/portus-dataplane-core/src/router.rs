@@ -251,13 +251,13 @@ pub struct PathRoute {
 pub struct AiBackend {
     pub dialect: crate::ai::usage::Dialect,
     pub provider: Arc<str>,
-    /// Requests must present a valid Portus API key.
-    pub key_required: bool,
+    /// `auth.apiKeys`: Portus API keys are accepted.
+    pub api_keys: bool,
     /// Token budget from an AIUsagePolicy, enforced with ledger grants.
     pub budget: Option<crate::ai::budget::BudgetPolicy>,
     /// MCP: pin a session (`Mcp-Session-Id`) to the endpoint that created it.
     pub session_affinity: bool,
-    /// OAuth bearer tokens accepted in place of a Portus API key.
+    /// `auth.jwt`: OAuth bearer tokens are accepted.
     pub jwt: Option<crate::ai::jwt::JwtPolicy>,
     /// A trusted caller may name the user it acts for.
     pub on_behalf_of: Option<crate::ai::keys::OnBehalfOf>,
@@ -269,6 +269,42 @@ pub struct AiBackend {
     pub upstream_unavailable: Option<Arc<str>>,
     /// The OAuth client the minted credential belongs to, for the ledger.
     pub upstream_client: Option<Arc<str>>,
+}
+
+/// How a request to an AI route is authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential {
+    /// The route names no credential: it is open.
+    Open,
+    /// A bearer JWT, verified against `auth.jwt`.
+    Jwt,
+    /// A Portus API key, looked up in the ledger's snapshot.
+    ApiKey,
+    /// The route names a credential and the request presents none it accepts.
+    Missing,
+}
+
+impl AiBackend {
+    /// What `bearer` (the presented `x-api-key` or `Authorization: Bearer`)
+    /// is checked as. A route accepts whichever of API keys and JWTs it
+    /// names; the JWT check never depends on API keys being accepted.
+    pub fn credential(&self, bearer: Option<&str>) -> Credential {
+        match (self.jwt.is_some(), bearer) {
+            (true, Some(t)) if crate::ai::jwt::looks_like_jwt(t) => Credential::Jwt,
+            _ if self.api_keys => Credential::ApiKey,
+            (true, _) => Credential::Missing,
+            (false, _) => Credential::Open,
+        }
+    }
+
+    /// The 401 message: the credentials this route accepts, never what was presented.
+    pub fn unauthenticated_message(&self) -> &'static str {
+        match (self.api_keys, self.jwt.is_some()) {
+            (true, true) => "invalid or missing credential: this route accepts a Portus API key or a bearer token (a JWT from its auth.jwt issuer)",
+            (false, true) => "invalid or missing bearer token: this route accepts a JWT from its auth.jwt issuer as Authorization: Bearer",
+            _ => "invalid or missing Portus API key",
+        }
+    }
 }
 
 impl PathRoute {
@@ -1507,7 +1543,7 @@ mod tests {
         mcp.ai = Some(AiBackend {
             dialect: crate::ai::usage::Dialect::Mcp,
             provider: Arc::from("tools"),
-            key_required: true,
+            api_keys: true,
             budget: None,
             session_affinity: true,
             jwt: None,

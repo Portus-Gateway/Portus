@@ -2,7 +2,10 @@
 # https://login.oidc.test:30443 (the suite reaches it on the k3d node's
 # NodePort), the IdentityProvider handing logins to a mock upstream
 # (oidc-upstream, a container on the k3d network) and the three static
-# clients the Basic plan uses. The TLS Secret is created by run.sh.
+# clients the Basic plan uses, plus suite-bcl for the Back-Channel Logout
+# plan (only it has a backchannelLogoutURI: the other plans fail on a logout
+# token they did not expect). The TLS Secret, and the in-cluster relay
+# suite-bcl's logout tokens go through, are created by run.sh.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -35,7 +38,7 @@ metadata:
 stringData:
   client-secret: upstream-secret
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: IdentityProvider
 metadata:
   name: login
@@ -57,7 +60,7 @@ spec:
     namespaces:
       from: All
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: suite
@@ -73,7 +76,7 @@ spec:
   postLogoutRedirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: suite2
@@ -89,7 +92,7 @@ spec:
   postLogoutRedirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: suite-post
@@ -104,3 +107,20 @@ spec:
     - https://localhost.emobix.co.uk:8443/test/a/portus/callback
   postLogoutRedirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: OIDCClient
+metadata:
+  name: suite-bcl
+  namespace: oidc-test
+spec:
+  identityProviderRef:
+    name: login
+    namespace: portus
+  type: Confidential
+  requirePKCE: false
+  redirectURIs:
+    - https://localhost.emobix.co.uk:8443/test/a/portus/callback
+  postLogoutRedirectURIs:
+    - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
+  backchannelLogoutURI: http://oidf-backchannel.oidc-test.svc/test/a/portus/backchannel_logout

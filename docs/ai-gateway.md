@@ -11,7 +11,7 @@ the request path.
 ## Install
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.8.3 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.9.0 \
   --namespace portus --create-namespace --set aiGateway.enabled=true
 ```
 
@@ -44,9 +44,9 @@ into the provider's endpoints.
 | `credential.prefix` | default empty for anthropic, `Bearer ` otherwise | |
 | `sessionAffinity` | `header`, `none`; default `header` for `mcp`, `none` otherwise | `header` pins requests carrying `Mcp-Session-Id` to the endpoint the session hashes to |
 
-Without a `credential`, the client's `Authorization` header passes through when
-`requireApiKey` is false (OAuth end to end); with `requireApiKey` true the Portus key is
-stripped and nothing is injected.
+Without a `credential`, the client's `Authorization` header passes through on a route
+whose `auth` names no credential (OAuth end to end); on a route that checks a credential
+(`auth.apiKeys` or `auth.jwt`) the client's credential is stripped and nothing is injected.
 
 ### Minted credentials
 
@@ -130,22 +130,36 @@ match on a request that has no body (`GET`, `DELETE`) or lacks the field does no
 so a rule with only a `path` match is what carries those requests. `model`/`stream` and
 `method`/`tool` cannot appear in the same match.
 
-`requireApiKey: true` demands a Portus API key (`x-api-key` or `Authorization: Bearer`)
-on every request; the key is checked against the ledger's snapshot on the data plane and
-stripped before forwarding.
+`auth` names the credentials the route accepts; a request must present one of them. A
+route whose `auth` names none is open.
 
-`auth.jwt` lets the route accept OAuth bearer tokens from one issuer in place of a Portus
-key (see [OAuth clients](#oauth-clients)).
+- `auth.apiKeys: {}` accepts a Portus API key (`x-api-key` or `Authorization: Bearer`);
+  the key is checked against the ledger's snapshot on the data plane and stripped before
+  forwarding.
+- `auth.jwt` accepts OAuth bearer tokens from one issuer (see [OAuth clients](#oauth-clients)).
+  With both, either credential is accepted.
+
+An `auth.jwt` that fails validation, or whose `identityProviderRef` names an
+IdentityProvider that does not exist, refuses every request with 401, Portus API keys
+included, until it is fixed. The route's `ResolvedRefs` condition says why
+(`InvalidAuthJwt` or `IdentityProviderNotFound`).
 
 | `auth.jwt` field | Values | Notes |
 |---|---|---|
 | `issuer` | `https://…` | The token's `iss`; must be listed in the chart's `aiGateway.jwt.issuers` |
 | `audience` | string | Required `aud` when set |
 | `tenantClaim` | claim name, default `groups` | A string claim, or the first entry of an array claim |
-| `toolsClaim` | claim name, default `scope` | The MCP tools the subject may call: an array of strings or a space-separated string |
+| `toolsClaim` | claim name, not read unless set | The MCP tools the subject may call: an array of strings or a space-separated string. `scope` suits MCP clients that log in themselves and step up |
+| `tools` | `Any` | Every authenticated subject may call every tool. Not with `toolsClaim` or `toolsByGroup` |
 | `scopes` | list, default `[openid, profile, email, groups]` | What clients are told to request: `scopes_supported` in the metadata document and `scope` in the 401 challenge. Dex behind an upstream connector needs `federated:id` added when the token's `federated_claims` matter |
 | `groupsClaim` | claim name, default `groups` | The subject's groups, for `toolsByGroup` |
-| `toolsByGroup` | `{group: [tools]}` | MCP tools per group, exact or `prefix.*`. A subject may call the union of what its groups grant and what `toolsClaim` lists. With a map in force, a subject granted nothing may call no tool (`tools/list` and `initialize` still work), so dex users are restricted per tool without a key |
+| `toolsByGroup` | `{group: [tools]}` | MCP tools per group, exact or `prefix.*`. A subject may call the union of what its groups grant and what `toolsClaim` lists; a subject granted nothing may call no tool (`tools/list` and `initialize` still work), so dex users are restricted per tool without a key |
+
+An MCP route with `auth.jwt` names where tool grants come from: `toolsByGroup`,
+`toolsClaim` or `tools: Any`. There is no default: with none, every `tools/call` is
+refused and the route's `ToolGrants` condition is `False` and lists the three. A delegated
+token (one carrying `agent_tools`) may call only tools within both its user's grant and its
+`agent_tools`. A refused tool's error names the claim, the values it held and the setting.
 
 `auth.onBehalfOf` is for a caller that holds one key for many users (a hub, an
 orchestrator): it names the user it acts for in a header, the gateway records that user as
@@ -258,8 +272,8 @@ Routes with `auth.jwt` accept bearer JWTs without any call-out on the request pa
   the same hash lookup as a Portus key.
 - The subject's id, used in usage rows and per-key budgets, is derived from `(issuer, sub)`;
   its display name is `email`, `preferred_username` or `name` when the token has one, else
-  `sub`; tenant and tool list come from `tenantClaim` and `toolsClaim`. A Portus key on the
-  same route keeps working.
+  `sub`; tenant and tool list come from `tenantClaim` and the route's tools source. A Portus
+  key keeps working on a route that also has `auth.apiKeys`.
 - The login flow starts from the gateway itself. A request without a valid token on such a
   route gets 401 with `WWW-Authenticate: Bearer realm="portus",
   resource_metadata="https://host/.well-known/oauth-protected-resource/<path>", scope="…"`
@@ -271,8 +285,8 @@ Routes with `auth.jwt` accept bearer JWTs without any call-out on the request pa
 
 ```yaml
 spec:
-  requireApiKey: true
   auth:
+    apiKeys: {}
     jwt:
       issuer: https://dex.example.com
       audience: portus

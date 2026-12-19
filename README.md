@@ -44,7 +44,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # Portus: controller, GatewayClass `portus-gateway`, policy CRDs, mTLS material for the config stream
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.8.3 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.9.0 \
   --namespace portus --create-namespace
 ```
 
@@ -164,7 +164,8 @@ metadata: {name: claude, namespace: llm}
 spec:
   parentRefs: [{name: gateway}]
   hostnames: [llm.example.com]
-  requireApiKey: true
+  auth:
+    apiKeys: {}
   rules:
   - matches:
     - model: {type: Prefix, value: claude-}
@@ -222,9 +223,9 @@ metadata: {name: mcp, namespace: tools}
 spec:
   parentRefs: [{name: gateway}]
   hostnames: [mcp.example.com]
-  requireApiKey: true
   auth:
-    jwt: {issuer: https://dex.example.com, audience: portus}
+    apiKeys: {}
+    jwt: {issuer: https://dex.example.com, audience: portus, toolsClaim: scope}
   rules:
   - matches:
     - method: {type: Exact, value: tools/call}
@@ -259,7 +260,8 @@ Enable with `idp.enabled=true`. Authorization code with PKCE, `client_secret_bas
 tokens that re-check the upstream login on every refresh, revocation and RP-initiated logout. The
 OpenID Foundation conformance suite's Basic OP, Config OP and RP-Initiated Logout OP plans pass
 (`tests/oidc/run.sh`); Portus is not certified.
-Reference: [`docs/identity-provider.md`](docs/identity-provider.md).
+Start with [`docs/idp-quickstart.md`](docs/idp-quickstart.md): two apps behind one login on k3d in
+10 minutes. Reference: [`docs/identity-provider.md`](docs/identity-provider.md).
 
 ## Performance
 
@@ -386,7 +388,7 @@ budget syncs and usage records on the ledger stream.
 ### Helm Values
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.8.3 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.9.0 \
   --namespace portus --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```

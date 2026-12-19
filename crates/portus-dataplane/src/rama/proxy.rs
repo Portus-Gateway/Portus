@@ -37,7 +37,7 @@ use portus_dataplane_core::plan::{
     apply_cors_response_headers, plan_request, should_retry_connect, Forward, HeaderSink, Plan, Reply,
     RequestFacts,
 };
-use portus_dataplane_core::router::{access_log_enabled, attempt_budget, should_retry_status, BodyFields, RequestHeaders, SnapshotSlot};
+use portus_dataplane_core::router::{access_log_enabled, attempt_budget, should_retry_status, BodyFields, Credential, RequestHeaders, SnapshotSlot};
 use portus_dataplane_core::types::BackendProtocol;
 
 use super::body::scan_body;
@@ -46,7 +46,7 @@ use super::usage::{observe, record_refusal, RequestSide};
 use portus_dataplane_core::ai::usage::RefusalKind;
 use portus_dataplane_core::ai::budget::{cost, exhausted_reply, now_micros, remaining_header, rewrite_model, BudgetPolicy, Scope, Verdict, FALLBACK_HEADER};
 use portus_dataplane_core::ai::keys::{authorize, check_access, presented_key, upstream_unavailable_reply, Access, KeyInfo, Refusal};
-use portus_dataplane_core::ai::jwt::{challenge_header, looks_like_jwt, step_up_header};
+use portus_dataplane_core::ai::jwt::{challenge_header, step_up_header, tool_refusal};
 use portus_dataplane_core::readiness::unix_now;
 use portus_dataplane_core::ai::usage::Dialect;
 use portus_dataplane_core::ai::mcp::{split_session, tag_session};
@@ -316,7 +316,8 @@ impl ProxyService {
             Access::ToolCall(t) => t,
             _ => model,
         };
-        if let Some(ai) = plan.ai.as_ref().filter(|ai| ai.key_required) {
+        let credential = plan.ai.as_ref().map_or(Credential::Open, |ai| ai.credential(presented_key(&Headers(req.headers()))));
+        if let Some(ai) = plan.ai.as_ref().filter(|_| credential != Credential::Open) {
             // Who is calling: a Portus key from the snapshot, or, on a route
             // with auth.jwt, a bearer JWT verified against the issuer's keys
             // (cached by hash once verified). Then what they may do.
@@ -325,8 +326,8 @@ impl ProxyService {
                     let keys = ledger.keys.load();
                     let request_headers = Headers(req.headers());
                     let bearer = presented_key(&request_headers);
-                    match (ai.jwt.as_ref(), bearer) {
-                        (Some(policy), Some(token)) if looks_like_jwt(token) => {
+                    match (credential, ai.jwt.as_ref(), bearer) {
+                        (Credential::Jwt, Some(policy), Some(token)) => {
                             via_jwt = true;
                             // A Portus IdentityProvider's keys (and its denied agents)
                             // come with the config; other issuers' with the ledger's
@@ -335,7 +336,8 @@ impl ProxyService {
                             let jwks = if config.jwks.has(&policy.issuer) { config.jwks.as_ref() } else { &keys.jwks };
                             ledger.tokens.get_or_verify(token, client_cert.as_deref(), policy, jwks, unix_now()).ok_or(Refusal::Unauthenticated)
                         }
-                        _ => authorize(&keys, &request_headers, Access::Other, unix_now()).cloned(),
+                        (Credential::ApiKey, _, _) => authorize(&keys, &request_headers, Access::Other, unix_now()).cloned(),
+                        _ => Err(Refusal::Unauthenticated),
                     }
                 }
                 None => Err(Refusal::Unauthenticated),
@@ -364,7 +366,11 @@ impl ProxyService {
                     }
                 }
                 Err(refusal) => {
-                    let mut reply = refusal.reply(ai.dialect, subject, request_id);
+                    let mut reply = match (refusal, ai.jwt.as_ref(), known.as_ref(), subject) {
+                        (Refusal::ToolNotAllowed, Some(policy), Some(info), Some(tool)) if via_jwt => refusal.reply_with(ai.dialect, &tool_refusal(policy, info, tool), request_id),
+                        (Refusal::Unauthenticated, ..) => refusal.reply_with(ai.dialect, ai.unauthenticated_message(), request_id),
+                        _ => refusal.reply(ai.dialect, subject, request_id),
+                    };
                     // A route that accepts OAuth tokens tells the client where
                     // its metadata is, so the login flow can start from here.
                     if refusal == Refusal::Unauthenticated
@@ -1133,5 +1139,246 @@ mod tests {
         assert_eq!(classify(&nested), AttemptError::BodyTooLarge);
         let other: BoxError = "connection reset".into();
         assert!(matches!(classify(&other), AttemptError::Exchange(_)));
+    }
+
+    /// The auth.jwt gate as a client meets it: a ProxyService over a
+    /// JWT-only MCP route, a ledger and a backend that answers 200.
+    mod jwt_gate {
+        use super::*;
+        use portus_dataplane_core::config_receiver::{apply_config, ProxyState};
+        use portus_types::{AiJwt, BackendEndpoint, BackendGroup, CompiledConfig, IssuerKeys, PathRule, RouteConfig};
+        use rama::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const ISSUER: &str = "https://login.example.com";
+        const TOOLS_HOST: &str = "tools.example.com";
+
+        fn base64url(b: &[u8]) -> String {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            for chunk in b.chunks(3) {
+                let n = chunk.iter().fold(0u32, |acc, x| (acc << 8) | u32::from(*x)) << (8 * (3 - chunk.len()));
+                for i in 0..=chunk.len() {
+                    out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                }
+            }
+            out
+        }
+
+        /// The signing key and the JWKS the issuer publishes for it.
+        fn issuer_keys() -> (jsonwebtoken::EncodingKey, String) {
+            let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256 key");
+            let raw = pair.public_key_raw();
+            let jwks = format!(
+                r#"{{"keys":[{{"kty":"EC","crv":"P-256","kid":"k1","alg":"ES256","use":"sig","x":"{}","y":"{}"}}]}}"#,
+                base64url(&raw[1..33]),
+                base64url(&raw[33..65])
+            );
+            (jsonwebtoken::EncodingKey::from_ec_der(&pair.serialize_der()), jwks)
+        }
+
+        fn token(key: &jsonwebtoken::EncodingKey, scope: &str) -> String {
+            token_for(key, scope, "https://tools.example.com")
+        }
+
+        fn token_for(key: &jsonwebtoken::EncodingKey, scope: &str, aud: &str) -> String {
+            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+            header.kid = Some("k1".into());
+            let mut claims = serde_json::json!({"iss": ISSUER, "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": scope});
+            if !aud.is_empty() {
+                claims["aud"] = aud.into();
+            }
+            jsonwebtoken::encode(&header, &claims, key).expect("sign")
+        }
+
+        /// A backend that answers every request with 200 and a JSON body.
+        async fn backend() -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                while let Ok((mut conn, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        let _ = conn.read(&mut buf).await;
+                        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+                    });
+                }
+            });
+            port
+        }
+
+        fn metrics() -> Arc<ProxyMetrics> {
+            static METRICS: std::sync::OnceLock<Arc<ProxyMetrics>> = std::sync::OnceLock::new();
+            Arc::clone(METRICS.get_or_init(|| Arc::new(ProxyMetrics::new())))
+        }
+
+        /// One proxy and the state its config is applied to, so a test can
+        /// change the config under the same proxy (and its token cache).
+        struct Gate {
+            proxy: ProxyService,
+            state: ProxyState,
+            port: u16,
+        }
+
+        impl Gate {
+            async fn new() -> Self {
+                let state = ProxyState {
+                    snapshot: Default::default(),
+                    lbs: Default::default(),
+                    l4_config: Default::default(),
+                    tls_cert: Default::default(),
+                    tls_cert_notify: Default::default(),
+                    health_check_min_interval: Default::default(),
+                };
+                let outliers = Arc::new(Outliers::new(Default::default()));
+                let ledger = LedgerReporter::start("http://127.0.0.1:1".into());
+                let proxy = ProxyService::new(Arc::clone(&state.snapshot), metrics(), outliers, Upstream::new(rama::rt::Executor::default()), Some(ledger));
+                Self { proxy, state, port: backend().await }
+            }
+
+            /// Serve one MCP route per `(host, auth.jwt)`, with `jwks` as the issuer's keys (None: no keys).
+            fn apply(&self, routes: &[(&str, AiJwt)], jwks: Option<&str>) {
+                let port = u32::from(self.port);
+                apply_config(
+                    CompiledConfig {
+                        routes: routes
+                            .iter()
+                            .map(|(host, jwt)| RouteConfig {
+                                host: host.to_string(),
+                                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                                service_name: "tools".into(),
+                                port,
+                                ai_dialect: "mcp".into(),
+                                ai_provider: "tools".into(),
+                                ai_jwt: Some(jwt.clone()),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        backends: vec![BackendGroup {
+                            service_name: "tools".into(),
+                            port,
+                            endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port }],
+                            health_check: None,
+                            backend_tls: None,
+                        }],
+                        issuer_keys: jwks.map(|j| IssuerKeys { issuer: ISSUER.into(), jwks_json: j.to_string(), ..Default::default() }).into_iter().collect(),
+                        ..Default::default()
+                    },
+                    &self.state,
+                );
+            }
+        }
+
+        /// A proxy serving one MCP route whose auth names only `jwt`.
+        async fn serving(jwt: AiJwt, jwks: String) -> ProxyService {
+            let gate = Gate::new().await;
+            gate.apply(&[(TOOLS_HOST, jwt)], Some(&jwks));
+            gate.proxy
+        }
+
+        fn policy(issuer: &str) -> AiJwt {
+            AiJwt { issuer: issuer.into(), tenant_claim: "groups".into(), groups_claim: "groups".into(), tools_claim: "scope".into(), ..Default::default() }
+        }
+
+        async fn call(proxy: &ProxyService, bearer: Option<&str>, body: &str) -> (u16, Option<String>, String) {
+            call_on(proxy, TOOLS_HOST, bearer, body).await
+        }
+
+        async fn call_on(proxy: &ProxyService, host: &'static str, bearer: Option<&str>, body: &str) -> (u16, Option<String>, String) {
+            let mut req = Request::new(Body::from(body.to_string()));
+            *req.method_mut() = Method::POST;
+            *req.uri_mut() = "/mcp".parse().expect("uri");
+            req.headers_mut().insert(HOST, HeaderValue::from_static(host));
+            req.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            req.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+            if let Some(t) = bearer {
+                req.headers_mut().insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {t}")).expect("header"));
+            }
+            let resp = proxy.handle(req).await;
+            let status = resp.status().as_u16();
+            let challenge = resp.headers().get(WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            (status, challenge, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+
+        #[tokio::test]
+        async fn a_jwt_only_route_refuses_a_request_without_a_token_and_passes_a_valid_one() {
+            let (key, jwks) = issuer_keys();
+            let proxy = serving(policy(ISSUER), jwks.clone()).await;
+
+            let (status, challenge, body) = call(&proxy, None, INITIALIZE).await;
+            assert_eq!(status, 401, "{body}");
+            assert!(challenge.is_some_and(|c| c.starts_with("Bearer ")), "a 401 on an auth.jwt route carries WWW-Authenticate");
+            let message = serde_json::from_str::<serde_json::Value>(&body).expect("json")["error"]["message"].as_str().map(str::to_string);
+            assert_eq!(message.as_deref(), Some("invalid or missing bearer token: this route accepts a JWT from its auth.jwt issuer as Authorization: Bearer"));
+
+            let (status, _, body) = call(&proxy, Some("portus_sk_0123456789abcdef0123456789abcdef01234567"), INITIALIZE).await;
+            assert_eq!(status, 401, "a Portus key on a JWT-only route is no credential: {body}");
+
+            let (status, challenge, body) = call(&proxy, Some(&token(&key, "openid")), INITIALIZE).await;
+            assert_eq!((status, challenge, body.as_str()), (200, None, "{}"), "a valid token reaches the backend");
+
+            // An auth.jwt that failed validation compiles to no issuer: the same token is refused.
+            let refusing = serving(policy(""), jwks).await;
+            assert_eq!(call(&refusing, Some(&token(&key, "openid")), INITIALIZE).await.0, 401);
+        }
+
+        #[tokio::test]
+        async fn a_tool_outside_the_tokens_tools_claim_is_refused_with_a_body_naming_the_claim() {
+            let (key, jwks) = issuer_keys();
+            let proxy = serving(policy(ISSUER), jwks).await;
+            let t = token(&key, "openid github.read");
+            let call_tool = |tool: &str| format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#);
+            assert_eq!(call(&proxy, Some(&t), &call_tool("github.read")).await.0, 200, "a granted tool passes");
+            let (status, challenge, body) = call(&proxy, Some(&t), &call_tool("shell.run")).await;
+            // 403 with a step-up challenge: the tools claim is scope, so a token with more scope could call it.
+            assert_eq!(status, 403);
+            assert!(challenge.is_some_and(|c| c.contains("insufficient_scope")));
+            assert_eq!(body, r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"tool shell.run is not granted to this token: claim \"scope\" (auth.jwt.toolsClaim) holds [openid, github.read]"}}"#);
+        }
+
+        /// An AIRoute with `auth.jwt.audience` refuses a token naming no
+        /// audience; one without an audience accepts it.
+        #[tokio::test]
+        async fn an_ai_route_with_an_audience_refuses_a_token_without_aud() {
+            const WITH: &str = "with-aud.example.com";
+            const WITHOUT: &str = "without-aud.example.com";
+            let (key, jwks) = issuer_keys();
+            let gate = Gate::new().await;
+            gate.apply(&[(WITH, AiJwt { audience: "https://a".into(), ..policy(ISSUER) }), (WITHOUT, policy(ISSUER))], Some(&jwks));
+            let no_aud = token_for(&key, "openid", "");
+            assert_eq!(call_on(&gate.proxy, WITH, Some(&no_aud), INITIALIZE).await.0, 401, "an audience is configured and the token names none");
+            assert_eq!(call_on(&gate.proxy, WITHOUT, Some(&no_aud), INITIALIZE).await.0, 200, "no audience configured: accepted");
+        }
+
+        /// A token verified once is reused only by a route, and a config,
+        /// that would verify it the same way: same issuer, audience, keys and
+        /// tools policy.
+        #[tokio::test]
+        async fn a_cached_token_is_not_reused_by_another_route_or_after_the_route_or_its_keys_change() {
+            const A: &str = "a.example.com";
+            const B: &str = "b.example.com";
+            const BROKEN: &str = "broken.example.com";
+            let (key, jwks) = issuer_keys();
+            let for_aud = |aud: &str| AiJwt { audience: aud.into(), ..policy(ISSUER) };
+            let gate = Gate::new().await;
+            gate.apply(&[(A, for_aud("https://a")), (B, for_aud("https://b")), (BROKEN, policy(""))], Some(&jwks));
+            let t = token_for(&key, "openid", "https://a");
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 200, "verified (and cached) on route A");
+            assert_eq!(call_on(&gate.proxy, B, Some(&t), INITIALIZE).await.0, 401, "route B wants another audience");
+            assert_eq!(call_on(&gate.proxy, BROKEN, Some(&t), INITIALIZE).await.0, 401, "route with an invalid auth.jwt");
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 200, "still good on A");
+
+            gate.apply(&[(A, for_aud("https://b"))], Some(&jwks));
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 401, "route A's audience changed");
+
+            gate.apply(&[(A, for_aud("https://a"))], Some(&jwks));
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 200, "changed back");
+            // The IdentityProvider is deleted: its keys leave the config.
+            gate.apply(&[(A, for_aud("https://a"))], None);
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 401, "the issuer's keys are gone");
+        }
     }
 }

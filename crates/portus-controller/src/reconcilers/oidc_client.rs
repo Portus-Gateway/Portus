@@ -39,6 +39,7 @@ pub struct ValidClient {
     pub post_logout_redirect_uris: Vec<String>,
     /// `agent:<ns>/<name>` or `agent:<ns>/*`.
     pub exchange_agents: Vec<String>,
+    pub backchannel_logout_uri: Option<String>,
 }
 
 pub fn client_id(namespace: &str, name: &str) -> String {
@@ -77,6 +78,27 @@ pub fn valid_redirect_uri(uri: &str, public: bool) -> Result<(), String> {
     }
 }
 
+/// Where a logout token may be POSTed: an absolute https URI, or http to a
+/// Service inside the cluster (its traffic stays there). Never a fragment,
+/// and never an IP address: portus-idp must not be pointed at internal
+/// endpoints (cloud metadata, node addresses) by whoever writes an OIDCClient.
+fn valid_backchannel_logout_uri(uri: &str) -> Result<(), String> {
+    let u = reqwest::Url::parse(uri).map_err(|e| format!("{uri:?} is not an absolute URI ({e})"))?;
+    // The URL parser repairs `https:///x` into host `x`: refuse it instead.
+    let host = if uri.split_once("://").is_some_and(|(_, rest)| !rest.starts_with('/')) { u.host_str().unwrap_or_default() } else { "" };
+    if host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok() {
+        return Err(format!("{uri:?} names an IP address; use a host name"));
+    }
+    if u.fragment().is_some() {
+        return Err(format!("{uri:?} has a fragment"));
+    }
+    match u.scheme() {
+        "https" if !host.is_empty() => Ok(()),
+        "http" if host.ends_with(".svc") || host.ends_with(".svc.cluster.local") => Ok(()),
+        _ => Err(format!("{uri:?} must be https, or http to a Service in the cluster (*.svc or *.svc.cluster.local)")),
+    }
+}
+
 pub fn validate(spec: &OIDCClientSpec, namespace: &str, name: &str) -> Result<ValidClient, String> {
     let public = match spec.client_type.as_deref().unwrap_or("Confidential") {
         "Confidential" => false,
@@ -91,6 +113,9 @@ pub fn validate(spec: &OIDCClientSpec, namespace: &str, name: &str) -> Result<Va
     }
     for uri in &spec.post_logout_redirect_uris {
         valid_redirect_uri(uri, public).map_err(|e| format!("postLogoutRedirectURIs: {e}"))?;
+    }
+    if let Some(uri) = &spec.backchannel_logout_uri {
+        valid_backchannel_logout_uri(uri).map_err(|e| format!("backchannelLogoutURI: {e}"))?;
     }
     if public && spec.require_pkce == Some(false) {
         return Err("a Public client must use PKCE: requirePKCE cannot be false".into());
@@ -126,6 +151,7 @@ pub fn validate(spec: &OIDCClientSpec, namespace: &str, name: &str) -> Result<Va
         secret_name: spec.secret_name.clone().unwrap_or_else(|| format!("{name}-oidc")),
         post_logout_redirect_uris: spec.post_logout_redirect_uris.clone(),
         exchange_agents,
+        backchannel_logout_uri: spec.backchannel_logout_uri.clone(),
     })
 }
 
@@ -228,7 +254,10 @@ pub async fn reconcile_oidc_client(c: Arc<OIDCClient>, ctx: Arc<ReconcileContext
         Ok(valid) => {
             let idp = ctx.store.identity_providers.get(&valid.identity_provider).map(|s| s.clone());
             match idp {
-                None => refuse("IdentityProviderNotFound", &format!("IdentityProvider {} not found or not accepted", valid.identity_provider)),
+                None => {
+                    forget(&ctx.store, &namespace, &name);
+                    super::identity_provider::not_found_conditions(&ctx.store, &valid.identity_provider, generation)
+                }
                 Some(idp) => {
                     let labels = namespace_labels(&ctx, &namespace).await;
                     if !client_allowed(&idp.allowed_clients, &valid.identity_provider.namespace, &namespace, &labels) {
@@ -251,6 +280,7 @@ pub async fn reconcile_oidc_client(c: Arc<OIDCClient>, ctx: Arc<ReconcileContext
                                             require_pkce: valid.require_pkce || valid.public,
                                             post_logout_redirect_uris: valid.post_logout_redirect_uris.clone(),
                                             exchange_agents: valid.exchange_agents.clone(),
+                                            backchannel_logout_uri: valid.backchannel_logout_uri.clone(),
                                         },
                                     },
                                 );
@@ -267,7 +297,7 @@ pub async fn reconcile_oidc_client(c: Arc<OIDCClient>, ctx: Arc<ReconcileContext
     let current: Vec<Condition> = c.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
     let current_id = c.status.as_ref().and_then(|s| s.client_id.clone());
     let desired_id = accepted.then(|| id.clone());
-    let desired_status = registration_status("OIDCClient", &namespace, &name, "clientID", desired_id.as_deref(), &conditions);
+    let desired_status = registration_status::<OIDCClient>(&namespace, &name, "clientID", desired_id.as_deref(), &conditions);
     let api: Api<OIDCClient> = Api::namespaced(ctx.client.clone(), &namespace);
     if current_id != desired_id {
         status::with_write_timeout(
@@ -305,6 +335,38 @@ mod tests {
         let mut same_ns = spec();
         same_ns.identity_provider_ref.namespace = None;
         assert_eq!(validate(&same_ns, "notes", "n").unwrap().identity_provider.namespace, "notes");
+    }
+
+    #[tokio::test]
+    async fn a_client_naming_a_missing_identity_provider_reports_resolved_refs_false() {
+        use kube::client::Body;
+        let patches = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = patches.clone();
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let seen = seen.clone();
+            async move {
+                let body = req.into_body().collect_bytes().await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                seen.lock().unwrap().push(body);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(br#"{"apiVersion":"portus-gateway.dev/v1beta1","kind":"OIDCClient","metadata":{"name":"notes","namespace":"notes"},"spec":{"identityProviderRef":{"name":"x"},"redirectURIs":[]}}"#.to_vec()))
+                        .unwrap(),
+                )
+            }
+        });
+        let store = Arc::new(ConfigStore::new());
+        store.identity_providers.insert(NamespacedName { namespace: "portus".into(), name: "corp".into() }, Default::default());
+        let ctx = Arc::new(ReconcileContext { store, client: kube::Client::new(svc, "default") });
+        let mut sp = spec();
+        sp.identity_provider_ref.name = "portus-idp".into();
+        let c = OIDCClient { metadata: kube::api::ObjectMeta { name: Some("notes".into()), namespace: Some("notes".into()), generation: Some(1), ..Default::default() }, spec: sp, status: None };
+        reconcile_oidc_client(Arc::new(c), ctx).await.unwrap();
+        let status: serde_json::Value = serde_json::from_str(patches.lock().unwrap().last().expect("a status patch")).unwrap();
+        let resolved = status["status"]["conditions"].as_array().unwrap().iter().find(|c| c["type"] == "ResolvedRefs").expect("ResolvedRefs").clone();
+        assert_eq!((resolved["status"].as_str(), resolved["reason"].as_str()), (Some("False"), Some("IdentityProviderNotFound")));
+        assert_eq!(resolved["message"], "identityProviderRef names IdentityProvider portus/portus-idp, which does not exist or is not accepted; accepted IdentityProviders: portus/corp. The ref names an IdentityProvider object (kubectl get identityproviders -A), not the portus-idp Deployment");
     }
 
     #[test]
@@ -356,6 +418,18 @@ mod tests {
         assert_eq!(validate(&sp, "notes", "notes").unwrap().post_logout_redirect_uris, ["https://notes.example.com/bye"]);
         sp.post_logout_redirect_uris = vec!["http://notes.example.com/bye".into()];
         assert!(validate(&sp, "notes", "notes").unwrap_err().starts_with("postLogoutRedirectURIs:"));
+    }
+
+    #[test]
+    fn a_backchannel_logout_uri_is_https_or_http_to_an_in_cluster_service() {
+        let with = |uri: &str| validate(&OIDCClientSpec { backchannel_logout_uri: Some(uri.into()), ..spec() }, "n", "c").map(|v| v.backchannel_logout_uri);
+        assert_eq!(validate(&spec(), "n", "c").unwrap().backchannel_logout_uri, None, "off unless set");
+        for ok in ["https://notes.example.com/bcl?x=1", "http://notes.notes.svc/bcl", "http://notes.notes.svc.cluster.local:8080/bcl"] {
+            assert_eq!(with(ok).unwrap().as_deref(), Some(ok));
+        }
+        for bad in ["http://notes.example.com/bcl", "http://10.0.0.1/bcl", "http://svc/bcl", "http://notes.svc.example.com/bcl", "https://notes.example.com/bcl#f", "/bcl", "ftp://notes.notes.svc/bcl", "https:///bcl", "https://10.0.0.1/bcl", "https://169.254.169.254/latest", "https://[::1]/bcl", "https://[fd00::1]:8443/bcl"] {
+            assert!(with(bad).unwrap_err().starts_with("backchannelLogoutURI:"), "{bad}");
+        }
     }
 
     #[test]

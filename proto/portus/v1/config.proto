@@ -190,15 +190,16 @@ message RouteConfig {
   // usage out of responses; `ai_provider` names the provider for the ledger.
   string ai_dialect = 36;
   string ai_provider = 37;
-  // Requests must carry a Portus API key the ledger issued (validated
-  // locally against the key snapshot the ledger pushes).
-  bool ai_key_required = 38;
+  // Portus API keys the ledger issued are accepted (validated locally
+  // against the key snapshot the ledger pushes). With ai_jwt set too, either
+  // credential is accepted; with neither, the route is open.
+  bool ai_api_keys = 38;
   // Token budget from an AIUsagePolicy targeting the route.
   optional AiBudget ai_budget = 39;
   // MCP providers: requests carrying an Mcp-Session-Id go to the endpoint
   // the session hashes to (rendezvous hashing over the ready endpoints).
   bool ai_session_affinity = 40;
-  // OAuth bearer tokens the route accepts in place of a Portus API key.
+  // OAuth bearer tokens the route accepts.
   optional AiJwt ai_jwt = 41;
   // A trusted caller may name the user it acts for.
   optional AiOnBehalfOf ai_on_behalf_of = 42;
@@ -326,14 +327,17 @@ message AiJwt {
   string issuer = 1;
   string audience = 2;
   string tenant_claim = 3;
+  // Claim listing the tools a subject may call; empty: no claim is read.
   string tools_claim = 4;
   // Space-separated scopes clients are told to request (metadata and challenge).
   string scopes = 5;
   // MCP tools by group: a subject may call the union of the tools mapped
-  // from its groups claim and the tools its tools claim lists. When the map
-  // is non-empty a subject with no tools from either is refused every call.
+  // from its groups claim and the tools its tools claim lists. Unless
+  // tools_any, a subject with no tools from either is refused every call.
   repeated AiGroupTools tools_by_group = 6;
   string groups_claim = 7;    // default "groups"
+  // Every subject may call every tool (`tools: Any`).
+  bool tools_any = 8;
 }
 message AiGroupTools {
   string group = 1;

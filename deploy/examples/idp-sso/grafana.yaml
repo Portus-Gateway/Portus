@@ -1,0 +1,83 @@
+# Grafana, which speaks OpenID Connect itself, at https://grafana.sso.localhost.
+# The OIDCClient registers it; the controller writes its client id, secret
+# and issuer into the Secret grafana-oidc, and Grafana reads them from there.
+apiVersion: portus-gateway.dev/v1beta1
+kind: OIDCClient
+metadata:
+  name: grafana
+  namespace: sso
+spec:
+  identityProviderRef: {name: login, namespace: portus}
+  type: Confidential
+  redirectURIs:
+    - https://grafana.sso.localhost/login/generic_oauth
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: sso
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: grafana}
+  template:
+    metadata:
+      labels: {app: grafana}
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:13.2.8
+          env:
+            - {name: GF_SERVER_ROOT_URL, value: https://grafana.sso.localhost/}
+            # Sign-in only through Portus; the built-in admin gets a random password.
+            - {name: GF_AUTH_DISABLE_LOGIN_FORM, value: "true"}
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom: {secretKeyRef: {name: grafana-admin, key: password}}
+            # [auth.generic_oauth], one GF_AUTH_GENERIC_OAUTH_* variable per setting
+            - {name: GF_AUTH_GENERIC_OAUTH_ENABLED, value: "true"}
+            - {name: GF_AUTH_GENERIC_OAUTH_NAME, value: Portus}
+            - name: GF_AUTH_GENERIC_OAUTH_CLIENT_ID
+              valueFrom: {secretKeyRef: {name: grafana-oidc, key: client_id}}
+            - name: GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET
+              valueFrom: {secretKeyRef: {name: grafana-oidc, key: client_secret}}
+            - {name: GF_AUTH_GENERIC_OAUTH_SCOPES, value: openid email profile groups}
+            - {name: GF_AUTH_GENERIC_OAUTH_AUTH_URL, value: https://login.sso.localhost/authorize}
+            - {name: GF_AUTH_GENERIC_OAUTH_TOKEN_URL, value: https://login.sso.localhost/token}
+            - {name: GF_AUTH_GENERIC_OAUTH_API_URL, value: https://login.sso.localhost/userinfo}
+            - {name: GF_AUTH_GENERIC_OAUTH_USE_PKCE, value: "true"}
+            - {name: GF_AUTH_GENERIC_OAUTH_LOGIN_ATTRIBUTE_PATH, value: preferred_username}
+            - {name: GF_AUTH_GENERIC_OAUTH_GROUPS_ATTRIBUTE_PATH, value: groups}
+            - {name: GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH, value: "contains(groups[*], 'staff') && 'Editor' || 'Viewer'"}
+            # The certificate the issuer's Gateway serves (self-signed here).
+            - {name: GF_AUTH_GENERIC_OAUTH_TLS_CLIENT_CA, value: /etc/sso-ca/ca.crt}
+          volumeMounts: [{name: sso-ca, mountPath: /etc/sso-ca, readOnly: true}]
+          ports: [{containerPort: 3000}]
+          readinessProbe:
+            httpGet: {path: /api/health, port: 3000}
+            periodSeconds: 2
+      volumes:
+        - name: sso-ca
+          configMap: {name: sso-ca}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: sso
+spec:
+  selector: {app: grafana}
+  ports: [{port: 3000}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: grafana
+  namespace: sso
+spec:
+  parentRefs:
+    - {name: sso, sectionName: https}
+  hostnames: [grafana.sso.localhost]
+  rules:
+    - backendRefs:
+        - {name: grafana, port: 3000}

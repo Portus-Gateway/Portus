@@ -9,7 +9,7 @@ metadata:
 spec:
   group: portus-gateway.dev
   versions:
-    - name: v1alpha1
+    - name: v1beta1
       served: true
       storage: true
       subresources:
@@ -71,6 +71,114 @@ spec:
                   items:
                     type: string
                     maxLength: 2048
+                backchannelLogoutURI:
+                  type: string
+                  description: Where portus-idp POSTs a logout token when a user who signed in to this client logs out (OpenID Connect Back-Channel Logout 1.0). An absolute https URI without a fragment, or http only to a Service in the cluster (*.svc or *.svc.cluster.local); a host name, not an IP address. An https receiver needs a publicly trusted certificate unless the chart's idp.backchannelLogout.caSecret names its CA.
+                  maxLength: 2048
+                tokenExchange:
+                  type: object
+                  description: Hand a logged-in user to an Agent - exchange a user token issued to this (Confidential) client for one whose audience is the Agent, which the Agent then exchanges to act for the user. The client does not appear in the act chain.
+                  required: [agents]
+                  properties:
+                    agents:
+                      type: array
+                      description: Agents in this client's namespace, by name, or * for all of them.
+                      minItems: 1
+                      maxItems: 64
+                      items:
+                        type: string
+                        maxLength: 253
+            status:
+              type: object
+              properties:
+                clientID:
+                  type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+    - name: v1alpha1
+      served: true
+      storage: false
+      deprecated: true
+      deprecationWarning: "portus-gateway.dev/v1alpha1 is deprecated; use portus-gateway.dev/v1beta1"
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Client ID
+          type: string
+          jsonPath: .status.clientID
+        - name: Accepted
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Accepted")].status
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            An application registered with an IdentityProvider. Portus writes
+            its client_id, client_secret (Confidential clients) and issuer into
+            the Secret secretName in this namespace.
+          properties:
+            spec:
+              type: object
+              required: [identityProviderRef, redirectURIs]
+              properties:
+                identityProviderRef:
+                  type: object
+                  required: [name]
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                type:
+                  type: string
+                  enum: [Confidential, Public]
+                  description: Confidential (default) clients get a secret; Public clients (SPAs, CLIs) use PKCE only.
+                redirectURIs:
+                  type: array
+                  description: Exact redirect URIs. https, or http on a loopback address.
+                  minItems: 1
+                  maxItems: 16
+                  items:
+                    type: string
+                    maxLength: 2048
+                allowedGroups:
+                  type: array
+                  description: Only users in one of these groups may log in. Empty allows anyone.
+                  items:
+                    type: string
+                requirePKCE:
+                  type: boolean
+                  description: Refuse code requests without PKCE (S256). Default true; always true for Public clients.
+                secretName:
+                  type: string
+                  description: Where Portus writes the credentials. Default <name>-oidc.
+                postLogoutRedirectURIs:
+                  type: array
+                  description: Where RP-initiated logout may return the browser to (exact match).
+                  maxItems: 16
+                  items:
+                    type: string
+                    maxLength: 2048
+                backchannelLogoutURI:
+                  type: string
+                  description: Where portus-idp POSTs a logout token when a user who signed in to this client logs out (OpenID Connect Back-Channel Logout 1.0). An absolute https URI without a fragment, or http only to a Service in the cluster (*.svc or *.svc.cluster.local); a host name, not an IP address. An https receiver needs a publicly trusted certificate unless the chart's idp.backchannelLogout.caSecret names its CA.
+                  maxLength: 2048
                 tokenExchange:
                   type: object
                   description: Hand a logged-in user to an Agent - exchange a user token issued to this (Confidential) client for one whose audience is the Agent, which the Agent then exchanges to act for the user. The client does not appear in the act chain.

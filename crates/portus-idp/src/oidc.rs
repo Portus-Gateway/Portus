@@ -21,7 +21,8 @@
 //! presented again revokes its whole family. With `revalidate` on, each
 //! refresh first asks the upstream (with the upstream's own refresh token,
 //! kept encrypted) whether the user may still log in, and fails closed.
-//! `/revoke` is RFC 7009; `/logout` is OpenID RP-Initiated Logout.
+//! `/revoke` is RFC 7009; `/logout` is OpenID RP-Initiated Logout, and tells
+//! the session's clients by Back-Channel Logout ([`crate::backchannel`]).
 //!
 //! Besides the registered OIDCClients, an issuer may accept clients that
 //! identify themselves by a metadata-document URL ([`crate::cimd`]). They are
@@ -47,7 +48,7 @@ use crate::config::{ProviderRt, Runtime};
 use crate::jwt;
 use crate::metrics::METRICS;
 use crate::cimd::MetadataClient;
-use crate::store::{Code, CodeUse, ConsentPending, Grant, Pending, RefreshGrant, RefreshState, Session, Store};
+use crate::store::{Code, CodeUse, ConsentPending, Grant, Pending, RefreshGrant, RefreshState, Session, Store, StoreError, R};
 use crate::upstream::{self, RefreshError, Upstreams};
 
 /// Authorization codes live this long.
@@ -61,20 +62,19 @@ const CONSENT_TTL: u64 = 30 * 86_400;
 
 pub struct App {
     pub runtime: ArcSwap<Runtime>,
-    pub store: Store,
+    pub store: Box<dyn Store>,
     pub upstreams: Upstreams,
     /// Clients known by their metadata documents.
     pub cimd: crate::cimd::Fetcher,
     /// Who a workload's service-account token belongs to.
     pub workloads: crate::workload::Workloads,
-    /// One refresh at a time per family, so the upstream never sees its
-    /// refresh token twice (which it may treat as theft).
-    refreshing: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Logout tokens on their way to clients.
+    pub backchannel: crate::backchannel::Sender,
 }
 
 impl App {
-    pub fn new(store: Store, upstreams: Upstreams, workloads: crate::workload::Workloads) -> Self {
-        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), workloads, refreshing: std::sync::Mutex::new(HashMap::new()) }
+    pub fn new(store: Box<dyn Store>, upstreams: Upstreams, workloads: crate::workload::Workloads, backchannel: crate::backchannel::Sender) -> Self {
+        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), workloads, backchannel }
     }
 
     /// A registered client, or one known by its metadata document; None when
@@ -91,13 +91,6 @@ impl App {
                 None
             }
         }
-    }
-
-    fn family_lock(&self, family: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.refreshing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Drop locks nobody holds or waits on, so the map stays small.
-        map.retain(|_, l| Arc::strong_count(l) > 1);
-        map.entry(family.to_string()).or_default().clone()
     }
 }
 
@@ -117,6 +110,13 @@ fn b64url(b: &[u8]) -> String {
 pub fn random_token() -> String {
     let bytes: [u8; 32] = rand::random();
     b64url(&bytes)
+}
+
+/// A session's public id: the `sid` claim of its ID tokens and logout
+/// tokens. Derived one way from the session id, which is the browser's
+/// cookie and must stay secret.
+pub fn public_sid(session_id: &str) -> String {
+    b64url(&Sha256::digest(format!("portus-idp/sid/{session_id}").as_bytes()))
 }
 
 /// The PKCE S256 challenge of a verifier.
@@ -165,6 +165,9 @@ pub(crate) fn json_response(status: StatusCode, v: &Value) -> Response {
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
+
+/// The page for a `client_id` this issuer does not know.
+const NOT_REGISTERED: &str = "The client is not registered with this issuer: client_id must be <namespace>.<name> of an OIDCClient whose identityProviderRef names this IdentityProvider (its Secret's client_id key), or a metadata document URL on a host in the IdentityProvider's clientIDMetadataDocuments.allowedHosts.";
 
 /// An error the user sees: used when the redirect URI cannot be trusted.
 fn error_page(status: StatusCode, message: &str) -> Response {
@@ -343,6 +346,8 @@ pub fn discovery(p: &ProviderRt) -> Response {
         "revocation_endpoint": p.url("/revoke"),
         "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "end_session_endpoint": p.url("/logout"),
+        "backchannel_logout_supported": true,
+        "backchannel_logout_session_supported": true,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", crate::agents::TOKEN_EXCHANGE, crate::agents::JWT_BEARER],
@@ -352,7 +357,7 @@ pub fn discovery(p: &ProviderRt) -> Response {
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none", "tls_client_auth"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": ["openid", "profile", "email", "address", "phone", "groups", "offline_access"],
-        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "at_hash", "azp", "name", "family_name", "given_name", "middle_name", "nickname",
+        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "at_hash", "azp", "sid", "name", "family_name", "given_name", "middle_name", "nickname",
             "preferred_username", "profile", "picture", "website", "gender", "birthdate", "zoneinfo", "locale", "updated_at", "email", "email_verified", "address",
             "phone_number", "phone_number_verified", "groups"],
         "claims_parameter_supported": false,
@@ -378,10 +383,11 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
         Err(e) => return error_page(StatusCode::BAD_REQUEST, &e),
     };
     let Some(client_id) = q.get("client_id") else { return error_page(StatusCode::BAD_REQUEST, "The request names no client_id.") };
-    let Some(Known { client, .. }) = app.client(p, client_id).await else { return error_page(StatusCode::BAD_REQUEST, "The client is not registered with this issuer.") };
+    let Some(Known { client, .. }) = app.client(p, client_id).await else { return error_page(StatusCode::BAD_REQUEST, NOT_REGISTERED) };
     let Some(redirect_uri) = q.get("redirect_uri") else { return error_page(StatusCode::BAD_REQUEST, "The request names no redirect_uri.") };
     if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
-        return error_page(StatusCode::BAD_REQUEST, "The redirect_uri is not registered for this client.");
+        // Not echoed: this page is on the issuer's origin and the URI is the requester's text.
+        return error_page(StatusCode::BAD_REQUEST, "The redirect_uri is not registered for this client: add it, exactly, to its OIDCClient's redirectURIs.");
     }
     let state = q.get("state").map(String::as_str);
     let fail = |error: &str, description: &str| client_error(p, redirect_uri, state, error, description, &[]);
@@ -406,7 +412,7 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
         (Some(_), Some("S256")) => return fail("invalid_request", "code_challenge is malformed"),
         (Some(_), _) => return fail("invalid_request", "code_challenge_method must be S256"),
         (None, Some(_)) => return fail("invalid_request", "code_challenge_method without code_challenge"),
-        (None, None) if client.require_pkce => return fail("invalid_request", "this client must use PKCE (S256)"),
+        (None, None) if client.require_pkce => return fail("invalid_request", "this client must use PKCE (S256): send code_challenge, or set requirePKCE: false on its OIDCClient (Confidential clients only)"),
         (None, None) => {}
     }
     let prompts: Vec<&str> = q.get("prompt").map(|p| p.split(' ').filter(|s| !s.is_empty()).collect()).unwrap_or_default();
@@ -440,7 +446,8 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
 
     let now = now();
     let sid = cookie(headers, &session_cookie_name(p)).unwrap_or_default();
-    let session = match (!sid.is_empty()).then(|| app.store.session(sid, &p.cfg.key, now)) {
+    let session = if sid.is_empty() { None } else { Some(app.store.session(sid, &p.cfg.key, now).await) };
+    let session = match session {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -476,7 +483,7 @@ async fn start_upstream(app: &App, p: &ProviderRt, request: AuthRequest, force: 
     };
     let (state, nonce, verifier, binding) = (random_token(), random_token(), random_token(), random_token());
     let pending = Pending { provider: p.cfg.key.clone(), request: request.clone(), nonce: nonce.clone(), verifier: verifier.clone(), binding_hash: sha256_hex(&binding), expires: now() + LOGIN_TTL };
-    if let Err(e) = app.store.put_pending(&state, &pending) {
+    if let Err(e) = app.store.put_pending(&state, &pending).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &request.redirect_uri, request.state.as_deref(), "server_error", "the login could not be started", &[]);
     }
@@ -490,7 +497,11 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
         Err(e) => return error_page(StatusCode::BAD_REQUEST, &e),
     };
     let now = now();
-    let pending = match q.get("state").map(|s| app.store.take_pending(s, now)) {
+    let pending = match q.get("state") {
+        Some(state) => Some(app.store.take_pending(state, now).await),
+        None => None,
+    };
+    let pending = match pending {
         Some(Ok(Some(pending))) if pending.provider == p.cfg.key => pending,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -529,7 +540,7 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
         upstream_logout: login.logout_hint.as_deref().and_then(|t| p.seal(t)),
     };
     let sid = random_token();
-    if let Err(e) = app.store.put_session(&sid, &session) {
+    if let Err(e) = app.store.put_session(&sid, &session).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "the session could not be saved", &[clear_binding]);
     }
@@ -548,10 +559,10 @@ async fn grant(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, 
     let Some(known) = app.client(p, &req.client_id).await else { return error_page(StatusCode::BAD_REQUEST, "The client is no longer registered.") };
     if !in_allowed_groups(&known.client, &session.claims) {
         log::info!("{}: sub={} is in none of client {}'s allowedGroups", p.cfg.key, session.sub, req.client_id);
-        return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application", &cookies);
+        return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application (its OIDCClient's allowedGroups)", &cookies);
     }
-    let Some(meta) = &known.metadata else { return issue_code(app, p, req, session, cookies) };
-    let consented = match app.store.consented(&p.cfg.key, &session.sub, &req.client_id, now()) {
+    let Some(meta) = &known.metadata else { return issue_code(app, p, req, session, sid, cookies).await };
+    let consented = match app.store.consented(&p.cfg.key, &session.sub, &req.client_id, now()).await {
         Ok(c) => c,
         Err(e) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -560,14 +571,14 @@ async fn grant(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, 
     };
     let covered = req.scope.split(' ').filter(|s| !s.is_empty()).all(|s| consented.iter().any(|c| c == s));
     if covered && !req.prompt_consent {
-        return issue_code(app, p, req, session, cookies);
+        return issue_code(app, p, req, session, sid, cookies).await;
     }
     if prompt_none {
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "consent_required", "the user has not agreed to this client yet", &cookies);
     }
     let id = random_token();
     let pending = ConsentPending { provider: p.cfg.key.clone(), request: req.clone(), sid_hash: sha256_hex(sid), expires: now() + CONSENT_PAGE_TTL };
-    if let Err(e) = app.store.put_consent_pending(&id, &pending) {
+    if let Err(e) = app.store.put_consent_pending(&id, &pending).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "consent could not be asked", &cookies);
     }
@@ -611,7 +622,11 @@ fn consent_page(p: &ProviderRt, meta: &MetadataClient, req: &AuthRequest, id: &s
 async fn consent(app: &App, p: &ProviderRt, body: &str, headers: &HeaderMap) -> Response {
     let Ok(form) = params(body) else { return error_page(StatusCode::BAD_REQUEST, "Malformed consent.") };
     let now = now();
-    let pending = match form.get("id").map(|id| app.store.take_consent_pending(id, now)) {
+    let pending = match form.get("id") {
+        Some(id) => Some(app.store.take_consent_pending(id, now).await),
+        None => None,
+    };
+    let pending = match pending {
         Some(Ok(Some(c))) if c.provider == p.cfg.key => c,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -620,22 +635,24 @@ async fn consent(app: &App, p: &ProviderRt, body: &str, headers: &HeaderMap) -> 
         _ => return error_page(StatusCode::BAD_REQUEST, "This request has expired or was already answered. Start again from the application."),
     };
     let sid = cookie(headers, &session_cookie_name(p)).unwrap_or_default();
-    let session = (!sid.is_empty() && bool::from(sha256_hex(sid).as_bytes().ct_eq(pending.sid_hash.as_bytes())))
-        .then(|| app.store.session(sid, &p.cfg.key, now).ok().flatten())
-        .flatten();
+    let session = if !sid.is_empty() && bool::from(sha256_hex(sid).as_bytes().ct_eq(pending.sid_hash.as_bytes())) {
+        app.store.session(sid, &p.cfg.key, now).await.ok().flatten()
+    } else {
+        None
+    };
     let Some(session) = session else { return error_page(StatusCode::BAD_REQUEST, "This answer comes from another browser session.") };
     let req = &pending.request;
     if form.get("decision").map(String::as_str) != Some("allow") {
         METRICS.consents.with_label_values(&["denied"]).inc();
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "the user did not allow this client", &[]);
     }
-    if let Err(e) = app.store.put_consent(&p.cfg.key, &session.sub, &req.client_id, &req.scope, now + CONSENT_TTL) {
+    if let Err(e) = app.store.put_consent(&p.cfg.key, &session.sub, &req.client_id, &req.scope, now + CONSENT_TTL).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "consent could not be recorded", &[]);
     }
     METRICS.consents.with_label_values(&["allowed"]).inc();
     log::info!("{}: sub={} allowed client {} scopes {:?}", p.cfg.key, session.sub, req.client_id, req.scope);
-    issue_code(app, p, req, &session, Vec::new())
+    issue_code(app, p, req, &session, sid, Vec::new()).await
 }
 
 /// RFC 6749 §3.3 scope tokens, space-separated.
@@ -648,7 +665,7 @@ fn valid_resource(r: &str) -> bool {
     r.len() <= 2048 && reqwest::Url::parse(r).is_ok_and(|u| u.fragment().is_none())
 }
 
-fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, cookies: Vec<String>) -> Response {
+async fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, session_id: &str, cookies: Vec<String>) -> Response {
     let code = random_token();
     let grant = Code {
         provider: p.cfg.key.clone(),
@@ -663,8 +680,10 @@ fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, c
         auth_time: session.auth_time,
         expires: now() + CODE_TTL,
         upstream_refresh: session.upstream_refresh.clone(),
+        sid: Some(public_sid(session_id)),
+        session_hash: Some(sha256_hex(session_id)),
     };
-    if let Err(e) = app.store.put_code(&code, &grant) {
+    if let Err(e) = app.store.put_code(&code, &grant).await {
         log::error!("{}: {e}", p.cfg.key);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "server_error", "the code could not be issued", &cookies);
     }
@@ -713,11 +732,13 @@ struct Mint<'a> {
     audience: &'a str,
     nonce: Option<&'a str>,
     family: Option<&'a str>,
+    /// The browser session's public id, for the ID token.
+    sid: Option<&'a str>,
 }
 
 /// Sign an access token (and an ID token with `openid`), and record the
 /// access token for userinfo and revocation: the response body and its jti.
-fn mint(app: &App, p: &ProviderRt, m: &Mint, now: u64) -> Result<(Value, String), String> {
+async fn mint(app: &App, p: &ProviderRt, m: &Mint<'_>, now: u64) -> R<(Value, String)> {
     let jti = random_token();
     let access_exp = now + p.cfg.access_ttl_secs;
     let mut access_claims = json!({
@@ -749,10 +770,13 @@ fn mint(app: &App, p: &ProviderRt, m: &Mint, now: u64) -> Result<(Value, String)
         if let Some(n) = m.nonce {
             id.insert("nonce".into(), json!(n));
         }
+        if let Some(sid) = m.sid {
+            id.insert("sid".into(), json!(sid));
+        }
         response["id_token"] = json!(jwt::sign(p, "JWT", &Value::Object(id), now)?);
     }
     let stored = Grant { provider: p.cfg.key.clone(), scope: m.scope.to_string(), claims: with_sub(m.claims, m.sub), expires: access_exp };
-    app.store.put_grant(&jti, &stored, m.family)?;
+    app.store.put_grant(&jti, &stored, m.family).await?;
     Ok((response, jti))
 }
 
@@ -764,9 +788,18 @@ pub(crate) fn in_allowed_groups(client: &portus_types::idp::Client, claims: &Val
     client.allowed_groups.is_empty() || groups(claims).iter().any(|g| client.allowed_groups.iter().any(|a| a == g))
 }
 
-pub(crate) fn server_error(p: &ProviderRt, e: &str) -> Response {
+/// A token request that failed in the store: 503 with `Retry-After` when the
+/// store is unavailable, 500 otherwise.
+pub(crate) fn server_error(p: &ProviderRt, e: &StoreError) -> Response {
     log::error!("{}: {e}", p.cfg.key);
-    token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again")
+    match e {
+        StoreError::Unavailable(_) => {
+            let mut r = token_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "the identity provider's store is busy or unreachable; retry later");
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            r
+        }
+        StoreError::Failed(_) => token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again"),
+    }
 }
 
 async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response {
@@ -793,7 +826,7 @@ async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Re
     }
     use crate::agents::{JWT_BEARER, TOKEN_EXCHANGE};
     match (form.get("grant_type").map(String::as_str), &caller) {
-        (Some("authorization_code"), Caller::Client(client)) => code_grant(app, p, &form, &client.client_id),
+        (Some("authorization_code"), Caller::Client(client)) => code_grant(app, p, &form, &client.client_id).await,
         (Some("refresh_token"), Caller::Client(client)) => refresh_grant(app, p, &form, client).await,
         (Some("authorization_code" | "refresh_token"), Caller::Agent { .. }) => token_error(StatusCode::BAD_REQUEST, "unauthorized_client", "Agents use client_credentials, token exchange or an ID-JAG"),
         (Some("client_credentials"), _) => crate::agents::client_credentials(app, p, &form, &caller).await,
@@ -804,15 +837,18 @@ async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Re
     }
 }
 
-fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_id: &str) -> Response {
+async fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_id: &str) -> Response {
     let Some(code) = form.get("code") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "code is required") };
     let now = now();
-    let grant = match app.store.use_code(code, now) {
+    let grant = match app.store.use_code(code, now).await {
         Ok(CodeUse::Fresh(g)) => g,
         Ok(CodeUse::Reused { jtis, family }) => {
             METRICS.code_replays.inc();
             log::warn!("{}: authorization code replayed; revoking {} token(s) and the refresh family it produced", p.cfg.key, jtis.len());
-            let revoked = app.store.revoke(&jtis).and_then(|()| family.map_or(Ok(()), |f| app.store.revoke_family(&f).map(drop)));
+            let revoked = match (app.store.revoke(&jtis).await, family) {
+                (Ok(()), Some(f)) => app.store.revoke_family(&f).await.map(drop),
+                (r, _) => r,
+            };
             if let Err(e) = revoked {
                 log::error!("{}: {e}", p.cfg.key);
             }
@@ -843,6 +879,15 @@ fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_
     if has_scope(&grant.scope, "offline_access") && family.is_none() {
         log::warn!("{}: no refresh token for client {}: the upstream gave none to revalidate with (ask it for offline_access)", p.cfg.key, client_id);
     }
+    // Recorded before any token exists, and only while the session lives,
+    // so a logout always reaches a client holding tokens from this session.
+    if let (Some(sid), Some(session_hash)) = (&grant.sid, &grant.session_hash) {
+        match app.store.add_session_client(session_hash, sid, client_id, now + p.cfg.session_ttl_secs, now).await {
+            Ok(true) => {}
+            Ok(false) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", &format!("the browser session {sid} this code was issued in has ended; sign in again")),
+            Err(e) => return server_error(p, &e),
+        }
+    }
     let m = Mint {
         client_id,
         sub: &grant.sub,
@@ -852,8 +897,9 @@ fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_
         audience: &audience,
         nonce: grant.nonce.as_deref(),
         family: family.as_deref(),
+        sid: grant.sid.as_deref(),
     };
-    let (mut response, jti) = match mint(app, p, &m, now) {
+    let (mut response, jti) = match mint(app, p, &m, now).await {
         Ok(r) => r,
         Err(e) => return server_error(p, &e),
     };
@@ -867,24 +913,40 @@ fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, client_
             claims: grant.claims.clone(),
             auth_time: grant.auth_time,
             resource: grant.resource.clone().or_else(|| form.get("resource").cloned()),
+            sid: grant.sid.clone(),
         };
-        if let Err(e) = app.store.put_family(family, now + p.cfg.refresh_ttl_secs, grant.upstream_refresh.as_deref(), &token, &rg) {
+        if let Err(e) = app.store.put_family(family, now + p.cfg.refresh_ttl_secs, grant.upstream_refresh.as_deref(), &token, &rg).await {
             return server_error(p, &e);
         }
         response["refresh_token"] = json!(token);
     }
-    if let Err(e) = app.store.code_issued(code, std::slice::from_ref(&jti), family.as_deref()) {
-        return server_error(p, &e);
+    match app.store.code_issued(code, std::slice::from_ref(&jti), family.as_deref()).await {
+        Ok(false) => {}
+        // Replayed while these tokens were being made: the replay could not
+        // name them, so they are revoked here.
+        Ok(true) => {
+            METRICS.code_replays.inc();
+            log::warn!("{}: authorization code replayed during its first exchange; revoking the tokens it produced", p.cfg.key);
+            let revoked = match (app.store.revoke(std::slice::from_ref(&jti)).await, family.as_deref()) {
+                (Ok(()), Some(f)) => app.store.revoke_family(f).await.map(drop),
+                (r, _) => r,
+            };
+            if let Err(e) = revoked {
+                log::error!("{}: {e}", p.cfg.key);
+            }
+            return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the code was already used");
+        }
+        Err(e) => return server_error(p, &e),
     }
     METRICS.tokens.inc();
     json_response(StatusCode::OK, &response)
 }
 
 /// End a refresh family because of `why`, and say so.
-fn end_family(app: &App, p: &ProviderRt, family: &str, result: &str, why: &str) -> Response {
+async fn end_family(app: &App, p: &ProviderRt, family: &str, result: &str, why: &str) -> Response {
     METRICS.refreshes.with_label_values(&[result]).inc();
     log::warn!("{}: refresh family revoked: {why}", p.cfg.key);
-    if let Err(e) = app.store.revoke_family(family) {
+    if let Err(e) = app.store.revoke_family(family).await {
         log::error!("{}: {e}", p.cfg.key);
     }
     token_error(StatusCode::BAD_REQUEST, "invalid_grant", why)
@@ -894,19 +956,21 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
     let client_id = client.client_id.as_str();
     let Some(token) = form.get("refresh_token") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "refresh_token is required") };
     let now = now();
-    let family = match app.store.peek_refresh(token, now) {
+    let family = match app.store.peek_refresh(token, now).await {
         Ok(RefreshState::Live(rec)) => rec.family,
-        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used").await,
         Ok(RefreshState::Unknown) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token is unknown, expired or revoked"),
         Err(e) => return server_error(p, &e),
     };
     // Serialise refreshes of one family, then look again: a racing refresh
     // may have rotated this token meanwhile.
-    let lock = app.family_lock(&family);
-    let _held = lock.lock().await;
-    let rec = match app.store.peek_refresh(token, now) {
+    let _held = match app.store.lock_family(&family).await {
+        Ok(held) => held,
+        Err(e) => return server_error(p, &e),
+    };
+    let rec = match app.store.peek_refresh(token, now).await {
         Ok(RefreshState::Live(rec)) => rec,
-        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Ok(RefreshState::Reused { family }) => return end_family(app, p, &family, "reused", "the refresh token was already used").await,
         Ok(RefreshState::Unknown) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the refresh token is unknown, expired or revoked"),
         Err(e) => return server_error(p, &e),
     };
@@ -927,8 +991,8 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
     };
     let mut upstream_refresh = None;
     if p.cfg.upstream.revalidate {
-        let Some(sealed) = &rec.upstream_refresh else { return end_family(app, p, &family, "upstream_refused", "nothing to revalidate the login with") };
-        let Some(up_token) = p.open(sealed) else { return end_family(app, p, &family, "upstream_refused", "the upstream refresh token could not be read") };
+        let Some(sealed) = &rec.upstream_refresh else { return end_family(app, p, &family, "upstream_refused", "nothing to revalidate the login with").await };
+        let Some(up_token) = p.open(sealed) else { return end_family(app, p, &family, "upstream_refused", "the upstream refresh token could not be read").await };
         match app.upstreams.refresh(&p.cfg.upstream, &up_token, &grant.sub, now).await {
             Ok(r) => {
                 if let Some(c) = r.claims {
@@ -936,7 +1000,7 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
                 }
                 upstream_refresh = r.refresh_token.as_deref().and_then(|t| p.seal(t));
             }
-            Err(RefreshError::Refused(e)) => return end_family(app, p, &family, "upstream_refused", &format!("the upstream no longer accepts this login ({e})")),
+            Err(RefreshError::Refused(e)) => return end_family(app, p, &family, "upstream_refused", &format!("the upstream no longer accepts this login ({e})")).await,
             Err(RefreshError::Unavailable(e)) => {
                 METRICS.refreshes.with_label_values(&["upstream_unavailable"]).inc();
                 log::warn!("{}: refresh for sub={} deferred: {e}", p.cfg.key, grant.sub);
@@ -945,16 +1009,16 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
         }
     }
     if !in_allowed_groups(client, &grant.claims) {
-        return end_family(app, p, &family, "denied", "the user is in none of the client's allowed groups");
+        return end_family(app, p, &family, "denied", "the user is in none of the client's allowed groups").await;
     }
     let new_token = random_token();
-    match app.store.rotate_refresh(token, &new_token, &family, &grant, upstream_refresh.as_deref()) {
+    match app.store.rotate_refresh(token, &new_token, &family, &grant, upstream_refresh.as_deref()).await {
         Ok(true) => {}
-        Ok(false) => return end_family(app, p, &family, "reused", "the refresh token was already used"),
+        Ok(false) => return end_family(app, p, &family, "reused", "the refresh token was already used").await,
         Err(e) => return server_error(p, &e),
     }
-    let m = Mint { client_id, sub: &grant.sub, scope: &scope, claims: &grant.claims, auth_time: grant.auth_time, audience: &audience, nonce: None, family: Some(&family) };
-    let (mut response, _) = match mint(app, p, &m, now) {
+    let m = Mint { client_id, sub: &grant.sub, scope: &scope, claims: &grant.claims, auth_time: grant.auth_time, audience: &audience, nonce: None, family: Some(&family), sid: grant.sid.as_deref() };
+    let (mut response, _) = match mint(app, p, &m, now).await {
         Ok(r) => r,
         Err(e) => return server_error(p, &e),
     };
@@ -981,16 +1045,16 @@ async fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> R
         match claims.get("jti").and_then(Value::as_str) {
             Some(jti) if claims.get("client_id").and_then(Value::as_str) == Some(client_id.as_str()) => {
                 METRICS.revocations.with_label_values(&["access_token"]).inc();
-                app.store.revoke(&[jti.to_string()])
+                app.store.revoke(&[jti.to_string()]).await
             }
             _ => Ok(()),
         }
     } else {
-        match app.store.refresh_owner(token) {
+        match app.store.refresh_owner(token).await {
             Ok(Some((family, owner))) if owner == client_id => {
                 METRICS.revocations.with_label_values(&["refresh_token"]).inc();
                 log::info!("{}: client {} revoked a refresh family", p.cfg.key, client_id);
-                match app.store.revoke_family(&family) {
+                match app.store.revoke_family(&family).await {
                     Ok(upstream) => {
                         if let Some(t) = upstream.as_deref().and_then(|s| p.open(s)) {
                             revoke_upstream(app, p, &t).await;
@@ -1064,18 +1128,30 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
             let Some(client_id) = hint_client else { return refuse("A logout that returns to the application needs its id_token_hint.") };
             match app.client(p, client_id).await {
                 Some(c) if c.client.post_logout_redirect_uris.iter().any(|u| u == uri) => Some(uri),
-                _ => return refuse("The post_logout_redirect_uri is not registered for this client."),
+                _ => return refuse("The post_logout_redirect_uri is not registered for this client: add it, exactly, to its OIDCClient's postLogoutRedirectURIs."),
             }
         }
     };
     let mut upstream_hint = None;
     if let Some(sid) = cookie(headers, &session_cookie_name(p)) {
-        if let Ok(Some(s)) = app.store.session(sid, &p.cfg.key, now()) {
+        let session = match app.store.session(sid, &p.cfg.key, now()).await {
+            Ok(s) => s,
+            Err(e) => {
+                // Who to tell cannot be known; the cookie is still cleared.
+                METRICS.backchannel_logouts.with_label_values(&["failed"]).inc();
+                log::error!("{}: logout: the session could not be read, so no back-channel logout is sent: {e}", p.cfg.key);
+                None
+            }
+        };
+        if let Some(s) = &session {
             log::info!("{}: logout sub={}", p.cfg.key, s.sub);
             upstream_hint = s.upstream_logout.as_deref().and_then(|h| p.open(h));
         }
-        if let Err(e) = app.store.delete_session(sid) {
+        if let Err(e) = app.store.delete_session(sid).await {
             log::error!("{}: {e}", p.cfg.key);
+        }
+        if let Some(s) = &session {
+            crate::backchannel::notify(app, p, &s.sub, &public_sid(sid)).await;
         }
     }
     let mut cookies = vec![set_cookie(p, &session_cookie_name(p), "", 0)];
@@ -1153,7 +1229,7 @@ fn bearer_error(status: StatusCode, error: &str) -> Response {
     r
 }
 
-fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Method, body: &str) -> Response {
+async fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Method, body: &str) -> Response {
     let header_token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")));
     let form_token = if *method == Method::POST { params(body).ok().and_then(|f| f.get("access_token").cloned()) } else { None };
     let token = match (header_token, &form_token) {
@@ -1168,7 +1244,11 @@ fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Method, bod
     };
     let now = now();
     let Ok(claims) = jwt::verify(p, &token, "at+jwt") else { return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token") };
-    let Some(grant) = claims.get("jti").and_then(Value::as_str).and_then(|j| app.store.grant(j, now).ok().flatten()) else {
+    let grant = match claims.get("jti").and_then(Value::as_str) {
+        Some(j) => app.store.grant(j, now).await.ok().flatten(),
+        None => None,
+    };
+    let Some(grant) = grant else {
         return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token");
     };
     if grant.provider != p.cfg.key {
@@ -1206,7 +1286,7 @@ pub async fn handle(State(app): State<Arc<App>>, method: Method, uri: Uri, heade
         ("/token", &Method::POST) => token(&app, &p, &headers, &form()).await,
         ("/revoke", &Method::POST) => revoke(&app, &p, &headers, &form()).await,
         ("/consent", &Method::POST) => consent(&app, &p, &form(), &headers).await,
-        ("/userinfo", &Method::GET | &Method::POST) => userinfo(&app, &p, &headers, &method, &form()),
+        ("/userinfo", &Method::GET | &Method::POST) => userinfo(&app, &p, &headers, &method, &form()).await,
         ("/logout", &Method::GET) => logout(&app, &p, query, &headers).await,
         ("/logout", &Method::POST) => logout(&app, &p, &form(), &headers).await,
         ("/logout/callback", &Method::GET) => logout_callback(&p, &headers),
@@ -1247,6 +1327,8 @@ mod tests {
         access_claims: Option<Value>,
         /// Tokens revoked at the upstream's revocation endpoint.
         revoked: Vec<String>,
+        /// Answer refreshes this much later (to make racing refreshes overlap).
+        delay: Option<std::time::Duration>,
     }
 
     /// An upstream OpenID provider on a real port. Its "code" is the claims
@@ -1310,6 +1392,10 @@ mod tests {
                         let form = params(&body).unwrap();
                         let decode = |b: &str| -> Value { serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b).unwrap()).unwrap() };
                         let (mut claims, generation) = if form["grant_type"] == "refresh_token" {
+                            let delay = ctl.lock().unwrap().delay;
+                            if let Some(d) = delay {
+                                tokio::time::sleep(d).await;
+                            }
                             let mut c = ctl.lock().unwrap();
                             c.seen.push(form["refresh_token"].clone());
                             if c.down {
@@ -1359,6 +1445,10 @@ mod tests {
 
     impl Harness {
         async fn new(edit: impl FnOnce(&mut portus_types::idp::Provider)) -> Self {
+            Self::with_store(Box::new(crate::store::Sqlite::memory().unwrap()), edit).await
+        }
+
+        async fn with_store(store: Box<dyn Store>, edit: impl FnOnce(&mut portus_types::idp::Provider)) -> Self {
             let ctl = Arc::new(std::sync::Mutex::new(MockCtl::default()));
             let upstream = mock_upstream(ctl.clone()).await;
             let mut p = provider(ISSUER, &upstream);
@@ -1370,6 +1460,7 @@ mod tests {
                 require_pkce: true,
                 post_logout_redirect_uris: Vec::new(),
                 exchange_agents: Vec::new(),
+                backchannel_logout_uri: None,
             });
             edit(&mut p);
             let workloads = crate::workload::Workloads::Fixed(
@@ -1378,12 +1469,20 @@ mod tests {
                     .map(|(t, sa)| (t.to_string(), crate::workload::Workload { id: sa.into(), pod: Some(format!("{t}-pod")), client_cert: None }))
                     .collect(),
             );
-            let mut app = App::new(Store::memory().unwrap(), Upstreams::new(portus_types::jwks::client()), workloads);
+            let mut app = App::new(store, Upstreams::new(portus_types::jwks::client()), workloads, backchannel());
             app.cimd = crate::cimd::Fetcher::allowing_private();
             let app = Arc::new(app);
             app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
             let router = Router::new().fallback(handle).with_state(app.clone());
             Self { app, router, upstream, ctl }
+        }
+
+        /// Another replica: same configuration and upstream, its own store.
+        fn replica(&self, store: Box<dyn Store>) -> Self {
+            let app = Arc::new(App::new(store, Upstreams::new(portus_types::jwks::client()), crate::workload::Workloads::Off, backchannel()));
+            app.runtime.store(self.app.runtime.load_full());
+            let router = Router::new().fallback(handle).with_state(app.clone());
+            Self { app, router, upstream: self.upstream.clone(), ctl: self.ctl.clone() }
         }
 
         async fn send(&self, method: Method, path_and_query: &str, headers: &[(&str, String)], body: &str) -> (StatusCode, HeaderMap, String) {
@@ -1597,6 +1696,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_refusals_a_misconfigured_client_causes_name_the_setting() {
+        let h = Harness::new(|p| p.clients[0].allowed_groups = vec!["admins".into()]).await;
+        let page = |msg: &str| format!("<p>{}</p>", html_escape(msg));
+        let (_, _, body) = h.get("/authorize?client_id=nobody&redirect_uri=https%3A%2F%2Fx&response_type=code", "").await;
+        assert!(body.contains(&page("The client is not registered with this issuer: client_id must be <namespace>.<name> of an OIDCClient whose identityProviderRef names this IdentityProvider (its Secret's client_id key), or a metadata document URL on a host in the IdentityProvider's clientIDMetadataDocuments.allowedHosts.")), "{body}");
+        let (_, _, body) = h.get(&authorize_path("").replace("notes.example.com", "evil.example.com"), "").await;
+        assert!(body.contains(&page("The redirect_uri is not registered for this client: add it, exactly, to its OIDCClient's redirectURIs.")), "{body}");
+        let (_, headers, _) = h.get("/authorize?client_id=cli.public&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&response_type=code&scope=openid", "").await;
+        assert_eq!(query_of(&location(&headers))["error_description"], "this client must use PKCE (S256): send code_challenge, or set requirePKCE: false on its OIDCClient (Confidential clients only)");
+        let (back, _) = login(&h, &authorize_path(""), alice()).await;
+        assert_eq!(query_of(&back)["error_description"], "you are not in a group allowed to use this application (its OIDCClient's allowedGroups)");
+        let h = Harness::new(|_| {}).await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (_, tokens) = exchange(&h, &query_of(&back)["code"], "").await;
+        let hint = tokens["id_token"].as_str().unwrap();
+        let (_, _, body) = h.get(&format!("/logout?id_token_hint={hint}&post_logout_redirect_uri={}", form_encode("https://evil.example.com/bye")), &session).await;
+        assert!(body.contains(&page("The post_logout_redirect_uri is not registered for this client: add it, exactly, to its OIDCClient's postLogoutRedirectURIs.")), "{body}");
+    }
+
+    #[tokio::test]
     async fn a_public_client_must_use_pkce_and_authenticates_with_nothing_else() {
         let h = Harness::new(|_| {}).await;
         let path = "/authorize?client_id=cli.public&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcb&response_type=code&scope=openid";
@@ -1728,6 +1847,130 @@ mod tests {
         assert!(seen[0].starts_with("rt1.") && seen[1].starts_with("rt2."), "the upstream's rotated token is the one sent next: {seen:?}");
         let (status, err) = refresh(&h, &rt(&third), "&scope=openid%20phone").await;
         assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_scope")), "never wider than the grant");
+    }
+
+    /// R-2: replicas share the store, so they also share the family lock.
+    /// The upstream sees its token once; the loser presented a spent token,
+    /// which can't be told from theft, so the family ends, winner's new
+    /// token included.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn two_replicas_refreshing_one_family_at_once_ask_the_upstream_once() {
+        let mut db = crate::store::postgres::tests::shared(2).await;
+        let a = Harness::with_store(Box::new(db.stores.remove(0)), |_| {}).await;
+        let b = a.replica(Box::new(db.stores.remove(0)));
+        let tokens = offline_tokens(&a, alice()).await;
+        a.ctl.lock().unwrap().delay = Some(std::time::Duration::from_millis(500));
+        let body = format!("grant_type=refresh_token&refresh_token={}", rt(&tokens));
+        let (ra, rb) = tokio::join!(post_form(&a, "/token", Some("notes.notes:s3cret"), &body), post_form(&b, "/token", Some("notes.notes:s3cret"), &body));
+        let calls = a.ctl.lock().unwrap().seen.len();
+        let mut outcomes: Vec<(StatusCode, Value)> = [ra, rb].into_iter().map(|(status, _, body)| (status, serde_json::from_str(&body).unwrap())).collect();
+        outcomes.sort_by_key(|o| o.0);
+        let (winner, loser) = (&outcomes[0], &outcomes[1]);
+        let (status, after) = refresh(&a, &rt(&winner.1), "").await;
+        println!("upstream refresh calls: {calls}; winner: {}; loser: {} {}; winner's new refresh token: {status} {}", winner.0, loser.0, loser.1["error"], after["error"]);
+        assert_eq!(calls, 1, "the upstream saw its refresh token once");
+        assert_eq!(winner.0, StatusCode::OK, "{outcomes:?}");
+        assert_eq!((loser.0, loser.1["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{outcomes:?}");
+        assert_eq!((status, after["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "the winner's new token went with the family");
+    }
+
+    /// A replay that lands after the first exchange used the code but before
+    /// it recorded the tokens it made: those tokens are revoked all the same.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn a_code_replayed_during_its_first_exchange_revokes_what_that_exchange_made() {
+        let mut db = crate::store::postgres::tests::shared(1).await;
+        let (blocker, rows) = (db.client().await, db.client().await);
+        let h = Harness::with_store(Box::new(db.stores.remove(0)), |_| {}).await;
+        let (back, _) = login(&h, &offline_path(), alice()).await;
+        let code = query_of(&back)["code"].clone();
+        // The first exchange's access-token insert waits on this lock, after
+        // it used the code and before it records what it made.
+        blocker.batch_execute("BEGIN; LOCK TABLE grants IN EXCLUSIVE MODE").await.unwrap();
+        let count = |sql: &'static str| {
+            let rows = &rows;
+            async move { rows.query_one(sql, &[]).await.unwrap().get::<_, i64>(0) }
+        };
+        let wait_for = |sql: &'static str| async move {
+            for _ in 0..100 {
+                if count(sql).await > 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("timed out waiting for: {sql}");
+        };
+        let ((first, _), (replay, _)) = tokio::join!(exchange(&h, &code, ""), async {
+            wait_for("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO grants%'").await;
+            let replay = exchange(&h, &code, "");
+            let release = async {
+                wait_for("SELECT count(*) FROM codes WHERE replayed").await;
+                blocker.batch_execute("COMMIT").await.unwrap();
+            };
+            tokio::join!(replay, release).0
+        });
+        let live_grants = count("SELECT count(*) FROM grants WHERE NOT revoked").await;
+        let live_families = count("SELECT count(*) FROM families WHERE NOT revoked").await;
+        println!("first exchange: {first}; replay: {replay}; live access tokens: {live_grants}; live refresh families: {live_families}");
+        assert_eq!(first, StatusCode::BAD_REQUEST, "the first exchange learns of the replay");
+        assert_eq!(replay, StatusCode::BAD_REQUEST);
+        assert_eq!((live_grants, live_families), (0, 0), "what the first exchange made is revoked");
+    }
+
+    /// A refresh that cannot get a lock connection within the pool's bound
+    /// is told to retry, and its refresh token is not used up.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn a_refresh_that_cannot_get_a_lock_in_time_is_told_to_retry() {
+        let mut db = crate::store::postgres::tests::shared(1).await;
+        let h = Harness::with_store(Box::new(db.stores.remove(0)), |_| {}).await;
+        let tokens = offline_tokens(&h, alice()).await;
+        let mut held = Vec::new();
+        for i in 0..crate::store::postgres::LOCK_POOL_SIZE {
+            held.push(h.app.store.lock_family(&format!("other{i}")).await.unwrap());
+        }
+        let body = format!("grant_type=refresh_token&refresh_token={}", rt(&tokens));
+        let (status, headers, body) = post_form(&h, "/token", Some("notes.notes:s3cret"), &body).await;
+        println!("lock pool full: {status} retry-after={:?} {body}", headers.get(header::RETRY_AFTER));
+        let err: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, err["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("temporarily_unavailable")));
+        assert_eq!(headers.get(header::RETRY_AFTER).map(|v| v.to_str().unwrap()), Some("1"));
+        drop(held);
+        let (status, again) = refresh(&h, &rt(&tokens), "").await;
+        println!("after the locks are released: {status}");
+        assert_eq!(status, StatusCode::OK, "the retry works: {again}");
+    }
+
+    /// 40 refreshes at once on one replica (20 families, two each) with a
+    /// slow upstream: a refresh holding its family's lock never waits on the
+    /// same pool for a statement, so none starves, and readiness still
+    /// answers.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn forty_refreshes_at_once_on_one_replica_neither_starve_nor_block_readiness() {
+        let mut db = crate::store::postgres::tests::shared(1).await;
+        let h = Harness::with_store(Box::new(db.stores.remove(0)), |_| {}).await;
+        let mut tokens = Vec::new();
+        for _ in 0..20 {
+            tokens.push(rt(&offline_tokens(&h, alice()).await));
+        }
+        h.ctl.lock().unwrap().delay = Some(std::time::Duration::from_millis(200));
+        let storm = futures::future::join_all(tokens.iter().flat_map(|t| [t, t]).map(|t| refresh(&h, t, "")));
+        let ping = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            h.app.store.ping().await
+        };
+        let started = std::time::Instant::now();
+        let (results, ping) = tokio::time::timeout(std::time::Duration::from_secs(30), async { tokio::join!(storm, ping) }).await.expect("done within 30 s");
+        let statuses: Vec<u16> = results.iter().map(|(s, _)| s.as_u16()).collect();
+        println!("40 refreshes in {:?}; statuses: {statuses:?}; ping mid-storm: {ping:?}", started.elapsed());
+        assert!(ping.is_ok(), "readiness answers mid-storm: {ping:?}");
+        for (family, pair) in results.chunks(2).enumerate() {
+            let won = pair.iter().filter(|(s, _)| *s == StatusCode::OK).count();
+            let lost = pair.iter().filter(|(s, v)| *s == StatusCode::BAD_REQUEST && v["error"] == "invalid_grant").count();
+            assert_eq!((won, lost), (1, 1), "family {family}: {pair:?}");
+        }
     }
 
     #[tokio::test]
@@ -1933,12 +2176,158 @@ mod tests {
         // A session from before the setting holds no upstream ID token: only ours ends.
         let (_, session) = login(&h, &authorize_path(""), alice()).await;
         let sid = session.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap();
-        let mut old = h.app.store.session(sid, "portus/corp", now()).unwrap().unwrap();
+        let mut old = h.app.store.session(sid, "portus/corp", now()).await.unwrap().unwrap();
         old.upstream_logout = None;
-        h.app.store.put_session(sid, &old).unwrap();
+        h.app.store.put_session(sid, &old).await.unwrap();
         let (status, headers, body) = h.get("/logout", &session).await;
         assert_eq!((status, body.contains("logged out")), (StatusCode::OK, true));
         assert!(!cookies(&headers).contains("pidp-logout-"));
+    }
+
+    fn backchannel() -> crate::backchannel::Sender {
+        crate::backchannel::Sender::new(crate::backchannel::http_client(None).unwrap())
+    }
+
+    /// An application's back-channel logout endpoint: the path and the
+    /// `logout_token` of every POST it gets.
+    async fn logout_receiver() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let g = got.clone();
+        let router = Router::new().fallback(move |uri: Uri, body: String| {
+            let g = g.clone();
+            async move {
+                let form = params(&body).unwrap();
+                g.lock().unwrap().push((uri.path().to_string(), form["logout_token"].clone()));
+                StatusCode::OK
+            }
+        });
+        tokio::spawn(axum::serve(listener, router).into_future());
+        (base, got)
+    }
+
+    /// R-5, R-6: one browser session signs in to two clients; only the one
+    /// with a back-channel URI gets a logout token, within 5 s, carrying the
+    /// ID token's `sid`, which is not the session cookie.
+    #[tokio::test]
+    async fn a_logout_posts_a_logout_token_to_each_client_of_the_session_with_a_backchannel_uri() {
+        let (receiver, received) = logout_receiver().await;
+        let h = Harness::new(|p| {
+            p.clients[0].backchannel_logout_uri = Some(format!("{receiver}/notes/bcl"));
+            p.clients.push(Client { client_id: "wiki.wiki".into(), secret_sha256: Some(sha256_hex("s3cret")), redirect_uris: vec![REDIRECT.into()], ..Default::default() });
+        })
+        .await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (_, notes) = exchange(&h, &query_of(&back)["code"], "").await;
+        let (_, headers, _) = h.get(&authorize_path("").replace("notes.notes", "wiki.wiki"), &session).await;
+        let code = query_of(&location(&headers))["code"].clone();
+        let basic = base64::engine::general_purpose::STANDARD.encode("wiki.wiki:s3cret");
+        let body = format!("grant_type=authorization_code&code={code}&redirect_uri={}", form_encode(REDIRECT));
+        let (status, _, wiki) = h.send(Method::POST, "/token", &[("authorization", format!("Basic {basic}"))], &body).await;
+        assert_eq!(status, StatusCode::OK, "{wiki}");
+        let wiki: Value = serde_json::from_str(&wiki).unwrap();
+
+        let p = h.app.runtime.load().providers[0].clone();
+        let id = jwt::verify(&p, notes["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let wiki_id = jwt::verify(&p, wiki["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let sid = id["sid"].as_str().expect("the ID token carries sid").to_string();
+        assert_eq!(wiki_id["sid"], json!(sid), "one browser session, one sid");
+        let cookie = session.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap();
+        assert!(!sid.contains(cookie) && !cookie.contains(&sid), "sid is public; the cookie is the session's secret");
+
+        let ok = || METRICS.backchannel_logouts.with_label_values(&["ok"]).get();
+        let before = ok();
+        let (status, _, _) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!received.lock().unwrap().is_empty(), "delivered within 5 s");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let received = received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1, "one token, to the client with a URI: {received:?}");
+        assert_eq!(received[0].0, "/notes/bcl");
+        let token = &received[0].1;
+        assert!(!token.contains(cookie));
+        let claims = jwt::verify(&p, token, "logout+jwt").expect("signed by the issuer, typ logout+jwt");
+        assert_eq!((claims["aud"].as_str(), claims["sub"].as_str(), claims["sid"].as_str()), (Some("notes.notes"), Some("alice"), Some(sid.as_str())));
+        assert_eq!(claims["events"], json!({ "http://schemas.openid.net/event/backchannel-logout": {} }));
+        assert!(claims["iat"].is_u64() && claims["jti"].is_string() && claims.get("nonce").is_none(), "{claims}");
+        assert!(ok() > before, "counted");
+
+        let (_, headers, _) = h.get(&authorize_path("&prompt=none"), &session).await;
+        assert_eq!(query_of(&location(&headers))["error"], "login_required");
+    }
+
+    fn session_id(cookies: &str) -> &str {
+        cookies.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap()
+    }
+
+    /// A code issued before the logout and exchanged after it would give the
+    /// client tokens for a session nobody will tell it has ended.
+    #[tokio::test]
+    async fn a_code_from_a_session_that_has_ended_is_refused() {
+        let h = Harness::new(|_| {}).await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (status, _, _) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, err) = exchange(&h, &query_of(&back)["code"], "").await;
+        let sid = public_sid(session_id(&session));
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{err}");
+        assert!(err["error_description"].as_str().unwrap().contains(&sid), "{err}");
+        assert!(h.app.store.take_session_clients(&sid).await.unwrap().is_empty(), "no client recorded on the ended session");
+    }
+
+    /// A session written before sessions were keyed by `sid` (by an older
+    /// replica, or before the upgrade) still completes its exchange, and
+    /// still ends at logout.
+    #[tokio::test]
+    async fn a_session_from_before_the_upgrade_still_signs_in_and_still_ends() {
+        let db = std::env::temp_dir().join(format!("portus-idp-pre-sid-{}.db", random_token()));
+        let h = Harness::with_store(Box::new(crate::store::Sqlite::open(&db).unwrap()), |_| {}).await;
+        let (_, session) = login(&h, &authorize_path(""), alice()).await;
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let (hash, body, expires): (String, String, i64) =
+            raw.query_row("SELECT id_hash, body, expires FROM sessions", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        raw.execute("DELETE FROM sessions", []).unwrap();
+        raw.execute("INSERT INTO sessions (id_hash, body, expires) VALUES (?1, ?2, ?3)", rusqlite::params![hash, body, expires]).unwrap();
+
+        let first = query_of(&location(&h.get(&authorize_path(""), &session).await.1))["code"].clone();
+        let later = query_of(&location(&h.get(&authorize_path(""), &session).await.1))["code"].clone();
+        let (status, tokens) = exchange(&h, &first, "").await;
+        assert_eq!(status, StatusCode::OK, "{tokens}");
+        let (status, _, _) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, err) = exchange(&h, &later, "").await;
+        let _ = std::fs::remove_file(&db);
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{err}");
+    }
+
+    /// D-12: the login goes through one replica, the logout through another
+    /// (one SQLite file shared, as Postgres is), and the client is told.
+    #[tokio::test]
+    async fn a_logout_on_another_replica_reaches_the_clients_of_the_session() {
+        let (receiver, received) = logout_receiver().await;
+        let db = std::env::temp_dir().join(format!("portus-idp-d12-{}.db", random_token()));
+        let a = Harness::with_store(Box::new(crate::store::Sqlite::open(&db).unwrap()), |p| p.clients[0].backchannel_logout_uri = Some(format!("{receiver}/bcl"))).await;
+        let b = a.replica(Box::new(crate::store::Sqlite::open(&db).unwrap()));
+        let (back, session) = login(&a, &authorize_path(""), alice()).await;
+        let (status, _) = exchange(&a, &query_of(&back)["code"], "").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = b.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let got = received.lock().unwrap().clone();
+        let _ = std::fs::remove_file(&db);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let p = a.app.runtime.load().providers[0].clone();
+        let claims = jwt::verify(&p, &got[0].1, "logout+jwt").unwrap();
+        assert_eq!(claims["sid"], json!(public_sid(session_id(&session))));
     }
 
     // ---- Clients known by their metadata documents ----
@@ -2353,7 +2742,7 @@ mod tests {
         let now = super::now();
         let jti = "bound-jti";
         let grant = Grant { provider: p.cfg.key.clone(), scope: "openid".into(), claims: json!({ "sub": "alice" }), expires: now + 60 };
-        h.app.store.put_grant(jti, &grant, None).unwrap();
+        h.app.store.put_grant(jti, &grant, None).await.unwrap();
         let ca = crate::certs::tests::Ca::new();
         let mine = ca.header_for("spiffe://example.org/ns/apps/sa/helper");
         let theirs = ca.header_for("spiffe://example.org/ns/apps/sa/helper");
@@ -2499,7 +2888,7 @@ mod tests {
         refused(handoff(v["access_token"].as_str().unwrap(), "agent:apps/helper").await, "invalid_grant", "one hop: a token already for an Agent");
         let p = h.app.runtime.load().providers[0].clone();
         let now = super::now();
-        h.app.store.put_grant("other-client", &Grant { provider: p.cfg.key.clone(), scope: "openid".into(), claims: json!({ "sub": "alice" }), expires: now + 60 }, None).unwrap();
+        h.app.store.put_grant("other-client", &Grant { provider: p.cfg.key.clone(), scope: "openid".into(), claims: json!({ "sub": "alice" }), expires: now + 60 }, None).await.unwrap();
         let theirs = jwt::sign(&p, "at+jwt", &json!({ "iss": p.cfg.issuer, "sub": "alice", "aud": "cli.public", "client_id": "cli.public", "iat": now, "exp": now + 60, "jti": "other-client" }), now).unwrap();
         refused(handoff(&theirs, "agent:apps/helper").await, "invalid_grant", "a token issued to another client");
         let own = d["access_token"].as_str().unwrap();
@@ -2594,6 +2983,59 @@ mod tests {
         assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "past maxDepth");
     }
 
+    #[tokio::test]
+    async fn exchange_refusals_name_what_was_expected_what_was_found_and_the_setting() {
+        let mut helper = agent("helper", &[MCP, "agent:apps/second"], delegating(1));
+        if let Some(d) = helper.delegation.as_mut() {
+            d.max_scopes = vec!["github.read".into()];
+        }
+        let mut grouped = agent("shared", &[MCP], delegating(1));
+        if let Some(d) = grouped.delegation.as_mut() {
+            d.groups = vec!["agents-ok".into()];
+        }
+        let h = Harness::new(move |p| {
+            p.agents = vec![helper, agent("second", &[MCP], delegating(2)), agent("stranger", &[MCP], None), grouped];
+            p.clients[0].exchange_agents = vec!["agent:apps/stranger".into()];
+        })
+        .await;
+        let why = |r: (StatusCode, Value)| r.1["error_description"].as_str().unwrap_or_default().to_string();
+        let user = user_token(&h, "agent:apps/helper", "openid github.read github.write", &["staff"]).await;
+        let resource = |r: &str| format!("&resource={}", form_encode(r));
+
+        // E-3: the first hop asked for the MCP server, not the next Agent.
+        let (status, for_mcp) = exchange_as(&h, "sa-helper", &user, &resource(MCP)).await;
+        assert_eq!(status, StatusCode::OK, "{for_mcp}");
+        assert_eq!(
+            why(exchange_as(&h, "sa-second", for_mcp["access_token"].as_str().unwrap(), "").await),
+            "subject_token's aud is https://mcp.example.com/mcp, not agent:apps/second: the token passed to agent:apps/second must be requested with resource=agent:apps/second, which the Agent or client requesting it must list in its audiences"
+        );
+        assert_eq!(why(exchange_as(&h, "sa-helper", &user, "").await), "resource is required: agent:apps/helper has several audiences (https://mcp.example.com/mcp, agent:apps/second); name one");
+        assert_eq!(
+            why(exchange_as(&h, "sa-helper", &user, &resource("https://other.example.com/mcp")).await),
+            "resource https://other.example.com/mcp is not one of agent:apps/helper's audiences (https://mcp.example.com/mcp, agent:apps/second): request one of them, or add it to the Agent's spec.audiences"
+        );
+        assert_eq!(
+            why(exchange_as(&h, "sa-helper", &user, &format!("{}&scope=github.write", resource(MCP))).await),
+            "scope github.write is beyond what this token may carry: the subject token grants [openid, github.read, github.write] and the Agent's delegation.maxScopes allows [github.read]"
+        );
+        assert_eq!(why(exchange_as(&h, "sa-helper", &user, &format!("{}&scope=openid", resource(MCP))).await), "scope openid is for a user's own login, never a token acting for them");
+        let for_stranger = user_token(&h, "agent:apps/stranger", "openid", &["staff"]).await;
+        assert_eq!(
+            why(exchange_as(&h, "sa-stranger", &for_stranger, "").await),
+            "agent:apps/stranger may not act for users: set delegation.enabled on the Agent (its IdentityProvider's allowedDelegation must admit its namespace)"
+        );
+        let for_grouped = user_token(&h, "agent:apps/shared", "openid", &["staff", "eng"]).await;
+        assert_eq!(why(exchange_as(&h, "sa-shared", &for_grouped, "").await), "agent:apps/shared may not act for this user: the user's groups (staff, eng) include none of the Agent's delegation.groups (agents-ok)");
+
+        let own = user_token(&h, MCP, "openid", &["staff"]).await;
+        let (_, _, body) = post_form(&h, "/token", Some("notes.notes:s3cret"), &format!("grant_type={}&subject_token={own}&subject_token_type={}{}", form_encode(TOKEN_EXCHANGE), form_encode(ACCESS_TOKEN_TYPE), resource("agent:apps/stranger"))).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error_description"], "resource agent:apps/stranger is not an Agent this client may hand users to: it must be an enabled Agent with delegation.enabled, named in this OIDCClient's tokenExchange.agents");
+        let (_, _, body) = post_form(&h, "/token", None, "grant_type=client_credentials&client_id=cli.public").await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error_description"], "client_credentials needs a Confidential client: this OIDCClient's clientType is Public");
+    }
+
     async fn jag(h: &Harness, claims: Value) -> String {
         let resp = reqwest::Client::new().post(format!("{}/sign-jag", h.upstream)).body(claims.to_string()).send().await.unwrap();
         resp.text().await.unwrap()
@@ -2632,6 +3074,10 @@ mod tests {
         let c = claims_of(&serde_json::from_str::<Value>(&body).unwrap()["access_token"]);
         assert_eq!((c["sub"].as_str(), c["aud"].as_str()), (Some("alice"), Some("notes.notes")));
         assert!(c.get("act").is_none(), "a client's own user token");
+        let for_public = jag(&h, jag_claims(&h, "cli.public", "j6")).await;
+        let (status, _, body) = post_form(&h, "/token", None, &format!("grant_type={}&client_id=cli.public&assertion={for_public}", form_encode(JWT_BEARER))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error_description"], "an ID-JAG needs a Confidential client or an Agent: this OIDCClient's clientType is Public");
     }
 
     #[test]

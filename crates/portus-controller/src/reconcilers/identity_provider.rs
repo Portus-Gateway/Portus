@@ -536,6 +536,27 @@ pub fn publish(store: &ConfigStore, key: &NamespacedName, state: IdentityProvide
     }
 }
 
+/// Why an `identityProviderRef` did not resolve, with the IdentityProviders
+/// that do exist: people reach for the portus-idp Deployment's name.
+pub fn not_found_message(store: &ConfigStore, missing: &NamespacedName) -> String {
+    let mut known: Vec<String> = store.identity_providers.iter().map(|e| e.key().to_string()).collect();
+    known.sort();
+    let known = if known.is_empty() { "none".to_string() } else { known.join(", ") };
+    format!(
+        "identityProviderRef names IdentityProvider {missing}, which does not exist or is not accepted; accepted IdentityProviders: {known}. The ref names an IdentityProvider object (kubectl get identityproviders -A), not the portus-idp Deployment"
+    )
+}
+
+/// An OIDCClient's or Agent's conditions when its `identityProviderRef`
+/// does not resolve: not accepted, and `ResolvedRefs=False` saying why.
+pub fn not_found_conditions(store: &ConfigStore, missing: &NamespacedName, generation: i64) -> Vec<Condition> {
+    let msg = not_found_message(store, missing);
+    vec![
+        status::build_condition("Accepted", false, "IdentityProviderNotFound", &msg, generation),
+        status::build_condition("ResolvedRefs", false, "IdentityProviderNotFound", &msg, generation),
+    ]
+}
+
 /// Eviction hook: the IdentityProvider is gone.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
@@ -652,7 +673,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
 
     let current: Vec<Condition> = idp.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
     let desired_status = json!({
-        "apiVersion": "portus-gateway.dev/v1alpha1",
+        "apiVersion": IdentityProvider::api_version(&()),
         "kind": "IdentityProvider",
         "metadata": { "name": name, "namespace": namespace },
         "status": { "conditions": conditions.iter().map(status_json).collect::<Vec<_>>() }
@@ -666,8 +687,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
 /// never `null`, while the object is not registered: the schema types it as a
 /// string, so `null` fails the whole write (422) and the refusal never shows;
 /// server-side apply drops the field this manager no longer sets.
-pub fn registration_status(
-    kind: &str,
+pub fn registration_status<K: Resource<DynamicType = ()>>(
     namespace: &str,
     name: &str,
     id_field: &str,
@@ -680,8 +700,8 @@ pub fn registration_status(
     }
     status.insert("conditions".to_string(), json!(conditions.iter().map(status_json).collect::<Vec<_>>()));
     json!({
-        "apiVersion": "portus-gateway.dev/v1alpha1",
-        "kind": kind,
+        "apiVersion": K::api_version(&()),
+        "kind": K::kind(&()),
         "metadata": { "name": name, "namespace": namespace },
         "status": status,
     })
@@ -788,17 +808,23 @@ mod tests {
 
     /// A refused OIDCClient or Agent wrote `"clientID": null`, which the CRD
     /// schema (a string) rejects with 422: the refusal never reached status.
+    /// The apply body names the version the Api writes to, or the API server
+    /// refuses it.
     #[test]
     fn an_unregistered_object_s_status_leaves_the_id_out_rather_than_null() {
-        let refused = vec![status::build_condition("Accepted", false, "NoIdentityProvider", "not found", 2)];
-        for (kind, field) in [("OIDCClient", "clientID"), ("Agent", "agentID")] {
-            let body = registration_status(kind, "apps", "web", field, None, &refused);
+        fn check<K: Resource<DynamicType = ()>>(field: &str) {
+            let refused = vec![status::build_condition("Accepted", false, "NoIdentityProvider", "not found", 2)];
+            let kind = K::kind(&()).to_string();
+            let body = registration_status::<K>("apps", "web", field, None, &refused);
             assert!(body["status"].get(field).is_none(), "{kind}: {body}");
             assert_eq!(body["status"]["conditions"][0]["reason"], "NoIdentityProvider");
-            assert_eq!((body["kind"].as_str(), body["metadata"]["namespace"].as_str()), (Some(kind), Some("apps")));
-            let body = registration_status(kind, "apps", "web", field, Some("apps.web"), &refused);
+            assert_eq!((body["kind"].as_str(), body["metadata"]["namespace"].as_str()), (Some(kind.as_str()), Some("apps")));
+            assert_eq!(body["apiVersion"], "portus-gateway.dev/v1beta1", "{kind}");
+            let body = registration_status::<K>("apps", "web", field, Some("apps.web"), &refused);
             assert_eq!(body["status"][field], "apps.web");
         }
+        check::<crate::idp_types::OIDCClient>("clientID");
+        check::<crate::idp_types::Agent>("agentID");
     }
 
     #[test]

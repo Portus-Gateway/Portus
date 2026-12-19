@@ -1,5 +1,8 @@
 # OpenID Connect provider
 
+New to this? [Quickstart: two apps behind one login](idp-quickstart.md) walks
+through every object on this page on a local cluster.
+
 Portus can be the OpenID provider your applications log in with. An
 `IdentityProvider` is an issuer URL served by your Gateway; each login is handed
 to one upstream OpenID provider (Okta, Entra ID, Google, Keycloak, ...), and the
@@ -22,7 +25,8 @@ idp:
 ```
 
 This deploys `portus-idp` (one replica, SQLite on a 1 Gi volume for sessions,
-codes and issued tokens) in the release namespace.
+codes and issued tokens) in the release namespace. For more than one replica,
+see [Storage](#storage).
 
 ## Supported
 
@@ -32,17 +36,22 @@ codes and issued tokens) in the release namespace.
 | Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients and Client ID Metadata Document clients); Agents: a Kubernetes service-account token as a JWT client assertion (RFC 7523), or a workload certificate with a SPIFFE id (`tls_client_auth`, RFC 8705) |
 | Sender-constrained tokens | Certificate-bound access tokens (RFC 8705, `cnf.x5t#S256`) for Agents that connect with a TLS client certificate; the data planes check the binding on every request |
 | Clients | `OIDCClient`s, and (opt-in) clients identified by a metadata-document URL, as MCP clients are |
-| Tokens | RS256. Access token is a JWT (`typ: at+jwt`, RFC 9068), `aud` = `resource` if given, else the client id. ID token with `nonce`, `auth_time`, `at_hash`, `azp` |
+| Tokens | RS256. Access token is a JWT (`typ: at+jwt`, RFC 9068), `aud` = `resource` if given, else the client id. ID token with `nonce`, `auth_time`, `at_hash`, `azp`, `sid` |
 | Endpoints | discovery (`/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`), `/keys`, `/authorize` (GET, POST), `/token`, `/userinfo` (GET, POST), `/revoke` (RFC 7009), `/logout` (RP-Initiated Logout, GET, POST), `/consent` |
+| Logout | RP-Initiated Logout; Back-Channel Logout (`backchannelLogoutURI`) with `sid` |
 | Resource indicators | `resource` (RFC 8707) on authorize and token: an absolute URI without a fragment; it becomes the access token's `aud` |
 | Sessions | Browser session at the issuer: `prompt=none`, `prompt=login`, `max_age`, `id_token_hint` |
 | Scopes | `openid`, `profile`, `email`, `address`, `phone`, `groups`, `offline_access` |
-| Not yet | Dynamic client registration (RFC 7591; superseded for MCP by metadata documents), request objects (`request_not_supported`), front- and back-channel logout, implicit and hybrid flows |
+| Not yet | Dynamic client registration (RFC 7591; superseded for MCP by metadata documents), request objects (`request_not_supported`), front-channel logout, implicit and hybrid flows |
 
-The OpenID Foundation conformance suite's Basic OP, Config OP and
-RP-Initiated Logout OP plans pass
+The OpenID Foundation conformance suite's Basic OP, Config OP,
+RP-Initiated Logout OP and Back-Channel Logout OP plans pass
 against an IdentityProvider on k3d (`tests/oidc/run.sh`). Portus is not
 certified.
+
+IdentityProvider, OIDCClient and Agent are `portus-gateway.dev/v1beta1`.
+`v1alpha1` is still served, with the same schema and a deprecation warning,
+until the next release.
 
 ## IdentityProvider
 
@@ -51,7 +60,7 @@ client secret and own the signing keys. Any other namespace gets
 `Accepted=False` with reason `WrongNamespace`.
 
 ```yaml
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: IdentityProvider
 metadata:
   name: login
@@ -140,7 +149,7 @@ The controller:
 ## OIDCClient
 
 ```yaml
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: notes
@@ -154,6 +163,7 @@ spec:
     - https://notes.example.com/oauth/callback
   postLogoutRedirectURIs:         # optional: where /logout may send the user back
     - https://notes.example.com/logged-out
+  backchannelLogoutURI: https://notes.example.com/backchannel-logout  # optional: see Revocation and logout
   allowedGroups: [notes-users]    # optional: only users in one of these groups
   # requirePKCE: true             # default; Public clients always use PKCE
   # secretName: notes-oidc        # default <name>-oidc
@@ -168,6 +178,21 @@ rotate it.
 Redirect URIs (and post-logout redirect URIs) are matched exactly. `https` with a host; `http` only on
 `127.0.0.1`, `[::1]` or `localhost`; public clients may also use a reverse-DNS
 custom scheme (`com.example.app:/callback`).
+
+`backchannelLogoutURI` is an absolute `https` URI without a fragment, with a
+host name, not an IP address. `http` is allowed only to a Service in the
+cluster (a host ending `.svc` or `.svc.cluster.local`), whose traffic stays
+inside it. An `https` receiver needs a certificate from a publicly trusted
+CA, unless you set the chart's `idp.backchannelLogout.caSecret`: a Secret in
+the release namespace holding `ca.crt` (a cert-manager CA issuer's Secret
+works as is), which portus-idp then trusts too. Without it, deliveries to a
+receiver with a private-CA certificate fail, and show only in portus-idp's
+log and `portus_idp_backchannel_logout_total{result="failed"}`.
+
+An `https` host isn't checked by the address it resolves to, so a name that
+resolves inside the cluster or to a private network is accepted, and
+portus-idp POSTs to it from its own pod. Grant `create` and `update` on
+OIDCClient only to people you trust to choose where portus-idp sends a POST.
 
 `Accepted=False` reasons: `Invalid`, `IdentityProviderNotFound`, `NotAllowed`
 (the IdentityProvider's `allowedClients` does not include this namespace),
@@ -212,10 +237,11 @@ spec:
       identityProviderRef: {name: login, namespace: portus}
       audience: https://mcp.example.com/mcp      # the `resource` clients ask for
       scopes: [openid, mcp]
+      toolsClaim: scope                          # or toolsByGroup, or tools: Any
 ```
 
 On a route that reads the callable tools from the token's `scope`
-(`toolsClaim: scope`, the default), a refused `tools/call` answers 403 with
+(`toolsClaim: scope`), a refused `tools/call` answers 403 with
 `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`. The scope
 lists the route's scopes, the token's and the tool's, so the client can step
 up by asking for them. Routes that grant tools by group keep the JSON-RPC
@@ -245,6 +271,12 @@ again. This fails closed:
 Turn it off and refresh tokens live their `refreshTTL` regardless of the
 upstream.
 
+A refresh token presented a second time ends its whole family, including the
+token the first presentation got: two presentations of one token cannot be
+told apart from theft. That holds for two requests at the same moment too, so
+a client must send one refresh at a time per family (one in flight, then use
+the token it returns), even across its own tabs or workers.
+
 ## Revocation and logout
 
 `/revoke` (RFC 7009) takes the client's credentials and a refresh token (its
@@ -264,6 +296,40 @@ by this issuer names the client and the URI is registered for it; otherwise
 it shows a page. A hint that does not verify, or a return address without a
 hint, gets an error page and no logout. Refresh-token families survive logout
 (that is what `offline_access` asks for); revoke them at `/revoke`.
+
+A logout at portus-idp's `/logout` also reaches every application that got
+tokens in that browser session and set `backchannelLogoutURI` (OpenID Connect
+Back-Channel Logout 1.0). Only that does: a session that expires, a token
+revoked at `/revoke`, or a session ended at the upstream sends nothing. The
+application must implement Back-Channel Logout 1.0 to act on the token; one
+that doesn't keeps its own session until it expires. portus-idp POSTs each one a `logout_token` (form-encoded), a JWT
+signed with the issuer's current key, `typ: logout+jwt`, carrying `iss`,
+`aud` (the client id), `iat`, `exp` (2 minutes), `jti`, `sub`, `sid` and
+`events: {"http://schemas.openid.net/event/backchannel-logout": {}}`, and
+no `nonce`. `sid` is the session's id as the ID tokens from that session
+carry it, so the application ends that session only. It is derived one way
+from the browser's session cookie and does not reveal it. Which applications
+to tell is kept in the store, so with several replicas the one handling the
+logout tells the applications whose logins went through the others. A code
+issued before the logout and exchanged after it is refused (`invalid_grant`),
+so no application holds tokens from a session it was not told has ended.
+A session started before back-channel logout existed works on as before.
+An application that got its tokens from it before the upgrade is not on its
+list, so a logout doesn't reach that application; one that signs in after
+the upgrade is told.
+
+Delivery never holds up the logout. Tokens go on a queue of 1024 and out from
+portus-idp, 16 at a time and at most 2 at a time to one receiver (scheme,
+host and port), with at most 64 queued for one receiver, so one that never
+answers can't hold up or crowd out the rest. Each POST
+is bounded at 5 s; redirects are not followed; logs name the receiver's
+origin, never its full URI.
+No answer, a timeout or a 5xx is retried 3 times (after 0.5, 1 and 2 s); any
+other non-2xx answer is final. A full queue, or a receiver's full share of
+it, drops the token. A token still
+queued when the pod stops is lost, as Back-Channel Logout allows: the
+application's own session then ends when it expires. Each outcome is counted
+in `portus_idp_backchannel_logout_total`.
 
 With `upstream.oidc.logout: {type: EndSession}`, logging out here also ends
 the user's session at the upstream with OpenID RP-Initiated Logout: portus-idp
@@ -302,7 +368,7 @@ are it, wherever they run in its namespace. Several workloads can be one
 agent.
 
 ```yaml
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: Agent
 metadata:
   name: triage
@@ -571,6 +637,13 @@ spec:
 - A token with a `cnf` the data plane cannot check (DPoP's `jkt`, say) is
   refused rather than treated as a bearer token.
 - Discovery advertises `tls_client_certificate_bound_access_tokens: true`.
+- The Agent's `ClientCertificates` condition says whether a Gateway listener
+  serving its issuer asks for client certificates: `False` (`NotRequested`)
+  names the Gateway and port without `spec.tls.frontend` validation. Two
+  limits: it is re-checked every 10 minutes, so it can lag a Gateway TLS
+  change by that long; and it checks only Gateway parents of the issuer's
+  route, not ListenerSet parents, so an issuer served only through a ListenerSet
+  reports `IssuerNotBound`.
 
 ### On the data planes
 
@@ -593,7 +666,7 @@ spec:
 ## Protecting a route with the issuer's tokens
 
 ```yaml
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: JWTAuthPolicy
 metadata:
   name: notes-api
@@ -627,10 +700,91 @@ The keys come from the IdentityProvider, not from a fetch of `/keys`.
   upstream's refresh tokens, which must be sent back to it, are stored
   encrypted (AES-256-GCM, bound to the issuer).
 
+## Storage
+
+One replica keeps sessions, codes and issued tokens in SQLite on a volume. If
+its pod is lost, nobody can log in or refresh until the volume is attached
+somewhere else. To survive losing a pod or its node, run two or more replicas
+sharing Postgres:
+
+```yaml
+idp:
+  enabled: true
+  replicas: 2
+  storage:
+    postgres:
+      url: postgres://portus@postgres.db:5432/portus   # no password here
+      passwordSecret:
+        name: idp-postgres    # in the release namespace
+        key: password
+      tls:
+        caSecret:
+          name: postgres-ca   # the CA that signed the server's certificate
+          key: ca.crt
+```
+
+- `helm install` refuses `idp.replicas` above 1 without
+  `idp.storage.postgres.url`, a `url` without `passwordSecret.name`, and a
+  `url` without exactly one of `tls.caSecret.name` and `tls.plaintext: true`.
+- The database must exist and the user must be able to create tables in it:
+  `portus-idp` creates its tables on start. A URL that carries a password is
+  refused; the password comes only from the Secret.
+- TLS is required and the server's certificate is verified, chain and host
+  name, against `tls.caSecret` only (a Secret, because cert-manager and
+  Postgres operators such as CloudNativePG publish their CA as `ca.crt` in
+  one). A server without TLS, or with a certificate that does not verify, is
+  refused and the replica does not start; the log says why. `tls.plaintext:
+  true` turns TLS off, for a test database on a network you trust.
+- With two or more replicas, the pods prefer different nodes
+  (`podAntiAffinity` on `kubernetes.io/hostname`, preferred, so a one-node
+  cluster still runs them all).
+- With two or more replicas the chart adds a PodDisruptionBudget
+  (`minAvailable: 1`) and drops the volume.
+- Any replica can finish a login, consent or refresh another one started:
+  everything a request leaves behind is in the database. Codes, refresh
+  tokens and pending logins stay single-use across replicas, and refreshes of
+  one family take turns across replicas (a Postgres advisory lock), so the
+  upstream never sees its refresh token twice.
+- A deleted pod goes on serving for 5 s while the Service stops sending it
+  requests, then finishes the requests in flight.
+- A request waits at most 5 s for a connection, a statement runs at most
+  10 s, and a refresh waits at most 30 s for another replica's refresh of the
+  same family. A token request that runs out of any of these, or finds
+  Postgres unreachable, gets `503 temporarily_unavailable` with
+  `Retry-After: 1`. A refresh that could not get its connection or lock has
+  used nothing up, so retrying the same request works. A request that fails
+  after it used its code or refresh token gets `invalid_grant` on retry, as
+  any second use does, and the user logs in again. `/readyz` reports not ready while Postgres cannot be reached.
+
+Capacity per replica:
+
+| | Per replica |
+|---|---|
+| Refreshes in flight at once | 8 (each holds a lock connection across its upstream call; the 9th waits up to 5 s, then gets the 503) |
+| Postgres connections | up to 24: 16 for statements, 8 for refresh locks |
+
+A replica's refresh rate is therefore about 8 divided by the upstream's
+refresh latency (8/s at 1 s, 16/s at 0.5 s); add replicas for more. Size
+Postgres for `max_connections >= 24 × N + R`. N is the most portus-idp pods
+alive at once: during a rollout, the new pods (up to 25 % more, rounded up)
+start while old ones still finish their requests, so take N as twice
+`idp.replicas` to be safe. R is what Postgres's other clients and its
+`superuser_reserved_connections` (3 by default) need. Two replicas:
+`24 × 4 + 3 = 99`, just under Postgres's default of 100; raise
+`max_connections` for three or more.
+
+Moving from SQLite to Postgres copies nothing: users log in again, and refresh
+tokens issued before stop working.
+
+`portus-idp` reads the CA file at start only. After rotating the CA in
+`tls.caSecret`, restart it (`kubectl rollout restart deployment -n <release
+namespace> -l app.kubernetes.io/component=idp`); until then its new
+connections fail and `/readyz` reports not ready.
+
 ## Operating
 
 `portus-idp` serves `/healthz`, `/readyz` (ready once it has read its
-configuration) and `/metrics` on port 8081:
+configuration, and only while its store answers) and `/metrics` on port 8081:
 
 | Metric | |
 |---|---|
@@ -641,6 +795,7 @@ configuration) and `/metrics` on port 8081:
 | `portus_idp_refreshes_total{result}` | Refreshes: `ok`, `reused` (a rotated-away token came back: worth an alert), `upstream_refused`, `upstream_unavailable`, `denied` (groups) |
 | `portus_idp_revocations_total{kind}` | Tokens revoked at `/revoke`: `access_token`, `refresh_token` |
 | `portus_idp_logouts_total{result}` | Logouts: `ok`, `redirected`, `refused` |
+| `portus_idp_backchannel_logout_total{result}` | Logout tokens sent to applications: `ok`, `failed` (refused, or no answer after the retries), `dropped` (the queue, or the receiver's 64 places in it, was full) |
 | `portus_idp_consents_total{decision}` | Consent page answers: `allowed`, `denied` |
 | `portus_idp_agent_tokens_total{grant}` | Tokens without a browser: `client_credentials`, `token_exchange`, `id_jag` |
 

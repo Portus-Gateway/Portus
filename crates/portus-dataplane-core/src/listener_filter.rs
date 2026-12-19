@@ -285,6 +285,22 @@ mod tests {
         assert_eq!(err.status, 403, "the service's answer, not the next filter's 500");
     }
 
+    /// A listener JWT filter with an audience refuses a token that has no
+    /// `aud`; one without an audience accepts it.
+    #[tokio::test]
+    async fn a_listener_jwt_filter_with_an_audience_refuses_a_token_without_aud() {
+        use crate::jwt::tests::{issuer_keys, now, token};
+        let (key, jwks) = issuer_keys("k1");
+        let snap = ProxySnapshot { jwks: Arc::new(crate::jwt::Jwks::from_entries([("https://dex.example.com", jwks.as_str())])), ..Default::default() };
+        let filter = |audiences: Vec<String>| ListenerFilter::Jwt(Arc::new(JwtAuth::new(vec![crate::jwt::Provider { issuer: Arc::from("https://dex.example.com"), audiences, claim_headers: Vec::new() }])));
+        let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":"alice","exp":now()+600}));
+        let mut h = HeaderMap::new();
+        h.insert(http::header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {t}")).unwrap());
+        let refused = run(&[filter(vec!["api".into()])], &snap, &ctx(), &h, now()).await.unwrap_err();
+        assert_eq!(refused.status, 401, "an audience is configured and the token names none");
+        assert!(run(&[filter(Vec::new())], &snap, &ctx(), &h, now()).await.is_ok(), "no audience configured: accepted");
+    }
+
     #[test]
     fn the_view_hides_removed_headers_and_lists_set_ones_once() {
         let mut h = HeaderMap::new();

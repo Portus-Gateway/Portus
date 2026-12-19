@@ -204,7 +204,7 @@ pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str
         Err(why) => return (None, vec![cond("Accepted", false, "Invalid", &why)]),
     };
     let Some(idp) = store.identity_providers.get(&idp_key).map(|s| s.clone()) else {
-        return (None, vec![cond("Accepted", false, "IdentityProviderNotFound", &format!("IdentityProvider {idp_key} not found or not accepted"))]);
+        return (None, super::identity_provider::not_found_conditions(store, &idp_key, generation));
     };
     let deny = |agent: Agent, reason: &str, msg: &str| {
         (Some(AgentState { identity_provider: idp_key.clone(), agent, enabled: false }), vec![cond("Accepted", false, reason, msg)])
@@ -233,7 +233,56 @@ pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str
         let msg = format!("{}: any of their pods can log in as this Agent by naming it (client_id); give each Agent its own service account", shared.join("; "));
         conditions.push(cond("WorkloadShared", true, "SharedServiceAccount", &msg));
     }
+    if agent.certificate_bound {
+        conditions.push(match issuer_requests_client_certificates(store, &idp_key) {
+            Ok(()) => cond("ClientCertificates", true, "Requested", "every Gateway listener serving the issuer asks clients for a certificate"),
+            Err((reason, msg)) => cond("ClientCertificates", false, reason, &msg),
+        });
+    }
     (Some(AgentState { identity_provider: idp_key, agent, enabled }), conditions)
+}
+
+/// Certificate-bound tokens need the client's certificate at the issuer, and
+/// a Gateway only asks for one on a port with frontend validation. Checks
+/// every HTTPS listener the issuer's HTTPRoute (`idp-<name>`) is bound to;
+/// `Err` is the condition's reason and message.
+fn issuer_requests_client_certificates(store: &ConfigStore, idp: &NamespacedName) -> Result<(), (&'static str, String)> {
+    let route_key = NamespacedName { namespace: idp.namespace.clone(), name: format!("idp-{}", idp.name) };
+    let parents = store.http_routes.get(&route_key).map(|r| r.parent_refs.clone()).unwrap_or_default();
+    let mut ports = Vec::new();
+    for p in parents.iter().filter(|p| p.accepted && p.parent_kind == crate::store::ParentKind::Gateway) {
+        let gateway = NamespacedName { namespace: p.gateway_namespace.clone(), name: p.gateway_name.clone() };
+        let Some(gw) = store.gateways.get(&gateway) else { continue };
+        let bound = gw.listeners.iter().filter(|l| {
+            l.protocol == "HTTPS" && p.section_name.as_ref().is_none_or(|s| *s == l.name) && p.port.is_none_or(|port| port == l.port)
+        });
+        for l in bound {
+            ports.push((gateway.clone(), l.port));
+        }
+    }
+    if ports.is_empty() {
+        return Err((
+            "IssuerNotBound",
+            format!("certificateBound: true, but the issuer's HTTPRoute {route_key} is bound to no HTTPS Gateway listener yet, so whether clients are asked for a certificate cannot be checked"),
+        ));
+    }
+    let missing: Vec<String> = ports
+        .iter()
+        .filter(|(gw, port)| {
+            !store.gateway_tls.get(gw).is_some_and(|t| matches!(t.frontend_validation_for_port(*port), Some(crate::store::ClientValidationOutcome::Valid(_))))
+        })
+        .map(|(gw, port)| format!("Gateway {gw} port {port}"))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err((
+        "NotRequested",
+        format!(
+            "certificateBound: true, but {} serves the issuer without client-certificate validation, so the Agent's pods present no certificate and every login is refused with a 401. Set spec.tls.frontend (default, or perPort for that port) on the Gateway",
+            missing.join(", ")
+        ),
+    ))
 }
 
 /// Other Agents of the same IdentityProvider that name one of `agent`'s
@@ -274,7 +323,7 @@ pub async fn reconcile_agent(a: Arc<AgentResource>, ctx: Arc<ReconcileContext>) 
     let current: Vec<Condition> = a.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
     let current_id = a.status.as_ref().and_then(|s| s.agent_id.clone());
     let desired_id = accepted.then(|| agent_id(&namespace, &name));
-    let desired_status = registration_status("Agent", &namespace, &name, "agentID", desired_id.as_deref(), &conditions);
+    let desired_status = registration_status::<crate::idp_types::Agent>(&namespace, &name, "agentID", desired_id.as_deref(), &conditions);
     let api: Api<AgentResource> = Api::namespaced(ctx.client.clone(), &namespace);
     if current_id != desired_id {
         status::with_write_timeout(
@@ -457,7 +506,49 @@ mod tests {
         elsewhere.identity_provider_ref.name = "nope".into();
         let (state, conds) = decide(&store, &elsewhere, "apps", "helper", &labels, 1);
         assert!(state.is_none());
-        assert_eq!(conds[0].reason, "IdentityProviderNotFound");
+        assert_eq!(conds.iter().map(|c| (c.type_.as_str(), c.status.as_str(), c.reason.as_str())).collect::<Vec<_>>(), [("Accepted", "False", "IdentityProviderNotFound"), ("ResolvedRefs", "False", "IdentityProviderNotFound")]);
+        assert_eq!(conds[1].message, "identityProviderRef names IdentityProvider portus/nope, which does not exist or is not accepted; accepted IdentityProviders: portus/corp. The ref names an IdentityProvider object (kubectl get identityproviders -A), not the portus-idp Deployment");
+    }
+
+    #[test]
+    fn a_certificate_bound_agent_says_whether_the_issuer_s_gateway_asks_for_client_certificates() {
+        use crate::store::{AllowedRoutesState, ClientValidationOutcome, ClientValidationRefs, GatewayState, GatewayTlsState, HTTPRouteState, ListenerState, ParentKind, ParentRefState};
+        let labels = BTreeMap::new();
+        let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
+        let bound = AgentSpec { certificate_bound: Some(true), ..spec() };
+        let condition = |s: &AgentSpec| decide(&store, s, "apps", "helper", &labels, 1).1.into_iter().find(|c| c.type_ == "ClientCertificates").map(|c| (c.status, c.reason, c.message));
+        assert_eq!(condition(&spec()), None, "bearer tokens need no client certificate");
+        let (status, reason, message) = condition(&bound).unwrap();
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "IssuerNotBound"));
+        assert_eq!(message, "certificateBound: true, but the issuer's HTTPRoute portus/idp-corp is bound to no HTTPS Gateway listener yet, so whether clients are asked for a certificate cannot be checked");
+
+        let gw = NamespacedName { namespace: "portus".into(), name: "shared".into() };
+        let listener = |name: &str, port: u16, protocol: &str| ListenerState {
+            filters: Vec::new(),
+            name: name.into(),
+            port,
+            protocol: protocol.into(),
+            hostname: None,
+            accepted: true,
+            conflicted: false,
+            resolved_refs: true,
+            allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
+            tls_cert_refs: Vec::new(),
+            tls_mode: None,
+        };
+        store.gateways.insert(gw.clone(), GatewayState { name: "shared".into(), namespace: "portus".into(), listeners: vec![listener("http", 80, "HTTP"), listener("https", 443, "HTTPS"), listener("admin", 8443, "HTTPS")], ..Default::default() });
+        let parent = ParentRefState { parent_kind: ParentKind::Gateway, gateway_namespace: "portus".into(), gateway_name: "shared".into(), section_name: Some("https".into()), port: None, accepted: true, resolved_refs: true, reject_reason: None };
+        store.http_routes.insert(NamespacedName { namespace: "portus".into(), name: "idp-corp".into() }, HTTPRouteState { namespace: "portus".into(), hostnames: vec!["login.example.com".into()], parent_refs: vec![parent], rules: Vec::new(), generation: 1 });
+        let (status, reason, message) = condition(&bound).unwrap();
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "NotRequested"));
+        assert_eq!(message, "certificateBound: true, but Gateway portus/shared port 443 serves the issuer without client-certificate validation, so the Agent's pods present no certificate and every login is refused with a 401. Set spec.tls.frontend (default, or perPort for that port) on the Gateway");
+
+        let valid = ClientValidationOutcome::Valid(ClientValidationRefs { ca_config_maps: vec![], mode: "AllowValidOnly".into(), ref_error: None });
+        store.gateway_tls.insert(gw.clone(), GatewayTlsState { frontend_per_port: [(8443, valid.clone())].into_iter().collect(), ..Default::default() });
+        assert_eq!(condition(&bound).unwrap().1, "NotRequested", "validation on another port does not count");
+        store.gateway_tls.insert(gw, GatewayTlsState { frontend_default: Some(valid), ..Default::default() });
+        let (status, reason, _) = condition(&bound).unwrap();
+        assert_eq!((status.as_str(), reason.as_str()), ("True", "Requested"));
     }
 
     #[test]
