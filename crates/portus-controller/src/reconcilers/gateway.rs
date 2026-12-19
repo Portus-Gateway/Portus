@@ -139,6 +139,36 @@ fn static_address(addresses: &[crate::gateway_types::GatewayAddress]) -> Result<
     Ok(ip)
 }
 
+/// The load balancer IP to request for the Gateway's static address, and
+/// the `Programmed: False` (reason, message) when it is not honoured:
+/// `allowed` is the GatewayClass parameters' `allowStaticAddresses`.
+fn honoured_static_address(
+    addresses: &[crate::gateway_types::GatewayAddress],
+    allowed: bool,
+) -> (Option<String>, Option<(&'static str, String)>) {
+    match static_address(addresses) {
+        Ok(None) => (None, None),
+        Ok(Some(ip)) if allowed => (Some(ip), None),
+        Ok(Some(ip)) => (
+            None,
+            Some((
+                "AddressNotUsable",
+                format!("static address {ip} is not allowed: the GatewayClass's GatewayParameters must set allowStaticAddresses: true"),
+            )),
+        ),
+        Err(why) => (None, Some(("AddressNotUsable", why))),
+    }
+}
+
+/// The addresses the Gateway reports now, to keep them unchanged.
+fn current_addresses(gw: &Gateway) -> Vec<serde_json::Value> {
+    gw.status
+        .iter()
+        .flat_map(|s| s.addresses.iter())
+        .map(|a| json!({"type": a.type_.as_deref().unwrap_or("IPAddress"), "value": a.value}))
+        .collect()
+}
+
 /// Whether the Service holds the static IP `requested`: `Ok` once its load
 /// balancer reports it, else the `Programmed: False` (reason, message).
 fn static_address_outcome(requested: &str, svc: &k8s_openapi::api::core::v1::Service) -> Result<(), (&'static str, String)> {
@@ -826,6 +856,9 @@ pub async fn reconcile_gateway(
         log::info!("Gateway {}/{} references GatewayClass '{}', which is not ours (yet)", namespace, name, gateway_class_name);
         return Ok(Action::await_change());
     }
+    if let Some(wait) = super::gateway_parameters::wait_for_sync(&ctx.store) {
+        return Ok(wait);
+    }
 
     log::info!("reconciling Gateway {}/{} (class={}, gen={:?})", namespace, name, gateway_class_name, gw.metadata.generation);
 
@@ -1085,7 +1118,7 @@ pub async fn reconcile_gateway(
         .count();
     let gc_reject_msg = format!("GatewayClass '{}' is not accepted", gateway_class_name);
     let template = dataplane_template();
-    let params = super::gateway_parameters::resolve(&ctx.store, &gw, &template.service_type);
+    let params = super::gateway_parameters::resolve(&ctx.store, &gw, template);
     let (gw_accepted, gw_reason, gw_message): (bool, &str, String) =
         gateway_accepted_condition(
             _gc_accepted,
@@ -1137,10 +1170,13 @@ pub async fn reconcile_gateway(
 
     // Gateway addresses: the provisioner owns a Deployment, Service and PDB
     // per Gateway and the Service's address is reported.
-    let static_ip = static_address(&gw.spec.addresses);
+    let allow_static = params.as_ref().is_ok_and(|p| p.allow_static_addresses == Some(true));
     // Programmed: False with this (reason, message) when a static address
-    // cannot be (or is not yet) honoured.
-    let mut address_problem: Option<(&'static str, String)> = static_ip.as_ref().err().map(|why| ("AddressNotUsable", why.clone()));
+    // cannot be (or is not yet) honoured, or the dataplane objects could not
+    // be written.
+    let (load_balancer_ip, mut address_problem) = honoured_static_address(&gw.spec.addresses, allow_static);
+    // An apply error, returned (for a retry) once status says so.
+    let mut provision_error = None;
     // Set when a Gateway's address is being held back until its dataplane is
     // reachable; drives a fast requeue.
     let mut addresses_withheld = false;
@@ -1169,7 +1205,6 @@ pub async fn reconcile_gateway(
                 }),
         );
         let params = params.clone().unwrap_or_default();
-        let load_balancer_ip = static_ip.clone().ok().flatten();
         match super::provisioner::gateway_ref(&gw, ports, params, load_balancer_ip.clone()) {
             Some(gw_ref) => match super::provisioner::apply(&ctx.client, &gw_ref, template).await {
                 Ok(svc) => {
@@ -1230,11 +1265,17 @@ pub async fn reconcile_gateway(
                 }
                 Err(e) => {
                     log::error!("Gateway {}/{}: provisioning failed: {}", namespace, name, e);
-                    return Err(e.into());
+                    address_problem = Some(("Invalid", format!("writing the dataplane objects failed: {e}")));
+                    provision_error = Some(e);
+                    current_addresses(&gw)
                 }
             },
             None => Vec::new(),
         }
+    } else if params.is_err() {
+        // Parameters that stopped resolving leave the dataplane as last
+        // provisioned, serving, so its address stays.
+        current_addresses(&gw)
     } else {
         // A Gateway that is not accepted gets no dataplane and therefore no address.
         Vec::new()
@@ -1376,7 +1417,9 @@ pub async fn reconcile_gateway(
     // see `triggers::gateways_for`. The one thing with no event is kube-proxy
     // programming the ClusterIP: while the address is withheld pending the
     // reachability probe, poll for it.
-    if addresses_withheld {
+    if let Some(e) = provision_error {
+        Err(e.into())
+    } else if addresses_withheld {
         Ok(Action::requeue(ADDRESS_PROBE_INTERVAL))
     } else {
         Ok(Action::await_change())
@@ -1455,6 +1498,32 @@ mod tests {
                 (got, want) => panic!("{addrs:?}: got {got:?}, want {want:?}"),
             }
         }
+    }
+
+    #[test]
+    fn static_addresses_are_honoured_only_when_the_class_allows_them() {
+        use crate::gateway_types::GatewayAddress;
+        let fixed = [GatewayAddress { type_: Some("IPAddress".into()), value: "203.0.113.9".into() }];
+        assert_eq!(honoured_static_address(&fixed, true), (Some("203.0.113.9".to_string()), None));
+        let (ip, problem) = honoured_static_address(&fixed, false);
+        assert_eq!(ip, None, "no loadBalancerIP is requested");
+        let (reason, message) = problem.unwrap();
+        assert_eq!(reason, "AddressNotUsable");
+        assert!(message.contains("allowStaticAddresses"), "{message}");
+        let assigned = [GatewayAddress { type_: Some("IPAddress".into()), value: String::new() }];
+        assert_eq!(honoured_static_address(&assigned, false), (None, None), "an assigned address needs no permission");
+    }
+
+    #[test]
+    fn current_addresses_are_kept_as_reported() {
+        use crate::gateway_types::{GatewayAddress, GatewayStatus};
+        let mut gw = Gateway::new("gw", Default::default());
+        assert!(current_addresses(&gw).is_empty());
+        gw.status = Some(GatewayStatus {
+            addresses: vec![GatewayAddress { type_: None, value: "10.43.0.9".into() }],
+            ..Default::default()
+        });
+        assert_eq!(current_addresses(&gw), vec![json!({"type": "IPAddress", "value": "10.43.0.9"})]);
     }
 
     #[test]

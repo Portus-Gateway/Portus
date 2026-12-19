@@ -441,6 +441,10 @@ fn default_hc_unhealthy() -> u32 { 3 }
 /// GatewayClass `parametersRef` (defaults for its Gateways) or a Gateway's
 /// `infrastructure.parametersRef` (override). A field left out falls through
 /// to the next level: Gateway, then GatewayClass, then the chart's values.
+/// Placement and exposure (`nodeSelector`, `tolerations`,
+/// `service.annotations`, `service.loadBalancerClass`,
+/// `allowStaticAddresses`) are the operator's: only GatewayClass parameters
+/// may set them.
 #[derive(CustomResource, Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
@@ -466,6 +470,11 @@ pub struct GatewayParametersSpec {
     pub node_selector: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerations: Option<Vec<k8s_openapi::api::core::v1::Toleration>>,
+    /// Honour a Gateway's static `spec.addresses` (its Service's load
+    /// balancer IP). Off unless set: a Gateway owner could otherwise claim
+    /// another tenant's address.
+    #[serde(rename = "allowStaticAddresses", default, skip_serializing_if = "Option::is_none")]
+    pub allow_static_addresses: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

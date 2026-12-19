@@ -42,6 +42,8 @@ pub struct ConfigStore {
     pub request_filters: DashMap<NamespacedName, RequestFilterState>,
     /// GatewayParameters: a spec that passed validation, or why it did not.
     pub gateway_parameters: DashMap<NamespacedName, Result<crate::policy_types::GatewayParametersSpec, String>>,
+    /// Set once the GatewayParameters cache has listed every object.
+    pub gateway_parameters_synced: std::sync::atomic::AtomicBool,
     /// IdentityProviders, as portus-idp is to serve them.
     pub identity_providers: DashMap<NamespacedName, IdentityProviderState>,
     /// OIDCClients that are registered with an IdentityProvider.
@@ -245,6 +247,7 @@ impl ConfigStore {
             ext_auth_policies: DashMap::new(),
             request_filters: DashMap::new(),
             gateway_parameters: DashMap::new(),
+            gateway_parameters_synced: std::sync::atomic::AtomicBool::new(false),
             identity_providers: DashMap::new(),
             oidc_clients: DashMap::new(),
             agents: DashMap::new(),

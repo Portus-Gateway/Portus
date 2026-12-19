@@ -114,7 +114,8 @@ rules:
   - apiGroups: ["autoscaling"]
     resources:
       - horizontalpodautoscalers
-    verbs: ["get", "create", "patch", "update", "delete"]
+    # Server-side apply (create on first apply) and delete on leaving autoscaling.
+    verbs: ["create", "patch", "delete"]
   # Secrets: read for Gateway TLS certificates and auth policies (the kube-rs
   # informer cache needs cluster-wide list+watch); write for the per-Gateway
   # copies of the gRPC TLS Secret the provisioner owns.

@@ -400,12 +400,12 @@ fn service_exposure(gw: &GatewayRef, tpl: &DataplaneTemplate) -> ServiceSpec {
 }
 
 /// GatewayParameters' Service annotations replace the chart's.
+/// GatewayParameters annotations with the chart's laid over them: the
+/// chart's (an internal load balancer scheme, say) cannot be dropped.
 fn service_annotations(gw: &GatewayRef, tpl: &DataplaneTemplate) -> BTreeMap<String, String> {
-    gw.params
-        .service
-        .as_ref()
-        .and_then(|s| s.annotations.clone())
-        .unwrap_or_else(|| tpl.service_annotations.clone())
+    let mut annotations = gw.params.service.as_ref().and_then(|s| s.annotations.clone()).unwrap_or_default();
+    annotations.extend(tpl.service_annotations.clone());
+    annotations
 }
 
 /// Fixed replicas for the Deployment; None when an HPA owns the count (both
@@ -798,6 +798,18 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     }
 
     let deployments: Api<Deployment> = Api::namespaced(client.clone(), ns);
+    let live = with_write_timeout("dataplane Deployment get", deployments.get_opt(&name)).await?;
+    let handover = replica_handover(live.as_ref(), gw.params.autoscaling.is_some());
+    if let ReplicaHandover::KeepLive(replicas) = handover {
+        let keep = serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": name, "namespace": ns},
+            "spec": {"replicas": replicas},
+        });
+        let pp = PatchParams::apply(HANDOVER_FIELD_MANAGER).force();
+        with_write_timeout("dataplane replica handover", deployments.patch(&name, &pp, &Patch::Apply(keep))).await?;
+    }
     with_write_timeout(
         "dataplane Deployment apply",
         deployments.patch(&name, &pp, &Patch::Apply(desired_deployment(gw, tpl))),
@@ -805,7 +817,7 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     .await?;
     let pdbs: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), ns);
     with_write_timeout("dataplane PDB apply", pdbs.patch(&name, &pp, &Patch::Apply(desired_pdb(gw, tpl)))).await?;
-    apply_hpa(client, gw, &pp).await?;
+    apply_hpa(client, gw, &pp, handover == ReplicaHandover::DeleteHpa).await?;
 
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
     Ok(with_write_timeout(
@@ -815,19 +827,49 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     .await?)
 }
 
-/// Write the Gateway's HPA, or delete it once its parameters stop asking for one.
-async fn apply_hpa(client: &kube::Client, gw: &GatewayRef, pp: &PatchParams) -> Result<(), ProvisionError> {
+/// Field manager that holds the live replica count while an HPA takes it
+/// over: dropping `replicas` from the provisioner's apply would otherwise
+/// reset the Deployment to 1 before the HPA acts.
+const HANDOVER_FIELD_MANAGER: &str = "portus-gateway-replica-handover";
+
+/// What switching between fixed replicas and autoscaling needs, read from
+/// who owns the live Deployment's `spec.replicas`.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplicaHandover {
+    None,
+    /// Fixed → autoscaling: pin this count under the handover manager first.
+    KeepLive(i32),
+    /// Autoscaling → fixed: the HPA goes.
+    DeleteHpa,
+}
+
+fn replica_handover(live: Option<&Deployment>, autoscaling: bool) -> ReplicaHandover {
+    let Some(live) = live else { return ReplicaHandover::None };
+    let provisioner_owns_replicas = live.metadata.managed_fields.iter().flatten().any(|f| {
+        f.manager.as_deref() == Some(FIELD_MANAGER)
+            && f.fields_v1.as_ref().is_some_and(|v| v.0.pointer("/f:spec/f:replicas").is_some())
+    });
+    match (autoscaling, provisioner_owns_replicas) {
+        (true, true) => live.spec.replicas.map_or(ReplicaHandover::None, ReplicaHandover::KeepLive),
+        (false, false) => ReplicaHandover::DeleteHpa,
+        _ => ReplicaHandover::None,
+    }
+}
+
+/// Write the Gateway's HPA, or delete it when the Gateway moved off autoscaling.
+async fn apply_hpa(client: &kube::Client, gw: &GatewayRef, pp: &PatchParams, delete: bool) -> Result<(), ProvisionError> {
     let hpas: Api<HorizontalPodAutoscaler> = Api::namespaced(client.clone(), &gw.namespace);
     let name = object_name(&gw.name, &gw.uid);
     match desired_hpa(gw) {
         Some(hpa) => {
             with_write_timeout("dataplane HPA apply", hpas.patch(&name, pp, &Patch::Apply(hpa))).await?;
         }
-        None => match with_write_timeout("dataplane HPA delete", hpas.delete(&name, &Default::default())).await {
+        None if delete => match with_write_timeout("dataplane HPA delete", hpas.delete(&name, &Default::default())).await {
             Ok(_) => {}
             Err(kube::Error::Api(e)) if e.code == 404 => {}
             Err(e) => return Err(e.into()),
         },
+        None => {}
     }
     Ok(())
 }
@@ -855,10 +897,10 @@ pub fn gateway_ref(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn tpl() -> DataplaneTemplate {
+    pub(crate) fn tpl() -> DataplaneTemplate {
         DataplaneTemplate {
             image: "portus-gateway/dataplane:test".into(),
             image_pull_policy: "Never".into(),
@@ -1121,7 +1163,10 @@ mod tests {
             resources: Some(resources.clone()),
             service: Some(GatewayServiceParameters {
                 type_: Some("ClusterIP".into()),
-                annotations: Some(BTreeMap::from([("own".to_string(), "1".to_string())])),
+                annotations: Some(BTreeMap::from([
+                    ("own".to_string(), "1".to_string()),
+                    ("lb/type".to_string(), "internet-facing".to_string()),
+                ])),
                 load_balancer_class: Some("example.com/lb".into()),
                 external_traffic_policy: Some("Local".into()),
             }),
@@ -1146,7 +1191,7 @@ mod tests {
         assert_eq!(spec.load_balancer_ip.as_deref(), Some("203.0.113.9"));
         let ann = svc.metadata.annotations.unwrap();
         assert_eq!(ann.get("own").map(String::as_str), Some("1"));
-        assert!(!ann.contains_key("lb/type"), "the parameters' annotations replace the chart's");
+        assert_eq!(ann["lb/type"], "nlb", "the chart's annotations win over the parameters'");
         assert_eq!(ann.get("note").map(String::as_str), Some("x"), "infrastructure annotations still propagate");
         assert!(desired_hpa(&g).is_none());
 
@@ -1186,6 +1231,40 @@ mod tests {
         let mut one = gw();
         one.params.replicas = Some(1);
         assert_eq!(desired_pdb(&one, &tpl()).spec.unwrap().min_available, Some(IntOrString::Int(0)));
+    }
+
+    /// Who owns the live Deployment's replicas decides the switch: pin the
+    /// live count before the HPA takes over, delete the HPA only when
+    /// leaving autoscaling.
+    #[test]
+    fn switching_to_and_from_autoscaling_hands_the_replica_count_over() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{FieldsV1, ManagedFieldsEntry};
+        let live = |manager: &str, replicas: i32| Deployment {
+            metadata: ObjectMeta {
+                managed_fields: Some(vec![ManagedFieldsEntry {
+                    manager: Some(manager.into()),
+                    operation: Some("Apply".into()),
+                    fields_v1: Some(FieldsV1(serde_json::json!({"f:spec": {"f:replicas": {}, "f:template": {}}}))),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            spec: DeploymentSpec { replicas: Some(replicas), ..Default::default() },
+            ..Default::default()
+        };
+        let fixed = live(FIELD_MANAGER, 5);
+        let scaled = live("kube-controller-manager", 4);
+        let cases = [
+            (None, true, ReplicaHandover::None),
+            (None, false, ReplicaHandover::None),
+            (Some(&fixed), true, ReplicaHandover::KeepLive(5)),
+            (Some(&fixed), false, ReplicaHandover::None),
+            (Some(&scaled), true, ReplicaHandover::None),
+            (Some(&scaled), false, ReplicaHandover::DeleteHpa),
+        ];
+        for (live, autoscaling, want) in cases {
+            assert_eq!(replica_handover(live, autoscaling), want, "{:?} autoscaling={autoscaling}", live.map(|d| d.spec.replicas));
+        }
     }
 
     #[test]

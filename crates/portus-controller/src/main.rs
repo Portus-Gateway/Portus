@@ -129,9 +129,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the dependency is a Kubernetes object we do not otherwise reconcile in
     // order (ConfigMap, Secret, the dataplane's EndpointSlice), wrapped in
     // `cache_then` so the cache is written before the dependent runs.
+    // GatewayClass: re-run when the GatewayParameters its parametersRef names changes.
+    let gc_ctrl = spec_controller::<GatewayClass>(&client);
+    let gc_event_reader = gc_ctrl.store();
+    let gc_ctrl = gc_ctrl.reconcile_on(on_events(&ctx.store, gc_event_reader, |event, reader| match event {
+        Event::GatewayParameters(key) => reader
+            .state()
+            .iter()
+            .filter(|gc| reconcilers::gateway_parameters::class_uses(gc, key))
+            .map(|gc| ObjectRef::from_obj(gc.as_ref()))
+            .collect(),
+        _ => Vec::new(),
+    }));
     let gc_reader = spawn(
         "GatewayClass",
-        spec_controller::<GatewayClass>(&client),
+        gc_ctrl,
         reconcile_gateway_class,
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, _ns: Option<&str>, name: &str| reconcilers::gateway_class::forget(store, name))),
@@ -330,6 +342,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::gateway_parameters::forget(store, ns.unwrap_or_default(), name))),
     );
+    tokio::spawn(reconcilers::gateway_parameters::mark_synced(ctx.store.clone(), gp_reader.clone()));
     // Portus as an OpenID provider: IdentityProviders (keys, issuer route)
     // and the OIDCClients registered with them; OIDCClients re-run when
     // their IdentityProvider changes. bundle_loop hands portus-idp the result.

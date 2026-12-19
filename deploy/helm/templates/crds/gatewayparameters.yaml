@@ -21,7 +21,10 @@ spec:
             the namespace set) or a Gateway's spec.infrastructure.parametersRef
             (override, same namespace), with group portus-gateway.dev and kind
             GatewayParameters. A field left out falls through: Gateway, then
-            GatewayClass, then the chart's dataplane values.
+            GatewayClass, then the chart's dataplane values. nodeSelector,
+            tolerations, service.annotations, service.loadBalancerClass and
+            allowStaticAddresses are the operator's: only GatewayClass
+            parameters may set them.
           properties:
             spec:
               type: object
@@ -33,6 +36,7 @@ spec:
                   type: integer
                   format: int32
                   minimum: 1
+                  maximum: 100
                   description: Fixed dataplane replicas.
                 autoscaling:
                   type: object
@@ -50,22 +54,26 @@ spec:
                       type: integer
                       format: int32
                       minimum: 1
+                      maximum: 100
                     targetCPUUtilizationPercentage:
                       type: integer
                       format: int32
                       minimum: 1
-                      description: Average CPU utilisation, in percent of the CPU request.
+                      maximum: 1000
+                      description: Average CPU utilisation, in percent of the CPU request (which autoscaling requires).
                 resources:
                   type: object
                   description: The dataplane container's requests and limits; replaces the chart's.
                   properties:
                     requests:
                       type: object
+                      maxProperties: 8
                       additionalProperties:
                         x-kubernetes-int-or-string: true
                         anyOf: [{type: integer}, {type: string}]
                     limits:
                       type: object
+                      maxProperties: 8
                       additionalProperties:
                         x-kubernetes-int-or-string: true
                         anyOf: [{type: integer}, {type: string}]
@@ -78,34 +86,50 @@ spec:
                       enum: [ClusterIP, NodePort, LoadBalancer]
                     annotations:
                       type: object
-                      description: Replaces the chart's Service annotations.
+                      maxProperties: 32
+                      description: Added to the Service; the chart's Service annotations win on the same key.
                       additionalProperties:
                         type: string
+                        maxLength: 4096
                     loadBalancerClass:
                       type: string
+                      maxLength: 253
                     externalTrafficPolicy:
                       type: string
                       enum: [Cluster, Local]
                 nodeSelector:
                   type: object
+                  maxProperties: 16
                   additionalProperties:
                     type: string
+                    maxLength: 63
                 tolerations:
                   type: array
+                  maxItems: 16
                   items:
                     type: object
                     properties:
                       key:
                         type: string
+                        maxLength: 316
                       operator:
                         type: string
+                        enum: [Exists, Equal]
                       value:
                         type: string
+                        maxLength: 63
                       effect:
                         type: string
+                        enum: [NoSchedule, PreferNoSchedule, NoExecute]
                       tolerationSeconds:
                         type: integer
                         format: int64
+                allowStaticAddresses:
+                  type: boolean
+                  description: >-
+                    Honour a Gateway's static spec.addresses as its Service's
+                    load balancer IP. Off unless set: any Gateway owner could
+                    otherwise claim another tenant's address.
   scope: Namespaced
   names:
     plural: gatewayparameters
