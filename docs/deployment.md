@@ -138,7 +138,7 @@ The stream between controller and dataplanes carries the compiled routing config
 **Rotating the CA.** `ca.crt` may hold two CAs, so a rotation has an overlap. With `S=<release>-portus-gateway-grpc-tls` in the release namespace:
 
 1. Make a new CA (`new-ca.crt`, `new-ca.key`) and put both CAs in the bundle: `kubectl -n portus patch secret $S -p "{\"data\":{\"ca.crt\":\"$(cat old-ca.crt new-ca.crt | base64 -w0)\"}}"`. The controller re-issues every dataplane Secret with the two-CA bundle. Wait until every component trusts both (about two minutes).
-2. Switch signing to the new CA and serve a server certificate it signed: patch `ca.key` with `new-ca.key` and `tls.crt`/`tls.key` with a certificate for the same Service names signed by the new CA. The controller re-issues every dataplane certificate under the new CA; the controller and ledger pick up their new server certificate. Wait about two minutes.
+2. Switch signing to the new CA and serve a server certificate it signed: patch `ca.key` with `new-ca.key` and `tls.crt`/`tls.key` with a certificate for the same Service names signed by the new CA. The controller re-issues every dataplane certificate under the new CA; the controller and ledger pick up their new server certificate. Wait 30 minutes (the config stream's maximum age): a dataplane's ledger grant is signed by the server certificate, and each dataplane gets one signed by the new certificate when its stream next reconnects. Dropping the old CA sooner limits a Gateway to its own namespace's budgets until then.
 3. Drop the old CA: patch `ca.crt` with `new-ca.crt` alone.
 
 Do not change `ca.key` and `ca.crt` in one step: a dataplane that has not yet received the new bundle cannot reconnect until it does.
