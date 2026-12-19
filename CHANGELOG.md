@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- CI (`.github/workflows/ci.yml`): `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every pull request and push to `main`. A release tag builds no image until it passes.
+- Released images carry an SBOM and a provenance attestation, and each image's manifest list is signed with cosign (keyless, the release workflow's GitHub OIDC identity); `release.yml` shows the `cosign verify` command.
+- `portus_controller_compile_panics_total` on the controller's `/metrics`.
+
+### Changed
+- Release builds unwind on panic instead of aborting. A panic while compiling the config is logged and counted, and the data planes keep the last config; a panic while serving a request answers 500, and the data plane keeps serving.
+- Workflow actions are pinned by commit SHA, base images and the Dockerfile frontend by digest, and release builds use `cargo build --locked`.
+- The data plane links one crypto provider, aws-lc-rs (ring is gone).
+- `make build` builds all four images; `build-proxy` and `build-proxy-linux` are gone.
+- The `.dev` Dockerfiles need `--build-arg WORKTREE="$PWD"`: each checkout gets its own cargo target cache, so a dev build from one worktree can no longer ship another worktree's binary.
+
+### Fixed
+- An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.
+- Errors that were dropped are logged: a backend CA certificate rustls refuses, a connection that ends with an error, and metric registration failures.
+
 ## [0.9.0] - 2026-12-19
 
 ### Security

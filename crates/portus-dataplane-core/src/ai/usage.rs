@@ -14,7 +14,7 @@ use crossbeam_queue::ArrayQueue;
 use memchr::{memchr, memmem};
 use serde::Deserialize;
 
-use super::scan::{FieldScanner, Progress, Scalar};
+use super::scan::{FieldScanner, Scalar};
 
 /// The API shape a provider speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +142,6 @@ impl UsageTracker {
             if let Some(Scalar::Raw(raw)) = scanner.get("usage") {
                 tokens = parse_usage(self.dialect, raw);
             }
-            let _ = Progress::Complete;
         }
         Usage { tokens, model }
     }

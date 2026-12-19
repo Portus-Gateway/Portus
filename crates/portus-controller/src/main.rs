@@ -567,7 +567,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let response = if req.starts_with("GET /healthz") || req.starts_with("GET /readyz") {
                         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
                     } else if req.starts_with("GET /metrics") {
-                        let body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics();
+                        let body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics() + &crate::compiler::render_metrics();
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),

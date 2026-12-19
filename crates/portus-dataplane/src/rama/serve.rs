@@ -15,7 +15,7 @@ use rama::Service;
 /// executor's guard.
 pub async fn handoff_loop<S>(mut rx: tokio::sync::mpsc::Receiver<std::net::TcpStream>, service: S, exec: Executor, guard: ShutdownGuard)
 where
-    S: Service<TcpStream> + Clone,
+    S: Service<TcpStream, Error: std::fmt::Debug> + Clone,
 {
     loop {
         let std_stream = tokio::select! {
@@ -55,7 +55,9 @@ where
         stream.extensions().insert(SocketInfo::new(local.map(Into::into), peer.into()));
         let service = service.clone();
         exec.spawn_task(async move {
-            let _ = service.serve(stream).await;
+            if let Err(e) = service.serve(stream).await {
+                debug!("rama: connection from {peer} ended with an error: {e:?}");
+            }
         });
     }
 }
@@ -71,7 +73,7 @@ mod tests {
 
     /// Answers every request with `200` after `delay`, on a server whose
     /// executor carries the shutdown guard, as `run` builds it.
-    fn slow_ok(exec: Executor, delay: Duration) -> impl Service<TcpStream> + Clone {
+    fn slow_ok(exec: Executor, delay: Duration) -> impl Service<TcpStream, Error: std::fmt::Debug> + Clone {
         HttpServer::auto(exec).service(rama::service::service_fn(move |_req: Request| async move {
             tokio::time::sleep(delay).await;
             Ok::<_, std::convert::Infallible>(Response::new(rama::http::Body::from("ok")))
@@ -138,6 +140,35 @@ mod tests {
         let drained = shutdown.shutdown_with_limit(Duration::from_secs(5)).await;
         assert!(drained.is_ok(), "drain timed out with one request in flight: {drained:?}");
         assert!(started.elapsed() >= Duration::from_millis(500), "drain finished before the in-flight request did");
+        assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_request_answers_500_and_the_next_request_is_served() {
+        let (_fire, signal) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = Shutdown::new(async move { let _ = signal.await; });
+        let exec = Executor::graceful(shutdown.guard());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let handler = rama::service::service_fn(move |_req: Request| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async move {
+                assert_ne!(n, 0, "injected request panic");
+                Ok::<_, std::convert::Infallible>(Response::new(rama::http::Body::from("ok")))
+            }
+        });
+        let server = HttpServer::auto(exec.clone()).service(crate::rama::catch_panics(handler));
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        exec.spawn_task(handoff_loop(rx, server, exec.clone(), shutdown.guard()));
+
+        let mut client = connected(&tx).await;
+        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await.expect("answer in time").expect("read");
+        let first = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(first.starts_with("HTTP/1.1 500"), "{first}");
+
+        let mut client = connected(&tx).await;
+        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
         assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"));
     }
 }

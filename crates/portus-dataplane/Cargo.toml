@@ -11,7 +11,10 @@ categories = ["network-programming"]
 
 [dependencies]
 portus-dataplane-core = { path = "../portus-dataplane-core" }
-rama = { version = "0.4.0", features = ["http-full", "rustls", "ring"] }
+# No rama crypto feature: `aws-lc` forces aws-lc-rs/bindgen, which cannot load libclang
+# in a static musl build, and `ring` links a second provider. rustls runs on aws-lc-rs
+# (installed in main), and rcgen gets aws_lc_rs from portus-dataplane-core.
+rama = { version = "0.4.0", features = ["http-full", "rustls"] }
 x509-parser = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
@@ -30,7 +33,7 @@ arrayvec = { workspace = true }
 rand = "0.10"
 
 [dev-dependencies]
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 # Signs the tokens the proxy's auth.jwt gate verifies in tests; already built for portus-dataplane-core.

@@ -149,7 +149,9 @@ impl Pool {
         .expect("static metric definition");
         // A second Upstream in one process (tests) shares the registry; the
         // counters still work unregistered.
-        let _ = prometheus::register(Box::new(events.clone()));
+        if let Err(e) = prometheus::register(Box::new(events.clone())) {
+            log::warn!("proxy_upstream_pool_events_total not registered: {e}");
+        }
         Self {
             shards: DashMap::new(),
             idle_total: AtomicUsize::new(0),

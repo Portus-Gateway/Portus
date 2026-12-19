@@ -7,9 +7,16 @@
 #   ghcr.io/portus-gateway/idp:X.Y.Z        (+ latest)   linux/amd64, linux/arm64
 #   oci://ghcr.io/portus-gateway/charts/portus-gateway   version X.Y.Z
 #
+# Nothing builds until ci.yml (tests and clippy) passes on the tagged commit.
 # Each architecture builds natively on its own runner (no QEMU) and pushes by
-# digest; a manifest list then joins them under the version tag. The chart's
-# `version` and `appVersion` must equal the tag.
+# digest with an SBOM and provenance attestation; a manifest list then joins
+# them under the version tag and is signed with cosign (keyless, GitHub OIDC):
+#
+#   cosign verify ghcr.io/portus-gateway/<component>:X.Y.Z \
+#     --certificate-identity-regexp '^https://github.com/Portus-Gateway/Portus/\.github/workflows/release\.yml@refs/tags/v' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+#
+# The chart's `version` and `appVersion` must equal the tag.
 name: release
 
 on:
@@ -24,8 +31,12 @@ env:
   IMAGE_NS: ghcr.io/portus-gateway
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   images:
     name: ${{ matrix.component }} ${{ matrix.arch }}
+    needs: ci
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -42,22 +53,23 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: deploy/docker/Dockerfile.${{ matrix.component }}
           platforms: linux/${{ matrix.arch }}
-          # No provenance attestation: it adds an unknown/unknown entry to the manifest list.
-          provenance: false
+          # Attestations ride in the image index as unknown/unknown entries.
+          provenance: mode=max
+          sbom: true
           outputs: type=image,name=${{ env.IMAGE_NS }}/${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.component }}-${{ matrix.arch }}
           cache-to: type=gha,scope=${{ matrix.component }}-${{ matrix.arch }},mode=max
@@ -65,7 +77,7 @@ jobs:
         run: |
           mkdir -p /tmp/digests
           echo "${{ steps.build.outputs.digest }}" | sed 's/^sha256://' > "/tmp/digests/${{ matrix.arch }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digest-${{ matrix.component }}-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -76,17 +88,21 @@ jobs:
     name: ${{ matrix.component }} manifest
     needs: images
     runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+      # cosign keyless signing: the workflow's OIDC token is the identity.
+      id-token: write
     strategy:
       matrix:
         component: [controller, dataplane, ledger, idp]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: digest-${{ matrix.component }}-*
           path: /tmp/digests
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -104,14 +120,22 @@ jobs:
             "${tags[@]}" \
             $(for d in *; do printf '%s@sha256:%s ' "$IMAGE" "$(cat "$d")"; done)
           docker buildx imagetools inspect "$IMAGE:$VERSION"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the manifest list
+        run: |
+          set -euo pipefail
+          IMAGE="$IMAGE_NS/${{ matrix.component }}"
+          VERSION="${GITHUB_REF_NAME#v}"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          cosign sign --yes "$IMAGE@$digest"
 
   chart:
     name: helm chart
     needs: manifests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
       - name: Chart version must match the tag
         run: |
           set -euo pipefail
@@ -134,7 +158,7 @@ jobs:
     needs: chart
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -196,7 +196,7 @@ pub fn rewrite_filter(rw: &crate::ai_types::AIUrlRewrite) -> Result<HTTPFilterSt
 
 /// Build the route state and its status conditions without touching the API.
 pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteState, Vec<Condition>), ReconcileError> {
-    let name = route.metadata.name.as_deref().ok_or_else(|| ReconcileError::MissingField("metadata.name".into()))?;
+    route.metadata.name.as_deref().ok_or_else(|| ReconcileError::MissingField("metadata.name".into()))?;
     let namespace =
         route.metadata.namespace.as_deref().ok_or_else(|| ReconcileError::MissingField("metadata.namespace".into()))?;
     let generation = route.metadata.generation.unwrap_or(0).max(1);
@@ -338,7 +338,6 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         if programmed { "Configuration programmed in data plane" } else { "Waiting for data plane to apply configuration" },
         generation,
     ));
-    let _ = name;
     Ok((state, conditions))
 }
 

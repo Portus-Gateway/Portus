@@ -14,9 +14,11 @@ mod tls;
 use std::sync::Arc;
 
 use log::{error, info};
+use rama::http::layer::catch_panic::{CatchPanic, CatchPanicLayer, DefaultResponseForPanic};
 use rama::http::server::HttpServer;
 use rama::rt::Executor;
 use rama::tcp::server::TcpListener;
+use rama::Layer;
 
 use portus_dataplane_core::bootstrap::{fatal, Bootstrap};
 use portus_dataplane_core::h2::{H2_CONNECTION_WINDOW, H2_STREAM_WINDOW};
@@ -34,6 +36,11 @@ const H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 const H1_MAX_BUF_SIZE: usize = 64 * 1024;
 
+/// A request whose handler panics is answered 500 (and logged); the
+/// connection and every other request carry on.
+fn catch_panics<S>(proxy: S) -> CatchPanic<S, DefaultResponseForPanic> {
+    CatchPanicLayer::new().into_layer(proxy)
+}
 
 /// Serve forever on Rama.
 pub fn run(boot: Bootstrap) -> ! {
@@ -81,8 +88,8 @@ pub fn run(boot: Bootstrap) -> ! {
         }
         let proxy = Arc::new(ProxyService::new(snapshot, metrics, outliers, client::Upstream::new(plain.clone()), ledger));
 
-        let http = http_server(exec.clone()).service(proxy.clone());
-        let https = PortTlsAcceptor::new(Arc::new(tls), http_server(exec.clone()).service(proxy));
+        let http = http_server(exec.clone()).service(catch_panics(proxy.clone()));
+        let https = PortTlsAcceptor::new(Arc::new(tls), http_server(exec.clone()).service(catch_panics(proxy)));
 
         exec.spawn_task(serve::handoff_loop(http_handoff, http, exec.clone(), shutdown.guard()));
         exec.spawn_task(serve::handoff_loop(https_handoff, https, exec.clone(), shutdown.guard()));

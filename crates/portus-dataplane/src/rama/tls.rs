@@ -133,10 +133,13 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
     } else {
         let mut roots = RootCertStore::empty();
         for cert in &certs {
-            let _ = roots.add(cert.clone());
+            if let Err(e) = roots.add(cert.clone()) {
+                log::warn!("backend TLS: CA certificate refused for {:?}: {e}", info.subject_alt_names);
+            }
         }
         WebPkiServerVerifier::builder(Arc::new(roots))
             .build()
+            .inspect_err(|e| log::warn!("backend TLS: no verifier for {:?}: {e}", info.subject_alt_names))
             .ok()
             .map(|delegate| {
                 Arc::new(SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names)))

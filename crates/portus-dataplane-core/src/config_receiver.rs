@@ -2028,8 +2028,7 @@ async fn connect_and_stream(
                 // Still update timestamp for staleness tracking
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
+                    .map_or(0, |d| d.as_secs());
                 readiness.last_config_time.store(now, Ordering::Release);
                 metrics.config_last_update_timestamp.set(now as f64);
                 continue;
@@ -2102,8 +2101,7 @@ async fn connect_and_stream(
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+            .map_or(0, |d| d.as_secs());
         readiness.last_config_time.store(now, Ordering::Release);
         metrics.config_last_update_timestamp.set(now as f64);
         readiness.config_received.store(true, Ordering::Release);

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1185,11 +1186,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 if let Some(ref section) = policy.target.section_name {
                     // sectionName must match this port's name
                     if port_name.as_deref() == Some(section.as_str()) {
-                        section_match = Some(pick_oldest(section_match, Some(policy)).unwrap());
+                        section_match = pick_oldest(section_match, Some(policy));
                     }
                 } else {
                     // Service-wide policy (no sectionName)
-                    service_wide = Some(pick_oldest(service_wide, Some(policy)).unwrap());
+                    service_wide = pick_oldest(service_wide, Some(policy));
                 }
             }
             // sectionName match takes precedence over service-wide
@@ -2415,9 +2416,24 @@ pub const COMPILE_DEBOUNCE: Duration = Duration::from_millis(100);
 /// quiet for `COMPILE_QUIET` (at most `COMPILE_DEBOUNCE` after the first
 /// one), compiles once. `Notify::notify_one` stores a permit when no waiter is
 /// parked, so a notification sent between two iterations is never lost; there
-/// is no timer. Panics inside compile_config are caught and logged — the loop
-/// never dies silently.
+/// is no timer. A panic inside compile_config is logged and counted in
+/// [`COMPILE_PANICS`]; the data planes keep the last config and the loop goes on.
 pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>) {
+    run_compilation_loop(store, tx, compile_config).await
+}
+
+/// Compilations that panicked since the controller started.
+pub static COMPILE_PANICS: AtomicU64 = AtomicU64::new(0);
+
+/// Prometheus text for the compiler's own counters.
+pub fn render_metrics() -> String {
+    format!(
+        "# TYPE portus_controller_compile_panics_total counter\nportus_controller_compile_panics_total {}\n",
+        COMPILE_PANICS.load(Ordering::Relaxed)
+    )
+}
+
+async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>, compile: impl Fn(&ConfigStore) -> CompiledConfig) {
     let mut version: u64 = 0;
     let mut last_fingerprint: u64 = 0;
     let mut iterations: u64 = 0;
@@ -2437,27 +2453,20 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         }
         iterations += 1;
 
-        // Catch panics in compile_config so the loop never dies silently
-        let config = {
-            let store_ref = &store;
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compile_config(store_ref)
-            })) {
-                Ok(config) => config,
-                Err(e) => {
-                    let msg = if let Some(s) = e.downcast_ref::<&str>() {
-                        s.to_string()
-                    } else if let Some(s) = e.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "unknown panic".to_string()
-                    };
-                    log::error!(
-                        "PANIC in compile_config (iteration {}): {} — loop continues with last good config",
-                        iterations, msg
-                    );
-                    continue;
-                }
+        let config = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(&store))) {
+            Ok(config) => config,
+            Err(e) => {
+                COMPILE_PANICS.fetch_add(1, Ordering::Relaxed);
+                let msg = e
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| e.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                log::error!(
+                    "PANIC in compile_config (iteration {}): {} — loop continues with last good config",
+                    iterations, msg
+                );
+                continue;
             }
         };
 
@@ -9140,5 +9149,35 @@ mod tests {
         let rotated = compile_config(&store);
         assert_ne!(config_fingerprint(&config), config_fingerprint(&rotated));
         assert_ne!(own.fingerprint, scope_config(&rotated, "default", "mtls-gw").fingerprint);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_compile_keeps_the_last_config_counts_and_the_loop_goes_on() {
+        let store = Arc::new(empty_store());
+        let (tx, mut rx) = watch::channel(CompiledConfig::default());
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        // Each call compiles a different config; the second one panics.
+        tokio::spawn(run_compilation_loop(Arc::clone(&store), tx, move |_| {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            assert_ne!(n, 1, "injected compile panic");
+            CompiledConfig { listeners: vec![Listener { port: 1000 + n, ..Default::default() }], ..Default::default() }
+        }));
+        let wait = Duration::from_secs(5);
+        let before = COMPILE_PANICS.load(Ordering::Relaxed);
+
+        store.notify_change();
+        tokio::time::timeout(wait, rx.changed()).await.expect("first compile in time").expect("loop alive");
+        assert_eq!(rx.borrow_and_update().listeners[0].port, 1000);
+
+        store.notify_change();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!rx.has_changed().expect("loop alive"), "a panicking compile published a config");
+        assert_eq!(rx.borrow().listeners[0].port, 1000, "the last config stays");
+        assert_eq!(COMPILE_PANICS.load(Ordering::Relaxed), before + 1);
+        assert!(render_metrics().contains(&format!("portus_controller_compile_panics_total {}", before + 1)));
+
+        store.notify_change();
+        tokio::time::timeout(wait, rx.changed()).await.expect("the loop compiles again after a panic").expect("loop alive");
+        assert_eq!(rx.borrow().listeners[0].port, 1002);
     }
 }
