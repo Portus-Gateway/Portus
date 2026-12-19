@@ -71,6 +71,10 @@ spec:
                   items:
                     type: string
                     maxLength: 2048
+                backchannelLogoutURI:
+                  type: string
+                  description: Where portus-idp POSTs a logout token when a user who signed in to this client logs out (OpenID Connect Back-Channel Logout 1.0). An absolute https URI without a fragment, or http only to a Service in the cluster (*.svc or *.svc.cluster.local).
+                  maxLength: 2048
                 tokenExchange:
                   type: object
                   description: Hand a logged-in user to an Agent - exchange a user token issued to this (Confidential) client for one whose audience is the Agent, which the Agent then exchanges to act for the user. The client does not appear in the act chain.

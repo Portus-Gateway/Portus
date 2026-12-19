@@ -183,6 +183,7 @@ pub mod tests {
                 require_pkce: false,
                 post_logout_redirect_uris: vec!["https://notes.example.com/bye".into()],
                 exchange_agents: Vec::new(),
+                backchannel_logout_uri: None,
             }],
             client_metadata_hosts: Vec::new(),
             agents: Vec::new(),

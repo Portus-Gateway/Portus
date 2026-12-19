@@ -66,6 +66,9 @@ pub struct Code {
     /// The session's upstream refresh token, sealed.
     #[serde(default)]
     pub upstream_refresh: Option<String>,
+    /// The session's public id (`sid`), for its ID tokens and back-channel logout.
+    #[serde(default)]
+    pub sid: Option<String>,
 }
 
 /// What became of a code presented at the token endpoint.
@@ -98,6 +101,9 @@ pub struct RefreshGrant {
     pub claims: serde_json::Value,
     pub auth_time: u64,
     pub resource: Option<String>,
+    /// The public id of the session the family started in.
+    #[serde(default)]
+    pub sid: Option<String>,
 }
 
 /// A live refresh token, as found.
@@ -176,6 +182,13 @@ pub trait Store: Send + Sync {
     async fn put_session(&self, id: &str, s: &Session) -> R<()>;
     async fn session(&self, id: &str, provider: &str, now: u64) -> R<Option<Session>>;
     async fn delete_session(&self, id: &str) -> R<()>;
+    /// Remember that `client_id` got tokens in the session whose public id
+    /// is `sid`, until `expires`.
+    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64) -> R<()>;
+    /// The clients that got tokens in session `sid`, once: they are
+    /// forgotten as they are read, so a logout notifies each client once
+    /// whichever replica handles it.
+    async fn take_session_clients(&self, sid: &str) -> R<Vec<String>>;
     async fn put_code(&self, code: &str, c: &Code) -> R<()>;
     /// Use a code. Only the first use returns the grant; a second returns
     /// the tokens the first produced, so they can be revoked (RFC 6749 §4.1.2).
@@ -258,7 +271,8 @@ impl Sqlite {
              CREATE INDEX IF NOT EXISTS refresh_family ON refresh (family);
              CREATE TABLE IF NOT EXISTS consent_pending (id_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (provider, sub, client_id));
-             CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS session_clients (sid TEXT NOT NULL, client_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (sid, client_id));",
         )
         .map_err(e)?;
         // Columns added after the first release of these tables.
@@ -348,6 +362,23 @@ impl Store for Sqlite {
 
     async fn delete_session(&self, id: &str) -> R<()> {
         self.with(|db| db.execute("DELETE FROM sessions WHERE id_hash = ?1", params![sha256_hex(id)]).map(drop))
+    }
+
+    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64) -> R<()> {
+        self.with(|db| {
+            db.execute(
+                "INSERT INTO session_clients VALUES (?1, ?2, ?3) ON CONFLICT (sid, client_id) DO UPDATE SET expires = MAX(expires, excluded.expires)",
+                params![sid, client_id, expires as i64],
+            )
+            .map(drop)
+        })
+    }
+
+    async fn take_session_clients(&self, sid: &str) -> R<Vec<String>> {
+        self.with(|db| {
+            let mut stmt = db.prepare("DELETE FROM session_clients WHERE sid = ?1 RETURNING client_id")?;
+            stmt.query_map(params![sid], |r| r.get(0))?.collect()
+        })
     }
 
     async fn put_family(&self, family: &str, expires: u64, upstream_refresh: Option<&str>, token: &str, grant: &RefreshGrant) -> R<()> {
@@ -475,6 +506,7 @@ impl Store for Sqlite {
             n += db.execute("DELETE FROM consent_pending WHERE expires <= ?1", params![now])?;
             n += db.execute("DELETE FROM consents WHERE expires <= ?1", params![now])?;
             n += db.execute("DELETE FROM assertions WHERE expires <= ?1", params![now])?;
+            n += db.execute("DELETE FROM session_clients WHERE expires <= ?1", params![now])?;
             Ok(n)
         })
     }
@@ -605,7 +637,22 @@ mod tests {
         the_store_answers_a_ping,
         a_replay_before_the_first_use_records_its_tokens_is_reported_to_it,
         a_revoked_family_neither_rotates_nor_gets_live_access_tokens,
+        a_session_s_clients_are_taken_once_and_lapse,
     );
+
+    async fn a_session_s_clients_are_taken_once_and_lapse(s: &dyn Store) {
+        s.add_session_client("sid1", "a", 100).await.unwrap();
+        s.add_session_client("sid1", "b", 100).await.unwrap();
+        s.add_session_client("sid1", "a", 50).await.unwrap();
+        s.add_session_client("sid2", "a", 100).await.unwrap();
+        let mut got = s.take_session_clients("sid1").await.unwrap();
+        got.sort();
+        assert_eq!(got, ["a", "b"], "each client once");
+        assert!(s.take_session_clients("sid1").await.unwrap().is_empty(), "taken");
+        assert_eq!(s.purge(99, 0).await.unwrap(), 0, "a later login's shorter expiry does not shorten it");
+        assert_eq!(s.purge(100, 0).await.unwrap(), 1, "lapsed with the session");
+        assert!(s.take_session_clients("sid2").await.unwrap().is_empty());
+    }
 
     async fn the_store_answers_a_ping(s: &dyn Store) {
         s.ping().await.unwrap();
@@ -647,6 +694,7 @@ mod tests {
             auth_time: 1,
             expires: 100,
             upstream_refresh: None,
+            sid: None,
         }
     }
 
@@ -706,7 +754,7 @@ mod tests {
     }
 
     fn rgrant() -> RefreshGrant {
-        RefreshGrant { provider: "p".into(), client_id: "c".into(), sub: "u".into(), scope: "openid offline_access".into(), claims: serde_json::json!({}), auth_time: 1, resource: None }
+        RefreshGrant { provider: "p".into(), client_id: "c".into(), sub: "u".into(), scope: "openid offline_access".into(), claims: serde_json::json!({}), auth_time: 1, resource: None, sid: None }
     }
 
     async fn a_refresh_token_rotates_once_and_its_reuse_names_the_family(s: &dyn Store) {

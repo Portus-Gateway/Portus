@@ -50,6 +50,7 @@ CREATE INDEX IF NOT EXISTS refresh_family ON refresh (family);
 CREATE TABLE IF NOT EXISTS consent_pending (id_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (provider, sub, client_id));
 CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS session_clients (sid TEXT NOT NULL, client_id TEXT NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (sid, client_id));
 COMMIT;
 ";
 
@@ -255,6 +256,23 @@ impl Store for Postgres {
         c.execute("DELETE FROM sessions WHERE id_hash = $1", &[&sha256_hex(id)]).await.map(drop).map_err(pe)
     }
 
+    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64) -> R<()> {
+        let c = self.conn().await?;
+        c.execute(
+            "INSERT INTO session_clients VALUES ($1, $2, $3) ON CONFLICT (sid, client_id) DO UPDATE SET expires = GREATEST(session_clients.expires, EXCLUDED.expires)",
+            &[&sid, &client_id, &(expires as i64)],
+        )
+        .await
+        .map(drop)
+        .map_err(pe)
+    }
+
+    async fn take_session_clients(&self, sid: &str) -> R<Vec<String>> {
+        let c = self.conn().await?;
+        let rows = c.query("DELETE FROM session_clients WHERE sid = $1 RETURNING client_id", &[&sid]).await.map_err(pe)?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
     async fn put_code(&self, code: &str, cd: &Code) -> R<()> {
         let c = self.conn().await?;
         c.execute("INSERT INTO codes (code_hash, body, expires) VALUES ($1, $2, $3)", &[&sha256_hex(code), &json(cd)?, &(cd.expires as i64)]).await.map(drop).map_err(pe)
@@ -457,6 +475,7 @@ impl Store for Postgres {
             ("DELETE FROM consent_pending WHERE expires <= $1", vec![now]),
             ("DELETE FROM consents WHERE expires <= $1", vec![now]),
             ("DELETE FROM assertions WHERE expires <= $1", vec![now]),
+            ("DELETE FROM session_clients WHERE expires <= $1", vec![now]),
         ] {
             let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = args.iter().map(|a| a as _).collect();
             n += c.execute(sql, &params).await.map_err(pe)? as usize;

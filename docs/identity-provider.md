@@ -33,15 +33,16 @@ see [Storage](#storage).
 | Client authentication | `client_secret_basic`, `client_secret_post`, `none` (public clients and Client ID Metadata Document clients); Agents: a Kubernetes service-account token as a JWT client assertion (RFC 7523), or a workload certificate with a SPIFFE id (`tls_client_auth`, RFC 8705) |
 | Sender-constrained tokens | Certificate-bound access tokens (RFC 8705, `cnf.x5t#S256`) for Agents that connect with a TLS client certificate; the data planes check the binding on every request |
 | Clients | `OIDCClient`s, and (opt-in) clients identified by a metadata-document URL, as MCP clients are |
-| Tokens | RS256. Access token is a JWT (`typ: at+jwt`, RFC 9068), `aud` = `resource` if given, else the client id. ID token with `nonce`, `auth_time`, `at_hash`, `azp` |
+| Tokens | RS256. Access token is a JWT (`typ: at+jwt`, RFC 9068), `aud` = `resource` if given, else the client id. ID token with `nonce`, `auth_time`, `at_hash`, `azp`, `sid` |
 | Endpoints | discovery (`/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`), `/keys`, `/authorize` (GET, POST), `/token`, `/userinfo` (GET, POST), `/revoke` (RFC 7009), `/logout` (RP-Initiated Logout, GET, POST), `/consent` |
+| Logout | RP-Initiated Logout; Back-Channel Logout (`backchannelLogoutURI`) with `sid` |
 | Resource indicators | `resource` (RFC 8707) on authorize and token: an absolute URI without a fragment; it becomes the access token's `aud` |
 | Sessions | Browser session at the issuer: `prompt=none`, `prompt=login`, `max_age`, `id_token_hint` |
 | Scopes | `openid`, `profile`, `email`, `address`, `phone`, `groups`, `offline_access` |
-| Not yet | Dynamic client registration (RFC 7591; superseded for MCP by metadata documents), request objects (`request_not_supported`), front- and back-channel logout, implicit and hybrid flows |
+| Not yet | Dynamic client registration (RFC 7591; superseded for MCP by metadata documents), request objects (`request_not_supported`), front-channel logout, implicit and hybrid flows |
 
-The OpenID Foundation conformance suite's Basic OP, Config OP and
-RP-Initiated Logout OP plans pass
+The OpenID Foundation conformance suite's Basic OP, Config OP,
+RP-Initiated Logout OP and Back-Channel Logout OP plans pass
 against an IdentityProvider on k3d (`tests/oidc/run.sh`). Portus is not
 certified.
 
@@ -155,6 +156,7 @@ spec:
     - https://notes.example.com/oauth/callback
   postLogoutRedirectURIs:         # optional: where /logout may send the user back
     - https://notes.example.com/logged-out
+  backchannelLogoutURI: https://notes.example.com/backchannel-logout  # optional: see Revocation and logout
   allowedGroups: [notes-users]    # optional: only users in one of these groups
   # requirePKCE: true             # default; Public clients always use PKCE
   # secretName: notes-oidc        # default <name>-oidc
@@ -168,7 +170,10 @@ rotate it.
 
 Redirect URIs (and post-logout redirect URIs) are matched exactly. `https` with a host; `http` only on
 `127.0.0.1`, `[::1]` or `localhost`; public clients may also use a reverse-DNS
-custom scheme (`com.example.app:/callback`).
+custom scheme (`com.example.app:/callback`). `backchannelLogoutURI` is an
+absolute `https` URI without a fragment; `http` only to a Service in the
+cluster (a host ending `.svc` or `.svc.cluster.local`), whose traffic stays
+inside it.
 
 `Accepted=False` reasons: `Invalid`, `IdentityProviderNotFound`, `NotAllowed`
 (the IdentityProvider's `allowedClients` does not include this namespace),
@@ -271,6 +276,26 @@ by this issuer names the client and the URI is registered for it; otherwise
 it shows a page. A hint that does not verify, or a return address without a
 hint, gets an error page and no logout. Refresh-token families survive logout
 (that is what `offline_access` asks for); revoke them at `/revoke`.
+
+A logout at `/logout` also reaches every application that got tokens in that
+browser session and set `backchannelLogoutURI` (OpenID Connect Back-Channel
+Logout 1.0). portus-idp POSTs each one a `logout_token` (form-encoded), a JWT
+signed with the issuer's current key, `typ: logout+jwt`, carrying `iss`,
+`aud` (the client id), `iat`, `exp` (2 minutes), `jti`, `sub`, `sid` and
+`events: {"http://schemas.openid.net/event/backchannel-logout": {}}`, and
+no `nonce`. `sid` is the session's id as the ID tokens from that session
+carry it, so the application ends that session only. It is derived one way
+from the browser's session cookie and does not reveal it. Which applications
+to tell is kept in the store, so with several replicas the one handling the
+logout tells the applications whose logins went through the others.
+
+Delivery never holds up the logout. Tokens go on a queue of 1024 and out from
+portus-idp, 16 at a time, each POST bounded at 5 s, redirects not followed.
+No answer, a timeout or a 5xx is retried 3 times (after 0.5, 1 and 2 s); any
+other non-2xx answer is final. A full queue drops the token. A token still
+queued when the pod stops is lost, as Back-Channel Logout allows: the
+application's own session then ends when it expires. Each outcome is counted
+in `portus_idp_backchannel_logout_total`.
 
 With `upstream.oidc.logout: {type: EndSession}`, logging out here also ends
 the user's session at the upstream with OpenID RP-Initiated Logout: portus-idp
@@ -729,6 +754,7 @@ configuration, and only while its store answers) and `/metrics` on port 8081:
 | `portus_idp_refreshes_total{result}` | Refreshes: `ok`, `reused` (a rotated-away token came back: worth an alert), `upstream_refused`, `upstream_unavailable`, `denied` (groups) |
 | `portus_idp_revocations_total{kind}` | Tokens revoked at `/revoke`: `access_token`, `refresh_token` |
 | `portus_idp_logouts_total{result}` | Logouts: `ok`, `redirected`, `refused` |
+| `portus_idp_backchannel_logout_total{result}` | Logout tokens sent to applications: `ok`, `failed` (refused, or no answer after the retries), `dropped` (the queue was full) |
 | `portus_idp_consents_total{decision}` | Consent page answers: `allowed`, `denied` |
 | `portus_idp_agent_tokens_total{grant}` | Tokens without a browser: `client_credentials`, `token_exchange`, `id_jag` |
 

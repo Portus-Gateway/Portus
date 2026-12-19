@@ -18,6 +18,7 @@
 //!   with the same JSON, re-read every few seconds (local runs and tests).
 
 mod agents;
+mod backchannel;
 mod certs;
 mod cimd;
 mod config;
@@ -112,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             workload::Workloads::Off
         }
     };
-    let app = Arc::new(App::new(open_store().await?, upstream::Upstreams::new(http), workloads));
+    let app = Arc::new(App::new(open_store().await?, upstream::Upstreams::new(http), workloads, backchannel::Sender::start(backchannel::http_client()?)));
 
     match std::env::var("IDP_CONFIG_FILE").ok().filter(|v| !v.is_empty()) {
         Some(path) => {

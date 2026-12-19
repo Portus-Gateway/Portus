@@ -1,6 +1,7 @@
 """Writes the conformance suite's test configuration: the issuer, the three
 static clients (credentials from the Secrets the controller wrote) and the
-browser steps. Logins go straight through: the mock upstream signs in
+browser steps. An argument names another OIDCClient to be the main client
+(suite-bcl, for the Back-Channel Logout plan). Logins go straight through: the mock upstream signs in
 without a page, so the browser only waits for the suite's callback."""
 import base64
 import json
@@ -61,7 +62,7 @@ config = {
     "alias": "portus",
     "description": "Portus IdentityProvider",
     "server": {"discoveryUrl": f"{ISSUER}/.well-known/openid-configuration"},
-    "client": client("suite"),
+    "client": client(sys.argv[1] if len(sys.argv) > 1 else "suite"),
     "client2": client("suite2"),
     "client_secret_post": client("suite-post"),
     "browser": login + [logout_back],

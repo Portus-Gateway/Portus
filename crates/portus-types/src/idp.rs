@@ -203,6 +203,10 @@ pub struct Client {
     /// user. The client does not appear in the token's `act`.
     #[serde(default)]
     pub exchange_agents: Vec<String>,
+    /// Where portus-idp POSTs a logout token when a user who got tokens for
+    /// this client logs out (OpenID Connect Back-Channel Logout 1.0).
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
 }
 
 impl SigningKey {

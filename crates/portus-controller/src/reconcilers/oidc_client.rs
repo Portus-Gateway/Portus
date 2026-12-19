@@ -39,6 +39,7 @@ pub struct ValidClient {
     pub post_logout_redirect_uris: Vec<String>,
     /// `agent:<ns>/<name>` or `agent:<ns>/*`.
     pub exchange_agents: Vec<String>,
+    pub backchannel_logout_uri: Option<String>,
 }
 
 pub fn client_id(namespace: &str, name: &str) -> String {
@@ -77,6 +78,22 @@ pub fn valid_redirect_uri(uri: &str, public: bool) -> Result<(), String> {
     }
 }
 
+/// Where a logout token may be POSTed: an absolute https URI, or http to a
+/// Service inside the cluster (its traffic stays there). Never a fragment.
+fn valid_backchannel_logout_uri(uri: &str) -> Result<(), String> {
+    let u = reqwest::Url::parse(uri).map_err(|e| format!("{uri:?} is not an absolute URI ({e})"))?;
+    // The URL parser repairs `https:///x` into host `x`: refuse it instead.
+    let host = if uri.split_once("://").is_some_and(|(_, rest)| !rest.starts_with('/')) { u.host_str().unwrap_or_default() } else { "" };
+    if u.fragment().is_some() {
+        return Err(format!("{uri:?} has a fragment"));
+    }
+    match u.scheme() {
+        "https" if !host.is_empty() => Ok(()),
+        "http" if host.ends_with(".svc") || host.ends_with(".svc.cluster.local") => Ok(()),
+        _ => Err(format!("{uri:?} must be https, or http to a Service in the cluster (*.svc or *.svc.cluster.local)")),
+    }
+}
+
 pub fn validate(spec: &OIDCClientSpec, namespace: &str, name: &str) -> Result<ValidClient, String> {
     let public = match spec.client_type.as_deref().unwrap_or("Confidential") {
         "Confidential" => false,
@@ -91,6 +108,9 @@ pub fn validate(spec: &OIDCClientSpec, namespace: &str, name: &str) -> Result<Va
     }
     for uri in &spec.post_logout_redirect_uris {
         valid_redirect_uri(uri, public).map_err(|e| format!("postLogoutRedirectURIs: {e}"))?;
+    }
+    if let Some(uri) = &spec.backchannel_logout_uri {
+        valid_backchannel_logout_uri(uri).map_err(|e| format!("backchannelLogoutURI: {e}"))?;
     }
     if public && spec.require_pkce == Some(false) {
         return Err("a Public client must use PKCE: requirePKCE cannot be false".into());
@@ -126,6 +146,7 @@ pub fn validate(spec: &OIDCClientSpec, namespace: &str, name: &str) -> Result<Va
         secret_name: spec.secret_name.clone().unwrap_or_else(|| format!("{name}-oidc")),
         post_logout_redirect_uris: spec.post_logout_redirect_uris.clone(),
         exchange_agents,
+        backchannel_logout_uri: spec.backchannel_logout_uri.clone(),
     })
 }
 
@@ -251,6 +272,7 @@ pub async fn reconcile_oidc_client(c: Arc<OIDCClient>, ctx: Arc<ReconcileContext
                                             require_pkce: valid.require_pkce || valid.public,
                                             post_logout_redirect_uris: valid.post_logout_redirect_uris.clone(),
                                             exchange_agents: valid.exchange_agents.clone(),
+                                            backchannel_logout_uri: valid.backchannel_logout_uri.clone(),
                                         },
                                     },
                                 );
@@ -356,6 +378,18 @@ mod tests {
         assert_eq!(validate(&sp, "notes", "notes").unwrap().post_logout_redirect_uris, ["https://notes.example.com/bye"]);
         sp.post_logout_redirect_uris = vec!["http://notes.example.com/bye".into()];
         assert!(validate(&sp, "notes", "notes").unwrap_err().starts_with("postLogoutRedirectURIs:"));
+    }
+
+    #[test]
+    fn a_backchannel_logout_uri_is_https_or_http_to_an_in_cluster_service() {
+        let with = |uri: &str| validate(&OIDCClientSpec { backchannel_logout_uri: Some(uri.into()), ..spec() }, "n", "c").map(|v| v.backchannel_logout_uri);
+        assert_eq!(validate(&spec(), "n", "c").unwrap().backchannel_logout_uri, None, "off unless set");
+        for ok in ["https://notes.example.com/bcl?x=1", "http://notes.notes.svc/bcl", "http://notes.notes.svc.cluster.local:8080/bcl"] {
+            assert_eq!(with(ok).unwrap().as_deref(), Some(ok));
+        }
+        for bad in ["http://notes.example.com/bcl", "http://10.0.0.1/bcl", "http://svc/bcl", "http://notes.svc.example.com/bcl", "https://notes.example.com/bcl#f", "/bcl", "ftp://notes.notes.svc/bcl", "https:///bcl"] {
+            assert!(with(bad).unwrap_err().starts_with("backchannelLogoutURI:"), "{bad}");
+        }
     }
 
     #[test]
