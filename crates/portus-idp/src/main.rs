@@ -107,10 +107,10 @@ async fn watch_secret(app: Arc<App>, namespace: String, name: String) -> Result<
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     portus_types::panic::abort_on_uncaught_panic();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    portus_types::logging::init("info");
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let http = portus_types::jwks::client_builder().timeout(Duration::from_secs(10)).build()?;
+    let http = portus_types::https::client_builder().timeout(Duration::from_secs(10)).build()?;
     // Workload logins ask the API server (TokenReview); local runs have none.
     let workloads = match kube::Client::try_default().await {
         Ok(c) => workload::Workloads::Kube(c),

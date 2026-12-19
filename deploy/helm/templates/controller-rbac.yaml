@@ -67,6 +67,7 @@ rules:
       - jwtauthpolicies
       - extauthpolicies
       - requestfilters
+      - gatewayparameters
       - ipallowlistpolicies
       - requestbodysizelimitpolicies
       - healthcheckpolicies
@@ -101,7 +102,7 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:
       - httproutes
-    verbs: ["create", "patch"]
+    verbs: ["create", "patch", "delete"]
   # Services: port mapping and the provisioner's owned Services.
   - apiGroups: [""]
     resources:
@@ -111,15 +112,21 @@ rules:
   - apiGroups: ["apps"]
     resources:
       - deployments
-    verbs: ["list", "watch", "create", "patch"]
+    verbs: ["get", "list", "watch", "create", "patch"]
   - apiGroups: ["policy"]
     resources:
       - poddisruptionbudgets
     verbs: ["create", "patch"]
+  # Per-Gateway HPAs (GatewayParameters autoscaling): server-side apply, and
+  # delete when the Gateway leaves autoscaling.
+  - apiGroups: ["autoscaling"]
+    resources:
+      - horizontalpodautoscalers
+    verbs: ["create", "patch", "delete"]
   # Secrets: names watched cluster-wide (metadata only), data read only for the
-  # Secrets a Gateway, policy or Portus object references; written for the
-  # dataplanes' gRPC TLS copies, IdentityProvider keys and OIDCClient
-  # credentials.
+  # Secrets a Gateway, policy or Portus object references and the gRPC TLS
+  # source; written for the per-Gateway dataplane certificates, IdentityProvider
+  # keys and OIDCClient credentials.
   - apiGroups: [""]
     resources:
       - secrets
@@ -161,7 +168,8 @@ subjects:
     name: {{ include "portus-gateway.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
-# Role for leader election Lease (namespaced to controller's namespace)
+# Role for leader election: the Lease, and the leader label on the
+# controller's own pod (namespaced to the controller's namespace; patch only)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -174,6 +182,9 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

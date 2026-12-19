@@ -5,25 +5,25 @@ apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: github-mcp, namespace: agents}
 spec:
-  kind: mcp
+  type: mcp
   url: https://api.githubcopilot.com
   credential: {secretRef: {name: github-mcp-token}}
 ---
 apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: deepwiki, namespace: agents}
-spec: {kind: mcp, url: https://mcp.deepwiki.com}
+spec: {type: mcp, url: https://mcp.deepwiki.com}
 ---
 apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: aws-knowledge, namespace: agents}
-spec: {kind: mcp, url: https://knowledge-mcp.global.api.aws}
+spec: {type: mcp, url: https://knowledge-mcp.global.api.aws}
 ---
 apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: tools, namespace: agents}
 spec:
-  kind: mcp-federation
+  type: mcp-federation
   members:
   - {name: github, provider: github-mcp}          # /mcp
   - {name: wiki, provider: deepwiki}              # /mcp

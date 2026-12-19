@@ -43,10 +43,20 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.controller.logLevel }}
+            # Also passed to the dataplanes it provisions.
+            - name: LOG_FORMAT
+              value: {{ .Values.logFormat | quote }}
             - name: GATEWAY_CLASS_NAME
               value: {{ .Values.controller.gatewayClassName }}
             - name: CONTROLLER_NAME
               value: {{ .Values.controller.controllerName }}
+            # The leader labels its own pod; the controller Service selects the label.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: PORTUS_GRPC_PORT
+              value: {{ .Values.controller.grpcPort | quote }}
             # Per-Gateway dataplane provisioning template (see dataplane in values.yaml)
             - name: PORTUS_NAMESPACE
               valueFrom:
@@ -58,6 +68,11 @@ spec:
               value: {{ .Values.dataplane.image.pullPolicy | quote }}
             - name: PORTUS_DATAPLANE_REPLICAS
               value: {{ .Values.dataplane.replicasPerGateway | default 2 | quote }}
+            {{- if or (not (regexMatch "^[0-9]+$" (toString .Values.dataplane.drainDelaySeconds))) (gt (int64 .Values.dataplane.drainDelaySeconds) 300) }}
+            {{- fail (printf "dataplane.drainDelaySeconds must be a whole number of seconds from 0 to 300, got %v" .Values.dataplane.drainDelaySeconds) }}
+            {{- end }}
+            - name: PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS
+              value: {{ .Values.dataplane.drainDelaySeconds | toString | quote }}
             - name: PORTUS_DATAPLANE_SERVICE_TYPE
               value: {{ .Values.dataplane.service.type | default "LoadBalancer" | quote }}
             {{- if .Values.dataplane.service.annotations }}
@@ -66,11 +81,11 @@ spec:
             {{- end }}
             - name: PORTUS_CONTROLLER_ADDR
               value: {{ .Values.dataplane.controllerUrl | default (printf "%s.%s:%d" (include "portus-gateway.controllerServiceName" .) .Release.Namespace (.Values.controller.grpcPort | int)) | quote }}
-            {{- if .Values.grpcTls.enabled }}
-            # Copied into each Gateway's namespace for its dataplane pods.
+            # The CA each Gateway's dataplane certificate is issued from.
             - name: PORTUS_GRPC_TLS_SECRET
               value: {{ include "portus-gateway.grpcTlsSecretName" . | quote }}
-            {{- end }}
+            - name: PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS
+              value: {{ .Values.grpcTls.dataplaneCertValiditySeconds | int | quote }}
             - name: PORTUS_DATAPLANE_LOG_LEVEL
               value: {{ .Values.dataplane.logLevel | quote }}
             - name: PORTUS_DATAPLANE_ACCESS_LOG
@@ -111,14 +126,14 @@ spec:
               value: {{ .Values.dataplane.resources.requests.memory | quote }}
             - name: PORTUS_DATAPLANE_MEMORY_LIMIT
               value: {{ .Values.dataplane.resources.limits.memory | quote }}
-            {{- if .Values.grpcTls.enabled }}
+            - name: GRPC_MAX_HANDSHAKES_PER_ADDRESS
+              value: {{ .Values.grpcTls.maxHandshakesPerAddress | int | quote }}
             - name: GRPC_TLS_CERT
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY
               value: /etc/grpc-tls/tls.key
             - name: GRPC_TLS_CA
               value: /etc/grpc-tls/ca.crt
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -131,17 +146,47 @@ spec:
               port: health
             initialDelaySeconds: 10
             periodSeconds: 30
-          {{- if .Values.grpcTls.enabled }}
           volumeMounts:
             - name: grpc-tls
               mountPath: /etc/grpc-tls
               readOnly: true
-          {{- end }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
-      {{- if .Values.grpcTls.enabled }}
       volumes:
+        # The CA key is not mounted: the controller reads it through the API
+        # when it issues a dataplane certificate.
         - name: grpc-tls
           secret:
             secretName: {{ include "portus-gateway.grpcTlsSecretName" . }}
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+      {{- if gt (int .Values.controller.replicas) 1 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "portus-gateway.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: controller
       {{- end }}
+{{- if gt (int .Values.controller.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "portus-gateway.fullname" . }}-controller
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "portus-gateway.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+{{- end }}

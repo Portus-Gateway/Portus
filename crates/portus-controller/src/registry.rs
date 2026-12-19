@@ -11,7 +11,8 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -42,8 +43,8 @@ pub type Gone = Arc<dyn Fn(&ConfigStore, Option<&str>, &str) -> bool + Send + Sy
 /// A `watches` mapper that caches the watched object in the [`ConfigStore`]
 /// before naming the objects that depend on it.
 ///
-/// Dependents (a BackendTLSPolicy reading a CA ConfigMap, a Gateway reading a
-/// client-cert Secret) resolve their references from the store, and the
+/// Dependents (a BackendTLSPolicy or Gateway reading a CA ConfigMap) resolve
+/// their references from the store, and the
 /// controller that owns the cache runs on its own schedule. Without this the
 /// dependent reconcile can run first and see the previous contents; the
 /// conformance suite's "change the CA ConfigMap" step catches exactly that.
@@ -247,6 +248,105 @@ where
     })
 }
 
+/// API groups whose kinds come from CRDs a cluster may not have installed.
+pub const CRD_GROUPS: [&str; 3] = ["gateway.networking.k8s.io", "gateway.networking.x-k8s.io", "portus-gateway.dev"];
+
+/// (group, version, kind) as discovery reports it.
+type Gvk = (String, String, String);
+
+/// What the API server serves in [`CRD_GROUPS`], found by discovery at
+/// start. Unset when discovery failed: then every kind is assumed served and
+/// waited for, never assumed absent.
+static SERVED: OnceLock<HashSet<Gvk>> = OnceLock::new();
+
+/// Kinds started as listed-empty because their CRD was not installed.
+static ASSUMED_EMPTY: Mutex<Vec<Gvk>> = Mutex::new(Vec::new());
+
+/// How often the leader rediscovers to notice a CRD installed after start.
+pub const REDISCOVER_EVERY: Duration = Duration::from_secs(60);
+
+pub fn set_served(served: HashSet<Gvk>) {
+    if SERVED.set(served).is_err() {
+        log::warn!("served kinds already recorded; keeping the first discovery");
+    }
+}
+
+/// The served (group, version, kind) triples in [`CRD_GROUPS`].
+pub async fn discover(client: &kube::Client) -> Result<HashSet<Gvk>, kube::Error> {
+    let discovery = kube::discovery::Discovery::new(client.clone()).filter(&CRD_GROUPS).run().await?;
+    Ok(discovery
+        .groups()
+        .flat_map(|group| group.versions().flat_map(|v| group.versioned_resources(v)).collect::<Vec<_>>())
+        .map(|(ar, _)| (ar.group, ar.version, ar.kind))
+        .collect())
+}
+
+#[derive(Debug, PartialEq)]
+enum Serving {
+    Served,
+    /// No version of the kind is served: its CRD is not installed.
+    Absent,
+    /// The kind is served, but not at the version the controller reads.
+    OtherVersions(Vec<String>),
+}
+
+fn serving(group: &str, version: &str, kind: &str, served: Option<&HashSet<Gvk>>) -> Serving {
+    let Some(served) = served.filter(|_| CRD_GROUPS.contains(&group)) else {
+        return Serving::Served;
+    };
+    if served.contains(&(group.to_string(), version.to_string(), kind.to_string())) {
+        return Serving::Served;
+    }
+    let mut others: Vec<String> = served.iter().filter(|(g, _, k)| g == group && k == kind).map(|(_, v, _)| v.clone()).collect();
+    others.sort();
+    if others.is_empty() { Serving::Absent } else { Serving::OtherVersions(others) }
+}
+
+/// Kinds assumed empty that `served` now serves at some version.
+fn appeared(assumed_empty: &[Gvk], served: &HashSet<Gvk>) -> Vec<String> {
+    assumed_empty
+        .iter()
+        .filter(|(g, _, k)| served.iter().any(|(sg, _, sk)| sg == g && sk == k))
+        .map(|(g, _, k)| format!("{k} ({g})"))
+        .collect()
+}
+
+/// Resolves with the kinds whose CRD was installed after start, found by
+/// rediscovering every [`REDISCOVER_EVERY`]. A failed discovery is logged
+/// and retried at the next tick.
+pub async fn crds_installed_since_start(client: kube::Client) -> Vec<String> {
+    let mut tick = tokio::time::interval(REDISCOVER_EVERY);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        let empty = ASSUMED_EMPTY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if empty.is_empty() {
+            continue;
+        }
+        match discover(&client).await {
+            Ok(served) => {
+                let new = appeared(&empty, &served);
+                if !new.is_empty() {
+                    return new;
+                }
+            }
+            Err(e) => log::warn!("API rediscovery failed ({e}); retrying in {REDISCOVER_EVERY:?}"),
+        }
+    }
+}
+
+/// A store that has listed and holds nothing: what a kind whose CRD is not
+/// installed amounts to.
+fn listed_empty<K>() -> Store<K>
+where
+    K: Resource<DynamicType = ()> + Clone + 'static,
+{
+    let (reader, mut writer) = reflector::store::<K>();
+    writer.apply_watcher_event(&watcher::Event::Init);
+    writer.apply_watcher_event(&watcher::Event::InitDone);
+    reader
+}
+
 /// Run `ctrl` for `kind` with the shared policies and return its reflector
 /// store. `ctrl` arrives with its watches already attached; `gone` says how to
 /// evict a deleted object from the [`ConfigStore`] (None: nothing cached by
@@ -263,6 +363,22 @@ where
     R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
 {
+    let (group, version, kind_name) = (K::group(&()), K::version(&()), K::kind(&()));
+    match serving(&group, &version, &kind_name, SERVED.get()) {
+        Serving::Served => {}
+        Serving::Absent => {
+            log::warn!("{kind}: {group}/{version} is not served (its CRD is not installed); treating it as empty until it is");
+            ASSUMED_EMPTY.lock().unwrap_or_else(|e| e.into_inner()).push((group.to_string(), version.to_string(), kind_name.to_string()));
+            return listed_empty();
+        }
+        // Watched anyway: the watch fails and never lists, so the leader stays
+        // not Ready rather than dropping every object of this kind.
+        Serving::OtherVersions(others) => log::error!(
+            "{kind}: CRD {}.{group} serves {} but this controller needs {version}; install the CRD bundle that matches this release. The controller stays not Ready until then",
+            K::plural(&()),
+            others.join(", ")
+        ),
+    }
     let reader = ctrl.store();
 
     let timed = move |obj: Arc<K>, ctx: Arc<ReconcileContext>| {
@@ -331,6 +447,43 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gvks(list: &[(&str, &str, &str)]) -> HashSet<Gvk> {
+        list.iter().map(|(g, v, k)| (g.to_string(), v.to_string(), k.to_string())).collect()
+    }
+
+    #[test]
+    fn a_crd_kind_is_absent_only_when_no_version_of_it_is_served() {
+        let served = gvks(&[("gateway.networking.k8s.io", "v1", "HTTPRoute"), ("gateway.networking.k8s.io", "v1alpha3", "TLSRoute")]);
+        let other = |v: &[&str]| Serving::OtherVersions(v.iter().map(|s| s.to_string()).collect());
+        for (group, version, kind, want) in [
+            ("gateway.networking.k8s.io", "v1", "HTTPRoute", Serving::Served),
+            ("gateway.networking.k8s.io", "v1alpha2", "TCPRoute", Serving::Absent),
+            ("gateway.networking.k8s.io", "v1alpha2", "TLSRoute", other(&["v1alpha3"])),
+            ("gateway.networking.k8s.io", "v1beta1", "HTTPRoute", other(&["v1"])),
+            ("", "v1", "Secret", Serving::Served),
+            ("discovery.k8s.io", "v1", "EndpointSlice", Serving::Served),
+        ] {
+            assert_eq!(serving(group, version, kind, Some(&served)), want, "{group}/{version} {kind}");
+        }
+        assert_eq!(serving("portus-gateway.dev", "v1alpha1", "AIRoute", None), Serving::Served, "discovery failed: wait for it rather than assume it absent");
+    }
+
+    #[test]
+    fn a_kind_assumed_empty_appears_once_any_version_of_it_is_served() {
+        let empty = [("portus-gateway.dev".to_string(), "v1alpha1".to_string(), "AIRoute".to_string())];
+        assert!(appeared(&empty, &gvks(&[("gateway.networking.k8s.io", "v1", "HTTPRoute")])).is_empty());
+        assert!(appeared(&empty, &gvks(&[("portus-gateway.dev", "v1alpha1", "AIProvider")])).is_empty());
+        assert_eq!(appeared(&empty, &gvks(&[("portus-gateway.dev", "v1alpha1", "AIRoute")])), ["AIRoute (portus-gateway.dev)"]);
+        assert_eq!(appeared(&empty, &gvks(&[("portus-gateway.dev", "v1beta1", "AIRoute")])), ["AIRoute (portus-gateway.dev)"], "another version also ends the assumption; a restart reports the mismatch");
+    }
+
+    #[tokio::test]
+    async fn an_unserved_kind_is_listed_and_empty() {
+        let store = listed_empty::<k8s_openapi::api::core::v1::Secret>();
+        tokio::time::timeout(Duration::from_secs(1), store.wait_until_ready()).await.expect("listed").expect("writer kept");
+        assert!(store.state().is_empty());
+    }
 
     fn gateway(generation: i64, programmed: &str) -> crate::gateway_types::Gateway {
         use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -442,7 +595,7 @@ mod tests {
                 Ok(())
             },
             move |cm: &ConfigMap| {
-                let key = NamespacedName { namespace: "ns".into(), name: "ca".into() };
+                let key = crate::store::NamespacedName { namespace: "ns".into(), name: "ca".into() };
                 let cached = seen_by_dependents.config_maps.get(&key).expect("cached before fan-out");
                 assert_eq!(cached.data.get("ca.crt").map(String::as_str), Some("NEW"));
                 assert_eq!(cm.metadata.name.as_deref(), Some("ca"));

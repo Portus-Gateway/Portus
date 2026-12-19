@@ -564,7 +564,7 @@ async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<SyncAsk>
             fail_open: ask.counter.fail_open,
             subject_limit: ask.counter.budget.load(Ordering::Relaxed),
         };
-        match c.sync(request).await {
+        match c.sync(super::ledger::with_grant(request)).await {
             Ok(resp) => {
                 let s = resp.into_inner();
                 ask.counter.apply_sync(s.spent_total, s.window_end_unix_micros, delta);

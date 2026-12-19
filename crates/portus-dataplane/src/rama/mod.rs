@@ -4,6 +4,7 @@
 
 mod body;
 mod client;
+pub mod drain;
 mod federation;
 mod usage;
 mod health;
@@ -33,6 +34,7 @@ use portus_dataplane_core::bootstrap::{fatal, Bootstrap};
 use portus_dataplane_core::h2::{H2_CONNECTION_WINDOW, H2_STREAM_WINDOW};
 use portus_dataplane_core::runtime::worker_threads;
 
+use self::drain::{graceful_shutdown, DrainSettings};
 use self::health::{HealthService, MetricsService};
 use self::proxy::ProxyService;
 use self::tls::PortTlsAcceptor;
@@ -183,8 +185,8 @@ impl Drop for CatchBody {
     }
 }
 
-/// Serve forever on Rama.
-pub fn run(boot: Bootstrap) -> ! {
+/// Serve on Rama until SIGTERM/SIGINT, then drain as `drain` says and exit.
+pub fn run(boot: Bootstrap, drain: DrainSettings) -> ! {
     let threads = worker_threads();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
@@ -194,13 +196,14 @@ pub fn run(boot: Bootstrap) -> ! {
     info!("rama: {threads} worker threads");
 
     let exit_code = runtime.block_on(async move {
-        let Bootstrap { snapshot, readiness, metrics, outliers, tls, http_handoff, https_handoff, .. } = boot;
-        // SIGTERM/SIGINT: stop accepting, let requests in flight finish, then
-        // exit. The graceful executor and every task it spawns hold the
-        // shutdown guard, so only the accept loops and the connections they
-        // hand out may use it; the upstream client, health, metrics and this
-        // scope run without one or the drain would never complete.
-        let shutdown = rama::graceful::Shutdown::default();
+        let Bootstrap { snapshot, readiness, metrics, outliers, tls, http_handoff, https_handoff, l4_drain, refused, .. } = boot;
+        // The graceful executor and every task it spawns hold the shutdown
+        // guard, so only the hand-off loops and the connections they serve
+        // may use it; the upstream client, health, metrics and this scope run
+        // without one or the drain would never complete.
+        let refusal = Arc::new(std::sync::OnceLock::new());
+        let signal = drain::stop_signal(rama::graceful::default_signal(), refused, refusal.clone());
+        let shutdown = graceful_shutdown(signal, drain.delay, readiness.clone(), l4_drain);
         let exec = Executor::graceful(shutdown.guard());
         let plain = Executor::default();
         // Usage records for AI routes go to the ledger when one is configured.
@@ -213,15 +216,16 @@ pub fn run(boot: Bootstrap) -> ! {
         let http = proxy_server(exec.clone(), proxy.clone());
         let https = PortTlsAcceptor::new(Arc::new(tls), proxy_server(exec.clone(), proxy));
 
-        exec.spawn_task(serve::handoff_loop(http_handoff, http, exec.clone(), shutdown.guard()));
-        exec.spawn_task(serve::handoff_loop(https_handoff, https, exec.clone(), shutdown.guard()));
+        exec.spawn_task(serve::handoff_loop(http_handoff, http, exec.clone()));
+        exec.spawn_task(serve::handoff_loop(https_handoff, https, exec.clone()));
         drop(exec);
         info!("rama: HTTP and HTTPS proxies accepting connections handed off by the listener manager");
 
         // Health and metrics on their own ports, bound here like every stack.
         // They answer until the process exits; readiness flips to false the
         // moment the drain starts so the Service stops sending new connections.
-        for (addr, what) in [("0.0.0.0:8081", "health"), ("0.0.0.0:9090", "metrics")] {
+        for (port, what) in [(portus_types::DATAPLANE_HEALTH_PORT, "health"), (portus_types::DATAPLANE_METRICS_PORT, "metrics")] {
+            let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
             let listener = TcpListener::bind_address(addr, plain.clone())
                 .await
                 .unwrap_or_else(|e| fatal(&format!("rama: bind {what} on {addr}: {e}")));
@@ -237,28 +241,16 @@ pub fn run(boot: Bootstrap) -> ! {
             }
             info!("rama: {what} on {addr}");
         }
-        let draining = shutdown.guard_weak();
-        plain.spawn_task(async move {
-            draining.cancelled().await;
-            readiness.start_draining();
-        });
-
-        // The pod's terminationGracePeriodSeconds must exceed this.
-        let drain = std::env::var("PORTUS_DRAIN_SECONDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DRAIN_SECONDS);
-        match shutdown.shutdown_with_limit(std::time::Duration::from_secs(drain)).await {
+        match shutdown.shutdown_with_limit(drain.drain).await {
             Ok(elapsed) => {
                 info!("rama: drained in {elapsed:?}, exiting");
-                0
+                i32::from(refusal.get().is_some())
             }
             Err(e) => {
-                error!("rama: drain did not finish within {drain}s ({e}); exiting with requests in flight");
+                error!("rama: drain did not finish within {:?} ({e}); exiting with requests or sessions in flight", drain.drain);
                 1
             }
         }
     });
     std::process::exit(exit_code)
 }
-
-/// Seconds to wait for in-flight requests after SIGTERM; LLM responses can
-/// stream for a while. Override with `PORTUS_DRAIN_SECONDS`.
-const DRAIN_SECONDS: u64 = 25;

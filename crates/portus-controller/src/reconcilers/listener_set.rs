@@ -152,6 +152,7 @@ pub fn evaluate_listener_set(
 
     for l in &ls.spec.listeners {
         let protocol_supported = matches!(l.protocol.as_str(), "HTTP" | "HTTPS" | "TLS" | "TCP");
+        let port_reserved = super::provisioner::is_reserved_port(l.port);
         let hostname_key = l.hostname.clone().unwrap_or_default();
         let hostname_conflicted = hostname_claims.contains(&(l.port, hostname_key.clone()));
         let protocol_conflicted = protocol_claims
@@ -201,7 +202,7 @@ pub fn evaluate_listener_set(
         // Supported route kinds for this listener based on protocol. If
         // `allowedRoutes.kinds` is specified, intersect with protocol-allowed
         // kinds; any unsupported kind triggers `InvalidRouteKinds`.
-        let default_kinds: Vec<(&str, &str)> = if !protocol_supported {
+        let default_kinds: Vec<(&str, &str)> = if !protocol_supported || port_reserved {
             vec![]
         } else {
             match l.protocol.as_str() {
@@ -347,7 +348,7 @@ pub fn evaluate_listener_set(
         // is rejected rather than served unfiltered.
         let has_filters = l.filters.as_ref().is_some_and(|f| !f.requests.is_empty());
         let l_accepted =
-            attach_allowed && protocol_supported && !has_filters && !conflicted && resolved_refs && !no_valid_ca;
+            attach_allowed && protocol_supported && !port_reserved && !has_filters && !conflicted && resolved_refs && !no_valid_ca;
         let l_programmed = l_accepted;
 
         listener_states.push(ListenerState {
@@ -365,12 +366,19 @@ pub fn evaluate_listener_set(
         });
 
         // Accepted/reason depends on what went wrong (priority: NotAllowed >
-        // UnsupportedProtocol > HostnameConflict / ProtocolConflict >
+        // UnsupportedProtocol > PortUnavailable > HostnameConflict / ProtocolConflict >
         // InvalidRouteKinds / RefNotPermitted > Accepted).
+        let reserved_msg = format!(
+            "Port is reserved for the dataplane's health ({}) and metrics ({}) servers; use another port",
+            portus_types::DATAPLANE_HEALTH_PORT,
+            portus_types::DATAPLANE_METRICS_PORT
+        );
         let (accept_reason, accept_msg): (&str, &str) = if !attach_allowed {
             ("NotAllowed", "ListenerSet not allowed on parent Gateway")
         } else if !protocol_supported {
             ("UnsupportedProtocol", "Protocol not supported")
+        } else if port_reserved {
+            ("PortUnavailable", reserved_msg.as_str())
         } else if has_filters {
             ("UnsupportedValue", "filters.requests: listener filters are not supported on ListenerSet listeners yet")
         } else if hostname_conflicted {
@@ -889,6 +897,23 @@ mod tests {
         let accepted = conds.iter().find(|c| c.type_ == "Accepted").unwrap();
         assert_eq!((accepted.status.as_str(), accepted.reason.as_str()), ("False", "UnsupportedValue"));
         assert!(accepted.message.starts_with("filters.requests"), "{}", accepted.message);
+    }
+
+    #[test]
+    fn listener_set_listener_on_a_reserved_dataplane_port_is_port_unavailable() {
+        let store = ConfigStore::new();
+        let parent = NamespacedName { namespace: "infra".to_string(), name: "gw".to_string() };
+        store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
+        for (port, accepted, reason) in [(8081, false, "PortUnavailable"), (9090, false, "PortUnavailable"), (8080, true, "Accepted")] {
+            let listener = Listener { name: "http".to_string(), port, protocol: "HTTP".to_string(), ..Default::default() };
+            let (state, _top, per_listener) = evaluate_listener_set(&ls_with_listener("infra", "ls", &parent, listener), &store, &empty());
+            let (_, conds, kinds) = &per_listener[0];
+            let c = |t: &str| conds.iter().find(|c| c.type_ == t).unwrap();
+            assert_eq!((state.listeners[0].accepted, c("Accepted").reason.as_str()), (accepted, reason), "{port}");
+            let programmed = if accepted { "True/Programmed".to_string() } else { format!("False/{reason}") };
+            assert_eq!(format!("{}/{}", c("Programmed").status, c("Programmed").reason), programmed, "{port}");
+            assert_eq!(kinds.is_empty(), !accepted, "{port}");
+        }
     }
 
     #[test]

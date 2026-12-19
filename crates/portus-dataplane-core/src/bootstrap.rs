@@ -15,7 +15,7 @@ use log::{error, info, warn};
 use rustls::ServerConfig;
 
 use crate::config_receiver::{config_stream_loop, ProxyState, TlsCertSlot};
-use crate::l4_proxy::{self, Handoffs, L4Config, L4ConfigSlot};
+use crate::l4_proxy::{self, Handoffs, L4Config, L4ConfigSlot, L4Drain};
 use crate::metrics::ProxyMetrics;
 use crate::outlier::{OutlierConfig, Outliers};
 use crate::readiness::Readiness;
@@ -59,6 +59,11 @@ pub struct Bootstrap {
     pub http_handoff: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
     /// HTTPS connections the SNI mux decided to terminate here.
     pub https_handoff: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
+    /// Stops the listener manager and tracks its L4 sessions on shutdown.
+    pub l4_drain: L4Drain,
+    /// Why the controller refused this data plane, once it does; the stack
+    /// drains and exits 1. Never fires in standalone mode.
+    pub refused: tokio::sync::oneshot::Receiver<String>,
 }
 
 /// Read the environment, load the first config and start the background
@@ -93,6 +98,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         health_check_min_interval: health_check_min_interval.clone(),
     });
 
+    let (refused_tx, mut refused) = tokio::sync::oneshot::channel::<String>();
     let standalone_config = std::env::var("PORTUS_CONFIG_FILE").ok();
     if let Some(config_path) = &standalone_config {
         info!("standalone mode: loading config from {}", config_path);
@@ -107,11 +113,12 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
             let metrics = metrics.clone();
             let addr = controller_addr.clone();
             std::thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
+                let reason = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("config receiver runtime")
-                    .block_on(config_stream_loop(addr, state, readiness, metrics));
+                    .block_on(config_stream_loop(addr, state, readiness, metrics, crate::config_cache::path_from_env()));
+                let _ = refused_tx.send(reason);
             })
         };
 
@@ -129,7 +136,8 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
                 ));
             }
             if config_handle.is_finished() {
-                return Err("gRPC config receiver thread died before first config".to_string());
+                // Nothing served yet and never Ready: no drain to run.
+                return Err(refused.try_recv().unwrap_or_else(|_| "gRPC config receiver thread died before first config".to_string()));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -165,16 +173,18 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
     // original socket, so the stack sees the real client address and port.
     let (http_tx, http_handoff) = tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
     let (https_tx, https_handoff) = tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
+    let l4_drain = L4Drain::default();
     {
         let l4_cfg = l4_config.clone();
         let l4_lbs = lbs.clone();
+        let drain = l4_drain.clone();
         let handoffs = Handoffs { http: http_tx, https: https_tx };
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("listener manager runtime")
-                .block_on(l4_proxy::run_l4_proxy(l4_cfg, l4_lbs, handoffs));
+                .block_on(l4_proxy::run_l4_proxy(l4_cfg, l4_lbs, handoffs, drain));
         });
     }
 
@@ -193,6 +203,8 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         tls,
         http_handoff,
         https_handoff,
+        l4_drain,
+        refused,
     })
 }
 

@@ -59,6 +59,9 @@ pub trait Cached:
     /// Called after `key`'s cached data was dropped (deleted, or nothing
     /// references it any more): state built from it must stop being used.
     fn forgotten(_store: &ConfigStore, _key: &NamespacedName) {}
+    /// Called after `key`'s cached data was written with new content or
+    /// dropped, once the store holds the result.
+    fn changed(_store: &ConfigStore, _key: &NamespacedName) {}
 }
 
 /// Every object of a kind that Portus references. Evaluated once per batch of
@@ -141,10 +144,11 @@ async fn ensure_with<K: Cached>(
     // that lock (`watch_writes`), so either this sees the record or the
     // watch's own write lands after this one and replaces it.
     if let dashmap::Entry::Vacant(slot) = K::cache(store).entry(key.clone()) {
-        let raced = store.wanted_data.get(&(K::KIND, key)).and_then(|w| w.watch_wrote).is_some_and(|at| at >= asked);
+        let raced = store.wanted_data.get(&(K::KIND, key.clone())).and_then(|w| w.watch_wrote).is_some_and(|at| at >= asked);
         if !raced {
             slot.insert(obj.data());
             store.notify_change();
+            K::changed(store, &key);
         }
     }
     Ok(())
@@ -205,6 +209,7 @@ fn gone<K: Cached>(store: &ConfigStore, key: &NamespacedName) -> bool {
     let removed = store.remove_and_notify(K::cache(store), key).is_some();
     if removed {
         K::forgotten(store, key);
+        K::changed(store, key);
     }
     removed
 }
@@ -232,7 +237,11 @@ where
             Ok(Some(obj)) => {
                 store.fetch_retries.remove(&(K::KIND, key.clone()));
                 watch_writes::<K>(store, &key);
-                store.insert_and_notify(K::cache(store), key, obj.data()).then_some(obj)
+                let written = store.insert_and_notify(K::cache(store), key.clone(), obj.data());
+                if written {
+                    K::changed(store, &key);
+                }
+                written.then_some(obj)
             }
             Ok(None) => {
                 gone::<K>(store, &key);
@@ -445,6 +454,7 @@ fn drop_if_stale<K: Cached>(store: &ConfigStore, refs: &HashSet<NamespacedName>,
     if dropped {
         log::info!("dropped the data of {} {key}: nothing references it", K::KIND);
         K::forgotten(store, key);
+        K::changed(store, key);
     }
     dropped
 }
@@ -607,7 +617,7 @@ pub async fn ensure_all<K: Cached>(client: &kube::Client, store: &ConfigStore, k
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{BasicAuthPolicyState, PolicyTargetKey};
+    use crate::store::{BasicAuthPolicyState, Event, PolicyTargetKey};
     use k8s_openapi::api::core::v1::Secret;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -678,6 +688,31 @@ mod tests {
 
     fn retry_of(store: &ConfigStore, name: &str) -> Option<FetchRetry> {
         store.fetch_retries.get(&("Secret", key("ns", name))).map(|r| *r)
+    }
+
+    /// S-2 on the cache: the Gateways and auth policies naming a Secret
+    /// re-run when its cached copy appears (watch or `ensure`), changes or
+    /// goes, and not for a fetch that changes nothing.
+    #[tokio::test]
+    async fn a_secret_change_publishes_one_event() {
+        let store = ConfigStore::new();
+        let mut events = store.events.subscribe();
+        let published = Event::Secret(key("ns", "s"));
+        reference(&store, "s");
+        let cluster = Cluster::new(vec![secret("s", "v1")]);
+        event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
+        assert_eq!(events.try_recv().ok(), Some(published.clone()), "appeared");
+        event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
+        assert!(events.try_recv().is_err(), "same data: nothing published");
+        *cluster.objects.lock().expect("lock") = vec![secret("s", "v2")];
+        event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
+        assert_eq!(events.try_recv().ok(), Some(published.clone()), "changed");
+        event(&store, watcher::Event::Delete(meta::<Secret>("s")), &cluster).await;
+        assert_eq!(events.try_recv().ok(), Some(published.clone()), "deleted");
+        event(&store, watcher::Event::Delete(meta::<Secret>("s")), &cluster).await;
+        assert!(events.try_recv().is_err(), "nothing cached, nothing published");
+        ensure_with(&store, "ns", "s", std::future::ready(Ok(Some(secret("s", "v3"))))).await.expect("fetched");
+        assert_eq!(events.try_recv().ok(), Some(published), "fetched by a reconcile");
     }
 
     /// R-21: which watch events fetch, write the store (wake the compiler) and
@@ -1074,7 +1109,7 @@ mod tests {
     #[test]
     fn only_gateways_of_owned_classes_reference() {
         let store = ConfigStore::new();
-        store.gateway_classes.insert("portus".into(), crate::store::GatewayClassState { accepted: true, generation: 1 });
+        store.gateway_classes.insert("portus".into(), crate::store::GatewayClassState { accepted: true, generation: 1, parameters: None });
         let gateways = [Arc::new(gateway("portus")), Arc::new(gateway("other"))];
         let (secrets, config_maps) = owned_gateway_refs(&store, &gateways[1..]);
         assert!(secrets.is_empty() && config_maps.is_empty(), "other class");

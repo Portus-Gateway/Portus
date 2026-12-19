@@ -145,6 +145,8 @@ A request arrives at the Rama HTTP service on the original client socket (the li
 
 Once a `HostRoutes` is found, `match_request` does multi-dimensional matching: path (exact > prefix longest-first > regex), then method, headers, and query parameters — all with AND logic per the Gateway API spec. The first matching `PathRoute` wins.
 
+A host with 16 or more prefix and regex rules finds its candidates through an index: prefix rules by the request path's segment boundaries, and regex rules that start with `^` and a literal (`^/v1/models/[a-z]+`) by that literal. Any other regex, unanchored or starting with a class or group, is tried in order on every request that reaches it, so anchor path regexes with `^` and a literal on hosts with many rules. Precedence is the same either way.
+
 ## Controller Architecture
 
 ### Three Isolated Runtimes

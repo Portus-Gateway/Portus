@@ -1,10 +1,12 @@
 //! Secrets: the controller caches the data of the Secrets a Gateway
 //! (certificateRefs, backend client certificate), BasicAuthPolicy,
 //! APIKeyAuthPolicy or AIProvider references, and of the gRPC TLS Secret the
-//! provisioner copies. The watch and the cache are [`super::referenced`].
+//! data plane certificates are issued from. The watch and the cache are
+//! [`super::referenced`]. Every change to the cached copy publishes
+//! `Event::Secret`: the Gateways and auth policies naming the Secret re-run.
 
 use super::referenced::Cached;
-use crate::store::{ConfigStore, NamespacedName, SecretState};
+use crate::store::{ConfigStore, Event, NamespacedName, SecretState};
 use dashmap::DashMap;
 use k8s_openapi::api::core::v1::Secret;
 
@@ -26,6 +28,10 @@ impl Cached for Secret {
             .collect();
         data.extend(self.string_data.iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
         SecretState { data }
+    }
+
+    fn changed(store: &ConfigStore, key: &NamespacedName) {
+        store.publish(Event::Secret(key.clone()));
     }
 }
 
