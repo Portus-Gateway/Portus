@@ -563,9 +563,9 @@ mod tests {
         let iss = "https://dex.example.com";
         let set = Jwks::from_entries([(iss, jwks.as_str())]);
         let any = JwtPolicy { tools_claim: None, tools_any: true, ..policy() };
-        let user = serde_json::json!({"iss":iss,"sub":"u-1","exp":now()+60});
-        let delegated = serde_json::json!({"iss":iss,"sub":"u-1","exp":now()+60,"act":{"sub":"agent:apps/helper"}});
-        let own = serde_json::json!({"iss":iss,"sub":"agent:apps/helper","exp":now()+60});
+        let user = serde_json::json!({"iss":iss,"aud":"portus","sub":"u-1","exp":now()+60});
+        let delegated = serde_json::json!({"iss":iss,"aud":"portus","sub":"u-1","exp":now()+60,"act":{"sub":"agent:apps/helper"}});
+        let own = serde_json::json!({"iss":iss,"aud":"portus","sub":"agent:apps/helper","exp":now()+60});
         let ok = Ok(());
         let no = Err(Refusal::ToolNotAllowed);
         // (claims, agent_tools claim, tool, verdict)

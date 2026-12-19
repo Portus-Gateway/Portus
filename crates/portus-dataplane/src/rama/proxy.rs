@@ -1473,7 +1473,7 @@ mod tests {
                         name: "apps/fed".into(),
                         members: vec![portus_types::McpMember { name: "a".into(), service_name: "tools".into(), port, host: "tools".into(), path: "/mcp".into(), ..Default::default() }],
                     }],
-                    issuer_keys: vec![IssuerKeys { issuer: ISSUER.into(), jwks_json: jwks, ..Default::default() }],
+                    issuer_keys: vec![IssuerKeys { issuer: ISSUER.into(), key_set: ISSUER.into(), jwks_json: jwks, ..Default::default() }],
                     ..Default::default()
                 },
                 &gate.state,
@@ -1521,7 +1521,7 @@ mod tests {
                         })
                         .collect(),
                     backends: vec![BackendGroup { service_name: "tools".into(), port, endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port }], health_check: None, backend_tls: None }],
-                    issuer_keys: vec![IssuerKeys { issuer: ISSUER.into(), jwks_json: jwks, ..Default::default() }],
+                    issuer_keys: vec![IssuerKeys { issuer: ISSUER.into(), key_set: ISSUER.into(), jwks_json: jwks, ..Default::default() }],
                     ..Default::default()
                 },
                 &gate.state,
@@ -1533,7 +1533,7 @@ mod tests {
             gate.proxy.ledger.as_ref().expect("ledger").keys.store(Arc::new(KeySet::from_snapshot(&KeySnapshot { version: 1, keys: vec![entry], ..Default::default() })));
 
             let claims = |extra: serde_json::Value| {
-                let mut c = serde_json::json!({"iss": ISSUER, "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": "openid echo", "tools": ["echo"]});
+                let mut c = serde_json::json!({"iss": ISSUER, "aud": "https://tools.example.com", "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": "openid echo", "tools": ["echo"]});
                 c.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
                 sign(&key, &c)
             };
