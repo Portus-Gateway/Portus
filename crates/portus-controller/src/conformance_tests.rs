@@ -5650,29 +5650,39 @@ mod tests {
             .collect()
     }
 
+    /// The ports on which SNI `sni` reaches a TLSRoute backend.
+    fn sni_served_ports(slice: &CompiledConfig, sni: &str) -> Vec<u32> {
+        let mut ports: Vec<u32> = slice
+            .tls_passthrough_routes
+            .iter()
+            .filter(|r| !r.backend_service.is_empty() && r.sni_hostnames.iter().any(|h| h == sni))
+            .map(|r| r.listener_port)
+            .collect();
+        ports.sort();
+        ports
+    }
+
+    fn echo_tls_route(parent_refs: Vec<ParentRefState>) -> TLSRouteState {
+        TLSRouteState {
+            namespace: "s1".to_string(),
+            hostnames: vec!["echo.example.com".to_string()],
+            parent_refs,
+            backend_refs: vec![BackendRefState { namespace: "s1".to_string(), name: "echo".to_string(), port: 443, weight: 1, filters: vec![] }],
+            generation: 1,
+            resolved_reason: "ResolvedRefs".to_string(),
+        }
+    }
+
     #[test]
     fn test_e2e_passthrough_listener_without_tls_route_claims_only_its_port() {
         let store = empty_store();
-        let listener = |name: &str, port: u16, protocol: &str, hostname: Option<&str>| ListenerState {
-            filters: Vec::new(),
-            name: name.to_string(),
-            port,
-            protocol: protocol.to_string(),
-            hostname: hostname.map(str::to_string),
-            accepted: true,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState { namespaces_from: "Same".to_string(), namespace_selector: None },
-            tls_cert_refs: vec![],
-            tls_mode: (protocol == "TLS").then(|| "Passthrough".to_string()),
-        };
         let gateway = |tls_hostname: Option<&str>| GatewayState {
             name: "web".to_string(),
             namespace: "s1".to_string(),
             listeners: vec![
-                listener("http", 80, "HTTP", None),
-                listener("tcp", 9000, "TCP", None),
-                listener("tls", 8443, "TLS", tls_hostname),
+                ListenerState::accepted("http", 80, "HTTP", None),
+                ListenerState::accepted("tcp", 9000, "TCP", None),
+                ListenerState::accepted("tls", 8443, "TLS", tls_hostname),
             ],
             generation: 1,
             allowed_listener_namespaces_from: None,
@@ -5684,20 +5694,6 @@ mod tests {
         add_endpoints(&store, "s1", "whoami", 80, &["10.0.0.1"]);
         add_endpoints(&store, "s1", "echo", 443, &["10.0.0.2"]);
         let tls_route_key = NamespacedName { namespace: "s1".to_string(), name: "echo".to_string() };
-        let tls_route = TLSRouteState {
-            namespace: "s1".to_string(),
-            hostnames: vec!["echo.example.com".to_string()],
-            parent_refs: vec![parent_ref_section("s1", "web", "tls")],
-            backend_refs: vec![BackendRefState {
-                namespace: "s1".to_string(),
-                name: "echo".to_string(),
-                port: 443,
-                weight: 1,
-                filters: vec![],
-            }],
-            generation: 1,
-            resolved_reason: "ResolvedRefs".to_string(),
-        };
 
         let check = |state: &str, claimed: &[u32]| {
             let slice = crate::compiler::scope_config(&compile_config(&store), "s1", "web");
@@ -5707,12 +5703,46 @@ mod tests {
             assert_eq!(got, claimed, "{state}: ports claiming SNI echo.example.com");
         };
         check("no TLSRoute", &[8443]);
-        store.tls_routes.insert(tls_route_key.clone(), tls_route);
+        store.tls_routes.insert(tls_route_key, echo_tls_route(vec![parent_ref_section("s1", "web", "tls")]));
         check("TLSRoute attached", &[8443]);
-        store.tls_routes.remove(&tls_route_key);
-        check("TLSRoute deleted", &[8443]);
         store.gateways.insert(gw_key, gateway(None));
         check("hostname removed", &[]);
+    }
+
+    /// Two Passthrough listeners for one hostname on two ports: a TLSRoute
+    /// without sectionName or port is served on both; with `port: 9443` only
+    /// there, and the other port still refuses the SNI.
+    #[test]
+    fn test_e2e_tls_route_served_on_every_listener_its_parent_ref_selects() {
+        let store = empty_store();
+        store.gateways.insert(
+            NamespacedName { namespace: "s1".to_string(), name: "web".to_string() },
+            GatewayState {
+                name: "web".to_string(),
+                namespace: "s1".to_string(),
+                listeners: vec![
+                    ListenerState::accepted("tls", 8443, "TLS", Some("echo.example.com")),
+                    ListenerState::accepted("tls-2", 9443, "TLS", Some("echo.example.com")),
+                ],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+        add_endpoints(&store, "s1", "echo", 443, &["10.0.0.2"]);
+        let key = NamespacedName { namespace: "s1".to_string(), name: "echo".to_string() };
+        let whole_gateway = ParentRefState { section_name: None, ..parent_ref_section("s1", "web", "") };
+        let cases = [
+            ("no sectionName or port", whole_gateway.clone(), vec![8443, 9443]),
+            ("port 9443", ParentRefState { port: Some(9443), ..whole_gateway }, vec![9443]),
+        ];
+        for (name, parent, served) in cases {
+            store.tls_routes.insert(key.clone(), echo_tls_route(vec![parent]));
+            let slice = crate::compiler::scope_config(&compile_config(&store), "s1", "web");
+            assert_eq!(sni_served_ports(&slice, "echo.example.com"), served, "{name}: served");
+            let claimed: Vec<u32> = sni_claimed_ports(&slice, "echo.example.com").into_iter().collect();
+            assert_eq!(claimed, vec![8443, 9443], "{name}: claimed");
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -9,8 +9,8 @@ use super::{hostname_matches, is_reference_allowed, ReconcileContext, ReconcileE
 use crate::gateway_types::{TLSRoute, ParentReference};
 use crate::reconcilers::http_route::namespace_allowed;
 use crate::status;
-use crate::store::{RouteKind, ParentKind, 
-    BackendRefState, ConfigStore, NamespacedName, ParentRefState, TLSRouteState,
+use crate::store::{RouteKind, ParentKind,
+    BackendRefState, ConfigStore, ListenerState, NamespacedName, ParentRefState, TLSRouteState,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
@@ -22,11 +22,13 @@ use std::sync::Arc;
 // Reconciler functions
 // ---------------------------------------------------------------------------
 
-/// Validate parentRef bindings against Gateway listeners for TLS protocol.
+/// Validate parentRef bindings against Gateway and ListenerSet listeners for
+/// TLS protocol.
 ///
 /// For each parentRef, checks:
-/// - Gateway exists in store
+/// - the Gateway, or an accepted ListenerSet, exists in the store
 /// - sectionName matches a listener (if specified)
+/// - port matches a listener (if specified)
 /// - Listener protocol is "TLS"
 /// - Listener hostname is compatible with route hostnames
 fn bind_to_parents_tls(
@@ -42,64 +44,66 @@ fn bind_to_parents_tls(
             .group
             .as_deref()
             .unwrap_or("gateway.networking.k8s.io");
-        let kind = pref.kind.as_deref().unwrap_or("Gateway");
-        if group != "gateway.networking.k8s.io" || kind != "Gateway" {
+        let parent_kind = match pref.kind.as_deref().unwrap_or("Gateway") {
+            "Gateway" => ParentKind::Gateway,
+            "ListenerSet" => ParentKind::ListenerSet,
+            _ => continue,
+        };
+        if group != "gateway.networking.k8s.io" {
             continue;
         }
 
-        let gw_namespace = pref.namespace.as_deref().unwrap_or(route_namespace);
-        let gw_name = &pref.name;
+        let parent_namespace = pref.namespace.as_deref().unwrap_or(route_namespace);
         let key = NamespacedName {
-            namespace: gw_namespace.to_string(),
-            name: gw_name.to_string(),
+            namespace: parent_namespace.to_string(),
+            name: pref.name.clone(),
+        };
+        let state = |accepted: bool, resolved_refs: bool, reject_reason: Option<String>| ParentRefState {
+            parent_kind,
+            gateway_namespace: parent_namespace.to_string(),
+            gateway_name: pref.name.clone(),
+            section_name: pref.section_name.clone(),
+            port: pref.port,
+            accepted,
+            resolved_refs,
+            reject_reason,
         };
 
-        let gw = match store.gateways.get(&key) {
-            Some(gw) => gw.clone(),
-            None => {
-                results.push(ParentRefState {
-                    parent_kind: ParentKind::Gateway,
-                    gateway_namespace: gw_namespace.to_string(),
-                    gateway_name: gw_name.to_string(),
-                    section_name: pref.section_name.clone(),
-                    port: pref.port,
-                    accepted: false,
-                    resolved_refs: false,
-                    reject_reason: Some("NoMatchingParent".to_string()),
-                });
-                continue;
-            }
+        // The parent's listeners, and the namespace `allowedRoutes: Same`
+        // means for them (a ListenerSet's own, not its Gateway's).
+        let parent = match parent_kind {
+            ParentKind::Gateway => store.gateways.get(&key).map(|gw| (gw.listeners.clone(), gw.namespace.clone())),
+            ParentKind::ListenerSet => match store.listener_sets.get(&key) {
+                Some(ls) if !ls.accepted => {
+                    let reason = ls.not_accepted_reason.clone().unwrap_or_else(|| "NotAllowed".to_string());
+                    results.push(state(false, true, Some(reason)));
+                    continue;
+                }
+                Some(ls) => Some((ls.listeners.clone(), ls.namespace.clone())),
+                None => None,
+            },
+        };
+        let Some((listeners, listeners_namespace)) = parent else {
+            results.push(state(false, false, Some("NoMatchingParent".to_string())));
+            continue;
         };
 
-        // If sectionName is specified, check it matches a listener
-        if let Some(ref section) = pref.section_name
-            && !gw.listeners.iter().any(|l| l.name == *section) {
-                results.push(ParentRefState {
-                    parent_kind: ParentKind::Gateway,
-                    gateway_namespace: gw_namespace.to_string(),
-                    gateway_name: gw_name.to_string(),
-                    section_name: pref.section_name.clone(),
-                    port: pref.port,
-                    accepted: false,
-                    resolved_refs: true,
-                    reject_reason: Some("NoMatchingParent".to_string()),
-                });
-                continue;
-            }
-
-        let section_name = pref.section_name.as_deref();
+        // A sectionName or port no listener has: NoMatchingParent.
+        let selected: Vec<&ListenerState> = listeners
+            .iter()
+            .filter(|l| pref.section_name.as_deref().is_none_or(|sn| sn == l.name))
+            .filter(|l| pref.port.is_none_or(|p| p == l.port))
+            .collect();
+        if selected.is_empty() {
+            results.push(state(false, true, Some("NoMatchingParent".to_string())));
+            continue;
+        }
 
         let mut accepted = false;
         let mut has_protocol_match = false;
         let mut has_hostname_match = false;
 
-        for l in &gw.listeners {
-            // If sectionName specified, must match
-            if let Some(sn) = section_name
-                && sn != l.name {
-                    continue;
-                }
-
+        for l in selected {
             // TLSRoute only binds to TLS protocol listeners
             if l.protocol != "TLS" {
                 continue;
@@ -121,7 +125,7 @@ fn bind_to_parents_tls(
             if !namespace_allowed(
                 &l.allowed_routes,
                 route_namespace,
-                &gw.namespace,
+                &listeners_namespace,
                 &empty_labels,
             ) {
                 continue;
@@ -140,17 +144,7 @@ fn bind_to_parents_tls(
         } else {
             Some("NotAllowedByListeners".to_string())
         };
-
-        results.push(ParentRefState {
-            parent_kind: ParentKind::Gateway,
-            gateway_namespace: gw_namespace.to_string(),
-            gateway_name: gw_name.to_string(),
-            section_name: pref.section_name.clone(),
-            port: pref.port,
-            accepted,
-            resolved_refs: true,
-            reject_reason,
-        });
+        results.push(state(accepted, true, reject_reason));
     }
 
     results
@@ -349,11 +343,18 @@ pub async fn reconcile_tls_route(
 
             let mut parent_ref_json = serde_json::Map::new();
             parent_ref_json.insert("group".to_string(), json!("gateway.networking.k8s.io"));
-            parent_ref_json.insert("kind".to_string(), json!("Gateway"));
+            let kind = match pref.parent_kind {
+                ParentKind::Gateway => "Gateway",
+                ParentKind::ListenerSet => "ListenerSet",
+            };
+            parent_ref_json.insert("kind".to_string(), json!(kind));
             parent_ref_json.insert("name".to_string(), json!(pref.gateway_name));
             parent_ref_json.insert("namespace".to_string(), json!(pref.gateway_namespace));
             if let Some(ref sn) = pref.section_name {
                 parent_ref_json.insert("sectionName".to_string(), json!(sn));
+            }
+            if let Some(p) = pref.port {
+                parent_ref_json.insert("port".to_string(), json!(p));
             }
 
             let conditions_json: Vec<serde_json::Value> = [&accepted_cond, &resolved_cond]
@@ -663,6 +664,51 @@ mod tests {
         assert_eq!(stored.backend_refs[0].name, "backend-svc");
         assert_eq!(stored.backend_refs[0].port, 8443);
         assert!(stored.parent_refs[0].resolved_refs);
+    }
+
+    /// A parentRef binds through a ListenerSet's listeners, and a parentRef
+    /// `port` only to a listener on that port.
+    #[test]
+    fn test_tls_route_binds_listener_set_parents_and_honours_port() {
+        let store = ConfigStore::new();
+        store.gateways.insert(
+            NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
+            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 8443, None, true)]),
+        );
+        store.listener_sets.insert(
+            NamespacedName { namespace: "default".to_string(), name: "extra".to_string() },
+            crate::store::ListenerSetState {
+                name: "extra".to_string(),
+                namespace: "default".to_string(),
+                parent_gateway: NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
+                listeners: vec![make_listener("tls-c", "TLS", 10443, None, true)],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        let pref = |kind: &str, name: &str, port: Option<u16>| ParentReference {
+            kind: Some(kind.to_string()),
+            name: name.to_string(),
+            port,
+            ..Default::default()
+        };
+        let cases = [
+            ("listenerset", pref("ListenerSet", "extra", None), ParentKind::ListenerSet, true, None),
+            ("listenerset port", pref("ListenerSet", "extra", Some(10443)), ParentKind::ListenerSet, true, None),
+            ("gateway port", pref("Gateway", "my-gw", Some(8443)), ParentKind::Gateway, true, None),
+            ("gateway wrong port", pref("Gateway", "my-gw", Some(9443)), ParentKind::Gateway, false, Some("NoMatchingParent")),
+        ];
+        for (name, parent, kind, accepted, reason) in cases {
+            let parents = bind_to_parents_tls(&[parent], "default", &["secure.example.com".to_string()], &store);
+            assert_eq!(parents.len(), 1, "{name}");
+            assert_eq!(
+                (&parents[0].parent_kind, parents[0].accepted, parents[0].reject_reason.as_deref()),
+                (&kind, accepted, reason),
+                "{name}"
+            );
+        }
     }
 
     // --- reject_reason tests ---

@@ -1177,6 +1177,27 @@ impl TrafficPolicyState {
 }
 
 #[cfg(test)]
+impl ListenerState {
+    /// An accepted listener that allows routes from its own namespace; a TLS
+    /// listener is Passthrough.
+    pub fn accepted(name: &str, port: u16, protocol: &str, hostname: Option<&str>) -> Self {
+        Self {
+            name: name.into(),
+            port,
+            protocol: protocol.into(),
+            hostname: hostname.map(str::to_string),
+            accepted: true,
+            conflicted: false,
+            resolved_refs: true,
+            allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
+            tls_cert_refs: Vec::new(),
+            tls_mode: (protocol == "TLS").then(|| "Passthrough".into()),
+            filters: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
 impl PolicyTargetKey {
     /// A target of `kind` in its own API group.
     pub fn of(kind: &str, namespace: &str, name: &str) -> Self {

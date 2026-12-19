@@ -995,115 +995,88 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         }
     }
 
-    // Compile TLS passthrough routes.
-    // The compiler re-evaluates parent ref binding directly from the gateway store,
-    // NOT from the reconciler's `accepted` flag. This eliminates race conditions
-    // where the TLSRoute reconciler runs before its Gateway is in the store.
+    // Compile TLS passthrough routes: one per (accepted parentRef, TLS
+    // listener it selects), Gateway and ListenerSet parents alike.
     let mut tls_passthrough_routes = Vec::new();
     for (_key, tr) in &tls_routes {
-
-        // Try each parent ref — find the first one whose gateway+listener exists in the store
-        let resolved = tr.parent_refs.iter().find_map(|pr| {
-            let gw_key = NamespacedName {
-                namespace: pr.gateway_namespace.clone(),
-                name: pr.gateway_name.clone(),
+        let backend = tr.backend_refs.first();
+        if let Some(b) = backend {
+            backend_keys.insert(ServiceKey { namespace: b.namespace.clone(), name: b.name.clone(), port: b.port });
+        }
+        // A listener reached through two parentRefs is bound once.
+        let mut bound: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
+        for parent_ref in tr.parent_refs.iter().filter(|pr| pr.accepted) {
+            let parent_key = NamespacedName {
+                namespace: parent_ref.gateway_namespace.clone(),
+                name: parent_ref.gateway_name.clone(),
             };
-            let gw = gw_map.get(&gw_key)?;
-
-            let listener = if let Some(ref sn) = pr.section_name {
-                gw.listeners.iter().find(|l| l.name == *sn && l.protocol == "TLS" && l.accepted)
-            } else {
-                // No sectionName: find the TLS listener whose hostname best matches
-                let tls_listeners: Vec<_> = gw.listeners.iter()
-                    .filter(|l| l.protocol == "TLS" && l.accepted)
-                    .collect();
-                if tls_listeners.len() <= 1 {
-                    tls_listeners.into_iter().next()
-                } else {
-                    tls_listeners.into_iter().find(|l| {
-                        if let Some(ref lh) = l.hostname {
-                            tr.hostnames.iter().any(|rh| {
-                                crate::reconcilers::tls_route::hostname_matches_pub(lh, rh)
-                            })
-                        } else {
-                            true // empty hostname matches all
-                        }
-                    })
+            // The parent's listeners, the namespace `allowedRoutes: Same`
+            // means for them, and the Gateway that serves them.
+            let (parent_listeners, listeners_namespace, (gw_ns, gw_name)) = match parent_ref.parent_kind {
+                crate::store::ParentKind::Gateway => match gw_map.get(&parent_key) {
+                    Some(gw) => (&gw.listeners, gw.namespace.as_str(), (gw.namespace.clone(), gw.name.clone())),
+                    None => continue,
+                },
+                crate::store::ParentKind::ListenerSet => match ls_map.get(&parent_key) {
+                    Some(ls) if ls.accepted => (
+                        &ls.listeners,
+                        ls.namespace.as_str(),
+                        (ls.parent_gateway.namespace.clone(), ls.parent_gateway.name.clone()),
+                    ),
+                    _ => continue,
+                },
+            };
+            let route_ns_labels = store.namespace_labels.get(&tr.namespace).map(|v| v.value().clone()).unwrap_or_default();
+            for listener in parent_listeners.iter().filter(|l| {
+                l.accepted
+                    && l.protocol == "TLS"
+                    && parent_ref.section_name.as_deref().is_none_or(|sn| sn == l.name)
+                    && parent_ref.port.is_none_or(|p| p == l.port)
+                    && crate::reconcilers::http_route::namespace_allowed(
+                        &l.allowed_routes,
+                        &tr.namespace,
+                        listeners_namespace,
+                        &route_ns_labels,
+                    )
+            }) {
+                let effective_hostnames =
+                    compute_effective_hostnames_inner(std::slice::from_ref(&listener.hostname), &tr.hostnames);
+                if effective_hostnames.is_empty() {
+                    continue;
                 }
-            };
-
-            listener.map(|l| (pr, l.clone()))
-        });
-
-        let (parent_ref, listener) = match resolved {
-            Some((pr, l)) => (pr, l),
-            None => continue, // No matching gateway+listener found in store
-        };
-
-        let listener_name = parent_ref.section_name.clone().unwrap_or_default();
-        let listener_hostname = listener.hostname.clone().unwrap_or_default();
-        let listener_port = listener.port as u32;
-        let tls_mode = listener.tls_mode.clone()
-            .unwrap_or_else(|| "Passthrough".to_string());
-
-        // For Terminate mode, resolve cert data from the listener's certificateRef Secret
-        let (cert_pem, key_pem) = if tls_mode == "Terminate" {
-            listener.tls_cert_refs.first()
-                .and_then(|(ns, name)| {
-                    let secret_key = NamespacedName {
-                        namespace: ns.clone(),
-                        name: name.clone(),
-                    };
-                    store.secrets.get(&secret_key).and_then(|secret| {
-                        let cert = secret.data.get("tls.crt")?.clone();
-                        let key = secret.data.get("tls.key")?.clone();
-                        Some((cert, key))
-                    })
-                })
-                .unwrap_or_default()
-        } else {
-            (String::new(), String::new())
-        };
-
-        // Compute effective hostnames by intersecting route hostnames with listener hostnames
-        let effective_hostnames = compute_effective_hostnames_tls(tr, &gw_map);
-
-        if let Some(backend) = tr.backend_refs.first() {
-            backend_keys.insert(ServiceKey {
-                namespace: backend.namespace.clone(),
-                name: backend.name.clone(),
-                port: backend.port,
-            });
-
-            tls_passthrough_routes.push(TlsPassthroughRoute {
-                sni_hostnames: effective_hostnames,
-                backend_service: backend_id(&backend.namespace, &backend.name),
-                backend_port: backend.port as u32,
-                listener_name: listener_name.clone(),
-                listener_hostname: listener_hostname.clone(),
-                tls_mode: tls_mode.clone(),
-                cert_pem: cert_pem.clone(),
-                key_pem: key_pem.clone(),
-                listener_port,
-                gateway_namespace: parent_ref.gateway_namespace.clone(),
-                gateway_name: parent_ref.gateway_name.clone(),
-            });
-        } else if !effective_hostnames.is_empty() {
-            // No backend but route has effective hostnames — register SNI so the
-            // mux rejects instead of forwarding to the HTTPS service
-            tls_passthrough_routes.push(TlsPassthroughRoute {
-                sni_hostnames: effective_hostnames,
-                backend_service: String::new(),
-                backend_port: 0,
-                listener_name: listener_name.clone(),
-                listener_hostname: listener_hostname.clone(),
-                tls_mode: tls_mode.clone(),
-                cert_pem: cert_pem.clone(),
-                key_pem: key_pem.clone(),
-                listener_port,
-                gateway_namespace: parent_ref.gateway_namespace.clone(),
-                gateway_name: parent_ref.gateway_name.clone(),
-            });
+                if !bound.insert((parent_key.namespace.clone(), parent_key.name.clone(), listener.name.clone())) {
+                    continue;
+                }
+                let tls_mode = listener.tls_mode.clone().unwrap_or_else(|| "Passthrough".to_string());
+                // For Terminate mode, resolve cert data from the listener's certificateRef Secret
+                let (cert_pem, key_pem) = if tls_mode == "Terminate" {
+                    listener
+                        .tls_cert_refs
+                        .first()
+                        .and_then(|(ns, name)| {
+                            let secret = store.secrets.get(&NamespacedName { namespace: ns.clone(), name: name.clone() })?;
+                            Some((secret.data.get("tls.crt")?.clone(), secret.data.get("tls.key")?.clone()))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    (String::new(), String::new())
+                };
+                // No backend: the SNI is still registered, so the mux refuses
+                // it instead of handing it to the HTTPS stack.
+                tls_passthrough_routes.push(TlsPassthroughRoute {
+                    sni_hostnames: effective_hostnames,
+                    backend_service: backend.map(|b| backend_id(&b.namespace, &b.name)).unwrap_or_default(),
+                    backend_port: backend.map_or(0, |b| b.port as u32),
+                    listener_name: listener.name.clone(),
+                    listener_hostname: listener.hostname.clone().unwrap_or_default(),
+                    tls_mode,
+                    cert_pem,
+                    key_pem,
+                    listener_port: listener.port as u32,
+                    gateway_namespace: gw_ns.clone(),
+                    gateway_name: gw_name.clone(),
+                });
+            }
         }
     }
 
@@ -1213,18 +1186,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         });
     }
 
-    // Collect all TLS Passthrough listener hostnames for SNI rejection.
-    // If the SNI matches a listener hostname but no passthrough route exists,
-    // the connection should be rejected (not forwarded to the HTTPS service for termination).
-    let mut tls_passthrough_listeners = Vec::new();
-    for (_key, gw) in &gateways {
-        for listener in &gw.listeners {
-            if listener.accepted && listener.protocol == "TLS"
-                && let Some(ref hostname) = listener.hostname {
-                    tls_passthrough_listeners.push(TlsListenerHostname { hostname: hostname.clone(), port: listener.port.into() });
-                }
-        }
-    }
 
     let issuer_keys = compile_issuer_keys(store, &routes, &listeners);
     CompiledConfig {
@@ -1236,7 +1197,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         tls_passthrough_routes,
         tcp_proxy_routes,
         udp_proxy_routes,
-        tls_passthrough_listeners,
         gateway_backend_tls: compile_gateway_backend_tls(store),
         mcp_federations,
         issuer_keys,
@@ -1474,6 +1434,7 @@ fn compile_l4_routes(
 /// - Both unset → `*`
 ///
 /// Shared helper: collect listener hostnames from parent refs, filtered by protocol.
+#[cfg(test)]
 fn collect_listener_hostnames(
     parent_refs: &[ParentRefState],
     gw_map: &HashMap<NamespacedName, GatewayState>,
@@ -1567,13 +1528,6 @@ fn compute_effective_hostnames(hr: &HTTPRouteState, gw_map: &HashMap<NamespacedN
         &hr.parent_refs, gw_map, &["HTTP", "HTTPS"],
     );
     compute_effective_hostnames_inner(&listener_hostnames, &hr.hostnames)
-}
-
-fn compute_effective_hostnames_tls(tr: &TLSRouteState, gw_map: &HashMap<NamespacedName, GatewayState>) -> Vec<String> {
-    let listener_hostnames = collect_listener_hostnames(
-        &tr.parent_refs, gw_map, &["TLS"],
-    );
-    compute_effective_hostnames_inner(&listener_hostnames, &tr.hostnames)
 }
 
 /// Pick the oldest of two BackendTLSPolicy candidates by creation_timestamp.
@@ -7054,33 +7008,20 @@ mod tests {
         assert_eq!(tls.listener_port, 443);
     }
 
-    /// R-63: a TLS listener's hostname goes out with the listener's port, in
-    /// the full config and in the Gateway's slice, with or without a TLSRoute.
+    /// R-63: a TLS listener's hostname goes out in the Gateway's slice with
+    /// the listener's port, with or without a TLSRoute.
     #[test]
     fn test_compile_tls_listener_hostname_carries_its_port() {
         let store = empty_store();
-        let listener = |name: &str, port: u16, protocol: &str, hostname: Option<&str>| ListenerState {
-            filters: Vec::new(),
-            name: name.to_string(),
-            port,
-            protocol: protocol.to_string(),
-            hostname: hostname.map(str::to_string),
-            accepted: true,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState { namespaces_from: "Same".to_string(), namespace_selector: None },
-            tls_cert_refs: vec![],
-            tls_mode: (protocol == "TLS").then(|| "Passthrough".to_string()),
-        };
         store.gateways.insert(
             NamespacedName { namespace: "s1".to_string(), name: "web".to_string() },
             GatewayState {
                 name: "web".to_string(),
                 namespace: "s1".to_string(),
                 listeners: vec![
-                    listener("http", 80, "HTTP", None),
-                    listener("tls", 8443, "TLS", Some("echo.example.com")),
-                    listener("tls-any", 9443, "TLS", None),
+                    ListenerState::accepted("http", 80, "HTTP", None),
+                    ListenerState::accepted("tls", 8443, "TLS", Some("echo.example.com")),
+                    ListenerState::accepted("tls-any", 9443, "TLS", None),
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -7089,9 +7030,76 @@ mod tests {
         );
         let want = vec![TlsListenerHostname { hostname: "echo.example.com".to_string(), port: 8443 }];
         let config = compile_config(&store);
-        assert_eq!(config.tls_passthrough_listeners, want);
         assert_eq!(scope_config(&config, "s1", "web").tls_passthrough_listeners, want);
         assert!(scope_config(&config, "s1", "other").tls_passthrough_listeners.is_empty());
+    }
+
+    /// A TLSRoute binds to every TLS listener its parentRefs select: each
+    /// matching listener of a Gateway, a ListenerSet's listeners, and only the
+    /// listener on `parentRef.port` when one is given.
+    #[test]
+    fn test_compile_tls_route_binds_every_matching_listener() {
+        let store = empty_store();
+        store.gateways.insert(
+            NamespacedName { namespace: "s1".to_string(), name: "web".to_string() },
+            GatewayState {
+                name: "web".to_string(),
+                namespace: "s1".to_string(),
+                listeners: vec![
+                    ListenerState::accepted("tls-a", 8443, "TLS", Some("echo.example.com")),
+                    ListenerState::accepted("tls-b", 9443, "TLS", Some("echo.example.com")),
+                    ListenerState::accepted("tls-other", 7443, "TLS", Some("other.example.com")),
+                ],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+        store.listener_sets.insert(
+            NamespacedName { namespace: "s1".to_string(), name: "extra".to_string() },
+            crate::store::ListenerSetState {
+                name: "extra".to_string(),
+                namespace: "s1".to_string(),
+                parent_gateway: NamespacedName { namespace: "s1".to_string(), name: "web".to_string() },
+                listeners: vec![ListenerState::accepted("tls-c", 10443, "TLS", Some("echo.example.com"))],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        let parent = |kind: ParentKind, name: &str, port: Option<u16>| ParentRefState {
+            parent_kind: kind,
+            gateway_namespace: "s1".to_string(),
+            gateway_name: name.to_string(),
+            section_name: None,
+            port,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        };
+        let route = |parent_refs: Vec<ParentRefState>, backend: &str| TLSRouteState {
+            namespace: "s1".to_string(),
+            hostnames: vec!["echo.example.com".to_string()],
+            parent_refs,
+            backend_refs: vec![BackendRefState { namespace: "s1".to_string(), name: backend.to_string(), port: 443, weight: 1, filters: vec![] }],
+            generation: 1,
+            resolved_reason: "ResolvedRefs".to_string(),
+        };
+        let cases: [(&str, Vec<ParentRefState>, Vec<u32>); 3] = [
+            ("gateway and listenerset", vec![parent(ParentKind::Gateway, "web", None), parent(ParentKind::ListenerSet, "extra", None)], vec![8443, 9443, 10443]),
+            ("parentRef port", vec![parent(ParentKind::Gateway, "web", Some(9443))], vec![9443]),
+            ("listenerset only", vec![parent(ParentKind::ListenerSet, "extra", None)], vec![10443]),
+        ];
+        for (name, parent_refs, want) in cases {
+            store.tls_routes.clear();
+            store.tls_routes.insert(NamespacedName { namespace: "s1".to_string(), name: "echo".to_string() }, route(parent_refs, "echo"));
+            let slice = scope_config(&compile_config(&store), "s1", "web");
+            let mut got: Vec<u32> = slice.tls_passthrough_routes.iter().map(|t| t.listener_port).collect();
+            got.sort();
+            assert_eq!(got, want, "{name}");
+            assert!(slice.tls_passthrough_routes.iter().all(|t| t.sni_hostnames == ["echo.example.com"] && t.backend_service == "s1/echo"), "{name}");
+        }
     }
 
     /// Conformance: TLSRouteMixedTerminationSameNamespace

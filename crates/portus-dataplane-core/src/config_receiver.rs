@@ -1208,6 +1208,18 @@ pub fn build_cb_cl_maps_from_proto(
     (cb_map, cl_map)
 }
 
+/// A TLS listener's port, or `None` (logged) when it is 0 or does not fit a
+/// u16: such an entry must claim no port rather than every port or another one.
+fn tls_listener_port(hostname: &str, port: u32) -> Option<u16> {
+    match u16::try_from(port) {
+        Ok(p) if p != 0 => Some(p),
+        _ => {
+            warn!("ignoring TLS listener {hostname:?} with invalid port {port}");
+            None
+        }
+    }
+}
+
 /// Build L4Config from proto TLS passthrough and TCP proxy routes.
 ///
 /// Groups TLS routes by listener (hostname, port) to enable per-listener
@@ -1235,7 +1247,8 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
             tls_route.backend_service.clone(),
             tls_route.backend_port as u16,
         );
-        let listener_key = (tls_route.listener_hostname.clone(), tls_route.listener_port as u16);
+        let Some(port) = tls_listener_port(&tls_route.listener_hostname, tls_route.listener_port) else { continue };
+        let listener_key = (tls_route.listener_hostname.clone(), port);
 
         let tls_mode = if tls_route.tls_mode == "Terminate" {
             TlsMode::Terminate
@@ -1275,7 +1288,7 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
 
     // Also add listener hostnames that have no routes (for rejection)
     for lh in &config.tls_passthrough_listeners {
-        let Ok(port) = u16::try_from(lh.port) else { continue };
+        let Some(port) = tls_listener_port(&lh.hostname, lh.port) else { continue };
         listeners_map.entry((lh.hostname.clone(), port)).or_insert_with(|| ListenerBuild {
             routes: HashMap::new(),
             tls_mode: TlsMode::Passthrough,
@@ -6266,6 +6279,30 @@ mod tests {
         let l4 = build_l4_config_from_proto(&two_ports);
         assert!(matches!(sni(&l4, 8443), MuxDecision::Reject), "route-less port still refuses");
         assert!(matches!(sni(&l4, 9443), MuxDecision::Passthrough { .. }), "the routed port passes through");
+    }
+
+    /// A TLS listener or route whose port is 0 or does not fit a u16 claims
+    /// no port: it is skipped (and logged), never read as port 0 or truncated.
+    #[test]
+    fn test_build_l4_config_skips_tls_entries_with_an_invalid_port() {
+        let route = |port: u32| portus_types::TlsPassthroughRoute {
+            sni_hostnames: vec!["echo.example.com".to_string()],
+            backend_service: "s1/echo".to_string(),
+            backend_port: 443,
+            listener_hostname: "echo.example.com".to_string(),
+            tls_mode: "Passthrough".to_string(),
+            listener_port: port,
+            ..Default::default()
+        };
+        let claim = |port: u32| portus_types::TlsListenerHostname { hostname: "echo.example.com".to_string(), port };
+        let config = portus_types::CompiledConfig {
+            tls_passthrough_routes: vec![route(0), route(65536 + 8443)],
+            tls_passthrough_listeners: vec![claim(0), claim(65536 + 9443)],
+            ..Default::default()
+        };
+        let l4 = build_l4_config_from_proto(&config);
+        let ports: Vec<u16> = l4.tls_listeners.iter().map(|l| l.listener_port).collect();
+        assert!(ports.is_empty(), "got listeners on {ports:?}");
     }
 
     /// Feed build_l4_config_from_proto with 2 TLS routes (one Terminate, one

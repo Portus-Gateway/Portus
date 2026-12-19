@@ -12,7 +12,7 @@ use kube::runtime::controller::Action;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,6 +66,22 @@ pub fn detect_listener_conflicts(
     }
 
     results
+}
+
+/// Listeners whose port also has a listener of a protocol the data plane
+/// cannot serve beside it: a TCP listener takes the whole port, so a TLS
+/// listener on it would never see a connection.
+fn detect_protocol_conflicts(listeners: &[(String, u16, String, Option<String>)]) -> HashSet<String> {
+    let on_port = |port: u16, protocol: &str| listeners.iter().any(|(_, p, proto, _)| *p == port && proto == protocol);
+    listeners
+        .iter()
+        .filter(|(_, port, protocol, _)| match protocol.as_str() {
+            "TCP" => on_port(*port, "TLS"),
+            "TLS" => on_port(*port, "TCP"),
+            _ => false,
+        })
+        .map(|(name, ..)| name.clone())
+        .collect()
 }
 
 /// Evaluate a Gateway resource against its GatewayClass and listener rules.
@@ -393,6 +409,7 @@ fn evaluate_gateway(
         .collect();
 
     let conflicts = detect_listener_conflicts(&listener_tuples);
+    let protocol_conflicts = detect_protocol_conflicts(&listener_tuples);
 
     // Programmed means a data plane serving this Gateway is actually running
     // its current compiled config: data planes report every applied config (by
@@ -412,7 +429,8 @@ fn evaluate_gateway(
         let mut resolved_refs = true;
         let mut resolved_refs_reason = "ResolvedRefs";
         let mut resolved_refs_message = "All references resolved";
-        let conflicted = *conflicts.get(&l.name).unwrap_or(&false);
+        let protocol_conflicted = protocol_conflicts.contains(&l.name);
+        let conflicted = protocol_conflicted || *conflicts.get(&l.name).unwrap_or(&false);
         let mut tls_cert_refs: Vec<(String, String)> = Vec::new();
 
         let mut conditions = Vec::new();
@@ -685,7 +703,15 @@ fn evaluate_gateway(
         }
 
         // Conflict condition
-        if conflicted {
+        if protocol_conflicted {
+            conditions.push(status::build_condition(
+                "Conflicted",
+                true,
+                "ProtocolConflict",
+                "A TCP and a TLS listener share this port; only the TCP listener receives connections",
+                generation,
+            ));
+        } else if conflicted {
             conditions.push(status::build_condition(
                 "Conflicted",
                 true,
@@ -1766,6 +1792,27 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let conflict_cond = conds_l1.iter().find(|c| c.type_ == "Conflicted").unwrap();
         assert_eq!(conflict_cond.status, "True");
         assert_eq!(conflict_cond.reason, "HostnameConflict");
+    }
+
+    /// A TCP listener takes its whole port, so a TLS listener beside it would
+    /// never see a connection: both report ProtocolConflict.
+    #[test]
+    fn test_tcp_and_tls_listeners_on_one_port_conflict() {
+        let store = make_store_with_class();
+        let listeners = vec![
+            make_listener_spec("tcp", 8443, "TCP", None),
+            make_listener_spec("tls", 8443, "TLS", Some("echo.example.com")),
+            make_listener_spec("other", 9443, "TLS", Some("echo.example.com")),
+        ];
+        let (state, conditions, _) =
+            evaluate_gateway("my-gw", "default", 1, "my-class", &listeners, &GatewayTlsState::default(), None, Vec::new(), &store);
+        let conflict = |i: usize| {
+            let c = conditions[i].1.iter().find(|c| c.type_ == "Conflicted").unwrap();
+            (state.listeners[i].conflicted, c.status.clone(), c.reason.clone())
+        };
+        assert_eq!(conflict(0), (true, "True".to_string(), "ProtocolConflict".to_string()));
+        assert_eq!(conflict(1), (true, "True".to_string(), "ProtocolConflict".to_string()));
+        assert_eq!(conflict(2), (false, "False".to_string(), "NoConflicts".to_string()));
     }
 
     #[test]

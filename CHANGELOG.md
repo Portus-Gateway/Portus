@@ -44,8 +44,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A data plane whose clock read before 1970 panicked while applying a config; it now logs the error and keeps the last config time it recorded.
 - Errors that were dropped are logged: a backend CA certificate rustls refuses, a connection that ends with an error, and metric registration failures.
 - A TLS Passthrough listener with a hostname and no TLSRoute dropped every connection on every port of its Gateway, plain HTTP included, until a TLSRoute attached. It now claims only its own port, where a connection whose SNI it matches is still refused.
+- The data plane keyed TLS listeners by hostname alone, so one hostname on two TLS ports became one listener on the first route's port. Listeners are keyed by (hostname, port); a TLS listener whose port is 0 or out of range is skipped and logged.
+- A TLSRoute bound only to the first matching TLS listener of its first resolving parent, ignored `parentRef.port`, and never bound through a ListenerSet. It now binds to every TLS listener each accepted parentRef selects (sectionName, port, hostname, `allowedRoutes`), Gateway and ListenerSet parents alike.
+- A TCP and a TLS listener on one Gateway port both report `Conflicted: True` with reason `ProtocolConflict`. Before, the TCP listener silently took every connection.
 
 ### Migration
+- **TLS listeners (mixed versions):** the controller sends TLS listener hostnames with their ports in a new config field, so a 0.10.0 data plane under a 0.9.0 controller, or the reverse, would hand a route-less TLS listener's SNI to HTTPS on a port shared by HTTPS and TLS instead of refusing it. No such window occurs in an upgrade: 0.9.0 and 0.10.0 components cannot connect (the controller's CA is new in 0.10.0).
 - **AIProvider:** `spec.kind` is `spec.type`. The new CRD drops `spec.kind` from every read and the 0.9.0 CRD drops `spec.type`, so neither field can be set ahead. Upgrade in this order: apply the new AIProvider CRD, re-apply every AIProvider with `spec.type`, then `helm upgrade`. Release `portus` in namespace `portus`, `<new>` the chart version:
   ```bash
   CHART=oci://ghcr.io/portus-gateway/charts/portus-gateway
