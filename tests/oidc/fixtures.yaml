@@ -38,7 +38,7 @@ metadata:
 stringData:
   client-secret: upstream-secret
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: IdentityProvider
 metadata:
   name: login
@@ -60,7 +60,7 @@ spec:
     namespaces:
       from: All
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: suite
@@ -76,7 +76,7 @@ spec:
   postLogoutRedirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: suite2
@@ -92,7 +92,7 @@ spec:
   postLogoutRedirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: suite-post
@@ -108,7 +108,7 @@ spec:
   postLogoutRedirectURIs:
     - https://localhost.emobix.co.uk:8443/test/a/portus/post_logout_redirect
 ---
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: suite-bcl

@@ -297,7 +297,7 @@ pub async fn reconcile_oidc_client(c: Arc<OIDCClient>, ctx: Arc<ReconcileContext
     let current: Vec<Condition> = c.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
     let current_id = c.status.as_ref().and_then(|s| s.client_id.clone());
     let desired_id = accepted.then(|| id.clone());
-    let desired_status = registration_status("OIDCClient", &namespace, &name, "clientID", desired_id.as_deref(), &conditions);
+    let desired_status = registration_status::<OIDCClient>(&namespace, &name, "clientID", desired_id.as_deref(), &conditions);
     let api: Api<OIDCClient> = Api::namespaced(ctx.client.clone(), &namespace);
     if current_id != desired_id {
         status::with_write_timeout(
@@ -351,7 +351,7 @@ mod tests {
                     http::Response::builder()
                         .status(200)
                         .header("content-type", "application/json")
-                        .body(Body::from(br#"{"apiVersion":"portus-gateway.dev/v1alpha1","kind":"OIDCClient","metadata":{"name":"notes","namespace":"notes"},"spec":{"identityProviderRef":{"name":"x"},"redirectURIs":[]}}"#.to_vec()))
+                        .body(Body::from(br#"{"apiVersion":"portus-gateway.dev/v1beta1","kind":"OIDCClient","metadata":{"name":"notes","namespace":"notes"},"spec":{"identityProviderRef":{"name":"x"},"redirectURIs":[]}}"#.to_vec()))
                         .unwrap(),
                 )
             }

@@ -9,9 +9,267 @@ metadata:
 spec:
   group: portus-gateway.dev
   versions:
-    - name: v1alpha1
+    - name: v1beta1
       served: true
       storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Issuer
+          type: string
+          jsonPath: .spec.issuer
+        - name: Accepted
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Accepted")].status
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            An OpenID Connect issuer served by portus-idp on a Gateway listener.
+            Logins are handed to one upstream OpenID provider; applications
+            register as OIDCClients. Must live in the Portus release namespace.
+          properties:
+            spec:
+              type: object
+              required: [issuer, upstream, parentRefs]
+              properties:
+                parentRefs:
+                  type: array
+                  description: The Gateway listeners that serve the issuer.
+                  minItems: 1
+                  maxItems: 8
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      group:
+                        type: string
+                      kind:
+                        type: string
+                      namespace:
+                        type: string
+                      name:
+                        type: string
+                      sectionName:
+                        type: string
+                      port:
+                        type: integer
+                        minimum: 1
+                        maximum: 65535
+                issuer:
+                  type: string
+                  description: The issuer URL, the iss of every token. Its host must be served by parentRefs.
+                  pattern: '^https?://[^/?#]+(/[^?#]*)?$'
+                  maxLength: 512
+                upstream:
+                  type: object
+                  required: [oidc]
+                  properties:
+                    oidc:
+                      type: object
+                      required: [issuer, clientID, clientSecretRef]
+                      properties:
+                        issuer:
+                          type: string
+                          pattern: '^https?://'
+                        clientID:
+                          type: string
+                          minLength: 1
+                        clientSecretRef:
+                          type: object
+                          description: A Secret in the IdentityProvider's namespace.
+                          required: [name, key]
+                          properties:
+                            name:
+                              type: string
+                            key:
+                              type: string
+                        scopes:
+                          type: array
+                          description: Scopes asked of the upstream; openid is always added.
+                          items:
+                            type: string
+                        revalidateOnRefresh:
+                          type: boolean
+                          description: Ask the upstream again on every refresh (default true). Needs upstream refresh tokens (Okta - the offline_access scope).
+                        accessTokenAudience:
+                          type: string
+                          description: The aud the upstream's access token must carry when claims are read from it. Unset - not checked (the token comes straight from the upstream's token endpoint).
+                        logout:
+                          type: object
+                          description: "Logging out here also ends the user's session at the upstream (OpenID RP-Initiated Logout). The upstream sends the browser back to <issuer>/logout/callback: register that with it as a post-logout redirect URI."
+                          required: [type]
+                          properties:
+                            type:
+                              type: string
+                              enum: [EndSession]
+                              description: "EndSession - the upstream's end_session_endpoint, with its ID token from the login as id_token_hint."
+                claims:
+                  type: object
+                  properties:
+                    groups:
+                      type: object
+                      required: [from]
+                      properties:
+                        from:
+                          type: string
+                          description: The upstream claim the groups claim is copied from (default groups).
+                        source:
+                          type: string
+                          enum: [IDToken, AccessToken, UserInfo]
+                          description: Where it comes from. IDToken (default; userinfo fills gaps), AccessToken (providers that add custom claims only to their access tokens, such as WorkOS JWT templates; it must be a JWT the upstream signed for the same subject) or UserInfo.
+                    sources:
+                      type: object
+                      description: Where each standard user claim (email, name, phone_number, ...) comes from - IDToken (default), AccessToken or UserInfo. A claim missing from its source is left out.
+                      additionalProperties:
+                        type: string
+                        enum: [IDToken, AccessToken, UserInfo]
+                tokens:
+                  type: object
+                  description: Lifetimes as Gateway API durations (1h, 30m, 90s).
+                  properties:
+                    accessTTL:
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                    idTTL:
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                    sessionTTL:
+                      type: string
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                    refreshTTL:
+                      type: string
+                      description: How long a refresh-token family lives from its login. Default 720h, at most 2160h.
+                      pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$'
+                allowedClients:
+                  type: object
+                  description: Which namespaces may register OIDCClients. None when unset.
+                  required: [namespaces]
+                  properties:
+                    namespaces:
+                      type: object
+                      properties:
+                        from:
+                          type: string
+                          enum: [None, Same, Selector, All]
+                        selector:
+                          type: object
+                          properties:
+                            matchLabels:
+                              type: object
+                              additionalProperties:
+                                type: string
+                allowedAgents:
+                  type: object
+                  description: Which namespaces may have Agents with this issuer. None when unset.
+                  required: [namespaces]
+                  properties:
+                    namespaces:
+                      type: object
+                      properties:
+                        from:
+                          type: string
+                          enum: [None, Same, Selector, All]
+                        selector:
+                          type: object
+                          properties:
+                            matchLabels:
+                              type: object
+                              additionalProperties:
+                                type: string
+                allowedDelegation:
+                  type: object
+                  description: Which namespaces' Agents may act for users (token exchange). None when unset.
+                  required: [namespaces]
+                  properties:
+                    namespaces:
+                      type: object
+                      properties:
+                        from:
+                          type: string
+                          enum: [None, Same, Selector, All]
+                        selector:
+                          type: object
+                          properties:
+                            matchLabels:
+                              type: object
+                              additionalProperties:
+                                type: string
+                workloadCertificates:
+                  type: object
+                  description: CAs that issue workload (SPIFFE) certificates, such as Kubernetes pod certificates. Agents with spiffeID workloads log in with a client certificate issued under one of them. Re-read every 10 minutes.
+                  required: [caCertificateRefs]
+                  properties:
+                    caCertificateRefs:
+                      type: array
+                      minItems: 1
+                      maxItems: 8
+                      items:
+                        type: object
+                        required: [kind, name]
+                        properties:
+                          kind:
+                            type: string
+                            enum: [ConfigMap, ClusterTrustBundle]
+                            description: A ConfigMap in this namespace (key ca.crt), or a ClusterTrustBundle.
+                          name:
+                            type: string
+                            maxLength: 253
+                    spiffeIDPrefixes:
+                      type: array
+                      maxItems: 32
+                      description: SPIFFE ids outside /ns/ that Agents in a namespace may claim, such as certificates for remote sites. None by default; an Agent's spiffeIDs sit under /ns/<its namespace>/.
+                      items:
+                        type: object
+                        required: [namespace, prefix]
+                        properties:
+                          namespace:
+                            type: string
+                            maxLength: 63
+                            description: Agents in this namespace may claim the ids.
+                          prefix:
+                            type: string
+                            maxLength: 2048
+                            description: spiffe://<trust domain>/<path>/, ending in / and not under /ns/.
+                clientIDMetadataDocuments:
+                  type: object
+                  description: Clients that identify themselves by an https URL serving their metadata (Client ID Metadata Documents, used by MCP clients). Off when unset.
+                  required: [allowedHosts]
+                  properties:
+                    allowedHosts:
+                      type: array
+                      description: Hosts a client id URL may name - an exact host, *.domain, or * for any public host.
+                      minItems: 1
+                      maxItems: 64
+                      items:
+                        type: string
+                        maxLength: 253
+            status:
+              type: object
+              properties:
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+    - name: v1alpha1
+      served: true
+      storage: false
+      deprecated: true
+      deprecationWarning: "portus-gateway.dev/v1alpha1 is deprecated; use portus-gateway.dev/v1beta1"
       subresources:
         status: {}
       additionalPrinterColumns:

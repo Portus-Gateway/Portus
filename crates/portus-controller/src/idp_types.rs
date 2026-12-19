@@ -15,7 +15,7 @@ use crate::gateway_types::ParentReference;
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
-    version = "v1alpha1",
+    version = "v1beta1",
     kind = "IdentityProvider",
     plural = "identityproviders",
     namespaced,
@@ -201,7 +201,7 @@ pub struct IdentityProviderStatus {
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
-    version = "v1alpha1",
+    version = "v1beta1",
     kind = "OIDCClient",
     plural = "oidcclients",
     namespaced,
@@ -257,7 +257,7 @@ pub struct ClientTokenExchange {
 #[derive(CustomResource, Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "portus-gateway.dev",
-    version = "v1alpha1",
+    version = "v1beta1",
     kind = "Agent",
     plural = "agents",
     namespaced,

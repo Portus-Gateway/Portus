@@ -323,7 +323,7 @@ pub async fn reconcile_agent(a: Arc<AgentResource>, ctx: Arc<ReconcileContext>) 
     let current: Vec<Condition> = a.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
     let current_id = a.status.as_ref().and_then(|s| s.agent_id.clone());
     let desired_id = accepted.then(|| agent_id(&namespace, &name));
-    let desired_status = registration_status("Agent", &namespace, &name, "agentID", desired_id.as_deref(), &conditions);
+    let desired_status = registration_status::<crate::idp_types::Agent>(&namespace, &name, "agentID", desired_id.as_deref(), &conditions);
     let api: Api<AgentResource> = Api::namespaced(ctx.client.clone(), &namespace);
     if current_id != desired_id {
         status::with_write_timeout(

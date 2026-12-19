@@ -49,6 +49,10 @@ RP-Initiated Logout OP and Back-Channel Logout OP plans pass
 against an IdentityProvider on k3d (`tests/oidc/run.sh`). Portus is not
 certified.
 
+IdentityProvider, OIDCClient and Agent are `portus-gateway.dev/v1beta1`.
+`v1alpha1` is still served, with the same schema and a deprecation warning,
+until the next release.
+
 ## IdentityProvider
 
 IdentityProviders live in the Portus release namespace: they hold the upstream
@@ -56,7 +60,7 @@ client secret and own the signing keys. Any other namespace gets
 `Accepted=False` with reason `WrongNamespace`.
 
 ```yaml
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: IdentityProvider
 metadata:
   name: login
@@ -145,7 +149,7 @@ The controller:
 ## OIDCClient
 
 ```yaml
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: notes
@@ -364,7 +368,7 @@ are it, wherever they run in its namespace. Several workloads can be one
 agent.
 
 ```yaml
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: Agent
 metadata:
   name: triage
