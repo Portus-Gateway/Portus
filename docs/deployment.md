@@ -326,7 +326,7 @@ The controller serves `/healthz`, `/readyz` and `/metrics` on port 8082 from the
 - **`/healthz`** is 503 when a compile cycle has run for 60 s (a stalled compile loop); the kubelet then restarts the pod.
 - **`/metrics`** has per-kind reconcile counters and durations, minted-credential state and `portus_dataplanes_behind`: the data planes not running their Gateway's current config, because they are still catching up or because they refused it (`refused config` in the data plane's log, `refused config fingerprint` in the controller's).
 
-The data plane refuses a config that fails critical validation (a listener or backend on port 0, a duplicate route key, a route with paths and no host) or whose `schema_version` has another major. It keeps serving the last good config, counts the refusal in `proxy_watcher_errors_total{watcher="config_validation"}` and reports it to the controller. A different minor is logged and applied. The controller refuses a config stream from a data plane that sends no schema version or another major.
+The data plane refuses a config that fails critical validation (a listener or backend on port 0, a route with paths and no host; a duplicate route key is only logged, since Gateway API lets identical matches coexist and the oldest wins) or whose `schema_version` has another major. It keeps serving the last good config, counts the refusal in `proxy_watcher_errors_total{watcher="config_validation"}` and reports it to the controller. A different minor is logged and applied. The controller refuses a config stream from a data plane that sends no schema version or another major.
 
 ### Prometheus Operator
 
@@ -354,7 +354,7 @@ Both need the `monitoring.coreos.com` CRDs in the cluster.
 
 ### Logs
 
-Every binary (controller, dataplane, ledger, portus-idp) writes one JSON object per line to stderr when `LOG_FORMAT=json`, and plain text otherwise. The chart sets `logFormat: json` by default and passes it to every pod, the dataplanes included; `logFormat: text` switches back. The controller, ledger and portus-idp write `ts`, `level`, `target` and `msg`; the dataplane writes `timestamp`, `level`, `target` and `fields.message`. Levels come from `RUST_LOG`: `controller.logLevel` for the controller and portus-idp, `dataplane.logLevel` for the dataplanes and `aiGateway.ledger.logLevel` for the ledger.
+Every binary (controller, dataplane, ledger, portus-idp) writes one JSON object per line to stderr when `LOG_FORMAT=json`, and plain text otherwise. The chart sets `logFormat: json` by default and passes it to every pod, the dataplanes included; `logFormat: text` switches back. Every line has `timestamp` (RFC 3339, UTC), `level`, `target` and `message`; dataplane lines may add `log.*` source fields. Levels come from `RUST_LOG`: `controller.logLevel` for the controller and portus-idp, `dataplane.logLevel` for the dataplanes and `aiGateway.ledger.logLevel` for the ledger.
 
 ### Tracing
 

@@ -8,7 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - Prometheus Operator objects, off by default: `monitoring.serviceMonitor.enabled` installs ServiceMonitors for the controller, the ledger and portus-idp and a PodMonitor for every Gateway's dataplane pods; `monitoring.prometheusRule.enabled` installs alerts for a dataplane config stream down for 5 min, a dataplane behind its Gateway's config for 10 min, dropped ledger records, IdP refresh-token reuse and a certificate expiring within 7 days. The controller Service exposes port 8082 as `metrics`, and the controller's `/metrics` adds `portus_dataplanes_behind`.
-- JSON logs: every binary writes one JSON object per line when `LOG_FORMAT=json`. The chart's `logFormat` (default `json`) sets it on every pod, the dataplanes included. `aiGateway.ledger.logLevel` sets the ledger's level (it followed `controller.logLevel`).
+- A data plane reaches a new controller leader within 10 s of it becoming reachable: reconnect backoff is capped at 2 s (was 5 s) and a connect attempt at 5 s (was 10 s).
+- JSON logs: every binary writes one JSON object per line when `LOG_FORMAT=json`, with the same keys (`timestamp`, `level`, `target`, `message`). The chart's `logFormat` (default `json`) sets it on every pod, the dataplanes included. `aiGateway.ledger.logLevel` sets the ledger's level (it followed `controller.logLevel`).
 
 ### Changed
 - The chart runs two controller replicas by default (`controller.replicas: 2`), spread across nodes by a preferred anti-affinity on `kubernetes.io/hostname`, with a PodDisruptionBudget (`minAvailable: 1`) when there are two or more. Losing the leader's node no longer leaves new or rescheduled dataplanes without a controller.

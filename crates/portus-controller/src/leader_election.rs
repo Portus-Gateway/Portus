@@ -1,12 +1,15 @@
-use k8s_openapi::api::coordination::v1::Lease;
+use std::time::Duration;
+
+use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
 use kube::api::{Api, Patch, PatchParams, PostParams};
+use tokio::time::Instant;
 
 use crate::status::with_write_timeout;
 
 const DEFAULT_LEASE_NAME: &str = "portus-gateway-controller";
 const LEASE_DURATION_SECONDS: i32 = 15;
-const RENEWAL_INTERVAL_SECS: u64 = 5; // leaseDuration / 3
+const RENEWAL_INTERVAL: Duration = Duration::from_secs(5); // leaseDuration / 3
 
 /// Configuration for leader election.
 pub struct LeaderElectionConfig {
@@ -43,173 +46,38 @@ fn now_micro_time() -> MicroTime {
     MicroTime(k8s_openapi::jiff::Timestamp::now())
 }
 
+const FIELD_MANAGER: &str = "portus-leader-election";
+
 /// The whole spec of a Lease `identity` holds. Every apply carries every
 /// field: server-side apply deletes a field this manager set before and now
 /// omits, so a renew without `holderIdentity` freed the Lease for a standby.
-fn held_lease_spec(identity: &str, acquire_time: Option<MicroTime>, transitions: i32) -> serde_json::Value {
-    serde_json::json!({
-        "spec": {
-            "holderIdentity": identity,
-            "acquireTime": acquire_time,
-            "renewTime": now_micro_time(),
-            "leaseDurationSeconds": LEASE_DURATION_SECONDS,
-            "leaseTransitions": transitions,
-        }
-    })
-}
-
-/// Attempt to acquire or renew the lease.
-///
-/// Returns:
-/// - `Ok(true)` if we are the leader (acquired or renewed)
-/// - `Ok(false)` if another instance holds a valid (non-expired) lease
-/// - `Err(...)` on API errors
-async fn try_acquire_or_renew(
-    leases: &Api<Lease>,
-    lease_name: &str,
-    identity: &str,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    match with_write_timeout("lease get", leases.get(lease_name)).await {
-        Ok(existing) => {
-            let spec = existing.spec.as_ref();
-            let holder = spec.and_then(|s| s.holder_identity.as_deref()).unwrap_or("");
-
-            if holder == identity {
-                // We already hold it -- renew.
-                let patch = held_lease_spec(
-                    identity,
-                    spec.and_then(|s| s.acquire_time.clone()),
-                    spec.and_then(|s| s.lease_transitions).unwrap_or(0),
-                );
-                let renewed = with_write_timeout(
-                    "lease renew",
-                    leases.patch(
-                        lease_name,
-                        &PatchParams::apply("portus-leader-election").force(),
-                        &Patch::Apply(lease_from_json(&patch, lease_name, existing.metadata.resource_version.clone())),
-                    ),
-                )
-                .await;
-                return won(renewed);
-            }
-
-            // Someone else holds it (or it was released). Check whether it is free.
-            let renew_time = spec.and_then(|s| s.renew_time.as_ref()).map(|t| t.0);
-            let duration = spec.and_then(|s| s.lease_duration_seconds).unwrap_or(LEASE_DURATION_SECONDS);
-            let now = k8s_openapi::jiff::Timestamp::now();
-            if !lease_is_free(holder, renew_time, duration, now) {
-                return Ok(false);
-            }
-
-            // Lease released, expired, or never renewed -- take it over.
-            let transitions = spec.and_then(|s| s.lease_transitions).unwrap_or(0);
-            let patch = held_lease_spec(identity, Some(now_micro_time()), transitions + 1);
-            let taken = with_write_timeout(
-                "lease takeover",
-                leases.patch(
-                    lease_name,
-                    &PatchParams::apply("portus-leader-election").force(),
-                    &Patch::Apply(lease_from_json(&patch, lease_name, existing.metadata.resource_version.clone())),
-                ),
-            )
-            .await;
-            won(taken)
-        }
-        Err(kube::Error::Api(ae)) if ae.code == 404 => {
-            // Lease does not exist yet -- create it.
-            let lease = Lease {
-                metadata: ObjectMeta {
-                    name: Some(lease_name.to_string()),
-                    ..Default::default()
-                },
-                spec: Some(k8s_openapi::api::coordination::v1::LeaseSpec {
-                    holder_identity: Some(identity.to_string()),
-                    acquire_time: Some(now_micro_time()),
-                    renew_time: Some(now_micro_time()),
-                    lease_duration_seconds: Some(LEASE_DURATION_SECONDS),
-                    lease_transitions: Some(0),
-                    ..Default::default()
-                }),
-            };
-            won(with_write_timeout("lease create", leases.create(&PostParams::default(), &lease)).await)
-        }
-        Err(e) => Err(Box::new(e)),
+fn held_spec(identity: &str, acquire_time: Option<MicroTime>, transitions: i32) -> LeaseSpec {
+    LeaseSpec {
+        holder_identity: Some(identity.to_string()),
+        acquire_time,
+        renew_time: Some(now_micro_time()),
+        lease_duration_seconds: Some(LEASE_DURATION_SECONDS),
+        lease_transitions: Some(transitions),
+        ..Default::default()
     }
 }
 
-/// Whether a lease held by someone else can be taken over: released (empty
-/// holder), never renewed, or renewed longer ago than its duration.
-fn lease_is_free(
-    holder: &str,
-    renew_time: Option<k8s_openapi::jiff::Timestamp>,
-    duration_secs: i32,
-    now: k8s_openapi::jiff::Timestamp,
-) -> bool {
-    if holder.is_empty() {
-        return true;
-    }
-    match renew_time {
-        None => true,
-        Some(renewed_at) => {
-            let expires_at =
-                renewed_at + std::time::Duration::from_secs(duration_secs.max(0) as u64);
-            now >= expires_at
-        }
+/// `resource_version` is the Lease as read: the write is refused (409) if
+/// another replica wrote it since, so two replicas cannot both take it over.
+fn apply_body(name: &str, resource_version: Option<String>, spec: LeaseSpec) -> Lease {
+    Lease {
+        metadata: ObjectMeta { name: Some(name.to_string()), resource_version, ..Default::default() },
+        spec: Some(spec),
     }
 }
 
-/// Release the lease on graceful shutdown so the successor can acquire it
-/// immediately instead of waiting up to `LEASE_DURATION_SECONDS` for expiry.
-/// Mirrors client-go: clear the holder and shorten the duration to 1s. Only
-/// touches the lease if we still hold it.
-pub async fn release_lease(client: kube::Client, config: &LeaderElectionConfig) {
-    let leases: Api<Lease> = Api::namespaced(client, &config.namespace);
-    let existing = match with_write_timeout("lease get", leases.get(&config.lease_name)).await {
-        Ok(existing) => existing,
-        Err(e) => {
-            log::warn!("leader election: could not read lease before release: {e}");
-            return;
-        }
-    };
-    let spec = existing.spec.as_ref();
-    let held_by_us = spec
-        .and_then(|s| s.holder_identity.as_deref())
-        .is_some_and(|h| h == config.identity);
-    if !held_by_us {
-        return;
-    }
-    // Server-side apply with our field manager owns the whole spec, so carry
-    // the bookkeeping fields forward or the apply would drop them.
-    let patch = serde_json::json!({
-        "spec": {
-            "holderIdentity": "",
-            "acquireTime": spec.and_then(|s| s.acquire_time.clone()),
-            "leaseTransitions": spec.and_then(|s| s.lease_transitions).unwrap_or(0),
-            "renewTime": now_micro_time(),
-            "leaseDurationSeconds": 1,
-        }
-    });
-    match with_write_timeout(
-        "lease release",
-        leases.patch(
-            &config.lease_name,
-            &PatchParams::apply("portus-leader-election").force(),
-            &Patch::Apply(lease_from_json(&patch, &config.lease_name, existing.metadata.resource_version.clone())),
-        ),
-    )
-    .await
-    {
-        Ok(_) => log::info!(
-            "leader election: released lease {}/{}",
-            config.namespace,
-            config.lease_name
-        ),
-        Err(e) => log::warn!("leader election: failed to release lease: {e}"),
-    }
+async fn apply(leases: &Api<Lease>, read: &Lease, spec: LeaseSpec, what: &'static str) -> Result<Lease, kube::Error> {
+    let name = read.metadata.name.as_deref().unwrap_or_default();
+    let body = apply_body(name, read.metadata.resource_version.clone(), spec);
+    with_write_timeout(what, leases.patch(name, &PatchParams::apply(FIELD_MANAGER).force(), &Patch::Apply(body))).await
 }
 
-/// Build a partial Lease object for server-side apply patches.
-/// A write refused with 409 lost to another replica's write of the Lease.
+/// A takeover or create refused with 409 lost to another replica's write.
 fn won(write: Result<Lease, kube::Error>) -> Result<bool, Box<dyn std::error::Error>> {
     match write {
         Ok(_) => Ok(true),
@@ -218,26 +86,111 @@ fn won(write: Result<Lease, kube::Error>) -> Result<bool, Box<dyn std::error::Er
     }
 }
 
-/// `resource_version` is the Lease as read: the write is refused (409) if
-/// another replica wrote it since, so two replicas cannot both take it over.
-fn lease_from_json(value: &serde_json::Value, name: &str, resource_version: Option<String>) -> Lease {
-    let mut lease: Lease = serde_json::from_value(value.clone()).unwrap_or_default();
-    lease.metadata.name = Some(name.to_string());
-    lease.metadata.resource_version = resource_version;
-    // Server-side apply requires apiVersion and kind; kube-rs fills them from
-    // the Resource trait, but we still need the metadata.
-    lease
+/// The Lease version a standby last saw, and when on its own clock.
+struct Observed {
+    version: String,
+    since: Instant,
 }
 
-/// Block until this instance becomes the leader by acquiring the Lease.
+/// Whether a Lease held by another has expired. Judged on this replica's
+/// monotonic clock from when it last saw the Lease change (as client-go does),
+/// never by comparing the holder's `renewTime` with this node's wall clock:
+/// clock skew between nodes would let a standby take a live Lease.
+fn expired(observed: &mut Option<Observed>, holder: &str, version: &str, duration: Duration, now: Instant) -> bool {
+    if holder.is_empty() {
+        return true; // released
+    }
+    match observed {
+        Some(seen) if seen.version == version => now.duration_since(seen.since) >= duration,
+        _ => {
+            *observed = Some(Observed { version: version.to_string(), since: now });
+            false
+        }
+    }
+}
+
+/// One attempt to take the Lease: create it, or take it over once free.
+async fn try_acquire(
+    leases: &Api<Lease>,
+    lease_name: &str,
+    identity: &str,
+    observed: &mut Option<Observed>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let read = match with_write_timeout("lease get", leases.get(lease_name)).await {
+        Ok(read) => read,
+        Err(kube::Error::Api(ae)) if ae.code == 404 => {
+            let lease = apply_body(lease_name, None, held_spec(identity, Some(now_micro_time()), 0));
+            return won(with_write_timeout("lease create", leases.create(&PostParams::default(), &lease)).await);
+        }
+        Err(e) => return Err(Box::new(e)),
+    };
+    let spec = read.spec.clone().unwrap_or_default();
+    let holder = spec.holder_identity.as_deref().unwrap_or_default();
+    // A restarted container of the holding pod keeps its term.
+    if holder != identity {
+        let duration = Duration::from_secs(spec.lease_duration_seconds.unwrap_or(LEASE_DURATION_SECONDS).max(0) as u64);
+        let version = read.metadata.resource_version.as_deref().unwrap_or_default();
+        if !expired(observed, holder, version, duration, Instant::now()) {
+            return Ok(false);
+        }
+    }
+    let transitions = spec.lease_transitions.unwrap_or(0) + i32::from(holder != identity);
+    won(apply(leases, &read, held_spec(identity, Some(now_micro_time()), transitions), "lease takeover").await)
+}
+
+/// One renewal: `Ok(false)` once another replica holds the Lease. A refused
+/// write (409 included) is an error to retry: the next read says who holds it.
+async fn try_renew(leases: &Api<Lease>, lease_name: &str, identity: &str) -> Result<bool, String> {
+    let read = with_write_timeout("lease get", leases.get(lease_name)).await.map_err(|e| e.to_string())?;
+    let spec = read.spec.clone().unwrap_or_default();
+    if spec.holder_identity.as_deref() != Some(identity) {
+        return Ok(false);
+    }
+    apply(leases, &read, held_spec(identity, spec.acquire_time, spec.lease_transitions.unwrap_or(0)), "lease renew")
+        .await
+        .map(|_| true)
+        .map_err(|e| e.to_string())
+}
+
+/// Release the lease on graceful shutdown so a successor can take over at
+/// once instead of waiting out the lease duration (client-go's
+/// `ReleaseOnCancel`). Only clears the lease if we still hold it.
+pub async fn release_lease(client: kube::Client, config: &LeaderElectionConfig) {
+    let leases: Api<Lease> = Api::namespaced(client, &config.namespace);
+    let read = match with_write_timeout("lease get", leases.get(&config.lease_name)).await {
+        Ok(read) => read,
+        Err(e) => {
+            log::warn!("leader election: could not read lease before release: {e}");
+            return;
+        }
+    };
+    let spec = read.spec.clone().unwrap_or_default();
+    if spec.holder_identity.as_deref() != Some(config.identity.as_str()) {
+        return;
+    }
+    let released = LeaseSpec {
+        holder_identity: Some(String::new()),
+        acquire_time: spec.acquire_time,
+        renew_time: Some(now_micro_time()),
+        lease_duration_seconds: Some(1),
+        lease_transitions: spec.lease_transitions,
+        ..Default::default()
+    };
+    match apply(&leases, &read, released, "lease release").await {
+        Ok(_) => log::info!("leader election: released lease {}/{}", config.namespace, config.lease_name),
+        Err(e) => log::warn!("leader election: failed to release lease: {e}"),
+    }
+}
+
+/// Block until this instance holds the lease.
 pub async fn acquire_lease(
     client: kube::Client,
     config: &LeaderElectionConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let leases: Api<Lease> = Api::namespaced(client, &config.namespace);
-
+    let mut observed = None;
     loop {
-        match try_acquire_or_renew(&leases, &config.lease_name, &config.identity).await {
+        match try_acquire(&leases, &config.lease_name, &config.identity, &mut observed).await {
             Ok(true) => {
                 log::info!(
                     "leader election: acquired lease {}/{} (identity={})",
@@ -247,19 +200,10 @@ pub async fn acquire_lease(
                 );
                 return Ok(());
             }
-            Ok(false) => {
-                log::info!(
-                    "leader election: another instance holds lease {}/{}, waiting...",
-                    config.namespace,
-                    config.lease_name
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(RENEWAL_INTERVAL_SECS)).await;
-            }
-            Err(e) => {
-                log::warn!("leader election: lease acquisition error: {}, retrying...", e);
-                tokio::time::sleep(std::time::Duration::from_secs(RENEWAL_INTERVAL_SECS)).await;
-            }
+            Ok(false) => log::debug!("leader election: another instance holds lease {}/{}, waiting", config.namespace, config.lease_name),
+            Err(e) => log::warn!("leader election: lease acquisition error: {e}, retrying"),
         }
+        tokio::time::sleep(RENEWAL_INTERVAL).await;
     }
 }
 
@@ -267,7 +211,8 @@ pub async fn acquire_lease(
 ///
 /// Returns a `tokio::sync::watch::Receiver<bool>` that flips to `false` when
 /// leadership is lost: another instance holds the Lease, or no renewal has
-/// succeeded for [`RENEW_DEADLINE`]. Await it with [`lost`] and exit.
+/// succeeded for [`RENEW_DEADLINE`]. Await it with [`lost`] and exit. Call it
+/// as soon as the Lease is acquired: the deadline counts from then.
 pub fn spawn_renewal_task(
     client: kube::Client,
     config: &LeaderElectionConfig,
@@ -279,16 +224,13 @@ pub fn spawn_renewal_task(
 
     tokio::spawn(async move {
         let leases: Api<Lease> = Api::namespaced(client, &namespace);
-        let mut renewed_at = tokio::time::Instant::now();
+        let mut renewed_at = Instant::now();
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(RENEWAL_INTERVAL_SECS)).await;
-            let attempt = tokio::time::timeout_at(renewed_at + RENEW_DEADLINE, try_acquire_or_renew(&leases, &lease_name, &identity))
-                .await
-                .ok()
-                .map(|r| r.map_err(|e| e.to_string()));
+            tokio::time::sleep(RENEWAL_INTERVAL).await;
+            let attempt = tokio::time::timeout_at(renewed_at + RENEW_DEADLINE, try_renew(&leases, &lease_name, &identity)).await.ok();
             match renewal_outcome(attempt, renewed_at.elapsed()) {
                 Renewal::Renewed => {
-                    renewed_at = tokio::time::Instant::now();
+                    renewed_at = Instant::now();
                     log::debug!("leader election: renewed lease {}/{}", namespace, lease_name);
                 }
                 Renewal::Retry => log::warn!("leader election: renewal of {}/{} failed, retrying", namespace, lease_name),
@@ -307,7 +249,7 @@ pub fn spawn_renewal_task(
 /// No renewal for this long means the Lease is lost. Shorter than the Lease
 /// duration, so a replica stops serving before a standby can take the Lease
 /// over and both would carry the leader label.
-const RENEW_DEADLINE: std::time::Duration = std::time::Duration::from_secs((LEASE_DURATION_SECONDS as u64) - RENEWAL_INTERVAL_SECS);
+const RENEW_DEADLINE: Duration = Duration::from_secs(LEASE_DURATION_SECONDS as u64).saturating_sub(RENEWAL_INTERVAL);
 
 #[derive(Debug, PartialEq)]
 enum Renewal {
@@ -318,7 +260,7 @@ enum Renewal {
 
 /// What one renewal attempt means: `None` when it ran out of time,
 /// `Some(Ok(held))` from the API.
-fn renewal_outcome(attempt: Option<Result<bool, String>>, since_renewed: std::time::Duration) -> Renewal {
+fn renewal_outcome(attempt: Option<Result<bool, String>>, since_renewed: Duration) -> Renewal {
     match attempt {
         Some(Ok(true)) => Renewal::Renewed,
         Some(Ok(false)) | None => Renewal::Lost,
@@ -368,94 +310,49 @@ pub async fn label_own_pod(client: kube::Client, namespace: &str, pod: &str, lea
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_config_defaults() {
-        // Don't mutate env in tests (unsafe in edition 2024 and racy).
-        // Instead, test the direct construction path.
-        let config = LeaderElectionConfig {
-            lease_name: DEFAULT_LEASE_NAME.to_string(),
-            namespace: "default".to_string(),
-            identity: "unknown".to_string(),
-        };
-        assert_eq!(config.lease_name, "portus-gateway-controller");
-        assert_eq!(config.namespace, "default");
-        assert_eq!(config.identity, "unknown");
+    fn api_error(code: u16) -> kube::Error {
+        kube::Error::Api(serde_json::from_value(serde_json::json!({"status": "Failure", "message": "", "reason": "", "code": code})).unwrap())
     }
 
     #[test]
-    fn test_config_custom_values() {
-        let config = LeaderElectionConfig {
-            lease_name: "my-lease".to_string(),
-            namespace: "kube-system".to_string(),
-            identity: "controller-pod-abc123".to_string(),
-        };
-        assert_eq!(config.lease_name, "my-lease");
-        assert_eq!(config.namespace, "kube-system");
-        assert_eq!(config.identity, "controller-pod-abc123");
+    fn a_held_lease_expires_only_after_it_stops_changing_for_its_duration_on_our_clock() {
+        let start = Instant::now();
+        let d = Duration::from_secs(15);
+        let mut seen = None;
+        assert!(expired(&mut seen, "", "1", d, start), "released");
+        assert!(!expired(&mut seen, "other", "7", d, start), "first sight starts our clock, whatever its renewTime says");
+        assert!(!expired(&mut seen, "other", "7", d, start + d - Duration::from_secs(1)));
+        assert!(!expired(&mut seen, "other", "8", d, start + d), "renewed: the clock restarts");
+        assert!(!expired(&mut seen, "other", "8", d, start + d + d - Duration::from_secs(1)));
+        assert!(expired(&mut seen, "other", "8", d, start + d + d), "unchanged for a full duration");
     }
 
     #[test]
-    fn test_now_micro_time_is_recent() {
-        let mt = now_micro_time();
-        let now = k8s_openapi::jiff::Timestamp::now();
-        // Should be within 1 second. jiff Span needs get_seconds() for the total.
-        let diff = now.since(mt.0).expect("timestamp subtraction");
-        assert!(
-            diff.get_seconds() < 1,
-            "MicroTime should be very recent, got {} seconds",
-            diff.get_seconds()
-        );
-    }
-
-    #[test]
-    fn test_lease_from_json_sets_name() {
-        let value = serde_json::json!({
-            "spec": {
-                "holderIdentity": "test-pod",
-                "leaseDurationSeconds": 15,
-            }
-        });
-        let lease = lease_from_json(&value, "test-lease", Some("42".to_string()));
-        assert_eq!(lease.metadata.name.as_deref(), Some("test-lease"));
+    fn a_held_spec_names_the_holder_and_keeps_its_history_and_writes_are_conditional() {
+        let acquired = MicroTime("2026-12-19T10:00:00.123456Z".parse().unwrap());
+        let lease = apply_body("l", Some("42".to_string()), held_spec("pod-a", Some(acquired.clone()), 3));
+        assert_eq!(lease.metadata.name.as_deref(), Some("l"));
         assert_eq!(lease.metadata.resource_version.as_deref(), Some("42"), "the write must be conditional on the Lease as read");
-        assert_eq!(
-            lease.spec.as_ref().unwrap().holder_identity.as_deref(),
-            Some("test-pod")
-        );
-        assert_eq!(
-            lease.spec.as_ref().unwrap().lease_duration_seconds,
-            Some(15)
-        );
+        let spec = lease.spec.unwrap();
+        assert_eq!(spec.holder_identity.as_deref(), Some("pod-a"), "an apply without the holder deletes it");
+        assert_eq!(spec.acquire_time, Some(acquired));
+        assert_eq!(spec.lease_transitions, Some(3));
+        assert_eq!(spec.lease_duration_seconds, Some(LEASE_DURATION_SECONDS));
     }
 
     #[test]
-    fn test_lease_is_free_when_released_or_expired() {
-        let now = k8s_openapi::jiff::Timestamp::now();
-        let fresh = Some(now - std::time::Duration::from_secs(2));
-        let stale = Some(now - std::time::Duration::from_secs(LEASE_DURATION_SECONDS as u64 + 1));
-        // Released by the previous holder (client-go style): free at once.
-        assert!(lease_is_free("", fresh, LEASE_DURATION_SECONDS, now));
-        // Held and recently renewed: not free.
-        assert!(!lease_is_free("other-pod", fresh, LEASE_DURATION_SECONDS, now));
-        // Held but renewal older than the duration: free.
-        assert!(lease_is_free("other-pod", stale, LEASE_DURATION_SECONDS, now));
-        // Never renewed: free.
-        assert!(lease_is_free("other-pod", None, LEASE_DURATION_SECONDS, now));
-        // A released lease with duration shortened to 1s expires immediately too.
-        assert!(lease_is_free("other-pod", Some(now - std::time::Duration::from_secs(1)), 1, now));
-    }
-
-    #[test]
-    fn test_lease_constants() {
-        assert_eq!(LEASE_DURATION_SECONDS, 15);
-        assert_eq!(RENEWAL_INTERVAL_SECS, 5);
-        assert!(RENEW_DEADLINE < std::time::Duration::from_secs(LEASE_DURATION_SECONDS as u64), "give up before a standby can take over");
-        assert_eq!(DEFAULT_LEASE_NAME, "portus-gateway-controller");
+    fn a_conflict_loses_a_takeover_but_only_retries_a_renewal() {
+        assert!(won(Ok(Lease::default())).unwrap());
+        assert!(!won(Err(api_error(409))).unwrap(), "another replica wrote the Lease first");
+        assert!(won(Err(api_error(500))).is_err());
+        let renew_conflict: Result<bool, String> = Err(api_error(409).to_string());
+        assert_eq!(renewal_outcome(Some(renew_conflict), Duration::from_secs(5)), Renewal::Retry, "the next read says who holds it");
     }
 
     #[test]
     fn a_lease_held_elsewhere_or_unrenewed_past_the_deadline_is_lost() {
-        let secs = std::time::Duration::from_secs;
+        assert!(RENEW_DEADLINE < Duration::from_secs(LEASE_DURATION_SECONDS as u64), "give up before a standby can take over");
+        let secs = Duration::from_secs;
         for (attempt, since, want) in [
             (Some(Ok(true)), secs(30), Renewal::Renewed),
             (Some(Ok(false)), secs(0), Renewal::Lost),
@@ -469,7 +366,7 @@ mod tests {
 
     #[tokio::test]
     async fn lost_resolves_when_leadership_flips_or_the_renewal_task_is_gone() {
-        let wait = std::time::Duration::from_millis(50);
+        let wait = Duration::from_millis(50);
         let (tx, rx) = tokio::sync::watch::channel(true);
         let pending = tokio::spawn(lost(rx));
         assert!(tokio::time::timeout(wait, async { while !pending.is_finished() { tokio::task::yield_now().await } }).await.is_err(), "still leader");
@@ -479,24 +376,6 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(true);
         drop(tx);
         tokio::time::timeout(wait, lost(rx)).await.expect("a dead renewal task counts as lost");
-    }
-
-    #[test]
-    fn a_renewal_keeps_the_holder_and_its_history() {
-        let acquired = MicroTime("2026-12-19T10:00:00.123456Z".parse().unwrap());
-        let spec = lease_from_json(&held_lease_spec("pod-a", Some(acquired.clone()), 3), "l", None).spec.unwrap();
-        assert_eq!(spec.holder_identity.as_deref(), Some("pod-a"), "an apply without the holder deletes it");
-        assert_eq!(spec.acquire_time, Some(acquired));
-        assert_eq!(spec.lease_transitions, Some(3));
-        assert_eq!(spec.lease_duration_seconds, Some(LEASE_DURATION_SECONDS));
-    }
-
-    #[test]
-    fn a_conflicting_lease_write_lost_and_other_errors_are_errors() {
-        let api = |code: u16| Err(kube::Error::Api(serde_json::from_value(serde_json::json!({"status": "Failure", "message": "", "reason": "", "code": code})).unwrap()));
-        assert!(won(Ok(Lease::default())).unwrap());
-        assert!(!won(api(409)).unwrap(), "another replica wrote the Lease first");
-        assert!(won(api(500)).is_err());
     }
 
     #[test]

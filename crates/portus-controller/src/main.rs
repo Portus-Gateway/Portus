@@ -86,28 +86,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = Arc::new(ConfigStore::new());
     let health = Arc::new(health::Health::default());
-    // Probes answer from now on: a standby blocked on the Lease below is
-    // live and ready.
+    // Probes answer from now on; /readyz stays 503 until the stale label below is gone.
     tokio::spawn(health::serve(Arc::clone(&health), Arc::clone(&store)));
 
     // The controller Service selects the leader's pod by label. A restarted
-    // container keeps its pod's labels, so drop ours before waiting.
+    // container keeps its pod's labels, so drop ours before anything else.
+    // Retried without limit: the pod stays unready meanwhile, so waiting out
+    // an API outage is safe where exiting would only crash-loop.
     let pod_name = std::env::var("POD_NAME")
         .map_err(|_| "POD_NAME is not set: the controller labels its own pod (set it from the downward API, metadata.name)")?;
     let pod_namespace = std::env::var("PORTUS_NAMESPACE")
         .map_err(|_| "PORTUS_NAMESPACE is not set: the controller labels its own pod (set it from the downward API, metadata.namespace)")?;
-    leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, false).await?;
+    while let Err(e) = leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, false).await {
+        log::error!("could not remove the leader label from pod {pod_namespace}/{pod_name}: {e}; staying unready and retrying in 10 s");
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+    health.set_label_cleared();
 
     // --- Leader election: block until this instance holds the lease ---
     let leader_config = leader_election::LeaderElectionConfig::from_env()?;
     leader_election::acquire_lease(client.clone(), &leader_config).await?;
-    health.set_leader();
-    if let Err(e) = leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, true).await {
-        log::error!("could not label pod {pod_namespace}/{pod_name} as leader, so no data plane can reach it: {e}; releasing the lease");
-        leader_election::release_lease(client.clone(), &leader_config).await;
-        return Err(e.into());
-    }
+    // Renew from the moment the Lease is ours, so labelling below (which can
+    // take a while) never lets it lapse to a standby.
     let leader_lost_rx = leader_election::spawn_renewal_task(client.clone(), &leader_config);
+    health.set_leader();
+    tokio::select! {
+        labelled = leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, true) => {
+            if let Err(e) = labelled {
+                log::error!("could not label pod {pod_namespace}/{pod_name} as leader, so no data plane can reach it: {e}; releasing the lease");
+                leader_election::release_lease(client.clone(), &leader_config).await;
+                return Err(e.into());
+            }
+        }
+        _ = leader_election::lost(leader_lost_rx.clone()) => return Err("lost the lease while labelling this pod as leader".into()),
+    }
 
     let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
         schema_version: portus_types::SCHEMA_VERSION.to_string(),
@@ -487,11 +499,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Never compile or prune against a cache that has not finished its
             // initial list: an empty store would look like "everything was
             // deleted".
-            let listed = async {
-                readers.wait_until_ready().await?;
-                ns_reader.wait_until_ready().await?;
-                svc_reader.wait_until_ready().await
-            };
+            let mut waits = readers.list_waits();
+            waits.push(("Namespace", Box::pin(ns_reader.wait_until_ready())));
+            waits.push(("Service", Box::pin(svc_reader.wait_until_ready())));
+            let listed = health::wait_listed(waits, std::time::Duration::from_secs(30), |pending| {
+                log::warn!("still waiting for these kinds to list before compiling: {}; check that their CRDs are installed (the Gateway API experimental bundle and the chart's CRDs) and that the controller can list them", pending.join(", "));
+            });
             if let Err(e) = listed.await {
                 log::error!("a reflector store closed before its initial list ({e}); not compiling, readiness stays false");
                 return;
@@ -687,38 +700,40 @@ fn prune_endpoint_slices(store: &ConfigStore, live: &std::collections::HashSet<(
 }
 
 impl PruneReaders {
-    async fn wait_until_ready(&self) -> Result<(), kube::runtime::reflector::store::WriterDropped> {
-        self.http_routes.wait_until_ready().await?;
-        self.gateways.wait_until_ready().await?;
-        self.listener_sets.wait_until_ready().await?;
-        self.reference_grants.wait_until_ready().await?;
-        self.grpc_routes.wait_until_ready().await?;
-        self.tls_routes.wait_until_ready().await?;
-        self.tcp_routes.wait_until_ready().await?;
-        self.udp_routes.wait_until_ready().await?;
-        self.traffic_policies.wait_until_ready().await?;
-        self.circuit_breaker_policies.wait_until_ready().await?;
-        self.connection_policies.wait_until_ready().await?;
-        self.basic_auth_policies.wait_until_ready().await?;
-        self.api_key_auth_policies.wait_until_ready().await?;
-        self.jwt_auth_policies.wait_until_ready().await?;
-        self.ext_auth_policies.wait_until_ready().await?;
-        self.request_filters.wait_until_ready().await?;
-        self.identity_providers.wait_until_ready().await?;
-        self.oidc_clients.wait_until_ready().await?;
-        self.agents.wait_until_ready().await?;
-        self.ip_allowlist_policies.wait_until_ready().await?;
-        self.request_body_size_limit_policies.wait_until_ready().await?;
-        self.health_check_policies.wait_until_ready().await?;
-        self.backend_tls_policies.wait_until_ready().await?;
-        self.ai_providers.wait_until_ready().await?;
-        self.ai_routes.wait_until_ready().await?;
-        self.ai_usage_policies.wait_until_ready().await?;
-        self.secrets.wait_until_ready().await?;
-        self.config_maps.wait_until_ready().await?;
-        self.gateway_classes.wait_until_ready().await?;
-        self.endpoint_slices.wait_until_ready().await?;
-        Ok(())
+    /// One named wait per watched kind, for [`health::wait_listed`].
+    fn list_waits(&self) -> Vec<health::ListWait<'_, kube::runtime::reflector::store::WriterDropped>> {
+        vec![
+            ("HTTPRoute", Box::pin(self.http_routes.wait_until_ready())),
+            ("Gateway", Box::pin(self.gateways.wait_until_ready())),
+            ("ListenerSet", Box::pin(self.listener_sets.wait_until_ready())),
+            ("ReferenceGrant", Box::pin(self.reference_grants.wait_until_ready())),
+            ("GRPCRoute", Box::pin(self.grpc_routes.wait_until_ready())),
+            ("TLSRoute", Box::pin(self.tls_routes.wait_until_ready())),
+            ("TCPRoute", Box::pin(self.tcp_routes.wait_until_ready())),
+            ("UDPRoute", Box::pin(self.udp_routes.wait_until_ready())),
+            ("TrafficPolicy", Box::pin(self.traffic_policies.wait_until_ready())),
+            ("CircuitBreakerPolicy", Box::pin(self.circuit_breaker_policies.wait_until_ready())),
+            ("ConnectionPolicy", Box::pin(self.connection_policies.wait_until_ready())),
+            ("BasicAuthPolicy", Box::pin(self.basic_auth_policies.wait_until_ready())),
+            ("APIKeyAuthPolicy", Box::pin(self.api_key_auth_policies.wait_until_ready())),
+            ("JWTAuthPolicy", Box::pin(self.jwt_auth_policies.wait_until_ready())),
+            ("ExtAuthPolicy", Box::pin(self.ext_auth_policies.wait_until_ready())),
+            ("RequestFilter", Box::pin(self.request_filters.wait_until_ready())),
+            ("IdentityProvider", Box::pin(self.identity_providers.wait_until_ready())),
+            ("OIDCClient", Box::pin(self.oidc_clients.wait_until_ready())),
+            ("Agent", Box::pin(self.agents.wait_until_ready())),
+            ("IPAllowlistPolicy", Box::pin(self.ip_allowlist_policies.wait_until_ready())),
+            ("RequestBodySizeLimitPolicy", Box::pin(self.request_body_size_limit_policies.wait_until_ready())),
+            ("HealthCheckPolicy", Box::pin(self.health_check_policies.wait_until_ready())),
+            ("BackendTLSPolicy", Box::pin(self.backend_tls_policies.wait_until_ready())),
+            ("AIProvider", Box::pin(self.ai_providers.wait_until_ready())),
+            ("AIRoute", Box::pin(self.ai_routes.wait_until_ready())),
+            ("AIUsagePolicy", Box::pin(self.ai_usage_policies.wait_until_ready())),
+            ("Secret", Box::pin(self.secrets.wait_until_ready())),
+            ("ConfigMap", Box::pin(self.config_maps.wait_until_ready())),
+            ("GatewayClass", Box::pin(self.gateway_classes.wait_until_ready())),
+            ("EndpointSlice", Box::pin(self.endpoint_slices.wait_until_ready())),
+        ]
     }
 
     /// One prune cycle. Returns how many entries were removed.

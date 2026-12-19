@@ -1,12 +1,14 @@
 //! The controller's probes and metrics endpoint on :8082, served from before
 //! leader election so a standby answers its probes too.
 //!
-//! - `/readyz`: on the leader, 200 once every watched kind has listed and the
-//!   first compile has run, 503 before; a standby (which watches nothing) is
-//!   200. Data planes reach only the leader through its pod label
+//! - `/readyz`: 503 until this replica has removed a leader label left on its
+//!   pod by an earlier container. Then on the leader, 200 once every watched
+//!   kind has listed and the first compile has run; a standby (which watches
+//!   nothing) is 200. Data planes reach only the leader through its pod label
 //!   ([`crate::leader_election::LEADER_LABEL`]), not through readiness.
 //! - `/healthz`: 503 when a compile cycle has been running for
-//!   [`STALL_LIMIT`]; 200 otherwise (a standby has no cycles).
+//!   [`STALL_LIMIT`], or the leader's caches have not all listed within
+//!   [`SYNC_LIMIT`]; 200 otherwise.
 //! - `/metrics`: Prometheus text.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +22,15 @@ use crate::store::ConfigStore;
 /// A compile cycle running longer than this fails liveness.
 pub const STALL_LIMIT: Duration = Duration::from_secs(60);
 
+/// A leader whose caches have not all listed by then fails liveness: a kind
+/// that never lists (its CRD is missing) would otherwise leave it unready for
+/// ever with `/healthz` green.
+pub const SYNC_LIMIT: Duration = Duration::from_secs(300);
+
 pub struct Health {
-    leader: AtomicBool,
+    label_cleared: AtomicBool,
+    /// When this replica became leader; None on a standby.
+    leader_since: Mutex<Option<Instant>>,
     synced: tokio::sync::watch::Sender<bool>,
     compiled: AtomicBool,
     /// When the running compile cycle started; None between cycles.
@@ -31,7 +40,8 @@ pub struct Health {
 impl Default for Health {
     fn default() -> Self {
         Self {
-            leader: AtomicBool::new(false),
+            label_cleared: AtomicBool::new(false),
+            leader_since: Mutex::new(None),
             synced: tokio::sync::watch::Sender::new(false),
             compiled: AtomicBool::new(false),
             cycle_started: Mutex::new(None),
@@ -40,8 +50,18 @@ impl Default for Health {
 }
 
 impl Health {
+    /// This replica's pod no longer carries a leader label from an earlier
+    /// container, so the controller Service cannot send it data planes.
+    pub fn set_label_cleared(&self) {
+        self.label_cleared.store(true, Ordering::Release);
+    }
+
     pub fn set_leader(&self) {
-        self.leader.store(true, Ordering::Release);
+        *self.leader_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    fn leader_since(&self) -> Option<Instant> {
+        *self.leader_since.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Every watched kind has listed: let the compile loop start, and wake it
@@ -70,23 +90,54 @@ impl Health {
     }
 
     pub fn ready(&self) -> bool {
-        !self.leader.load(Ordering::Acquire) || (*self.synced.borrow() && self.compiled.load(Ordering::Acquire))
+        self.label_cleared.load(Ordering::Acquire)
+            && (self.leader_since().is_none() || (*self.synced.borrow() && self.compiled.load(Ordering::Acquire)))
     }
 
     pub fn live(&self) -> bool {
-        self.cycle_started
+        let cycling = self
+            .cycle_started
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none_or(|started| started.elapsed() < STALL_LIMIT)
+            .is_none_or(|started| started.elapsed() < STALL_LIMIT);
+        let syncing = *self.synced.borrow() || self.leader_since().is_none_or(|since| since.elapsed() < SYNC_LIMIT);
+        cycling && syncing
     }
 
     /// Leader, synced, nothing compiled yet: what the compile loop tests start from.
     #[cfg(test)]
     pub fn synced() -> Arc<Self> {
         let health = Self::default();
+        health.set_label_cleared();
         health.set_leader();
         health.synced.send_replace(true);
         Arc::new(health)
+    }
+}
+
+/// A named wait for one watched kind's initial list.
+pub type ListWait<'a, E> = (&'static str, std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), E>> + Send + 'a>>);
+
+/// Wait for every kind to list, calling `report` with the kinds still
+/// waiting every `report_every`, so a kind that never lists (its CRD is not
+/// installed) is named in the log instead of the controller waiting silently.
+pub async fn wait_listed<E>(kinds: Vec<ListWait<'_, E>>, report_every: Duration, mut report: impl FnMut(&[&'static str])) -> Result<(), E> {
+    use futures::StreamExt;
+    let mut pending: Vec<&'static str> = kinds.iter().map(|(name, _)| *name).collect();
+    let mut waits: futures::stream::FuturesUnordered<_> =
+        kinds.into_iter().map(|(name, wait)| async move { (name, wait.await) }).collect();
+    let mut ticker = tokio::time::interval_at(Instant::now() + report_every, report_every);
+    loop {
+        tokio::select! {
+            done = waits.next() => match done {
+                None => return Ok(()),
+                Some((name, result)) => {
+                    result?;
+                    pending.retain(|kind| *kind != name);
+                }
+            },
+            _ = ticker.tick() => report(&pending),
+        }
     }
 }
 
@@ -171,6 +222,8 @@ mod tests {
     fn readyz_is_200_on_a_standby_and_on_the_leader_once_synced_and_compiled() {
         let store = ConfigStore::new();
         let health = Health::default();
+        assert_eq!(code(&health, "/readyz"), 503, "an earlier container's leader label may still be on the pod");
+        health.set_label_cleared();
         assert_eq!(code(&health, "/readyz"), 200, "standby");
         assert_eq!(code(&health, "/healthz"), 200, "a standby is alive");
 
@@ -192,6 +245,42 @@ mod tests {
         assert_eq!(code(&health, "/healthz"), 503, "stalled cycle");
         health.cycle_done();
         assert_eq!(code(&health, "/healthz"), 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthz_fails_when_the_leader_has_not_synced_within_the_limit() {
+        let health = Health::default();
+        tokio::time::advance(SYNC_LIMIT * 2).await;
+        assert_eq!(code(&health, "/healthz"), 200, "a standby waits for no cache");
+        health.set_leader();
+        tokio::time::advance(SYNC_LIMIT - Duration::from_secs(1)).await;
+        assert_eq!(code(&health, "/healthz"), 200);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(code(&health, "/healthz"), 503, "a kind never listed");
+        health.mark_synced(&ConfigStore::new());
+        assert_eq!(code(&health, "/healthz"), 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_listed_names_the_kinds_still_waiting_until_all_have_listed() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let kinds: Vec<ListWait<'_, ()>> = vec![
+            ("Gateway", Box::pin(async { Ok(()) })),
+            ("TLSRoute", Box::pin(async move { rx.await.map_err(|_| ()) })),
+        ];
+        let reports = std::sync::Mutex::new(Vec::new());
+        let wait = wait_listed(kinds, Duration::from_secs(30), |pending| reports.lock().unwrap().push(pending.to_vec()));
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_secs(61), &mut wait).await.is_err(), "TLSRoute has not listed");
+        assert_eq!(*reports.lock().unwrap(), vec![vec!["TLSRoute"], vec!["TLSRoute"]]);
+        tx.send(()).unwrap();
+        assert_eq!(wait.await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn wait_listed_fails_when_a_store_closes_before_listing() {
+        let kinds: Vec<ListWait<'_, &str>> = vec![("Gateway", Box::pin(async { Err("writer dropped") }))];
+        assert_eq!(wait_listed(kinds, Duration::from_secs(30), |_| {}).await, Err("writer dropped"));
     }
 
     #[test]

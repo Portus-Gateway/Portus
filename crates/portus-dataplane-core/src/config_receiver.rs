@@ -1475,9 +1475,10 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
             ));
         }
 
-        // Duplicate route key detection (host + path + method + listener_port
-        // + header, query and gRPC matches): rules on one path told apart by
-        // their matches are distinct. Duplicates indicate a compiler bug.
+        // Duplicate route key (host + path + method + listener_port + header,
+        // query and gRPC matches): rules on one path told apart by their
+        // matches are distinct. Gateway API allows identical matches across
+        // routes (the oldest wins), so this is a warning, never a refusal.
         let matches = format!("{:?}{:?}{:?}", route.header_matches, route.query_param_matches, route.grpc_match);
         for path_rule in &route.paths {
             let key = (
@@ -1489,8 +1490,8 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
                 matches.clone(),
             );
             if !seen_keys.insert(key) {
-                return Err(format!(
-                    "route[{}] ({}): duplicate route key host={} path={} method={} listener_port={} -- possible compiler bug",
+                warnings.push(format!(
+                    "route[{}] ({}): duplicate route key host={} path={} method={} listener_port={}; an earlier route takes precedence",
                     i,
                     route.service_name,
                     route.host,
@@ -1749,9 +1750,15 @@ pub fn gateway_identity() -> (String, String) {
     )
 }
 
-/// Calculate next backoff duration, doubling current and capping at 5s.
+/// Longest wait between reconnect attempts, and the most one attempt may
+/// spend connecting. Together they bound how long a data plane takes to reach
+/// a new controller leader once it is reachable: under 10 s.
+const BACKOFF_CAP_MS: u64 = 2_000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Calculate next backoff duration, doubling current and capping at [`BACKOFF_CAP_MS`].
 pub fn next_backoff(current_ms: u64) -> u64 {
-    (current_ms * 2).min(5_000)
+    (current_ms * 2).min(BACKOFF_CAP_MS)
 }
 
 /// How a config's `schema_version` relates to [`portus_types::SCHEMA_VERSION`].
@@ -1850,7 +1857,7 @@ pub fn apply_decision(
 }
 
 /// Main entry point for the gRPC config receiver loop.
-/// Reconnects with exponential backoff (1s to 30s cap) on error.
+/// Reconnects with exponential backoff (1 s, capped at 2 s) on error.
 /// Resets backoff on clean stream termination.
 pub async fn config_stream_loop(
     controller_addr: String,
@@ -1953,7 +1960,7 @@ pub fn grpc_client_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Bo
         .http2_keep_alive_interval(Duration::from_secs(15))
         .keep_alive_timeout(Duration::from_secs(60))
         .http2_adaptive_window(true)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(30)));
 
     if let Ok(ca_path) = std::env::var("GRPC_TLS_CA") {
@@ -2670,16 +2677,12 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_backoff_doubles() {
+    fn a_new_controller_leader_is_reached_within_10_s_of_becoming_reachable() {
+        assert_eq!(next_backoff(500), 1000);
         assert_eq!(next_backoff(1000), 2000);
-        assert_eq!(next_backoff(2000), 4000);
-    }
-
-    #[test]
-    fn test_backoff_caps_at_5s() {
-        assert_eq!(next_backoff(4000), 5000);
-        assert_eq!(next_backoff(5000), 5000);
-        assert_eq!(next_backoff(10000), 5000);
+        assert_eq!(next_backoff(2000), 2000);
+        let worst = Duration::from_millis(next_backoff(u64::MAX / 4)) + CONNECT_TIMEOUT;
+        assert!(worst < Duration::from_secs(10), "one wait plus one connect: {worst:?}");
     }
 
     // -----------------------------------------------------------------------
@@ -2688,7 +2691,6 @@ mod tests {
 
     #[test]
     fn schema_skew_refuses_another_major_and_accepts_another_minor() {
-        assert_eq!(portus_types::SCHEMA_VERSION, "1.1.0");
         for (theirs, want) in [
             ("1.1.0", SchemaSkew::Same),
             ("1.1.7", SchemaSkew::Same),
@@ -6303,41 +6305,8 @@ mod tests {
         assert!(validate_config(&distinct).is_ok(), "{:?}", validate_config(&distinct));
 
         let same = config(vec![rule("deepwiki", Some("deepwiki"), None), rule("other", Some("deepwiki"), None)]);
-        assert!(validate_config(&same).unwrap_err().contains("duplicate route key"), "identical matches still collide");
-    }
-
-    #[test]
-    fn test_validate_config_rejects_duplicate_route_keys() {
-        let config = CompiledConfig {
-            schema_version: "1.0.0".into(),
-            version: 1,
-            routes: vec![
-                RouteConfig {
-                    host: "app.example.com".into(),
-                    paths: vec![PathRule {
-                        path: "/api".into(),
-                        match_type: "Exact".into(),
-                    }],
-                    service_name: "svc-a".into(),
-                    port: 8080,
-                    ..Default::default()
-                },
-                RouteConfig {
-                    host: "app.example.com".into(),
-                    paths: vec![PathRule {
-                        path: "/api".into(),
-                        match_type: "Exact".into(),
-                    }],
-                    service_name: "svc-b".into(),
-                    port: 9090,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let result = validate_config(&config);
-        assert!(result.is_err(), "duplicate route keys should be rejected");
-        assert!(result.unwrap_err().contains("duplicate route key"));
+        let warnings = validate_config(&same).expect("Gateway API allows identical matches across routes");
+        assert!(warnings.iter().any(|w| w.contains("duplicate route key")), "{warnings:?}");
     }
 
     #[test]

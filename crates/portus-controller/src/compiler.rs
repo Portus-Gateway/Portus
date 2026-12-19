@@ -4422,6 +4422,7 @@ mod tests {
     async fn compilation_loop_waits_for_every_cache_to_list_before_its_first_compile() {
         let store = Arc::new(ConfigStore::new());
         let health = Arc::new(crate::health::Health::default());
+        health.set_label_cleared();
         health.set_leader();
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, Arc::clone(&health)));
@@ -4439,6 +4440,7 @@ mod tests {
         // An empty cluster still gets its first compile, and so readiness.
         let store = Arc::new(ConfigStore::new());
         let health = Arc::new(crate::health::Health::default());
+        health.set_label_cleared();
         health.set_leader();
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, Arc::clone(&health)));

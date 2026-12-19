@@ -26,9 +26,10 @@ controller:
     repository: ghcr.io/portus-gateway/controller
     tag: ""  # defaults to the chart's appVersion
     pullPolicy: IfNotPresent
-  # One leader serves; the others are warm standbys (Running, unready) that
-  # take over within the 15 s Lease when it goes. Two or more spread across
-  # nodes (preferred) and get a PodDisruptionBudget.
+  # One leader serves and carries the label the controller Service selects;
+  # the others are warm standbys (Running, Ready) that take over within the
+  # 15 s Lease when it goes. Two or more spread across nodes (preferred) and
+  # get a PodDisruptionBudget.
   replicas: 2
   securityContext:
     runAsNonRoot: true

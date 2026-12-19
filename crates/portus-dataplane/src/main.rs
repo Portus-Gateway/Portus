@@ -23,7 +23,9 @@ fn init_logging() {
     let layer = fmt::layer().with_writer(std::io::stderr).with_target(true).with_ansi(false);
     let registry = tracing_subscriber::registry().with(filter);
     if format == "json" {
-        registry.with(layer.json()).init();
+        // Flattened, so `message` sits beside `timestamp`, `level` and
+        // `target` as in the other binaries' JSON lines.
+        registry.with(layer.json().flatten_event(true).with_current_span(false).with_span_list(false)).init();
     } else {
         registry.with(layer).init();
     }
