@@ -37,7 +37,7 @@ The chart creates:
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease and its leader label;
 - the mTLS **Secret** for the config stream (see below);
 - a post-upgrade **Job** (`migrate-storage`) that rewrites stored Portus objects at `v1beta1` (see [`api-policy.md`](api-policy.md));
-- with `aiGateway.enabled`, the **ledger** (Deployment, Service, PersistentVolumeClaim, admin token Secret); with `idp.enabled`, **portus-idp**;
+- with `aiGateway.enabled`, the **ledger** (Deployment, Service, admin token Secret, a PersistentVolumeClaim unless it stores in Postgres, a PodDisruptionBudget with two or more replicas); with `idp.enabled`, **portus-idp**;
 - with `monitoring.*.enabled`, ServiceMonitors, a PodMonitor and a PrometheusRule (see [Prometheus Operator](#prometheus-operator));
 - Portus's own **CRDs** (`portus-gateway.dev`): the policies (TrafficPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, ExtAuthPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy), GatewayParameters, the AI gateway's AIProvider, AIRoute and AIUsagePolicy, RequestFilter, and the identity provider's IdentityProvider, OIDCClient and Agent. They are chart templates, so `helm upgrade` upgrades them, and they carry `helm.sh/resource-policy: keep`, so `helm uninstall` leaves them (deleting a CRD deletes every object of its kind). `crds.install: false` leaves them to you. See [Upgrading](#upgrading).
 
@@ -284,6 +284,14 @@ replica to give up on the store, up to 4 s for it to leave the Service (a data p
 reconnects to it before then is refused and tries again), a reconnect within 5 s and the
 next refresh. Measured on k3d: 3.1 and 3.3 s (9.2 s with a 10 s readiness probe).
 
+A rollout or node drain loses nothing. On SIGTERM a replica ends its key streams at once
+(its data planes reconnect to another replica), fails `/readyz` and keeps serving syncs
+and usage for 5 s while the Service drains, then gives calls in flight up to 15 s more
+(20 s in all, inside the default 30 s grace period) and closes the store. A data plane resends
+a sync or usage batch whose answer it did not get, and the ledger applies each once.
+Measured on k3d with two replicas: a replica deleted under four request loops refused
+none, and the ledger's spend equalled tokens served.
+
 Restore with the ledger scaled to 0, then scale it back:
 
 ```bash
@@ -432,6 +440,7 @@ The controller listens for the config stream on `[::]:$PORTUS_GRPC_PORT` (defaul
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
+| `PORTUS_BODY_BUFFER_MIB` | `256` | MiB of request bodies held at once for AI body scanning; past it 503 with `Retry-After`. The provisioner sets it from `dataplane.bodyBufferMiB`. |
 | `PORTUS_DRAIN_DELAY_SECONDS` | `5` | How long the data plane keeps accepting new connections after SIGTERM while reporting unready, so the Service and load balancers drop it before it stops accepting. The provisioner sets it from `dataplane.drainDelaySeconds`. |
 | `PORTUS_DRAIN_SECONDS` | `25` | Standalone mode. How long it then waits for requests and TCP sessions already in flight. |
 | `PORTUS_TERMINATION_GRACE_SECONDS` | `35` | The pod's `terminationGracePeriodSeconds`; the provisioner sets both to the delay plus 30. The data plane refuses to start unless delay + drain is less than this, or if any of the three is not a whole number of seconds. |

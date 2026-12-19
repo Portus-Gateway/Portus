@@ -160,9 +160,10 @@ included, until it is fixed. The route's `ResolvedRefs` condition says why
 
 An MCP route with `auth.jwt` names where tool grants come from: `toolsByGroup`,
 `toolsClaim` or `tools: Any`. There is no default: with none, every `tools/call` is
-refused and the route's `ToolGrants` condition is `False` and lists the three. A delegated
-token (one carrying `agent_tools`) may call only tools within both its user's grant and its
-`agent_tools`. A refused tool's error names the claim, the values it held and the setting.
+refused and the route's `ToolGrants` condition is `False` and lists the three. An Agent's
+token (one with `act`, or issued to an Agent) may call only tools within both its user's
+grant and its `agent_tools`; without the claim, or with `[]`, it may call none. A refused
+tool's error names the claim, the values it held and the setting.
 
 `auth.onBehalfOf` is for a caller that holds one key for many users (a hub, an
 orchestrator): it names the user it acts for in a header, the gateway records that user as
@@ -197,8 +198,12 @@ Every response on an AI route carries `x-portus-request-id`, the id of the ledge
 row's `client_request_id`, so a turn's tokens can be tied to the gateway's bill.
 
 The body is scanned as it streams for `model`, `stream`, `max_tokens`, `method`, `id`
-and `params` (`params` kept up to 64 KiB to read the tool name). Bodies over 8 MiB are
-refused with 413; the bytes read are replayed to the provider unchanged.
+and `params.name` (the tool), whatever the size of `params`, with or without a
+Content-Length. Bodies over 8 MiB are refused with 413; the bytes read are replayed to
+the provider unchanged. Bodies are read before authentication, so the bodies a pod holds at
+once are capped by `dataplane.bodyBufferMiB` (default 256; past it 503 with
+`Retry-After`), and a body must be read within 10 s (408). On MCP routes a body a server
+could read differently from the gateway's tool check is refused (see Refusals).
 
 ## AIUsagePolicy
 
@@ -211,8 +216,7 @@ route; the oldest wins a conflict).
 | `budget.calls` | integer ≥ 1 | JSON-RPC requests that reached the server per window (MCP routes) |
 | `budget.window` | `Hourly`, `Daily`, `Monthly` | Fixed windows in UTC |
 | `budget.per` | `Key` (default), `Subject`, `Tenant`, `Route` | Whose counter the request spends from. `Subject`: the user behind the call, the `auth.onBehalfOf` name under its key, else the key or OAuth subject itself |
-
-| `onLedgerUnavailable` | `Closed` (default), `Open` | Before the first sync of a window with the ledger unreachable |
+| `onLedgerUnavailable` | `Closed` (default), `Open` | What a data plane does while the ledger cannot answer: see [When the ledger is unreachable](#when-the-ledger-is-unreachable) |
 | `onExhausted.fallbackModel` | model name | Token budgets only: a spent budget sends the request to this model (same provider) instead of a 429 |
 | `onExhausted.overflowTokens` | integer ≥ 1, default a tenth of `budget.tokens` | What the fallback may spend per subject and window; when it is spent too, requests are refused |
 
@@ -246,8 +250,30 @@ to the same row, so the overrun bound is the one above whichever replica a data 
 reaches; a threshold event fires once per subject and window across replicas. Every
 replica re-reads the key snapshot's version from the database each second, so a key
 issued or revoked on one replica reaches data planes connected to another within about
-two seconds. See [The ledger's data](deployment.md#the-ledgers-data) for Postgres, backup
-and retention.
+two seconds, and within about 13 s when that replica has lost Postgres (it ends its key
+streams and the data planes move). See [The ledger's data](deployment.md#the-ledgers-data)
+for Postgres, backup, restore and retention.
+
+### When the ledger is unreachable
+
+A data plane decides budgets from its own counters and syncs them with the ledger each
+second; `onLedgerUnavailable` says what it does when it cannot.
+
+- **`Closed` (default).** A subject the pod holds no figure for in this window is refused
+  (429, `Retry-After: 1`) until the ledger answers. A subject it has a figure for is still
+  decided locally for 5 s after the ledger last answered, which covers losing a ledger
+  replica and reconnecting to another, so a failover refuses nobody; after that it is
+  refused until a sync succeeds. An outage lets through at most about five seconds of each
+  pod's spend.
+- **`Open`.** Requests are served on the pod's own counters for as long as the ledger is
+  away, and the spend is synced when it answers again. The budget can run over by what
+  every pod served in the meantime.
+
+Spend is never counted twice. Each sync carries an id that the ledger applies once, and a
+sync whose answer was lost (a timeout, a replica that went away mid-call) is resent
+unchanged, so the ledger takes it once whether or not the first try landed. Usage
+batches work the same way. A ledger call gives up after 2 s and the ledger waits at most
+1 s for a Postgres connection, so a call the data plane abandoned does not commit later.
 
 ## Keys
 
@@ -270,8 +296,10 @@ tenants and subjects. `aiGateway.ledger.openReads: true` serves `/export.jsonl` 
 | `GET /metrics` | Prometheus; no token |
 
 `allowed_models` applies to LLM requests (empty: any model). `allowed_tools` applies to
-MCP `tools/call` requests, exact names or `prefix.*` (empty: any tool); other MCP
-methods only need a valid key.
+MCP `tools/call` requests, exact names or `prefix.*`, or `["*"]` for any tool; empty or
+absent grants no tool, and the refusal says `set ["*"] for any tool`. Other MCP methods
+only need a valid key. Keys stored before 0.10.0 with no list were rewritten to `["*"]` on
+the ledger's first 0.10.0 start, so they kept their access.
 
 ## OAuth clients
 
@@ -324,12 +352,15 @@ cases.
 |---|---|---|
 | No key or unknown key | 401 `authentication_error` | 401, JSON-RPC error `-32001` |
 | Model not in `allowed_models` | 403 `permission_error` | n/a |
-| Tool not in `allowed_tools` | n/a | 200, JSON-RPC error `-32002` with the request's `id` |
+| Tool not granted (key `allowed_tools`, token claims or groups, Agent `spec.tools`), or `params.name` missing or not a string without `*` | n/a | 403, JSON-RPC error `-32002` with the request's `id` |
+| Body a server could read differently from the gateway's tool check: a JSON-RPC batch (array), a `Content-Encoding`, invalid or cut-off JSON, anything but whitespace after the object, a key with an escape, or a repeated `method`, `id`, `params` or `params.name` (federated routes included); the message names which | n/a | 400, JSON-RPC error `-32600`, `id` null |
+| Scanned bodies held by the pod over `dataplane.bodyBufferMiB` | 503, `Retry-After` | 503, `Retry-After` |
+| Body not read within 10 s | 408 | 408 |
 | Budget spent or too small for the request | 429 `rate_limit_error` / `insufficient_quota`, `Retry-After` | 200, JSON-RPC error `-32003` with the request's `id`, `Retry-After` |
 | Provider's minted credential not held (`credential.oauth2`) | 503 `api_error` / `upstream_credential_unavailable` | 503, JSON-RPC error `-32005` |
 
-MCP policy refusals are 200s on purpose: a non-2xx inside a session makes clients tear
-the session down. Every refusal is recorded in the ledger with its reason
+MCP budget refusals are 200s on purpose: a non-2xx inside a session makes clients tear
+the session down. A tool refusal is a 403 so status-based metrics and alerts count it. Every refusal is recorded in the ledger with its reason
 (`unauthenticated`, `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`,
 `upstream_credential_unavailable`) and the
 rule behind it (`rule`: the AIUsagePolicy's `namespace/name`, or `key`/`jwt` for an
@@ -415,6 +446,8 @@ Allow lists, budgets and usage rows see the namespaced name: a key with
 `allowed_tools: ["github.*", "wiki.read_wiki_structure"]` may call exactly those, and
 rows carry `github.search` in the tool column. Members keep their own credentials, TLS and
 Host. Two members that both offer `echo` no longer clash.
+Members receive `initialize`, `tools/list` and notification bodies as the client sent
+them, so a federated route refuses the same bodies as any MCP route (400, `-32600`).
 
 A server-to-client stream is a request in flight: on a pod drain it is cut 25 s after the
 pod stops accepting (30 s after SIGTERM) and the client resumes with `Last-Event-ID` on the

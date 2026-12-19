@@ -161,7 +161,29 @@ impl Postgres {
         let pool = portus_pg::pool(manager, POOL_SIZE, POOL_WAIT).map_err(failed)?;
         let store = Self { pool, usage_reads: tokio::sync::Semaphore::new(USAGE_READS), usage_writes: tokio::sync::Semaphore::new(USAGE_WRITES), events };
         store.conn().await?.batch_execute(SCHEMA).await.map_err(pe)?;
+        let rewritten = store.migrate_empty_tools().await?;
+        if rewritten > 0 {
+            log::info!("{rewritten} keys stored with no allowed_tools now hold [\"*\"] (any tool): from 0.10.0 an empty list grants no tools");
+        }
         Ok(store)
+    }
+
+    /// The one-time tools rewrite ([`keys::TOOLS_MIGRATION_CLAIM`]). The
+    /// claim, rewrite and version bump share one transaction, so of replicas
+    /// starting together exactly one claims (the others wait on the marker
+    /// row, then find it) and rewrites. How many keys it rewrote.
+    async fn migrate_empty_tools(&self) -> R<u64> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await.map_err(pe)?;
+        if tx.execute(keys::TOOLS_MIGRATION_CLAIM, &[]).await.map_err(pe)? == 0 {
+            return Ok(0);
+        }
+        let rewritten = tx.execute(keys::TOOLS_MIGRATION_REWRITE, &[]).await.map_err(pe)?;
+        if rewritten > 0 {
+            bump_key_version(&tx).await?;
+        }
+        tx.commit().await.map_err(pe)?;
+        Ok(rewritten)
     }
 
     async fn conn(&self) -> R<Object> {
@@ -222,6 +244,15 @@ impl Postgres {
                     path.display()
                 )));
             }
+        }
+        // Before 0.10.0 an empty tool list meant any tool; a file no 0.10
+        // ledger has opened still holds such lists, which would grant none here.
+        let claimed = src.query_row("SELECT 1 FROM meta WHERE key = 'empty_tools_to_any'", [], |_| Ok(())).optional().map_err(failed)?.is_some();
+        if !claimed {
+            return Err(failed(format!(
+                "migrate: {} has not had the 0.10.0 tool-list rewrite (its keys with no allowed_tools would lose every tool); start the ledger once on it with this version (that brings the file up to date), stop it, then migrate",
+                path.display()
+            )));
         }
         let mut c = self.conn().await?;
         let tx = c.transaction().await.map_err(pe)?;
@@ -898,6 +929,27 @@ pub mod tests {
         pub stores: Vec<Postgres>,
         url: String,
         schema: String,
+    }
+
+    impl TestDb {
+        fn config(&self) -> tokio_postgres::Config {
+            let mut cfg: tokio_postgres::Config = self.url.parse().unwrap();
+            cfg.options(format!("-c search_path={}", self.schema));
+            cfg
+        }
+
+        /// `count` more stores on this schema, opened at once: replicas starting together.
+        pub async fn open_together(&self, count: usize) -> Vec<Postgres> {
+            let cfg = self.config();
+            futures::future::join_all((0..count).map(|_| Postgres::with_manager(portus_pg::plaintext_manager(&cfg), None))).await.into_iter().map(Result::unwrap).collect()
+        }
+
+        /// Run `sql` on this schema, as an operator or an older ledger would.
+        pub async fn execute(&self, sql: &str) {
+            let (client, conn) = self.config().connect(NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client.batch_execute(sql).await.unwrap();
+        }
     }
 
     pub async fn shared(count: usize, events: Option<EventConfig>) -> TestDb {

@@ -46,10 +46,6 @@ pub struct JwtPolicy {
     pub tools_by_group: Arc<[(String, Vec<String>)]>,
 }
 
-/// The allow-list entry that matches no tool: what a subject gets when
-/// nothing grants it a tool.
-pub const NO_TOOLS: &str = "(none)";
-
 /// The `WWW-Authenticate` value a 401 carries on a route that accepts
 /// OAuth tokens (RFC 9728 §5.1 / MCP authorization): where the metadata
 /// document for this request path lives, the scopes to ask for, and
@@ -79,7 +75,7 @@ pub fn step_up_header(scheme: &str, host: &str, path: &str, policy: &JwtPolicy, 
     }
     let mut scopes: Vec<&str> = policy.scopes.split_whitespace().collect();
     for s in held.iter().map(String::as_str).chain([tool]) {
-        if s != NO_TOOLS && quotable(s) && !scopes.contains(&s) {
+        if quotable(s) && !scopes.contains(&s) {
             scopes.push(s);
         }
     }
@@ -145,9 +141,8 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
             }
         }
     }
-    // An empty allow-list means any tool, which only `tools: Any` grants.
-    if tools.is_empty() && !policy.tools_any {
-        tools.push(NO_TOOLS.to_string());
+    if tools.is_empty() && policy.tools_any {
+        tools.push("*".to_string());
     }
     // The name people read in the ledger: an address or username when the
     // token has one, else the opaque subject (dex's `sub` is a protobuf).
@@ -173,9 +168,12 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
         call_limit: 0,
         labels: Arc::from(Vec::new()),
         acting_for,
+        // An Agent's token without the claim (or with a malformed one) may call no tool.
         tool_ceiling: match claims.get("agent_tools") {
-            Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
-            _ => Arc::from(Vec::new()),
+            Some(serde_json::Value::Array(a)) => Some(a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()),
+            Some(_) => Some(Arc::from(Vec::new())),
+            None if actor.is_some() || sub.starts_with("agent:") => Some(Arc::from(Vec::new())),
+            None => None,
         },
         grants_seen: Some(Arc::new(GrantsSeen { tools_claim: claimed, groups })),
     };
@@ -190,12 +188,19 @@ pub struct GrantsSeen {
     pub groups: Vec<String>,
 }
 
+/// Why a verified token without `*` may not make a `tools/call` whose
+/// `params.name` is missing or not a string.
+pub const UNNAMED_TOOL_REFUSAL: &str = "tools/call is refused: params.name is not a string, and this token is granted named tools, not any tool";
+
 /// Why a verified token may not call `tool`: what granted it which tools,
 /// and the setting that grants more. Names claim values, never the token.
 pub fn tool_refusal(policy: &JwtPolicy, info: &KeyInfo, tool: &str) -> String {
-    let granted = |list: &[String]| list.is_empty() || super::keys::tool_allowed(list, tool);
-    if granted(&info.allowed_tools) {
-        return format!("tool {tool} is outside this agent's tools: the token's agent_tools claim holds [{}], set by the Agent's spec.tools", info.tool_ceiling.join(", "));
+    if super::keys::tool_allowed(&info.allowed_tools, tool) {
+        let ceiling = info.tool_ceiling.as_deref().unwrap_or_default();
+        if ceiling.is_empty() {
+            return format!(r#"tool {tool} is refused: this agent's spec.tools is empty (set ["*"] for any tool)"#);
+        }
+        return format!("tool {tool} is outside this agent's tools: the token's agent_tools claim holds [{}], set by the Agent's spec.tools", ceiling.join(", "));
     }
     let seen = info.grants_seen.as_deref();
     let mut found = Vec::new();
@@ -387,13 +392,13 @@ mod tests {
         assert_eq!(tools(&mint(serde_json::json!(["eng", "ops"]), None)), vec!["github.*", "echo", "fleet_report"], "union, no duplicates");
         assert_eq!(tools(&mint(serde_json::json!("ops"), None)), vec!["fleet_report", "echo"], "a string groups claim");
         assert_eq!(tools(&mint(serde_json::json!(["eng"]), Some("deploy"))), vec!["deploy", "github.*", "echo"], "the tools claim still counts");
-        assert_eq!(tools(&mint(serde_json::json!(["sales"]), None)), vec![NO_TOOLS], "unmapped: nothing, not everything");
-        assert_eq!(tools(&mint(serde_json::json!([]), None)), vec![NO_TOOLS]);
+        assert_eq!(tools(&mint(serde_json::json!(["sales"]), None)), Vec::<String>::new(), "unmapped: nothing, not everything");
+        assert!(tools(&mint(serde_json::json!([]), None)).is_empty());
         let info = verify(&mint(serde_json::json!(["sales"]), None), &p, &set, now()).unwrap().0;
         assert_eq!(super::super::keys::check_access(&info, super::super::keys::Access::ToolCall(Some("echo"))), Err(super::super::keys::Refusal::ToolNotAllowed));
         assert_eq!(super::super::keys::check_access(&info, super::super::keys::Access::Other), Ok(()), "tools/list and initialize still work");
         // Without a map the claim alone decides, and a token without the claim gets nothing.
-        assert_eq!(verify(&mint(serde_json::json!(["sales"]), None), &policy(), &set, now()).unwrap().0.allowed_tools.to_vec(), vec![NO_TOOLS]);
+        assert!(verify(&mint(serde_json::json!(["sales"]), None), &policy(), &set, now()).unwrap().0.allowed_tools.is_empty());
     }
 
     #[test]
@@ -454,7 +459,7 @@ mod tests {
         let mut p = policy();
         p.tools_claim = Some(Arc::from("scope"));
         p.scopes = Arc::from("openid mcp");
-        let held = vec!["mcp".to_string(), "search".to_string(), NO_TOOLS.to_string()];
+        let held = vec!["mcp".to_string(), "search".to_string()];
         assert_eq!(
             step_up_header("https", "mcp.example.com", "/mcp/", &p, &held, "deploy").as_deref(),
             Some(r#"Bearer realm="portus", error="insufficient_scope", scope="openid mcp search deploy", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp""#)
@@ -549,6 +554,41 @@ mod tests {
         let (info, _) = verify(&unscoped, &any, &set, now()).unwrap();
         assert_eq!(check_access(&info, Access::ToolCall(Some("echo"))), Ok(()));
         assert_eq!(check_access(&info, Access::ToolCall(Some("other"))), Err(Refusal::ToolNotAllowed), "the ceiling applies under tools: Any");
+    }
+
+    #[test]
+    fn an_agent_token_s_tools_come_only_from_its_agent_tools_claim() {
+        use super::super::keys::{check_access, Access, Refusal};
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://dex.example.com";
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let any = JwtPolicy { tools_claim: None, tools_any: true, ..policy() };
+        let user = serde_json::json!({"iss":iss,"aud":"portus","sub":"u-1","exp":now()+60});
+        let delegated = serde_json::json!({"iss":iss,"aud":"portus","sub":"u-1","exp":now()+60,"act":{"sub":"agent:apps/helper"}});
+        let own = serde_json::json!({"iss":iss,"aud":"portus","sub":"agent:apps/helper","exp":now()+60});
+        let ok = Ok(());
+        let no = Err(Refusal::ToolNotAllowed);
+        // (claims, agent_tools claim, tool, verdict)
+        let cases = [
+            (&user, None, "echo", ok),
+            (&delegated, None, "echo", no),
+            (&own, None, "echo", no),
+            (&own, Some(serde_json::json!([])), "echo", no),
+            (&user, Some(serde_json::json!([])), "echo", no),
+            (&own, Some(serde_json::json!("echo")), "echo", no),
+            (&own, Some(serde_json::json!(["*"])), "echo", ok),
+            (&delegated, Some(serde_json::json!(["*"])), "echo", ok),
+        ];
+        for (claims, agent_tools, tool, want) in cases {
+            let mut c = claims.clone();
+            if let Some(t) = &agent_tools {
+                c["agent_tools"] = t.clone();
+            }
+            let info = verify(&token(&key, "k1", c.clone()), &any, &set, now()).unwrap().0;
+            assert_eq!(check_access(&info, Access::ToolCall(Some(tool))), want, "{c} calling {tool}");
+        }
+        let info = verify(&token(&key, "k1", own.clone()), &any, &set, now()).unwrap().0;
+        assert_eq!(tool_refusal(&any, &info, "echo"), r#"tool echo is refused: this agent's spec.tools is empty (set ["*"] for any tool)"#);
     }
 
     #[test]
