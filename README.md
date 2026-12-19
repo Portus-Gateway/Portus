@@ -260,7 +260,8 @@ Enable with `idp.enabled=true`. Authorization code with PKCE, `client_secret_bas
 tokens that re-check the upstream login on every refresh, revocation and RP-initiated logout. The
 OpenID Foundation conformance suite's Basic OP, Config OP and RP-Initiated Logout OP plans pass
 (`tests/oidc/run.sh`); Portus is not certified.
-Reference: [`docs/identity-provider.md`](docs/identity-provider.md).
+Start with [`docs/idp-quickstart.md`](docs/idp-quickstart.md): two apps behind one login on k3d in
+10 minutes. Reference: [`docs/identity-provider.md`](docs/identity-provider.md).
 
 ## Performance
 

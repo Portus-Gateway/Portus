@@ -1,0 +1,11 @@
+# k3s only: inside the cluster, every *.sso.localhost name resolves to the
+# Gateway (Service sso-gateway), as it does on your machine through k3d's
+# port mapping. k3s's CoreDNS imports this ConfigMap's *.override keys.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  sso.override: |
+    rewrite name regex (.+)\.sso\.localhost\.$ sso-gateway.sso.svc.cluster.local. answer auto

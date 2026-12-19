@@ -1,0 +1,59 @@
+# A mock upstream OpenID provider (mock-oauth2-server, the one tests/oidc
+# uses). It signs everyone in as alice, in group staff, without a login form.
+# Served at http://mock.sso.localhost/default through the Gateway, so your
+# browser and portus-idp reach it at the same address.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-upstream
+  namespace: portus
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mock-upstream}
+  template:
+    metadata:
+      labels: {app: mock-upstream}
+    spec:
+      containers:
+        - name: mock
+          image: ghcr.io/navikt/mock-oauth2-server:2.1.10
+          env:
+            - name: JSON_CONFIG
+              value: '{"interactiveLogin": false, "tokenCallbacks": [{"issuerId": "default", "tokenExpiry": 300, "requestMappings": [{"requestParam": "grant_type", "match": "*", "claims": {"sub": "alice", "aud": ["portus"], "name": "Alice Example", "preferred_username": "alice", "email": "alice@example.com", "email_verified": true, "groups": ["staff"]}}]}]}'
+          ports: [{containerPort: 8080}]
+          readinessProbe:
+            tcpSocket: {port: 8080}
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-upstream
+  namespace: portus
+spec:
+  selector: {app: mock-upstream}
+  ports: [{port: 8080}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mock-upstream
+  namespace: portus
+spec:
+  parentRefs:
+    - {name: sso, namespace: sso, sectionName: mock}
+  hostnames: [mock.sso.localhost]
+  rules:
+    - backendRefs:
+        - {name: mock-upstream, port: 8080}
+---
+# DUMMY: the mock accepts any client secret. Your own upstream's secret goes
+# in a Secret you create from stdin (docs/idp-quickstart.md, step 4).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: upstream-client
+  namespace: portus
+stringData:
+  client-secret: dummy-mock-secret
