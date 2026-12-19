@@ -1,0 +1,42 @@
+{{- $ns := .Release.Namespace -}}
+{{- $docs := printf "https://github.com/Portus-Gateway/Portus/blob/v%s" .Chart.AppVersion -}}
+Portus {{ .Chart.AppVersion }} is installed in namespace {{ $ns }}: the controller
+({{ .Values.controller.replicas }} replica(s), one leader serving) and the GatewayClass {{ .Values.controller.gatewayClassName }}.
+
+The controller (the leader is marked true):
+  kubectl get pods -n {{ $ns }} -l app.kubernetes.io/component=controller -L portus-gateway.dev/controller-leader
+
+Next steps
+
+1. The Gateway API CRDs, experimental channel, if the cluster does not have them:
+  kubectl apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
+
+2. A Gateway with gatewayClassName: {{ .Values.controller.gatewayClassName }} and an HTTPRoute to your Service.
+   The controller gives each Gateway its own dataplane Deployment and {{ .Values.dataplane.service.type }} Service,
+   in the Gateway's namespace. The README quick start has a complete example with an echo backend.
+
+3. Wait for it and read its address (NAME and NAMESPACE are your Gateway's):
+  kubectl wait gateway/NAME -n NAMESPACE --for=condition=Programmed --timeout=3m
+  kubectl get gateway NAME -n NAMESPACE -o jsonpath='{.status.addresses[0].value}'
+{{- if eq .Values.dataplane.service.type "LoadBalancer" }}
+   Without a load balancer (kind, bare metal) the address stays the Service's ClusterIP. Reach the Gateway
+   through a port-forward instead (PORT is a listener port):
+{{- else }}
+   The address is reachable from inside the cluster. From your machine, port-forward (PORT is a listener port):
+{{- end }}
+  kubectl port-forward -n NAMESPACE service/$(kubectl get service -n NAMESPACE -l gateway.networking.k8s.io/gateway-name=NAME -o jsonpath='{.items[0].metadata.name}') 8080:PORT
+{{- if .Values.aiGateway.enabled }}
+
+AI gateway: the ledger is {{ include "portus-gateway.ledgerServiceName" . }}.{{ $ns }}:{{ .Values.aiGateway.ledger.httpPort }}.
+API keys are issued through its REST API (POST /v1/keys), not as Kubernetes objects. The admin token:
+  kubectl get secret -n {{ $ns }} {{ include "portus-gateway.ledgerAdminSecretName" . }} -o jsonpath='{.data.token}' | base64 -d
+Every AIRoute needs auth (apiKeys, jwt, or none: {} to serve it open). Guide: {{ $docs }}/docs/ai-gateway.md
+{{- end }}
+{{- if .Values.idp.enabled }}
+
+OpenID provider: create IdentityProviders in namespace {{ $ns }}. Guide: {{ $docs }}/docs/idp-quickstart.md
+{{- end }}
+
+Which auth policy to use where: {{ $docs }}/docs/auth.md
+Every chart value: {{ $docs }}/docs/helm-values.md
+Troubleshooting: {{ $docs }}/docs/deployment.md#troubleshooting
