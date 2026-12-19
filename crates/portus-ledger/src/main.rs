@@ -63,6 +63,8 @@ struct Stats {
     events_delivered: AtomicU64,
     events_failed: AtomicU64,
     events_dropped: AtomicU64,
+    /// Usage rows dropped because they lie outside the reporter's scope.
+    out_of_scope: AtomicU64,
     /// Sum of the data planes' own drop counters, as last reported per node.
     dataplane_dropped: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
@@ -210,6 +212,19 @@ impl Shared {
 struct Scope {
     gateway: (String, String),
     namespaces: std::collections::BTreeSet<String>,
+    /// Host patterns of the Gateway's AI routes, from its grant ("*" any,
+    /// "*.example.com" a wildcard); none without a valid grant.
+    hosts: Vec<String>,
+}
+
+/// `host` (a request Host, port removed) matches route host `pattern`:
+/// "*" any, "*.example.com" any name under example.com, else exactly.
+fn host_matches(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix('*') {
+        Some("") => true,
+        Some(suffix) => suffix.starts_with('.') && host.len() > suffix.len() && host.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()),
+        None => pattern.eq_ignore_ascii_case(host),
+    }
 }
 
 static GRANT_LOG: portus_types::mtls::LogLimit = portus_types::mtls::LogLimit::new(std::time::Duration::from_secs(10));
@@ -219,11 +234,15 @@ impl Scope {
     fn of<T>(request: &Request<T>, grants: &Grants) -> Result<Self, Status> {
         let gateway = portus_types::mtls::peer_gateway(request)?;
         let mut namespaces = std::collections::BTreeSet::from([gateway.0.clone()]);
+        let mut hosts = Vec::new();
         if let Some(grant) = request.metadata().get_bin(portus_types::mtls::GRANT_METADATA) {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             let granted = grant.to_bytes().map_err(|e| e.to_string()).and_then(|g| grants.tls.verify_grant(&g, &gateway, &grants.signer, now));
             match granted {
-                Ok(granted) => namespaces.extend(granted),
+                Ok(granted) => {
+                    namespaces.extend(granted.namespaces);
+                    hosts = granted.hosts;
+                }
                 Err(e) => {
                     if let Some(held) = GRANT_LOG.allow() {
                         log::warn!("ignoring the ledger grant of Gateway {}/{}: {e}; its own namespace only ({held} similar lines held back)", gateway.0, gateway.1);
@@ -231,14 +250,29 @@ impl Scope {
                 }
             }
         }
-        Ok(Self { gateway, namespaces })
+        Ok(Self { gateway, namespaces, hosts })
+    }
+
+    /// A usage row this Gateway may report: on one of its AI routes' hosts,
+    /// for a key that exists with the row's tenant (key_id 0: an OAuth
+    /// subject, which the ledger has no record of), and, for a refusal whose
+    /// `rule` names an AIUsagePolicy (else "key"/"jwt"), in its scope.
+    /// It can still put usage of a real key on its own routes.
+    fn keeps(&self, row: &portus_types::proto::portus::ledger::v1::UsageRecord, tenants: &std::collections::HashMap<u64, &str>) -> bool {
+        let host = row.route_host.rsplit_once(':').map_or(row.route_host.as_str(), |(h, _)| h);
+        let on_my_routes = !host.is_empty() && self.hosts.iter().any(|p| host_matches(p, host));
+        let key_ok = row.key_id == 0 || tenants.get(&row.key_id).is_some_and(|t| *t == row.tenant);
+        on_my_routes && key_ok && (!row.rule.contains('/') || self.allows(&row.rule))
+    }
+
+    fn allows(&self, what: &str) -> bool {
+        self.namespaces.contains(what.split_once('/').map_or("", |(ns, _)| ns))
     }
 
     /// `what` (an AIUsagePolicy's namespace/name) is in a namespace this
     /// call may touch.
     fn allow(&self, what: &str) -> Result<(), Status> {
-        let namespace = what.split_once('/').map_or("", |(ns, _)| ns);
-        if self.namespaces.contains(namespace) {
+        if self.allows(what) {
             return Ok(());
         }
         let (ns, name) = &self.gateway;
@@ -270,9 +304,19 @@ impl LedgerIngest for Ingest {
     async fn report(&self, request: Request<UsageBatch>) -> Result<tonic::Response<ReportAck>, Status> {
         let scope = Scope::of(&request, &self.1)?;
         let mut batch = request.into_inner();
-        // A refusal names the AIUsagePolicy that refused it, or "key"/"jwt".
-        for rule in batch.records.iter().map(|r| r.rule.as_str()).filter(|r| r.contains('/')) {
-            scope.allow(rule)?;
+        // Out-of-scope rows are dropped one by one, never the batch: the data
+        // plane retries a refused batch, so one bad row would stall the rest.
+        let before = batch.records.len();
+        let keys = self.0.keys.borrow().clone();
+        let tenants: std::collections::HashMap<u64, &str> = keys.keys.iter().map(|k| (k.id, k.tenant.as_str())).collect();
+        batch.records.retain(|r| scope.keeps(r, &tenants));
+        let dropped = before - batch.records.len();
+        if dropped > 0 {
+            self.0.stats.out_of_scope.fetch_add(dropped as u64, Ordering::Relaxed);
+            let (ns, name) = &scope.gateway;
+            if let Some(held) = REFUSED_LOG.allow() {
+                log::warn!("dropped {dropped} usage rows from Gateway {ns}/{name}: a host not on its AI routes, an unknown key or one of another tenant, or a budget outside the namespaces it may use ({held} similar refusals held back)");
+            }
         }
         // Rows say which Gateway reported them; the node name alone is the client's.
         batch.node = format!("{}/{}/{}", scope.gateway.0, scope.gateway.1, batch.node);
@@ -424,6 +468,7 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
          # TYPE ledger_write_errors_total counter\nledger_write_errors_total {}\n\
          # TYPE ledger_records_stored gauge\nledger_records_stored {}\n\
          # TYPE ledger_dataplane_dropped_total gauge\nledger_dataplane_dropped_total {}\n\
+         # TYPE ledger_records_out_of_scope_total counter\nledger_records_out_of_scope_total {}\n\
          # TYPE ledger_api_keys_live gauge\nledger_api_keys_live {}\n\
          # TYPE ledger_key_snapshot_version gauge\nledger_key_snapshot_version {}\n\
          # TYPE ledger_budget_syncs_total counter\nledger_budget_syncs_total {}\n\
@@ -437,6 +482,7 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
         shared.stats.write_errors.load(Ordering::Relaxed),
         stored,
         dropped,
+        shared.stats.out_of_scope.load(Ordering::Relaxed),
         live_keys,
         shared.key_version.load(Ordering::Relaxed),
         shared.stats.syncs.load(Ordering::Relaxed),
@@ -1000,7 +1046,7 @@ mod tests {
     #[tokio::test]
     async fn a_data_plane_touches_only_its_own_and_its_granted_namespaces() {
         use portus_types::mtls::{testing::*, TlsMaterial};
-        use portus_types::proto::portus::ledger::v1::{DeclaredPolicy, UsageRecord};
+        use portus_types::proto::portus::ledger::v1::DeclaredPolicy;
         let (_app, shared) = app().await;
         let ca = TestCa::new("ca");
         let load = |ca: &TestCa, dns: &str| {
@@ -1009,9 +1055,8 @@ mod tests {
         };
         let (controller, ledger, forger) = (load(&ca, "controller"), load(&ca, "ledger"), load(&TestCa::new("other"), "controller"));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let apps = |signer: &TlsMaterial, gateway: (&str, &str), not_after: i64| Some(signer.sign_grant(gateway, vec!["apps".into()], not_after).unwrap());
-        let grants = Arc::new(Grants { tls: Arc::clone(&ledger), signer: "controller".into() });
-        let (spend, ingest) = (Spend(Arc::clone(&shared), Arc::clone(&grants)), Ingest(Arc::clone(&shared), grants));
+        let apps = |signer: &TlsMaterial, gateway: (&str, &str), not_after: i64| Some(signer.sign_grant(gateway, vec!["apps".into()], vec![], not_after).unwrap());
+        let spend = Spend(Arc::clone(&shared), Arc::new(Grants { tls: Arc::clone(&ledger), signer: "controller".into() }));
         let sync = |policy: &str| SyncRequest { node: "n".into(), policy: policy.into(), subject: "s".into(), window: "DAILY".into(), spent_delta: 1, ..Default::default() };
         let cases = [
             ("own namespace, no grant", "infra/own", None, true),
@@ -1026,12 +1071,57 @@ mod tests {
             let sync = spend.sync(from_gateway(sync(policy), "infra", grant.as_deref())).await.err().map(|e| e.code());
             let declare = PolicyDeclaration { node: "n".into(), policies: vec![DeclaredPolicy { policy: "infra/own".into(), ..Default::default() }, DeclaredPolicy { policy: policy.into(), ..Default::default() }] };
             let declare = spend.declare(from_gateway(declare, "infra", grant.as_deref())).await.err().map(|e| e.code());
-            let batch = UsageBatch { node: "pod".into(), records: vec![UsageRecord { ts_unix_micros: 1, rule: policy.into(), refusal: "budget_exhausted".into(), ..Default::default() }], dropped_total: 0 };
-            let report = ingest.report(from_gateway(batch, "infra", grant.as_deref())).await.err().map(|e| e.code());
             let expect = if allowed { None } else { Some(tonic::Code::PermissionDenied) };
-            assert_eq!([sync, declare, report], [expect; 3], "{what}: sync, declare, report");
+            assert_eq!([sync, declare], [expect; 2], "{what}: sync, declare");
         }
-        let rows = shared.run(|done| Op::Export { since: 0, after_id: None, limit: 10, done }).await.unwrap();
+    }
+
+    /// Report checks every row on its own: on the Gateway's AI route hosts
+    /// (from its grant), for a key that exists with the row's tenant, and a
+    /// refusal's budget in scope. Failing rows are dropped and counted; the
+    /// rest of the batch lands, stamped with the reporting Gateway.
+    #[tokio::test]
+    async fn report_drops_each_row_outside_the_gateways_scope_and_keeps_the_rest() {
+        use portus_types::mtls::{testing::*, TlsMaterial};
+        use portus_types::proto::portus::ledger::v1::{KeyEntry, UsageRecord};
+        let (_app, shared) = app().await;
+        shared.keys.send_replace(Arc::new(KeySnapshot { version: 2, keys: vec![KeyEntry { id: 7, tenant: "team-a".into(), ..Default::default() }], ..Default::default() }));
+        let ca = TestCa::new("ca");
+        let load = |dns: &str| {
+            let (cert, key) = ca.leaf(&[dns], &[]);
+            TlsMaterial::load(files(&write_dir(dns, &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap()
+        };
+        let (controller, ledger) = (load("controller"), load("ledger"));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let grant = controller.sign_grant(("infra", "gw"), vec!["apps".into()], vec!["llm.example.com".into(), "*.ai.example.com".into()], now + 3600).unwrap();
+        let ingest = Ingest(Arc::clone(&shared), Arc::new(Grants { tls: ledger, signer: "controller".into() }));
+        let row = |host: &str, key_id: u64, tenant: &str, rule: &str| UsageRecord { ts_unix_micros: 1, route_host: host.into(), key_id, tenant: tenant.into(), rule: rule.into(), ..Default::default() };
+        let good = row("llm.example.com", 0, "", "");
+        let cases = [
+            ("OAuth row on the route host", good.clone(), true),
+            ("host with a port", row("llm.example.com:443", 0, "", ""), true),
+            ("name under a wildcard route", row("x.ai.example.com", 0, "", ""), true),
+            ("the wildcard's own name", row("ai.example.com", 0, "", ""), false),
+            ("another Gateway's host", row("other.example.com", 0, "", ""), false),
+            ("no host", row("", 0, "", ""), false),
+            ("a real key with its tenant", row("llm.example.com", 7, "team-a", ""), true),
+            ("a real key under another tenant", row("llm.example.com", 7, "team-b", ""), false),
+            ("a key the ledger does not have", row("llm.example.com", 8, "team-a", ""), false),
+            ("refused by a granted budget", row("llm.example.com", 0, "", "apps/daily"), true),
+            ("refused by a budget outside the grant", row("llm.example.com", 0, "", "victim/daily"), false),
+            ("refused by an allow list", row("llm.example.com", 0, "", "key"), true),
+        ];
+        for (what, r, kept) in cases {
+            let batch = UsageBatch { node: "pod".into(), records: vec![r, good.clone()], dropped_total: 0 };
+            let before = shared.stats.out_of_scope.load(Ordering::Relaxed);
+            let accepted = ingest.report(from_gateway(batch, "infra", Some(&grant))).await.map(|r| r.into_inner().accepted).map_err(|e| e.code());
+            let dropped = shared.stats.out_of_scope.load(Ordering::Relaxed) - before;
+            assert_eq!((accepted, dropped), if kept { (Ok(2), 0) } else { (Ok(1), 1) }, "{what}: accepted, dropped");
+        }
+        let batch = UsageBatch { node: "pod".into(), records: vec![good.clone()], dropped_total: 0 };
+        let accepted = ingest.report(from_gateway(batch, "infra", None)).await.map(|r| r.into_inner().accepted).map_err(|e| e.code());
+        assert_eq!(accepted, Ok(0), "without a grant no host is the Gateway's");
+        let rows = shared.run(|done| Op::Export { since: 0, after_id: None, limit: 100, done }).await.unwrap();
         assert!(!rows.is_empty() && rows.iter().all(|r| r.node == "infra/gw/pod"), "rows name the reporting Gateway: {:?}", rows.iter().map(|r| &r.node).collect::<Vec<_>>());
     }
 

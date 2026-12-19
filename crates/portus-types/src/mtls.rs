@@ -332,15 +332,17 @@ fn grant_message(payload: &[u8]) -> Vec<u8> {
 pub const GRANT_METADATA: &str = "portus-ledger-grant-bin";
 
 impl TlsMaterial {
-    /// A ledger grant for Gateway `gateway` naming `namespaces`, valid until
-    /// `not_after`, signed with this (the controller's) certificate's key.
-    pub fn sign_grant(&self, gateway: (&str, &str), namespaces: Vec<String>, not_after: i64) -> Result<Vec<u8>, String> {
+    /// A ledger grant for Gateway `gateway` naming `namespaces` and the AI
+    /// route `hosts`, valid until `not_after`, signed with this (the
+    /// controller's) certificate's key.
+    pub fn sign_grant(&self, gateway: (&str, &str), namespaces: Vec<String>, hosts: Vec<String>, not_after: i64) -> Result<Vec<u8>, String> {
         use prost::Message;
         let payload = crate::LedgerGrantPayload {
             gateway_namespace: gateway.0.to_string(),
             gateway_name: gateway.1.to_string(),
             namespaces,
             not_after,
+            hosts,
         }
         .encode_to_vec();
         let key = Arc::clone(&self.current.load().key);
@@ -355,11 +357,11 @@ impl TlsMaterial {
         .encode_to_vec())
     }
 
-    /// The namespaces a grant gives Gateway `peer`, after checking that a
+    /// What a grant gives Gateway `peer`, after checking that a
     /// server certificate of this CA bundle valid for `signer_name` (the
     /// controller's Service name) signed it, that it names `peer` and that it
     /// has not expired at `now`. The error says which check failed.
-    pub fn verify_grant(&self, grant: &[u8], peer: &(String, String), signer_name: &str, now: i64) -> Result<Vec<String>, String> {
+    pub fn verify_grant(&self, grant: &[u8], peer: &(String, String), signer_name: &str, now: i64) -> Result<crate::LedgerGrantPayload, String> {
         use prost::Message;
         let grant = crate::LedgerGrant::decode(grant).map_err(|_| "not a ledger grant")?;
         let mut chain = grant.signer_chain.into_iter().map(CertificateDer::from);
@@ -398,7 +400,7 @@ impl TlsMaterial {
         if payload.not_after <= now {
             return Err("the grant has expired".into());
         }
-        Ok(payload.namespaces)
+        Ok(payload)
     }
 }
 
@@ -857,8 +859,8 @@ mod tests {
         let ledger = material(&ca, &["ledger"], &[]);
         let peer = ("team-a".to_string(), "gw".to_string());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let ok = controller.sign_grant(("team-a", "gw"), vec!["apps".into()], now + 3600).unwrap();
-        assert_eq!(ledger.verify_grant(&ok, &peer, "controller", now), Ok(vec!["apps".to_string()]));
+        let ok = controller.sign_grant(("team-a", "gw"), vec!["apps".into()], vec![], now + 3600).unwrap();
+        assert_eq!(ledger.verify_grant(&ok, &peer, "controller", now).map(|g| g.namespaces), Ok(vec!["apps".to_string()]));
 
         let forger = material(&TestCa::new("other"), &["controller"], &[]);
         let dataplane = client_only(&ca, &gateway_uri("team-a", "gw"));
@@ -868,6 +870,7 @@ mod tests {
             gateway_name: "gw".into(),
             namespaces: vec!["apps".into(), "victim".into()],
             not_after: now + 3600,
+            hosts: vec![],
         });
         // What a TLS handshake signature over the bare payload would give.
         let unprefixed = {
@@ -879,12 +882,12 @@ mod tests {
         };
         let cases: Vec<(&str, Vec<u8>, &str)> = vec![
             ("payload signed without the grant prefix", unprefixed, "bad signature"),
-            ("signed by another server certificate of this CA", ledger.sign_grant(("team-a", "gw"), vec!["victim".into()], now + 3600).unwrap(), "does not name controller"),
-            ("signed by another CA", forger.sign_grant(("team-a", "gw"), vec!["victim".into()], now + 3600).unwrap(), "not a server certificate of this CA"),
-            ("signed by a data plane certificate", dataplane.sign_grant(("team-a", "gw"), vec!["victim".into()], now + 3600).unwrap(), "not a server certificate of this CA"),
+            ("signed by another server certificate of this CA", ledger.sign_grant(("team-a", "gw"), vec!["victim".into()], vec![], now + 3600).unwrap(), "does not name controller"),
+            ("signed by another CA", forger.sign_grant(("team-a", "gw"), vec!["victim".into()], vec![], now + 3600).unwrap(), "not a server certificate of this CA"),
+            ("signed by a data plane certificate", dataplane.sign_grant(("team-a", "gw"), vec!["victim".into()], vec![], now + 3600).unwrap(), "not a server certificate of this CA"),
             ("payload changed after signing", prost::Message::encode_to_vec(&tampered), "bad signature"),
-            ("for another Gateway", controller.sign_grant(("team-b", "gw"), vec!["victim".into()], now + 3600).unwrap(), "for Gateway team-b/gw"),
-            ("expired", controller.sign_grant(("team-a", "gw"), vec!["apps".into()], now).unwrap(), "expired"),
+            ("for another Gateway", controller.sign_grant(("team-b", "gw"), vec!["victim".into()], vec![], now + 3600).unwrap(), "for Gateway team-b/gw"),
+            ("expired", controller.sign_grant(("team-a", "gw"), vec!["apps".into()], vec![], now).unwrap(), "expired"),
             ("not a grant", b"garbage".to_vec(), "not a ledger grant"),
         ];
         for (what, grant, why) in cases {

@@ -44,7 +44,8 @@ pub const MAX_STREAM_AGE: std::time::Duration = std::time::Duration::from_secs(1
 const GRANT_TTL_SECS: i64 = 24 * 3600;
 
 /// The slice's ledger grant: the namespaces of the AIUsagePolicies on its
-/// routes (an AIRoute's budget lives in the AIRoute's namespace). Empty when
+/// routes (an AIRoute's budget lives in the AIRoute's namespace) and the
+/// hosts of its AI routes, which its usage rows may name. Empty when
 /// signing fails, which leaves the data plane its own namespace only.
 fn ledger_grant(signer: &portus_types::mtls::TlsMaterial, gateway: &NamespacedName, slice: &CompiledConfig) -> Vec<u8> {
     let namespaces: std::collections::BTreeSet<String> = slice
@@ -53,8 +54,10 @@ fn ledger_grant(signer: &portus_types::mtls::TlsMaterial, gateway: &NamespacedNa
         .filter_map(|r| r.ai_budget.as_ref()?.policy.split_once('/').map(|(ns, _)| ns.to_string()))
         .filter(|ns| *ns != gateway.namespace)
         .collect();
+    let hosts: std::collections::BTreeSet<String> =
+        slice.routes.iter().filter(|r| !r.ai_dialect.is_empty() || !r.ai_federation.is_empty()).map(|r| r.host.clone()).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    signer.sign_grant((&gateway.namespace, &gateway.name), namespaces.into_iter().collect(), now + GRANT_TTL_SECS).unwrap_or_else(|e| {
+    signer.sign_grant((&gateway.namespace, &gateway.name), namespaces.into_iter().collect(), hosts.into_iter().collect(), now + GRANT_TTL_SECS).unwrap_or_else(|e| {
         log::error!("no ledger grant for Gateway {gateway}: {e}; its data plane is limited to its own namespace's budgets");
         Vec::new()
     })
@@ -683,21 +686,25 @@ mod tests {
         assert!(stream.next().await.unwrap().unwrap().ledger_grant.is_empty(), "nothing to grant before the first compile");
 
         let route = |gateway: &str, policy: &str| RouteConfig {
-            host: "llm".into(),
+            host: format!("{policy}.llm"),
             gateway_namespace: "infra".into(),
             gateway_name: gateway.into(),
+            ai_dialect: "anthropic".into(),
             ai_budget: Some(AiBudget { policy: policy.into(), ..Default::default() }),
             ..Default::default()
         };
+        let plain = RouteConfig { host: "web".into(), gateway_namespace: "infra".into(), gateway_name: "gw".into(), ..Default::default() };
         let peer = ("infra".to_string(), "gw".to_string());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let attached = vec![route("gw", "apps/daily"), route("gw", "infra/own"), route("other", "elsewhere/b")];
+        let granted = |slice: &CompiledConfig| ledger.verify_grant(&slice.ledger_grant, &peer, "controller", now).map(|g| (g.namespaces, g.hosts));
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let attached = vec![route("gw", "apps/daily"), route("gw", "infra/own"), route("other", "elsewhere/b"), plain.clone()];
         tx.send(CompiledConfig { version: 1, routes: attached, ..Default::default() }).unwrap();
         let slice = stream.next().await.unwrap().unwrap();
-        assert_eq!(ledger.verify_grant(&slice.ledger_grant, &peer, "controller", now), Ok(vec!["apps".to_string()]), "another Gateway's budgets are not granted");
+        assert_eq!(granted(&slice), Ok((s(&["apps"]), s(&["apps/daily.llm", "infra/own.llm"]))), "another Gateway's budgets and hosts, and non-AI hosts, are not granted");
 
         tx.send(CompiledConfig { version: 2, routes: vec![route("gw", "infra/own")], ..Default::default() }).unwrap();
         let slice = stream.next().await.unwrap().unwrap();
-        assert_eq!(ledger.verify_grant(&slice.ledger_grant, &peer, "controller", now), Ok(vec![]), "detached: apps is gone");
+        assert_eq!(granted(&slice), Ok((vec![], s(&["infra/own.llm"]))), "detached: apps and its host are gone");
     }
 }

@@ -93,6 +93,9 @@ message LedgerGrantPayload {
   // Gateway's own namespace is always allowed and need not be listed.
   repeated string namespaces = 3;
   int64 not_after = 4;             // seconds since the epoch
+  // Hostnames of the AI routes on the Gateway, as compiled ("*" any,
+  // "*.example.com" a wildcard): the hosts its usage rows may name.
+  repeated string hosts = 5;
 }
 
 message Listener {
