@@ -1,9 +1,10 @@
 # idp-0.8.3.sh's cluster side, applied while 0.8.3 runs, so the IdP kinds are
 # written as v1alpha1 (the only version 0.8.3 serves): the mock upstream from
 # tests/oidc/ (its JSON config in the ConfigMap the script makes), an
-# IdentityProvider behind a Gateway, two OIDCClients, an echo backend behind
-# an AIRoute with `requireApiKey: true`, and a pod to run curl in (the
-# Gateway's address is a ClusterIP).
+# IdentityProvider behind a Gateway, two OIDCClients, an Agent, an echo
+# backend behind two AIRoutes with `requireApiKey: true` (llm, migrated by
+# the procedure in the CHANGELOG, and unmigrated, which is not), and a pod to
+# run curl in (the Gateway's address is a ClusterIP).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -71,7 +72,6 @@ spec:
     - name: http
       protocol: HTTP
       port: 80
-      hostname: llm.upgrade.test
 ---
 apiVersion: portus-gateway.dev/v1alpha1
 kind: IdentityProvider
@@ -93,6 +93,9 @@ spec:
         key: client-secret
       scopes: [openid, email, offline_access]
   allowedClients:
+    namespaces:
+      from: All
+  allowedAgents:
     namespaces:
       from: All
 ---
@@ -123,6 +126,19 @@ spec:
   requirePKCE: false
   redirectURIs:
     - https://app2.upgrade.test/cb
+---
+apiVersion: portus-gateway.dev/v1alpha1
+kind: Agent
+metadata:
+  name: triage
+  namespace: upgrade-test
+spec:
+  identityProviderRef: {name: login, namespace: portus}
+  workloads:
+    - serviceAccount: triage-bot
+  audiences:
+    - https://mcp.upgrade.test/mcp
+  tools: ["github.read*"]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -181,6 +197,21 @@ spec:
     - name: login
       sectionName: http
   hostnames: [llm.upgrade.test]
+  requireApiKey: true
+  rules:
+    - providerRefs:
+        - name: echo
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: AIRoute
+metadata:
+  name: unmigrated
+  namespace: upgrade-test
+spec:
+  parentRefs:
+    - name: login
+      sectionName: http
+  hostnames: [unmigrated.upgrade.test]
   requireApiKey: true
   rules:
     - providerRefs:

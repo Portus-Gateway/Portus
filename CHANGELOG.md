@@ -32,10 +32,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - An AIRoute whose `auth.jwt` fails validation (for example `tools: Any` with `toolsClaim`) was served as if it named no credential. It now refuses every request with 401 until `auth.jwt` is fixed; its `ResolvedRefs` condition is `False` with reason `InvalidAuthJwt` and says what is wrong. A route with `auth.apiKeys` and an invalid `auth.jwt` now refuses Portus API keys too, and so does a route whose `auth.jwt.identityProviderRef` names a missing IdentityProvider.
 
 ### Migration
-Change every AIRoute **before** upgrading: the new CRD drops `requireApiKey`, so a route that still carries it after the upgrade loses it and, with no `auth.apiKeys`, is open.
-- `requireApiKey: true` becomes `auth: {apiKeys: {}}` (one line, under any existing `auth`).
-- An MCP route with `auth.jwt` adds one tools source. To read tools from `scope` as 0.8.3 did, add `toolsClaim: scope`; a token without that claim then gets no tools (0.8.3 let it call any); to grant by group, add `toolsByGroup`; where authentication alone is the gate, add `tools: Any`.
-- IdentityProvider, OIDCClient and Agent: nothing to do before upgrading. `helm upgrade` keeps every OIDCClient Secret, browser session and refresh token, and portus-idp opens a 0.8.3 SQLite database as it is (it adds its new table and column on start). Objects written as `v1alpha1` are served as `v1beta1`, and `kubectl` shows them as `v1beta1` once its discovery cache refreshes (`kubectl api-resources` refreshes it now). Change `apiVersion: portus-gateway.dev/v1alpha1` to `v1beta1` in your manifests for these three kinds: the next release stops serving `v1alpha1`, and its notes say what to run before upgrading to it.
+The new AIRoute CRD drops `requireApiKey`, and the 0.8.3 CRD drops `auth.apiKeys`, so an AIRoute can't carry the new field before the upgrade and loses the old one as soon as the new CRD is in place. A plain `helm upgrade` therefore opens every route that had `requireApiKey: true`. Upgrade in these five steps, with the controller stopped while the AIRoutes change (data planes keep serving their last config); the commands are in [`docs/deployment.md`](docs/deployment.md#from-083-airoute-auth-and-the-idp-kinds-at-v1beta1):
+1. Scale the controller to 0.
+2. List the AIRoutes with `requireApiKey: true`, then apply the new AIRoute CRD from the chart (after it, the field is gone from every read).
+3. Patch each listed AIRoute to `auth: {apiKeys: {}}`.
+4. On an MCP route with `auth.jwt`, add one tools source: `toolsByGroup` (tools per group), `toolsClaim` (`scope` reads tools from `scope` as 0.8.3 did; a token without that claim then gets no tools, where 0.8.3 let it call any), or `tools: Any` (authentication alone is the gate).
+5. `helm upgrade`, which brings the controller back.
+
+Update the source manifests too (Git, Helm values, anything that re-applies AIRoutes): an AIRoute applied later with `requireApiKey` and no `auth.apiKeys` is open.
+
+IdentityProvider, OIDCClient and Agent need nothing before upgrading. `helm upgrade` keeps every OIDCClient Secret, browser session and refresh token, and portus-idp opens a 0.8.3 SQLite database as it is (it adds its new table and column on start). Objects written as `v1alpha1` are served as `v1beta1`, and `kubectl` shows them as `v1beta1` once its discovery cache refreshes (`kubectl api-resources` refreshes it now). Change `apiVersion: portus-gateway.dev/v1alpha1` to `v1beta1` in your manifests for these three kinds: the next release stops serving `v1alpha1`, and its notes say what to run before upgrading to it.
+
+Don't `helm rollback` to 0.8.3: it fails on the IdP CRDs, after it has put back the 0.8.3 workloads and AIRoute CRD, so every migrated AIRoute is open. See [`docs/deployment.md`](docs/deployment.md#from-083-airoute-auth-and-the-idp-kinds-at-v1beta1) for going back.
 
 ## [0.8.3] - 2026-12-18
 
