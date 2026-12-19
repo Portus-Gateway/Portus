@@ -13,6 +13,7 @@ mod tls;
 
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -80,7 +81,7 @@ where
 
     async fn serve(&self, req: Request) -> Result<Response, Infallible> {
         match portus_types::panic::catch_future(self.0.serve(req)).await {
-            Ok(Ok(response)) => Ok(response.map(|body| Body::new(CatchBody(Some(body))))),
+            Ok(Ok(response)) => Ok(response.map(|body| CatchBody::wrap(body, "response body"))),
             Ok(Err(never)) => match never {},
             Err(e) => {
                 error!("rama: request handler panicked ({}); answered 500", portus_types::panic::message(&*e));
@@ -92,48 +93,93 @@ where
     }
 }
 
-/// A response body polled and dropped in a catch scope: the server polls it
-/// after the handler returned, so usage metering and other body wrappers run
-/// outside [`CatchPanics::serve`].
-struct CatchBody(Option<Body>);
+/// A body whose every call (poll, end-of-stream, size hint, drop) runs in a
+/// catch scope. The server polls a response body, and the upstream connection
+/// task a request body, outside [`CatchPanics::serve`], so usage metering, the
+/// AI body-scan replay and other body wrappers would otherwise abort the data
+/// plane. A panic ends that body with an error.
+struct CatchBody {
+    body: Option<Body>,
+    /// "request body" or "response body", for the log line.
+    what: &'static str,
+    /// Set when `is_end_stream` or `size_hint` panicked: the next poll fails.
+    panicked: AtomicBool,
+}
+
+impl CatchBody {
+    fn wrap(body: Body, what: &'static str) -> Body {
+        Body::new(Self { body: Some(body), what, panicked: AtomicBool::new(false) })
+    }
+
+    /// `f(body)` in a catch scope; a panic is logged and marks the body failed.
+    fn caught<R>(&self, f: impl FnOnce(&Body) -> R) -> Option<R> {
+        let body = self.body.as_ref()?;
+        match portus_types::panic::catch(|| f(body)) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                error!("rama: {} panicked ({}); it ends with an error", self.what, portus_types::panic::message(&*e));
+                self.panicked.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Drop the inner body in a catch scope (usage metering settles on drop).
+    fn drop_body(&mut self) {
+        let body = self.body.take();
+        if let Err(e) = portus_types::panic::catch(move || drop(body)) {
+            error!("rama: dropping a {} panicked ({})", self.what, portus_types::panic::message(&*e));
+        }
+    }
+}
 
 impl StreamingBody for CatchBody {
     type Data = Bytes;
     type Error = BoxError;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let Some(body) = self.0.as_mut() else {
+        let what = self.what;
+        let panicked = self.panicked.load(Ordering::Relaxed);
+        let Some(body) = self.body.as_mut() else {
             return Poll::Ready(None);
         };
-        match portus_types::panic::catch(|| Pin::new(body).poll_frame(cx)) {
-            Ok(polled) => polled,
-            Err(e) => {
-                error!("rama: response body panicked ({}); the response ends with an error", portus_types::panic::message(&*e));
-                drop_caught(self.0.take());
-                Poll::Ready(Some(Err("response body panicked".into())))
+        let polled = if panicked {
+            None
+        } else {
+            match portus_types::panic::catch(|| Pin::new(body).poll_frame(cx)) {
+                Ok(polled) => Some(polled),
+                Err(e) => {
+                    error!("rama: {what} panicked ({}); it ends with an error", portus_types::panic::message(&*e));
+                    None
+                }
+            }
+        };
+        match polled {
+            Some(polled) => polled,
+            None => {
+                self.drop_body();
+                Poll::Ready(Some(Err(format!("{what} panicked").into())))
             }
         }
     }
 
+    /// A panic answers "not ended", so the next poll reports the error
+    /// instead of the body looking complete.
     fn is_end_stream(&self) -> bool {
-        self.0.as_ref().is_none_or(Body::is_end_stream)
+        self.body.is_none() || self.caught(Body::is_end_stream).unwrap_or(false)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.0.as_ref().map_or_else(|| SizeHint::with_exact(0), Body::size_hint)
+        match &self.body {
+            None => SizeHint::with_exact(0),
+            Some(_) => self.caught(Body::size_hint).unwrap_or_default(),
+        }
     }
 }
 
 impl Drop for CatchBody {
     fn drop(&mut self) {
-        drop_caught(self.0.take());
-    }
-}
-
-/// Drop a body whose own `Drop` (usage metering settles on drop) may panic.
-fn drop_caught(body: Option<Body>) {
-    if let Err(e) = portus_types::panic::catch(move || drop(body)) {
-        error!("rama: dropping a response body panicked ({})", portus_types::panic::message(&*e));
+        self.drop_body();
     }
 }
 

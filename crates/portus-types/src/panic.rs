@@ -1,6 +1,7 @@
-//! Panics in Portus binaries. The release profile unwinds so the two places
-//! that catch a panic on purpose (the controller's config compile, one data
-//! plane request) survive it. Every other panic aborts the process, as
+//! Panics in Portus binaries. The release profile unwinds so the places that
+//! catch a panic on purpose survive it: the controller's config compile, and in
+//! the data plane one request's handler, its response body and the request
+//! body sent upstream. Every other panic aborts the process, as
 //! `panic = "abort"` did, so Kubernetes restarts the pod instead of leaving it
 //! running without the thread or task that panicked.
 
@@ -49,15 +50,42 @@ pub fn catch<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
     panic::catch_unwind(AssertUnwindSafe(f))
 }
 
-/// Await `fut`, turning a panic in any of its polls into `Err`.
+/// Await `fut`, turning a panic in any of its polls, or in dropping it, into
+/// `Err`. Dropped before it finishes (the client went away), `fut` is still
+/// dropped in a catch scope; the hook has reported any panic there.
 pub async fn catch_future<F: Future>(fut: F) -> std::thread::Result<F::Output> {
-    let mut fut = pin!(fut);
-    std::future::poll_fn(move |cx| match catch(|| fut.as_mut().poll(cx)) {
-        Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
-        Ok(Poll::Pending) => Poll::Pending,
-        Err(payload) => Poll::Ready(Err(payload)),
+    let mut slot = DropCaught(pin!(Some(fut)));
+    std::future::poll_fn(move |cx| {
+        let Some(fut) = slot.0.as_mut().as_pin_mut() else {
+            return Poll::Ready(Err(Box::new("catch_future polled after it finished") as Box<dyn Any + Send>));
+        };
+        match catch(|| fut.poll(cx)) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(out)) => Poll::Ready(slot.drop_future().map(|()| out)),
+            Err(payload) => {
+                // The unwound future is dropped now; a second panic there is reported by the hook.
+                let _ = slot.drop_future();
+                Poll::Ready(Err(payload))
+            }
+        }
     })
     .await
+}
+
+/// A pinned future slot that drops its future in a catch scope.
+struct DropCaught<'a, F>(std::pin::Pin<&'a mut Option<F>>);
+
+impl<F> DropCaught<'_, F> {
+    fn drop_future(&mut self) -> std::thread::Result<()> {
+        catch(|| self.0.set(None))
+    }
+}
+
+impl<F> Drop for DropCaught<'_, F> {
+    fn drop(&mut self) {
+        // Nowhere to return it: the hook has already reported the panic.
+        let _ = self.drop_future();
+    }
 }
 
 /// A panic payload's message, for a log line.
@@ -82,6 +110,24 @@ mod tests {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime")
     }
 
+    struct PanicsOnDrop;
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("injected drop panic");
+        }
+    }
+
+    /// Finishes on the first poll; panics only when dropped afterwards.
+    struct ReadyThenPanicsOnDrop(#[allow(dead_code)] PanicsOnDrop);
+
+    impl Future for ReadyThenPanicsOnDrop {
+        type Output = ();
+        fn poll(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<()> {
+            Poll::Ready(())
+        }
+    }
+
     /// The child side: install the hook, panic as `case` says, exit 0 if still alive.
     fn child(case: &str) {
         abort_on_uncaught_panic();
@@ -96,6 +142,16 @@ mod tests {
                 });
                 assert!(caught.await.is_err());
             }),
+            "catch_future_drop" => runtime().block_on(async {
+                assert!(catch_future(ReadyThenPanicsOnDrop(PanicsOnDrop)).await.is_err(), "a panic dropping the finished future is an Err");
+            }),
+            "catch_future_cancelled" => runtime().block_on(async {
+                let caught = catch_future(async {
+                    let _bomb = PanicsOnDrop;
+                    std::future::pending::<()>().await;
+                });
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(10), caught).await.is_err(), "dropped unfinished");
+            }),
             other => unreachable!("unknown case {other}"),
         }
     }
@@ -106,7 +162,7 @@ mod tests {
             return child(&case);
         }
         let me = std::env::current_exe().expect("test binary");
-        for (case, aborts) in [("thread", true), ("task", true), ("catch", false), ("catch_future", false)] {
+        for (case, aborts) in [("thread", true), ("task", true), ("catch", false), ("catch_future", false), ("catch_future_drop", false), ("catch_future_cancelled", false)] {
             let out = Command::new(&me)
                 .args(["panic::tests::a_panic_outside_a_catch_scope_aborts_the_process", "--exact", "--test-threads=1"])
                 .env(CHILD, case)

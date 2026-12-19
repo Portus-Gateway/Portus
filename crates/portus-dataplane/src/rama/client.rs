@@ -412,7 +412,9 @@ impl Upstream {
 impl Upstream {
     /// Send `req` to `target` and return its response; the connection goes
     /// back to the pool once the response body has been consumed.
-    pub async fn send(&self, mut req: Request, target: UpstreamTarget) -> Result<Response, BoxError> {
+    pub async fn send(&self, req: Request, target: UpstreamTarget) -> Result<Response, BoxError> {
+        // The connection task polls the body: a panic there fails this exchange.
+        let mut req = req.map(|body| super::CatchBody::wrap(body, "request body"));
         let lease = self.lease(&req, target).await?;
         let conn = &lease.conn;
         adapt_request_version(&mut req, conn.version)?;

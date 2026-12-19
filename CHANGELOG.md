@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `portus_controller_compile_panics_total` on the controller's `/metrics`.
 
 ### Changed
-- Release builds unwind on panic instead of aborting. A panic while compiling the config is logged and counted, and the data planes keep the last config; a panic while serving a request answers 500, a panic while its response body streams ends that response with an error, and the data plane keeps serving. Any other panic still aborts the process (controller, data plane, ledger, portus-idp), so the pod restarts rather than run on without the thread or task that panicked.
+- Release builds unwind on panic instead of aborting. A panic while compiling the config is logged and counted, and the data planes keep the last config; a panic while serving a request answers 500, a panic while its response body streams ends that response with an error, a panic while its body is sent upstream answers 502, and the data plane keeps serving. Any other panic still aborts the process (controller, data plane, ledger, portus-idp), so the pod restarts rather than run on without the thread or task that panicked.
 - Workflow actions are pinned by commit SHA, base images and the Dockerfile frontend by digest, and release builds use `cargo build --locked`.
 - The data plane links one crypto provider, aws-lc-rs (ring is gone).
 - `make build` builds all four images; `build-proxy` and `build-proxy-linux` are gone.
