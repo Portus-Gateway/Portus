@@ -20,10 +20,12 @@ case "$mode" in
 esac
 cd "$(dirname "$0")/../.."
 
+# The fenced bash block on the line right after `<!-- quickstart:NAME -->`;
+# nothing if the marker is missing or anything else follows it.
 block() {
   awk -v marker="<!-- quickstart:$1 -->" '
-    $0 == marker { found = 1; next }
-    found && /^```bash$/ { inside = 1; next }
+    $0 == marker { after = 1; next }
+    after == 1 { after = 0; if ($0 == "```bash") { inside = 1; next } else exit }
     inside && /^```$/ { exit }
     inside { print }
   ' README.md
@@ -31,7 +33,7 @@ block() {
 
 install=$(block install)
 run=$(block "$mode")
-[ -n "$install" ] && [ -n "$run" ] || { echo "README.md: quickstart:install or quickstart:$mode block not found" >&2; exit 1; }
+[ -n "$install" ] && [ -n "$run" ] || { echo "README.md: no \`\`\`bash block directly after <!-- quickstart:install --> or <!-- quickstart:$mode -->" >&2; exit 1; }
 
 if [ -n "${PORTUS_DEV_TAG:-}" ]; then
   chart_ref='oci://ghcr.io/portus-gateway/charts/portus-gateway --version [0-9.]*'

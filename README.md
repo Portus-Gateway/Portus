@@ -90,19 +90,25 @@ kubectl rollout status deployment/echo --timeout=3m
 kubectl wait gateway/quickstart --for=condition=Programmed --timeout=3m
 ```
 
-The controller gives the Gateway its own dataplane Deployment and a LoadBalancer Service, whose address
-is the Gateway's `status.addresses`. With a load balancer (a cloud, k3d, kind with
-[cloud-provider-kind](https://github.com/kubernetes-sigs/cloud-provider-kind), MetalLB):
+The controller gives the Gateway its own dataplane Deployment and a LoadBalancer Service. While the
+load balancer is pending the Gateway reports the Service's ClusterIP in `status.addresses`, then the load
+balancer's address. With a load balancer (a cloud, k3d on Linux, kind with
+[cloud-provider-kind](https://github.com/kubernetes-sigs/cloud-provider-kind), MetalLB), this waits for
+that address and asks it:
 
 <!-- quickstart:load-balancer -->
 ```bash
-kubectl wait gateway/quickstart --for=jsonpath='{.status.addresses[0].value}' --timeout=3m
-ADDR=$(kubectl get gateway quickstart -o jsonpath='{.status.addresses[0].value}')
-curl -sS -i --retry 30 --retry-delay 2 --retry-all-errors http://$ADDR:8080/
+CLUSTER_IP=$(kubectl get service -l gateway.networking.k8s.io/gateway-name=quickstart -o jsonpath='{.items[0].spec.clusterIP}')
+for attempt in $(seq 60); do
+  ADDR=$(kubectl get gateway quickstart -o jsonpath='{.status.addresses[0].value}')
+  if [ -n "$ADDR" ] && [ "$ADDR" != "$CLUSTER_IP" ] && curl -sS -i --max-time 5 --fail-with-body http://$ADDR:8080/; then break; fi
+  sleep 3
+done
 ```
 
-Without one the Service never gets an external address and the Gateway reports its ClusterIP, so
-forward a local port instead:
+k3d's load balancer addresses are on a Docker network that only a Linux host reaches directly: with k3d
+on macOS or Windows, use the port-forward path below. Without a load balancer the Service never gets an
+external address and the Gateway keeps reporting its ClusterIP, so forward a local port instead:
 
 <!-- quickstart:port-forward -->
 ```bash
@@ -157,7 +163,7 @@ them locally. Status reports each policy per Gateway it takes effect on.
 | `HealthCheckPolicy` | Active HTTP health checks on the endpoints |
 | `IPAllowlistPolicy` | Allow and deny CIDRs, with trusted proxies for `X-Forwarded-For` |
 | `RequestBodySizeLimitPolicy` | 413 above `maxBytes`, streamed bodies included |
-| `BasicAuthPolicy`, `ApiKeyAuthPolicy` | HTTP Basic against bcrypt hashes; a header against keys in a Secret |
+| `BasicAuthPolicy`, `APIKeyAuthPolicy` | HTTP Basic against bcrypt hashes; a header against keys in a Secret |
 | `JWTAuthPolicy` | Bearer JWTs verified against an issuer's keys (fetched by the controller); claims to request headers |
 | `ExtAuthPolicy` | Ask an authorization service first (forward-auth: oauth2-proxy, Authelia, Authentik) |
 | `AIUsagePolicy` | Token or call budgets on an AIRoute |

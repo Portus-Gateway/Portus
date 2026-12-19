@@ -7,7 +7,7 @@ authorization check asks. This page picks the mechanism; each links to its refer
 | You are protecting | Callers present | Use | Checked against |
 |---|---|---|---|
 | An HTTPRoute or GRPCRoute for a few people (an admin page, a staging site) | A username and password | [BasicAuthPolicy](policies.md#basicauthpolicy) | bcrypt hashes in a Secret |
-| An HTTPRoute or GRPCRoute for machine clients with a static key | A key in a header | [ApiKeyAuthPolicy](policies.md#apikeyauthpolicy) | Keys in a Secret |
+| An HTTPRoute or GRPCRoute for machine clients with a static key | A key in a header | [APIKeyAuthPolicy](policies.md#apikeyauthpolicy) | Keys in a Secret |
 | An HTTPRoute or GRPCRoute for users or services that hold tokens from an OpenID issuer (Okta, Entra ID, Keycloak, dex, a Portus IdentityProvider) | `Authorization: Bearer <JWT>` | [JWTAuthPolicy](policies.md#jwtauthpolicy) | The issuer's keys, fetched by the controller; `audiences` required |
 | A browser app that does no login of its own, or a decision your own service makes | Cookies, headers | [ExtAuthPolicy](policies.md#extauthpolicy) to oauth2-proxy, Authelia, Authentik or your service | One HTTP call per request |
 | Every request on a Gateway listener, before any route matches | Bearer JWT, or whatever your service checks | [Listener filters](listener-filters.md): `RequestFilter` `jwt`, or `ExternalAuth` | As the two rows above |
@@ -20,12 +20,12 @@ authorization check asks. This page picks the mechanism; each links to its refer
 ## How they combine
 
 - **One authentication policy per route.** When several target a route (directly or on its
-  Gateway), BasicAuthPolicy wins over ApiKeyAuthPolicy, which wins over JWTAuthPolicy; the
+  Gateway), BasicAuthPolicy wins over APIKeyAuthPolicy, which wins over JWTAuthPolicy; the
   others report `Accepted: False`, reason `Conflicted`.
 - **ExtAuthPolicy runs after** that policy, so a route can require a JWT and also ask a service.
 - **Listener filters run before** route matching, on every request the listener accepts.
 - **AIRoutes** take keys and OAuth tokens through their own `auth` (with both `apiKeys` and
-  `jwt`, either is accepted). BasicAuthPolicy and ApiKeyAuthPolicy can also target an AIRoute;
+  `jwt`, either is accepted). BasicAuthPolicy and APIKeyAuthPolicy can also target an AIRoute;
   JWTAuthPolicy and ExtAuthPolicy cannot.
 
 ## Failing closed
@@ -50,7 +50,7 @@ Portus API keys for AIRoutes are issued, imported, changed and revoked through t
 REST API (`/v1/keys`, behind the admin token in the Secret
 `<release>-portus-gateway-ledger-admin`), not as CRDs. Key material therefore stays out of
 etcd, `kubectl get` output and GitOps repositories; the ledger stores only hashes and the
-data planes receive only hashes. The keys an ApiKeyAuthPolicy checks are different: plain
+data planes receive only hashes. The keys an APIKeyAuthPolicy checks are different: plain
 values in a Secret you manage.
 
 ## Inside Portus

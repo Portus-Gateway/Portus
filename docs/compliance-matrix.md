@@ -160,7 +160,7 @@ Policies are CRDs that attach to Gateways, routes and Services (GEP-713: `status
 | IPAllowlistPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Allow/deny CIDRs, trusted proxies for `X-Forwarded-For` |
 | RequestBodySizeLimitPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | 413 on `Content-Length` and on streamed bodies |
 | BasicAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | bcrypt hashes in a Secret, cost ≥ 10 |
-| ApiKeyAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Header against Secret values |
+| APIKeyAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Header against Secret values |
 | JWTAuthPolicy | HTTPRoute, GRPCRoute, Gateway | Bearer JWTs against issuers' JWKS, audiences, claims to headers |
 | ExtAuthPolicy | HTTPRoute, GRPCRoute, Gateway | Forward-auth call to an authorization Service; denials passed through |
 | AIUsagePolicy | AIRoute | Token or call budgets per key, tenant or route (0.2.4) |
