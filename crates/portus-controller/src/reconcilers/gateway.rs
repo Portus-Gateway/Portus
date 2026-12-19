@@ -123,8 +123,11 @@ fn gateway_accepted_condition(
 fn static_address(addresses: &[crate::gateway_types::GatewayAddress]) -> Result<Option<String>, String> {
     let mut ip = None;
     for addr in addresses.iter().filter(|a| !a.value.is_empty()) {
-        if addr.type_.as_deref().unwrap_or("IPAddress") != "IPAddress" {
-            return Err(format!("static Hostname '{}' cannot be assigned; only an IPAddress can", addr.value));
+        match addr.type_.as_deref().unwrap_or("IPAddress") {
+            "IPAddress" => {}
+            "Hostname" => return Err(format!("static Hostname '{}' cannot be assigned; only an IPAddress can", addr.value)),
+            // Another type is `UnsupportedAddress` on Accepted.
+            _ => continue,
         }
         if addr.value.parse::<std::net::IpAddr>().is_err() {
             return Err(format!("'{}' is not an IP address", addr.value));
@@ -1435,7 +1438,7 @@ mod tests {
         use crate::gateway_types::GatewayAddress;
         let addr = |ty: Option<&str>, v: &str| GatewayAddress { type_: ty.map(Into::into), value: v.into() };
         type Want = Result<Option<&'static str>, &'static str>;
-        let cases: [(&[GatewayAddress], Want); 7] = [
+        let cases: [(&[GatewayAddress], Want); 8] = [
             (&[], Ok(None)),
             (&[addr(Some("IPAddress"), "")], Ok(None)),
             (&[addr(Some("IPAddress"), "203.0.113.9")], Ok(Some("203.0.113.9"))),
@@ -1443,6 +1446,7 @@ mod tests {
             (&[addr(Some("Hostname"), "gw.example.com")], Err("static Hostname")),
             (&[addr(Some("IPAddress"), "203.0.113.9"), addr(None, "203.0.113.10")], Err("only one static IPAddress")),
             (&[addr(Some("IPAddress"), "not-an-ip")], Err("not an IP address")),
+            (&[addr(Some("example.com/fake"), "x"), addr(None, "203.0.113.9")], Ok(Some("203.0.113.9"))),
         ];
         for (addrs, want) in cases {
             match (static_address(addrs), want) {
