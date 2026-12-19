@@ -1893,9 +1893,9 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> StreamFailure {
 
 /// [`config_stream_loop`] against the endpoint `endpoint` builds for each
 /// attempt (tests connect to a local fake controller).
-async fn stream_until_refused(
+async fn stream_until_refused<E: Dial>(
     controller_addr: &str,
-    endpoint: impl Fn() -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>>,
+    endpoint: impl Fn() -> Result<E, Box<dyn std::error::Error + Send + Sync>>,
     state: &Arc<ProxyState>,
     readiness: &Readiness,
     metrics: &crate::metrics::ProxyMetrics,
@@ -1992,72 +1992,91 @@ pub struct AppliedConfig {
     pub from_stream: bool,
 }
 
-/// A tonic endpoint for `addr` (`host:port`) with the TLS policy the
-/// `GRPC_TLS_*` variables define: CA set → TLS (client cert when
-/// `GRPC_TLS_CERT`/`GRPC_TLS_KEY` are set), else plaintext only with
-/// `GRPC_TLS_INSECURE=true`. Shared by the config stream and the ledger
-/// reporter, which trust the same CA.
-pub fn grpc_client_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+/// A mutual-TLS gRPC endpoint for `addr` (`host:port`), presenting this
+/// data plane's certificate (`GRPC_TLS_CA`, `GRPC_TLS_CERT`, `GRPC_TLS_KEY`,
+/// all required). Shared by the config stream and the ledger clients, which
+/// trust the same CA.
+pub fn grpc_client_endpoint(addr: &str) -> Result<GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
-    // SEC-2: TLS on gRPC config stream (carries TLS private keys and auth credentials).
-    // Set GRPC_TLS_CA to enable server certificate verification (TLS).
-    // Set GRPC_TLS_CERT and GRPC_TLS_KEY to additionally present a client certificate (mTLS).
-    // Plaintext is only allowed when explicitly opted in via GRPC_TLS_INSECURE=true.
-    let scheme = if std::env::var("GRPC_TLS_CA").is_ok() {
-        "https"
-    } else if std::env::var("GRPC_TLS_INSECURE").as_deref() == Ok("true") {
-        log::warn!(
-            "gRPC client connecting WITHOUT TLS (GRPC_TLS_INSECURE=true) -- config stream is unencrypted"
-        );
-        "http"
-    } else {
-        log::error!(
-            "GRPC_TLS_CA is not set. The gRPC config stream carries TLS private keys and auth \
-             credentials. Set GRPC_TLS_CA to enable TLS, or set GRPC_TLS_INSECURE=true to \
-             explicitly allow plaintext (NOT recommended for production)."
-        );
-        return Err("gRPC TLS is required: set GRPC_TLS_CA or GRPC_TLS_INSECURE=true".into());
-    };
-    let mut endpoint = tonic::transport::Endpoint::from_shared(format!("{}://{}", scheme, addr))?
+    let tls = client_tls()?;
+    // TLS runs in our connector (`portus_types::mtls::Connector`), so tonic
+    // itself always sees plain http.
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?
         .keep_alive_while_idle(true)
         .http2_keep_alive_interval(Duration::from_secs(15))
         .keep_alive_timeout(Duration::from_secs(60))
         .http2_adaptive_window(true)
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Some(Duration::from_secs(30)));
+    // The server certificate must name the host we dial.
+    let connector = portus_types::mtls::Connector::new(tls.client_config(), addr.rsplit_once(':').map_or(addr, |(host, _)| host))?;
+    Ok(GrpcEndpoint { endpoint, connector })
+}
 
-    if let Ok(ca_path) = std::env::var("GRPC_TLS_CA") {
-        let ca_cert = std::fs::read_to_string(&ca_path)
-            .map_err(|e| format!("failed to read GRPC_TLS_CA at {}: {}", ca_path, e))?;
-        let ca = tonic::transport::Certificate::from_pem(ca_cert);
+/// A gRPC endpoint whose TLS handshakes use the data plane's current
+/// certificate and CA bundle (renewals apply to every new connection).
+pub struct GrpcEndpoint {
+    pub(crate) endpoint: tonic::transport::Endpoint,
+    pub(crate) connector: portus_types::mtls::Connector,
+}
 
-        let mut tls_config = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(ca);
-
-        // Optional client cert for mTLS
-        if let (Ok(cert_path), Ok(key_path)) = (
-            std::env::var("GRPC_TLS_CERT"),
-            std::env::var("GRPC_TLS_KEY"),
-        ) {
-            let cert = std::fs::read_to_string(&cert_path)
-                .map_err(|e| format!("failed to read GRPC_TLS_CERT at {}: {}", cert_path, e))?;
-            let key = std::fs::read_to_string(&key_path)
-                .map_err(|e| format!("failed to read GRPC_TLS_KEY at {}: {}", key_path, e))?;
-            let identity = tonic::transport::Identity::from_pem(cert, key);
-            tls_config = tls_config.identity(identity);
-            log::info!("gRPC client mTLS enabled (presenting client cert)");
-        }
-
-        // Use the controller service name as the TLS domain for certificate verification.
-        // The addr is typically "service-name:port", so extract just the host.
-        let domain = addr.split(':').next().unwrap_or(addr);
-        tls_config = tls_config.domain_name(domain);
-
-        endpoint = endpoint.tls_config(tls_config)
-            .map_err(|e| format!("failed to configure gRPC client TLS: {}", e))?;
-        log::info!("gRPC client TLS enabled (verifying server cert)");
+impl GrpcEndpoint {
+    pub async fn connect(&self) -> Result<tonic::transport::Channel, tonic::transport::Error> {
+        self.endpoint.connect_with_connector(self.connector.clone()).await
     }
-    Ok(endpoint)
+}
+
+/// Opens the config stream's channel: over mTLS in production, plain to a
+/// local fake controller in tests.
+trait Dial {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send;
+}
+
+impl Dial for GrpcEndpoint {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send {
+        self.connect()
+    }
+}
+
+#[cfg(test)]
+impl Dial for tonic::transport::Endpoint {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send {
+        self.connect()
+    }
+}
+
+/// When the certificate this data plane presents expires.
+static CERT_EXPIRY: std::sync::LazyLock<prometheus::IntGaugeVec> = std::sync::LazyLock::new(|| {
+    prometheus::register_int_gauge_vec!(
+        "portus_cert_expiry_timestamp_seconds",
+        "When the certificate this process presents expires (Unix seconds)",
+        &["cert"]
+    )
+    .expect("portus_cert_expiry_timestamp_seconds metric registration failed (duplicate?)")
+});
+
+/// This data plane's client TLS material, loaded on first successful use
+/// and re-read while it runs. A failed load is not remembered: the next
+/// connection attempt tries again (the Secret may not be mounted yet).
+fn client_tls() -> Result<Arc<portus_types::mtls::TlsMaterial>, String> {
+    static TLS: std::sync::Mutex<Option<Arc<portus_types::mtls::TlsMaterial>>> = std::sync::Mutex::new(None);
+    cache_success(&TLS, || {
+        let tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+        tls.spawn_reloader(|not_after| CERT_EXPIRY.with_label_values(&["client"]).set(not_after));
+        log::info!("gRPC client mTLS enabled (presenting this Gateway's data plane certificate)");
+        Ok(tls)
+    })
+}
+
+/// What `slot` holds, else the result of `load`, kept only when it succeeded.
+fn cache_success<T: Clone>(slot: &std::sync::Mutex<Option<T>>, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let mut held = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(value) = held.as_ref() {
+        return Ok(value.clone());
+    }
+    let value = load()?;
+    *held = Some(value.clone());
+    Ok(value)
 }
 
 /// Record a config (or heartbeat) as received at `now`. A clock before 1970
@@ -2072,7 +2091,7 @@ fn record_config_time(metrics: &crate::metrics::ProxyMetrics, now: std::time::Sy
 
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_stream(
-    endpoint: tonic::transport::Endpoint,
+    endpoint: impl Dial,
     controller_addr: &str,
     state: &Arc<ProxyState>,
     readiness: &Readiness,
@@ -2082,8 +2101,7 @@ async fn connect_and_stream(
     first_config_wait: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut client =
-        portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient::connect(endpoint)
-            .await?
+        portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient::new(endpoint.dial().await?)
             .max_decoding_message_size(64 * 1024 * 1024); // 64MB — compiled config can include TLS certs
 
     let node_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
@@ -2128,6 +2146,9 @@ async fn connect_and_stream(
             log::debug!("skipping sentinel config (version 0)");
             continue;
         }
+
+        // The grant comes re-signed with every message, applied or not.
+        crate::ai::ledger::set_grant(&config.ledger_grant);
 
         // Schema version compatibility check (reject incompatible major version)
         if !is_schema_compatible(&config.schema_version) {
@@ -2231,6 +2252,16 @@ async fn connect_and_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed TLS load (Secret not mounted yet) is retried on the next
+    /// connection attempt; a good one is kept.
+    #[test]
+    fn only_a_successful_tls_load_is_kept() {
+        let slot = std::sync::Mutex::new(None);
+        assert!(cache_success(&slot, || Err::<u8, _>("not mounted yet".into())).is_err());
+        assert_eq!(cache_success(&slot, || Ok(7)), Ok(7), "retried after the failure");
+        assert_eq!(cache_success(&slot, || Err("must not be called".into())), Ok(7));
+    }
 
     #[test]
     fn a_clock_before_1970_keeps_the_last_config_time() {

@@ -349,9 +349,9 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
         Event::Secret(key) => {
-            // The gRPC TLS material is copied into every Gateway's namespace,
-            // so rotating it re-provisions them all.
-            let tls_source = crate::reconcilers::gateway::dataplane_template().is_grpc_tls_source(&key.namespace, &key.name);
+            // Every Gateway's dataplane certificate is issued from the gRPC
+            // TLS Secret's CA, so a change to it re-provisions them all.
+            let tls_source = crate::reconcilers::gateway::is_grpc_tls_source(&key.namespace, &key.name);
             gateways
                 .iter()
                 .filter(|gw| tls_source || gateway_references_client_cert_secret(gw, &key.namespace, &key.name))

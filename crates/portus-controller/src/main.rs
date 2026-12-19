@@ -1,5 +1,6 @@
 pub mod ai_types;
 pub mod compiler;
+pub mod dataplane_identity;
 #[cfg(test)]
 mod conformance_tests;
 pub mod gateway_types;
@@ -75,6 +76,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .install_default()
         .expect("failed to install rustls crypto provider");
     env_logger::init();
+
+    // Configuration errors stop the controller here, before it takes the
+    // lease: the dataplane template, and the gRPC mTLS material (re-read
+    // while running, so renewals and CA rotations need no restart).
+    reconcilers::gateway::init_dataplane_template()?;
+    let grpc_tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+    let handshakes_per_address = portus_types::mtls::handshakes_per_address()?;
 
     // kube-client 4 defaults `read_timeout` to None. Restore the kube 3 safety net
     // so a dead connection cannot hang a request indefinitely; watches are bounded
@@ -537,6 +545,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    grpc_tls.spawn_reloader(|_| {});
+    let metrics_tls = Arc::clone(&grpc_tls);
+    let template = reconcilers::gateway::dataplane_template();
+    tokio::spawn(dataplane_identity::renew_loop(
+        client.clone(),
+        Arc::clone(&store),
+        template.controller_namespace.clone(),
+        template.grpc_tls_secret.clone(),
+        template.cert_validity,
+    ));
+
     // Start gRPC server on a dedicated tokio runtime so reconciler bursts
     // cannot starve h2 keepalive processing (which caused KeepAliveTimedOut
     // errors and broken-pipe disconnects under heavy resource churn).
@@ -554,53 +573,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let server = grpc_server::ConfigServer {
                 tx,
                 store: grpc_store,
+                grants: Arc::clone(&grpc_tls),
             };
-            let mut builder = tonic::transport::Server::builder()
+            let router = tonic::transport::Server::builder()
+                .max_concurrent_streams(portus_types::mtls::MAX_STREAMS_PER_CONNECTION)
                 .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
                 .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
-                .http2_adaptive_window(Some(true));
-
-            // SEC-1: Optional TLS on gRPC server.
-            // Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable server-side TLS.
-            // Set GRPC_TLS_CA to additionally require client certificates (mTLS / SEC-2).
-            if let (Ok(cert_path), Ok(key_path)) = (
-                std::env::var("GRPC_TLS_CERT"),
-                std::env::var("GRPC_TLS_KEY"),
-            ) {
-                let cert = std::fs::read_to_string(&cert_path)
-                    .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CERT at {}: {}", cert_path, e));
-                let key = std::fs::read_to_string(&key_path)
-                    .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_KEY at {}: {}", key_path, e));
-                let identity = tonic::transport::Identity::from_pem(cert, key);
-
-                let mut tls_config = tonic::transport::ServerTlsConfig::new()
-                    .identity(identity);
-
-                if let Ok(ca_path) = std::env::var("GRPC_TLS_CA") {
-                    let ca_cert = std::fs::read_to_string(&ca_path)
-                        .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CA at {}: {}", ca_path, e));
-                    let ca = tonic::transport::Certificate::from_pem(ca_cert);
-                    tls_config = tls_config.client_ca_root(ca);
-                    log::info!("gRPC server mTLS enabled (client certs required)");
-                }
-
-                builder = builder
-                    .tls_config(tls_config)
-                    .expect("failed to configure gRPC server TLS");
-                log::info!("gRPC server TLS enabled");
-            } else {
-                log::error!("gRPC server running WITHOUT TLS — TLS private keys and auth credentials will transit in plaintext. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable.");
-            }
-
-            log::info!("controller gRPC server listening on {} (dedicated runtime)", grpc_addr);
-            builder
+                .http2_adaptive_window(Some(true))
                 .add_service(
                     ConfigDistributionServer::new(server)
                         .max_encoding_message_size(64 * 1024 * 1024) // 64MB — compiled config can include TLS certs
-                )
-                .serve(grpc_addr)
-                .await
-                .expect("gRPC server failed");
+                );
+            let served = match tokio::net::TcpListener::bind(grpc_addr).await {
+                Ok(listener) => {
+                    log::info!("controller gRPC server listening on {grpc_addr} (mTLS, client certificates required)");
+                    router.serve_with_incoming(portus_types::mtls::incoming(listener, grpc_tls.server_config(), handshakes_per_address)).await
+                }
+                Err(e) => {
+                    log::error!("failed to bind gRPC server on {grpc_addr}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = served {
+                log::error!("gRPC server failed: {e}");
+                std::process::exit(1);
+            }
         });
     });
 
@@ -608,7 +605,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // /healthz: always 200 (process is alive)
     // /readyz: 200 only after first config is compiled (compiled_version > 0)
     // /metrics: per-kind reconcile counters and durations (Prometheus text)
-    tokio::spawn(async {
+    tokio::spawn(async move {
         let listener = match tokio::net::TcpListener::bind("[::]:8082").await {
             Ok(l) => l,
             Err(e) => {
@@ -619,12 +616,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log::info!("controller health endpoint listening on :8082");
         loop {
             if let Ok((mut stream, _)) = listener.accept().await {
+                let metrics_tls = metrics_tls.clone();
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = [0u8; 512];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                    let response = health_response(req);
+                    let response = health_response(req, metrics_tls.not_after());
                     let _ = stream.write_all(response.as_bytes()).await;
                 });
             }
@@ -662,6 +660,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leader_election::release_lease(client.clone(), &leader_config).await;
     }
     Ok(())
+}
+
+/// `portus_cert_expiry_timestamp_seconds` for one certificate, in Prometheus text.
+fn cert_expiry_metric(cert: &str, not_after: i64) -> String {
+    format!(
+        "# HELP portus_cert_expiry_timestamp_seconds When the certificate this process presents expires (Unix seconds).\n# TYPE portus_cert_expiry_timestamp_seconds gauge\nportus_cert_expiry_timestamp_seconds{{cert=\"{cert}\"}} {not_after}\n"
+    )
 }
 
 /// Reflector stores for every kind the prune task reconciles against.
@@ -994,11 +999,16 @@ where
 }
 
 /// The health port's answer to a raw HTTP request head.
-fn health_response(req: &str) -> String {
+/// The answer to a health or metrics request; `server_not_after` is the
+/// expiry of the gRPC server certificate.
+fn health_response(req: &str, server_not_after: i64) -> String {
     if req.starts_with("GET /healthz") || req.starts_with("GET /readyz") {
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
     } else if req.starts_with("GET /metrics") {
-        let body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics() + &crate::compiler::render_metrics();
+        let body = crate::registry::STATS.render()
+            + &crate::reconcilers::ai_credential::render_metrics()
+            + &crate::compiler::render_metrics()
+            + &cert_expiry_metric("server", server_not_after);
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
     } else {
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
@@ -1009,9 +1019,10 @@ fn health_response(req: &str) -> String {
 mod health_tests {
     #[test]
     fn metrics_serve_the_compile_panic_counter() {
-        let answer = super::health_response("GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n");
+        let answer = super::health_response("GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n", 1_800_000_000);
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.contains("\nportus_controller_compile_panics_total "), "{answer}");
+        assert!(answer.contains("\nportus_cert_expiry_timestamp_seconds{cert=\"server\"} 1800000000\n"), "{answer}");
     }
 }
 

@@ -2,10 +2,10 @@
 //!
 //! Every accepted Gateway gets its own dataplane `Deployment`, a `Service`
 //! exposing exactly its listener ports, a `PodDisruptionBudget`, a
-//! `HorizontalPodAutoscaler` when its GatewayParameters ask for one and, when the
-//! config stream runs over mTLS, a copy of the controller's TLS `Secret` in
-//! the Gateway's namespace (a pod can only mount Secrets from its own
-//! namespace), all owned by the Gateway (garbage-collected with it). The
+//! `HorizontalPodAutoscaler` when its GatewayParameters ask for one and a
+//! `Secret` in the Gateway's namespace with the CA bundle and the data
+//! plane's own client certificate
+//! (`dataplane_identity`), all owned by the Gateway (garbage-collected with it). The
 //! Service's address is what the Gateway reports in `status.addresses`, so two
 //! Gateways never share an
 //! address and each dataplane only ever runs its own Gateway's config
@@ -75,10 +75,12 @@ pub struct DataplaneTemplate {
     pub controller_addr: String,
     /// Namespace the controller runs in: where `grpc_tls_secret` lives.
     pub controller_namespace: String,
-    /// Secret in `controller_namespace` with `ca.crt`, `tls.crt`, `tls.key`
-    /// for the gRPC stream, copied into every Gateway's namespace; None =
-    /// plaintext (`GRPC_TLS_INSECURE=true`, dev only).
-    pub grpc_tls_secret: Option<String>,
+    /// Secret in `controller_namespace` with the CA bundle (`ca.crt`) and the
+    /// signing CA's key (`ca.key`) that data plane certificates are issued
+    /// from.
+    pub grpc_tls_secret: String,
+    /// How long a data plane certificate is valid; renewed with a third left.
+    pub cert_validity: std::time::Duration,
     pub log_level: String,
     /// Emit one access-log line per request (`PORTUS_ACCESS_LOG` on the pods).
     pub access_log: bool,
@@ -129,8 +131,9 @@ pub struct TracingTemplate {
 
 impl DataplaneTemplate {
     /// Read the template from `PORTUS_DATAPLANE_*` / `PORTUS_*` environment
-    /// variables. Missing variables fall back to the chart defaults.
-    pub fn from_env() -> Self {
+    /// variables. Missing variables fall back to the chart defaults; a
+    /// missing gRPC TLS Secret name or a bad certificate validity is an error.
+    pub fn from_env() -> Result<Self, String> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let kv_list = |k: &str| -> BTreeMap<String, String> {
             var(k)
@@ -144,7 +147,7 @@ impl DataplaneTemplate {
                 })
                 .unwrap_or_default()
         };
-        Self {
+        Ok(Self {
             image: var("PORTUS_DATAPLANE_IMAGE").unwrap_or_else(|| "portus-gateway-dataplane:latest".into()),
             image_pull_policy: var("PORTUS_DATAPLANE_PULL_POLICY").unwrap_or_else(|| "IfNotPresent".into()),
             replicas: var("PORTUS_DATAPLANE_REPLICAS")
@@ -155,7 +158,9 @@ impl DataplaneTemplate {
             service_annotations: kv_list("PORTUS_DATAPLANE_SERVICE_ANNOTATIONS"),
             controller_addr: var("PORTUS_CONTROLLER_ADDR").unwrap_or_else(|| "portus-controller:50051".into()),
             controller_namespace: var("PORTUS_NAMESPACE").unwrap_or_else(|| "portus".into()),
-            grpc_tls_secret: var("PORTUS_GRPC_TLS_SECRET"),
+            grpc_tls_secret: var("PORTUS_GRPC_TLS_SECRET")
+                .ok_or("PORTUS_GRPC_TLS_SECRET is not set: name the Secret with the gRPC CA (the Helm chart sets it)")?,
+            cert_validity: cert_validity(var("PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS").as_deref())?,
             log_level: var("PORTUS_DATAPLANE_LOG_LEVEL").unwrap_or_else(|| "info".into()),
             access_log: var("PORTUS_DATAPLANE_ACCESS_LOG").is_some_and(|v| parse_bool(&v)),
             threads: var("PORTUS_DATAPLANE_THREADS").and_then(|v| v.trim().parse().ok()).filter(|n: &usize| *n > 0),
@@ -170,47 +175,53 @@ impl DataplaneTemplate {
             memory_request: var("PORTUS_DATAPLANE_MEMORY_REQUEST").unwrap_or_else(|| "256Mi".into()),
             memory_limit: var("PORTUS_DATAPLANE_MEMORY_LIMIT").unwrap_or_else(|| "512Mi".into()),
             drain_delay_seconds: drain_delay_from(var("PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS").as_deref()),
-        }
+        })
     }
 
-    /// Whether the Secret `namespace/name` is the gRPC TLS material every
-    /// Gateway's dataplane runs with; a change to it re-provisions them all.
+    /// Whether the Secret `namespace/name` is the CA every Gateway's data plane
+    /// certificate comes from; a change to it re-provisions them all.
     pub fn is_grpc_tls_source(&self, namespace: &str, name: &str) -> bool {
-        self.grpc_tls_secret.as_deref() == Some(name) && self.controller_namespace == namespace
+        self.grpc_tls_secret == name && self.controller_namespace == namespace
     }
 }
 
-/// The TLS Secret keys the config stream needs, copied verbatim per Gateway.
-const GRPC_TLS_KEYS: [&str; 3] = ["ca.crt", "tls.crt", "tls.key"];
+/// A certificate is renewed with a third of its validity left, and a renewed
+/// one reaches the pod in up to ~70 s (kubelet's Secret sync plus the 10 s
+/// reload). Ten minutes leaves 200 s for that.
+const MIN_CERT_VALIDITY_SECS: u64 = 600;
+const DEFAULT_CERT_VALIDITY_SECS: u64 = 86_400;
+
+/// `PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS`: unset is one day; anything that
+/// is not a whole number of seconds of at least ten minutes is an error.
+fn cert_validity(raw: Option<&str>) -> Result<std::time::Duration, String> {
+    let Some(raw) = raw else { return Ok(std::time::Duration::from_secs(DEFAULT_CERT_VALIDITY_SECS)) };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs >= MIN_CERT_VALIDITY_SECS => Ok(std::time::Duration::from_secs(secs)),
+        _ => Err(format!(
+            "PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS={raw:?}: give a whole number of seconds, at least {MIN_CERT_VALIDITY_SECS} (grpcTls.dataplaneCertValiditySeconds)"
+        )),
+    }
+}
 
 /// Why a Gateway could not be provisioned.
 #[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
     #[error("{0}")]
     Kube(#[from] kube::Error),
-    #[error("gRPC TLS Secret {namespace}/{name} has no `{key}` key")]
-    TlsSecretKeyMissing { namespace: String, name: String, key: &'static str },
+    #[error("{0}")]
+    Identity(#[from] crate::dataplane_identity::IdentityError),
 }
 
-/// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
-/// keys the dataplane mounts, so unrelated data in the source never spreads.
-pub fn desired_tls_secret(gw: &GatewayRef, source: &Secret) -> Result<Secret, ProvisionError> {
-    let data = source.data.as_ref();
-    let mut copied = BTreeMap::new();
-    for key in GRPC_TLS_KEYS {
-        let value = data.and_then(|d| d.get(key)).ok_or_else(|| ProvisionError::TlsSecretKeyMissing {
-            namespace: source.metadata.namespace.clone().unwrap_or_default(),
-            name: source.metadata.name.clone().unwrap_or_default(),
-            key,
-        })?;
-        copied.insert(key.to_string(), value.clone());
-    }
-    Ok(Secret {
+/// The Gateway's own TLS Secret: `data` from
+/// `dataplane_identity::Issuer::secret_data` (CA bundle, the data plane's
+/// client certificate and key), next to the Deployment that mounts it.
+pub fn desired_identity_secret(gw: &GatewayRef, data: BTreeMap<String, k8s_openapi::ByteString>) -> Secret {
+    Secret {
         metadata: metadata(gw, BTreeMap::new()),
         type_: Some("kubernetes.io/tls".into()),
-        data: Some(copied),
+        data: Some(data),
         ..Default::default()
-    })
+    }
 }
 
 /// Transport of a listener port on the Service and the pod.
@@ -592,28 +603,24 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     }
     let mut volumes = Vec::new();
     let mut mounts = Vec::new();
-    if tpl.grpc_tls_secret.is_some() {
-        envs.push(env("GRPC_TLS_CA", "/etc/grpc-tls/ca.crt"));
-        envs.push(env("GRPC_TLS_CERT", "/etc/grpc-tls/tls.crt"));
-        envs.push(env("GRPC_TLS_KEY", "/etc/grpc-tls/tls.key"));
-        // The Gateway-owned copy `apply` writes next to the Deployment.
-        volumes.push(Volume {
-            name: "grpc-tls".into(),
-            secret: Some(SecretVolumeSource {
-                secret_name: Some(object_name(&gw.name, &gw.uid)),
-                ..Default::default()
-            }),
+    envs.push(env("GRPC_TLS_CA", "/etc/grpc-tls/ca.crt"));
+    envs.push(env("GRPC_TLS_CERT", "/etc/grpc-tls/tls.crt"));
+    envs.push(env("GRPC_TLS_KEY", "/etc/grpc-tls/tls.key"));
+    // The Gateway-owned copy `apply` writes next to the Deployment.
+    volumes.push(Volume {
+        name: "grpc-tls".into(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(object_name(&gw.name, &gw.uid)),
             ..Default::default()
-        });
-        mounts.push(VolumeMount {
-            name: "grpc-tls".into(),
-            mount_path: "/etc/grpc-tls".into(),
-            read_only: Some(true),
-            ..Default::default()
-        });
-    } else {
-        envs.push(env("GRPC_TLS_INSECURE", "true"));
-    }
+        }),
+        ..Default::default()
+    });
+    mounts.push(VolumeMount {
+        name: "grpc-tls".into(),
+        mount_path: "/etc/grpc-tls".into(),
+        read_only: Some(true),
+        ..Default::default()
+    });
     // The last applied config, so a container restarted while the controller
     // is unreachable serves it instead of crash-looping. Memory-backed: it
     // carries TLS private keys and must not reach the node's disk.
@@ -895,20 +902,20 @@ pub fn load_balancer_pending(svc: &Service) -> bool {
 
 /// Server-side-apply the generated objects for a Gateway and return the
 /// Service as the API server now has it (for address reporting). The TLS
-/// Secret copy is written before the Deployment so the pods never start
-/// against a missing volume.
+/// Secret is written before the Deployment so the pods never start against a
+/// missing volume.
 pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTemplate) -> Result<Service, ProvisionError> {
     let pp = PatchParams::apply(FIELD_MANAGER).force();
     let ns = gw.namespace.as_str();
     let name = object_name(&gw.name, &gw.uid);
 
-    if let Some(source_name) = &tpl.grpc_tls_secret {
-        let source: Api<Secret> = Api::namespaced(client.clone(), &tpl.controller_namespace);
-        let source = with_write_timeout("gRPC TLS Secret get", source.get(source_name)).await?;
-        let copy = desired_tls_secret(gw, &source)?;
-        let secrets: Api<Secret> = Api::namespaced(client.clone(), ns);
-        with_write_timeout("gRPC TLS Secret apply", secrets.patch(&name, &pp, &Patch::Apply(copy))).await?;
-    }
+    let source: Api<Secret> = Api::namespaced(client.clone(), &tpl.controller_namespace);
+    let source = with_write_timeout("gRPC TLS Secret get", source.get(&tpl.grpc_tls_secret)).await?;
+    let issuer = crate::dataplane_identity::Issuer::from_source(&source, tpl.cert_validity)?;
+    let secrets: Api<Secret> = Api::namespaced(client.clone(), ns);
+    let existing = with_write_timeout("data plane TLS Secret get", secrets.get_opt(&name)).await?;
+    let data = issuer.secret_data(&gw.namespace, &gw.name, existing.as_ref().and_then(|s| s.data.as_ref()), std::time::SystemTime::now())?;
+    with_write_timeout("data plane TLS Secret apply", secrets.patch(&name, &pp, &Patch::Apply(desired_identity_secret(gw, data)))).await?;
 
     let deployments: Api<Deployment> = Api::namespaced(client.clone(), ns);
     let live = with_write_timeout("dataplane Deployment get", deployments.get_opt(&name)).await?;
@@ -1035,7 +1042,8 @@ pub(crate) mod tests {
             service_annotations: BTreeMap::from([("lb/type".to_string(), "nlb".to_string())]),
             controller_addr: "portus-controller.portus:50051".into(),
             controller_namespace: "portus".into(),
-            grpc_tls_secret: Some("portus-grpc-tls".into()),
+            grpc_tls_secret: "portus-grpc-tls".into(),
+            cert_validity: std::time::Duration::from_secs(86_400),
             log_level: "info".into(),
             access_log: false,
             ledger_addr: None,
@@ -1205,7 +1213,6 @@ pub(crate) mod tests {
         assert!(!envs.contains_key("DATAPLANE_THREADS"), "threads are sized by the dataplane unless the chart sets them");
         assert_eq!(envs["PORTUS_ACCESS_LOG"], "false", "access log off by default");
         assert_eq!(envs["GRPC_TLS_CA"], "/etc/grpc-tls/ca.crt");
-        assert!(!envs.contains_key("GRPC_TLS_INSECURE"));
         let volumes = pod.volumes.clone().unwrap();
         assert_eq!(
             volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
@@ -1260,54 +1267,45 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn deployment_without_tls_secret_opts_into_plaintext_explicitly() {
-        let mut t = tpl();
-        t.grpc_tls_secret = None;
-        let dep = desired_deployment(&gw(), &t);
-        let pod = dep.spec.template.spec.unwrap();
-        let envs: Vec<String> = pod.containers[0].env.clone().unwrap().into_iter().map(|e| e.name).collect();
-        assert!(envs.contains(&"GRPC_TLS_INSECURE".to_string()));
-        assert!(!envs.contains(&"GRPC_TLS_CA".to_string()));
-        let volumes: Vec<String> = pod.volumes.unwrap().into_iter().map(|v| v.name).collect();
-        assert_eq!(volumes, vec!["config-cache"], "no TLS Secret mounted");
-    }
-
-    fn source_secret(data: &[(&str, &str)]) -> Secret {
-        Secret {
-            metadata: ObjectMeta {
-                name: Some("portus-grpc-tls".into()),
-                namespace: Some("portus".into()),
-                ..Default::default()
-            },
-            type_: Some("Opaque".into()),
-            data: Some(
-                data.iter()
-                    .map(|(k, v)| (k.to_string(), k8s_openapi::ByteString(v.as_bytes().to_vec())))
-                    .collect(),
-            ),
-            ..Default::default()
+    fn cert_validity_is_a_day_by_default_and_refuses_bad_or_short_values() {
+        assert_eq!(cert_validity(None), Ok(std::time::Duration::from_secs(86_400)));
+        assert_eq!(cert_validity(Some(" 600 ")), Ok(std::time::Duration::from_secs(600)));
+        for bad in ["599", "120", "1d", "", "-1", "86400s"] {
+            let err = cert_validity(Some(bad)).unwrap_err();
+            assert!(err.contains("PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS") && err.contains("600"), "{bad:?}: {err}");
         }
     }
 
     #[test]
-    fn tls_secret_copy_carries_only_the_stream_material_and_is_owned_by_the_gateway() {
-        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY"), ("unrelated", "x")]);
-        let copy = desired_tls_secret(&gw(), &src).unwrap();
-        assert_eq!(copy.metadata.name.as_deref(), Some("portus-same-namespace-uid123"), "same name as the Deployment it feeds");
-        assert_eq!(copy.metadata.namespace.as_deref(), Some("infra"), "lives where the dataplane pods run");
-        assert_eq!(copy.metadata.owner_references.unwrap()[0].uid, "uid-123");
-        assert_eq!(copy.type_.as_deref(), Some("kubernetes.io/tls"));
-        let data = copy.data.unwrap();
-        assert_eq!(data.len(), 3, "unrelated keys are not spread into other namespaces");
-        assert_eq!(data["tls.key"].0, b"KEY");
-        assert_eq!(copy.metadata.labels.unwrap()[LABEL_COMPONENT], "dataplane");
-    }
+    fn gateway_secret_holds_its_own_certificate_and_no_release_secret_keys() {
+        use crate::dataplane_identity::{Issuer, CA_BUNDLE, CA_KEY, CERT, KEY};
+        use k8s_openapi::ByteString;
+        use portus_types::mtls::testing::TestCa;
+        let ca = TestCa::new("ca");
+        let (server_cert, server_key) = ca.leaf(&["portus-controller"], &[]);
+        let release = Secret {
+            metadata: ObjectMeta { name: Some("portus-grpc-tls".into()), namespace: Some("portus".into()), ..Default::default() },
+            data: Some(BTreeMap::from([
+                (CA_BUNDLE.to_string(), ByteString(ca.pem.clone().into_bytes())),
+                (CA_KEY.to_string(), ByteString(ca.key_pem.clone().into_bytes())),
+                (CERT.to_string(), ByteString(server_cert.clone().into_bytes())),
+                (KEY.to_string(), ByteString(server_key.clone().into_bytes())),
+            ])),
+            ..Default::default()
+        };
+        let issuer = Issuer::from_source(&release, tpl().cert_validity).unwrap();
+        let data = issuer.secret_data(&gw().namespace, &gw().name, None, std::time::SystemTime::now()).unwrap();
+        let secret = desired_identity_secret(&gw(), data);
 
-    #[test]
-    fn tls_secret_copy_refuses_a_source_missing_a_key() {
-        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT")]);
-        let err = desired_tls_secret(&gw(), &src).unwrap_err().to_string();
-        assert_eq!(err, "gRPC TLS Secret portus/portus-grpc-tls has no `tls.key` key");
+        assert_eq!(secret.metadata.name.as_deref(), Some("portus-same-namespace-uid123"), "same name as the Deployment it feeds");
+        assert_eq!(secret.metadata.namespace.as_deref(), Some("infra"), "lives where the dataplane pods run");
+        assert_eq!(secret.metadata.owner_references.unwrap()[0].uid, "uid-123");
+        assert_eq!(secret.metadata.labels.unwrap()[LABEL_COMPONENT], "dataplane");
+        let data = secret.data.unwrap();
+        assert_eq!(data.keys().map(String::as_str).collect::<Vec<_>>(), vec![CA_BUNDLE, CERT, KEY]);
+        assert_ne!(data[KEY].0, server_key.as_bytes(), "the controller's server key stays in the release namespace");
+        assert_ne!(data[CERT].0, server_cert.as_bytes());
+        assert!(!data.values().any(|v| v.0 == ca.key_pem.as_bytes()), "the CA key stays in the release namespace");
     }
 
     #[test]
@@ -1316,9 +1314,6 @@ pub(crate) mod tests {
         assert!(t.is_grpc_tls_source("portus", "portus-grpc-tls"));
         assert!(!t.is_grpc_tls_source("infra", "portus-grpc-tls"), "a same-named Secret elsewhere is not ours");
         assert!(!t.is_grpc_tls_source("portus", "other"));
-        let mut plain = tpl();
-        plain.grpc_tls_secret = None;
-        assert!(!plain.is_grpc_tls_source("portus", "portus-grpc-tls"));
     }
 
     #[test]

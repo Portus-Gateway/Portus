@@ -99,7 +99,7 @@ impl HashingWriter {
 /// tag order, proto3 defaults omitted), one top-level element at a time. A
 /// field added to `CompiledConfig` and not here makes `save` refuse.
 fn encode_streamed(c: &CompiledConfig, out: &mut HashingWriter) -> std::io::Result<()> {
-    use prost::encoding::{message, string, uint64};
+    use prost::encoding::{bytes, message, string, uint64};
     let mut scratch = Vec::new();
     macro_rules! each {
         ($tag:literal, $field:expr, $enc:path) => {
@@ -130,6 +130,10 @@ fn encode_streamed(c: &CompiledConfig, out: &mut HashingWriter) -> std::io::Resu
     each!(12, c.udp_proxy_routes, message::encode);
     each!(13, c.mcp_federations, message::encode);
     each!(14, c.issuer_keys, message::encode);
+    if !c.ledger_grant.is_empty() {
+        bytes::encode(15, &c.ledger_grant, &mut scratch);
+        out.put(&mut scratch)?;
+    }
     Ok(())
 }
 
@@ -258,6 +262,7 @@ mod tests {
             gateway_backend_tls: vec![Default::default()],
             mcp_federations: vec![Default::default()],
             issuer_keys: vec![Default::default()],
+            ledger_grant: b"grant".to_vec(),
         };
         let path = temp_path("every-field");
         save(&path, &c).expect("save");

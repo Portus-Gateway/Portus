@@ -3121,6 +3121,7 @@ dependencies = [
  "portus-types",
  "prost",
  "rand",
+ "rcgen",
  "regex",
  "reqwest",
  "rustls",
@@ -3130,10 +3131,12 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "time",
  "tokio",
  "tokio-stream",
  "tonic",
  "tower",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3271,22 +3274,27 @@ dependencies = [
 name = "portus-types"
 version = "0.9.0"
 dependencies = [
+ "arc-swap",
  "aws-lc-rs",
  "base64 0.22.1",
+ "hyper-util",
  "log",
  "prost",
  "rcgen",
  "reqwest",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
  "tonic",
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
  "webpki-root-certs",
+ "x509-parser",
 ]
 
 [[package]]
