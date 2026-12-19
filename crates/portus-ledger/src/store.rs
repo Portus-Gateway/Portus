@@ -1498,6 +1498,17 @@ mod tests {
         assert!(answered.is_ok(), "readiness, keys and limits waited for the usage read");
     }
 
+    /// Wait (up to 5 s) until every slot of `queue` is taken: the spawned
+    /// calls have all queued.
+    async fn all_taken(queue: &tokio::sync::Semaphore) {
+        let taken = async {
+            while queue.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), taken).await.expect("every call queued within 5 s");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn short_reads_queued_past_the_bound_are_refused_as_busy() {
         let store = Arc::new(Sqlite::temp(None).unwrap());
@@ -1516,7 +1527,7 @@ mod tests {
                 tokio::spawn(async move { s.ping().await })
             })
             .collect();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        all_taken(&store.inner.light_reads).await;
         let refused = tokio::time::timeout(Duration::from_secs(5), store.ping()).await.expect("refused at once, not queued");
         assert!(matches!(refused, Err(StoreError::Unavailable(_))), "the {}th queued read: {refused:?}", LIGHT_QUEUE + 1);
         release_tx.send(()).unwrap();
@@ -1545,7 +1556,7 @@ mod tests {
                 tokio::spawn(async move { s.insert_report("pod".into(), String::new(), vec![record(i as u64, "m", None)]).await })
             })
             .collect();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        all_taken(&store.inner.writes).await;
         let refused = tokio::time::timeout(Duration::from_secs(5), store.insert_report("pod".into(), String::new(), vec![record(1, "m", None)])).await.expect("refused at once, not queued");
         assert!(matches!(refused, Err(StoreError::Unavailable(_))), "the {}th queued write: {refused:?}", WRITE_QUEUE + 1);
         release_tx.send(()).unwrap();
@@ -1747,7 +1758,13 @@ mod tests {
             locker.batch_execute("SELECT pg_advisory_lock(hashtext('portus-ledger/usage-insert'))").await.unwrap();
             let writes = futures::future::join_all((0..24u64).map(|i| store.insert_report("pod".into(), String::new(), vec![record(NOW + i, "m", None)])));
             let others = async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                // Once a usage write waits on the lock, the rest queue behind it.
+                let waiting = async {
+                    while locker.query_one("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted", &[]).await.unwrap().get::<_, i64>(0) == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("a usage write waits on the lock within 5 s");
                 let shape = Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
                 let answered = tokio::time::timeout(Duration::from_secs(3), async {
                     store.ping().await.unwrap();

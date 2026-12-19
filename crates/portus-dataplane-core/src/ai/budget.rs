@@ -1125,7 +1125,7 @@ mod tests {
             r.settle(Some(&tokens(7)));
         }
         let applied = || subjects.iter().all(|s| budgets.counter(&p, s).remaining() == 1_000_000 - 7);
-        crate::test_support::eventually_async(Duration::from_secs(10), applied).await;
+        assert!(crate::test_support::eventually_async(Duration::from_secs(10), applied).await, "every subject's total applied within 10 s");
         // One more tick, which must find nothing to sync.
         tokio::time::sleep(SYNC_INTERVAL + Duration::from_millis(200)).await;
         assert_eq!(*ledger.calls.lock().unwrap(), vec![50], "one call carrying all 50 subjects, and none once nothing is left to sync");
@@ -1206,7 +1206,10 @@ mod tests {
         let Verdict::Allow(r) = budgets.check(&p, &subject, 10, now) else { panic!("within budget") };
         r.settle(Some(&tokens(7)));
         let counter = budgets.counter(&p, &subject);
-        crate::test_support::eventually_async(Duration::from_secs(10), || ledger.sent.lock().unwrap().len() >= 2 && counter.remaining() == 1_000 - 7).await;
+        assert!(
+            crate::test_support::eventually_async(Duration::from_secs(10), || ledger.sent.lock().unwrap().len() >= 2 && counter.remaining() == 1_000 - 7).await,
+            "sent, resent and applied within 10 s"
+        );
         let sent = ledger.sent.lock().unwrap().clone();
         assert!(sent.len() >= 2, "sent, then resent: {sent:?}");
         assert!(!sent[0].0.is_empty() && sent[0] == sent[1], "the resend is the same sync: {sent:?}");

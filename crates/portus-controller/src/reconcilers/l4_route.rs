@@ -421,14 +421,11 @@ pub async fn reconcile_l4_route<K: L4Route>(
 mod tests {
     use super::*;
     use crate::gateway_types::{L4BackendRef, L4RouteRule, ParentReference, TCPRouteSpec, UDPRouteSpec};
-    use crate::store::{ConfigStore, ListenerState};
+    use crate::store::ConfigStore;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-    fn make_listener(name: &str, protocol: &str, port: u16, accepted: bool) -> ListenerState {
-        ListenerState { accepted, ..crate::test_support::listener(name, protocol, port, None, "All") }
-    }
 
-    use crate::test_support::make_gateway;
+    use crate::test_support::{listener, make_gateway};
 
     fn meta(name: &str, namespace: &str) -> ObjectMeta {
         ObjectMeta {
@@ -491,7 +488,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
+            make_gateway("my-gw", "default", vec![listener("tcp", "TCP", 5432, None, "All")]),
         );
 
         let parents = bind_to_parents_tcp(
@@ -517,7 +514,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", 80, true)]),
+            make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "All")]),
         );
 
         let parents = bind_to_parents_tcp(
@@ -540,9 +537,9 @@ mod tests {
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".into(), name: "gw".into() },
             make_gateway("gw", "default", vec![
-                make_listener("one", "TCP", 9300, true),
-                make_listener("two", "TCP", 9301, true),
-                make_listener("three", "TCP", 9302, true),
+                listener("one", "TCP", 9300, None, "All"),
+                listener("two", "TCP", 9301, None, "All"),
+                listener("three", "TCP", 9302, None, "All"),
             ]),
         );
         let labels = std::collections::BTreeMap::new();
@@ -567,9 +564,9 @@ mod tests {
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".into(), name: "gw".into() },
             make_gateway("gw", "default", vec![
-                make_listener("http", "HTTP", 80, true),
-                make_listener("one", "TCP", 9310, true),
-                make_listener("two", "TCP", 9311, true),
+                listener("http", "HTTP", 80, None, "All"),
+                listener("one", "TCP", 9310, None, "All"),
+                listener("two", "TCP", 9311, None, "All"),
             ]),
         );
         let p = bind_to_parents_tcp(&[ParentReference { name: "gw".into(), ..Default::default() }], "default", &std::collections::BTreeMap::new(), &store);
@@ -581,7 +578,7 @@ mod tests {
         let store = ConfigStore::new();
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".into(), name: "gw".into() },
-            make_gateway("gw", "default", vec![make_listener("only-allow-http-routes", "HTTP", 5300, true)]),
+            make_gateway("gw", "default", vec![listener("only-allow-http-routes", "HTTP", 5300, None, "All")]),
         );
         let p = bind_to_parents_tcp(
             &[ParentReference { name: "gw".into(), section_name: Some("only-allow-http-routes".into()), ..Default::default() }],
@@ -605,7 +602,7 @@ mod tests {
         ];
         for (protocol, kinds, want) in cases {
             let store = ConfigStore::new();
-            let mut listener = make_listener("l4", protocol, 5300, true);
+            let mut listener = listener("l4", protocol, 5300, None, "All");
             listener.allowed_routes.kinds = kinds.clone();
             store.gw.gateways.insert(
                 NamespacedName { namespace: "default".into(), name: "gw".into() },
@@ -624,9 +621,9 @@ mod tests {
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".into(), name: "gw".into() },
             make_gateway("gw", "default", vec![
-                make_listener("coredns", "UDP", 5300, true),
-                make_listener("tcp", "TCP", 5300, true),
-                make_listener("tls", "TLS", 443, true),
+                listener("coredns", "UDP", 5300, None, "All"),
+                listener("tcp", "TCP", 5300, None, "All"),
+                listener("tls", "TLS", 443, None, "All"),
             ]),
         );
         let labels = std::collections::BTreeMap::new();
@@ -650,7 +647,7 @@ mod tests {
         let store = ConfigStore::new();
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".into(), name: "udp-gateway".into() },
-            make_gateway("udp-gateway", "default", vec![make_listener("coredns", "UDP", 5300, true)]),
+            make_gateway("udp-gateway", "default", vec![listener("coredns", "UDP", 5300, None, "All")]),
         );
         store.services.port_map.insert(
             crate::store::ServiceKey { namespace: "default".into(), name: "coredns".into(), port: 53 },
@@ -677,7 +674,7 @@ mod tests {
         let store = ConfigStore::new();
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".into(), name: "gw".into() },
-            make_gateway("gw", "default", vec![make_listener("udp", "UDP", 5300, true)]),
+            make_gateway("gw", "default", vec![listener("udp", "UDP", 5300, None, "All")]),
         );
         let route = make_udp_route(
             "cross",
@@ -730,7 +727,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
+            make_gateway("my-gw", "default", vec![listener("tcp", "TCP", 5432, None, "All")]),
         );
 
         // First route binds successfully
@@ -795,7 +792,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
+            make_gateway("my-gw", "default", vec![listener("tcp", "TCP", 5432, None, "All")]),
         );
 
         store.services.port_map.insert(
@@ -836,7 +833,7 @@ mod tests {
         let store = ConfigStore::new();
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".into(), name: "my-gw".into() },
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 9300, true)]),
+            make_gateway("my-gw", "default", vec![listener("tcp", "TCP", 9300, None, "All")]),
         );
         let route = make_tcp_route(
             "tcp-route-invalid-backend-ref-nonexistent",
@@ -866,7 +863,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
+            make_gateway("my-gw", "default", vec![listener("tcp", "TCP", 5432, None, "All")]),
         );
 
         let route = make_tcp_route(

@@ -1,6 +1,10 @@
 //! Builders shared by the controller's unit tests.
 
-use crate::store::{AllowedRoutesState, ConfigStore, GatewayState, ListenerState, NamespacedName, ParentKind, ParentRefState};
+use crate::gateway_types::ParentReference;
+use crate::store::{
+    AllowedRoutesState, BackendRefState, ConfigStore, GatewayState, HTTPRouteMatchState, HTTPRouteRuleState, HTTPRouteState, ListenerState,
+    NamespacedName, ParentKind, ParentRefState,
+};
 use std::sync::Arc;
 
 pub fn empty_store() -> ConfigStore {
@@ -62,4 +66,36 @@ pub fn gateway_parent(ns: &str, gw: &str, section: Option<&str>) -> ParentRefSta
 pub fn setup_gateway_no_hostname(store: &ConfigStore, ns: &str, name: &str) -> ParentRefState {
     store.gw.gateways.insert(nn(ns, name), make_gateway(name, ns, vec![listener("http", "HTTP", 80, None, "Same")]));
     gateway_parent(ns, name, None)
+}
+
+/// A route's `parentRefs` entry naming Gateway `name` (in the route's
+/// namespace when `namespace` is None).
+pub fn parent_reference(name: &str, namespace: Option<&str>, section: Option<&str>, port: Option<u16>) -> ParentReference {
+    ParentReference {
+        group: None,
+        kind: None,
+        name: name.to_string(),
+        namespace: namespace.map(str::to_string),
+        section_name: section.map(str::to_string),
+        port,
+    }
+}
+
+/// An HTTPRoute in `ns` with one Prefix `path` rule to `backend:8080`.
+pub fn http_route(ns: &str, hostnames: Vec<&str>, parent_refs: Vec<ParentRefState>, path: &str, backend: &str) -> HTTPRouteState {
+    HTTPRouteState {
+        namespace: ns.to_string(),
+        hostnames: hostnames.into_iter().map(str::to_string).collect(),
+        parent_refs,
+        rules: vec![HTTPRouteRuleState {
+            matches: vec![HTTPRouteMatchState { path: Some((path.to_string(), "Prefix".to_string())), headers: vec![], method: None, query_params: vec![] }],
+            filters: vec![],
+            backend_refs: vec![BackendRefState { namespace: ns.to_string(), name: backend.to_string(), port: 8080, weight: 1, filters: vec![] }],
+            request_timeout_ms: None,
+            backend_request_timeout_ms: None,
+            retry: None,
+        }],
+        generation: 1,
+        creation_timestamp: None,
+    }
 }

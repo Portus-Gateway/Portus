@@ -361,18 +361,15 @@ mod tests {
         GRPCRouteRule as GRPCRouteRuleInput, GRPCRouteSpec, ParentReference,
     };
     use crate::store::{
-        ConfigStore, ListenerState, ReferenceGrantFrom,
+        ConfigStore, ReferenceGrantFrom,
         ReferenceGrantState, ReferenceGrantTo,
     };
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     use crate::test_support::make_store;
 
-    fn make_listener(name: &str, protocol: &str, accepted: bool) -> ListenerState {
-        ListenerState { accepted, ..crate::test_support::listener(name, protocol, 80, None, "Same") }
-    }
 
-    use crate::test_support::make_gateway;
+    use crate::test_support::{listener, make_gateway};
 
     fn make_grpc_route(
         name: &str,
@@ -483,7 +480,7 @@ mod tests {
         // and its parents are told.
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".into(), name: "someone-elses".into() },
-            make_gateway("someone-elses", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway("someone-elses", "default", vec![listener("http", "HTTP", 80, None, "Same")]),
         );
         reconcile_grpc_route_inner(&route, &store).unwrap();
         assert_eq!(store.routes.grpc.len(), 1);
@@ -515,7 +512,7 @@ mod tests {
     fn test_grpc_route_bind_honours_allowed_route_kinds() {
         for (kinds, want) in [(None, true), (Some(vec!["GRPCRoute".to_string()]), true), (Some(vec!["HTTPRoute".to_string()]), false)] {
             let store = ConfigStore::new();
-            let mut listener = make_listener("http", "HTTP", true);
+            let mut listener = listener("http", "HTTP", 80, None, "Same");
             listener.allowed_routes.kinds = kinds.clone();
             store.gw.gateways.insert(
                 NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
@@ -541,7 +538,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]),
         );
 
         let route = make_grpc_route(
@@ -572,7 +569,7 @@ mod tests {
             make_gateway(
                 "my-gw",
                 "default",
-                vec![make_listener("https", "HTTPS", true)],
+                vec![listener("https", "HTTPS", 80, None, "Same")],
             ),
         );
 
@@ -601,7 +598,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", true)]),
+            make_gateway("my-gw", "default", vec![listener("tcp", "TCP", 80, None, "Same")]),
         );
 
         let route = make_grpc_route(
@@ -714,7 +711,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]),
         );
 
         let route = GRPCRoute {
@@ -784,7 +781,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]),
         );
 
         let route = GRPCRoute {
@@ -883,7 +880,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]),
         );
 
         let route = GRPCRoute {

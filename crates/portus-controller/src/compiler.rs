@@ -3685,7 +3685,7 @@ mod tests {
         let parent = setup_default_gateway(store);
         store.routes.http.insert(
             NamespacedName { namespace: "default".into(), name: "r".into() },
-            make_http_route("default", vec!["a.example.com"], vec![parent], "/", "svc"),
+            http_route("default", vec!["a.example.com"], vec![parent], "/", "svc"),
         );
     }
 
@@ -5166,67 +5166,10 @@ mod tests {
         );
     }
 
-    fn make_listener(name: &str, hostname: Option<&str>) -> ListenerState {
-        listener(name, "HTTP", 80, hostname, "Same")
-    }
 
-    fn make_listener_on_port(name: &str, hostname: Option<&str>, port: u16) -> ListenerState {
-        ListenerState {
-            port,
-            ..make_listener(name, hostname)
-        }
-    }
 
-    fn make_parent_ref(ns: &str, gw_name: &str, section: Option<&str>) -> ParentRefState {
-        gateway_parent(ns, gw_name, section)
-    }
 
-    fn make_parent_ref_with_port(
-        ns: &str,
-        gw_name: &str,
-        section: Option<&str>,
-        port: u16,
-    ) -> ParentRefState {
-        ParentRefState {
-            port: Some(port),
-            ..make_parent_ref(ns, gw_name, section)
-        }
-    }
 
-    fn make_http_route(
-        ns: &str,
-        hostnames: Vec<&str>,
-        parent_refs: Vec<ParentRefState>,
-        path: &str,
-        backend: &str,
-    ) -> HTTPRouteState {
-        HTTPRouteState {
-            namespace: ns.to_string(),
-            hostnames: hostnames.into_iter().map(|s| s.to_string()).collect(),
-            parent_refs,
-            rules: vec![HTTPRouteRuleState {
-                matches: vec![HTTPRouteMatchState {
-                    path: Some((path.to_string(), "Prefix".to_string())),
-                    headers: vec![],
-                    method: None,
-                    query_params: vec![],
-                }],
-                filters: vec![],
-                backend_refs: vec![BackendRefState {
-                    namespace: ns.to_string(),
-                    name: backend.to_string(),
-                    port: 8080,
-                    weight: 1,
-                    filters: vec![],
-                }],
-                request_timeout_ms: None,
-                backend_request_timeout_ms: None,
-                retry: None,
-            }],
-            generation: 1,
-            creation_timestamp: None,
-        }
-    }
 
     #[test]
     fn compile_is_deterministic_for_multi_hostname_routes() {
@@ -5240,13 +5183,7 @@ mod tests {
         for i in 0..4 {
             store.routes.http.insert(
                 NamespacedName { namespace: "default".into(), name: format!("r{i}") },
-                make_http_route(
-                    "default",
-                    vec!["a.example.com", "b.example.com", "c.example.com", "d.example.com"],
-                    vec![parent.clone()],
-                    &format!("/p{i}"),
-                    "svc",
-                ),
+                http_route("default", vec!["a.example.com", "b.example.com", "c.example.com", "d.example.com"], vec![parent.clone()], &format!("/p{i}"), "svc"),
             );
         }
         store.services.endpoints.insert(
@@ -5274,16 +5211,10 @@ mod tests {
             &store,
             "default",
             "gw",
-            vec![make_listener("listener-1", Some("very.specific.com"))],
+            vec![listener("listener-1", "HTTP", 80, Some("very.specific.com"), "Same")],
         );
 
-        let hr = make_http_route(
-            "default",
-            vec!["non.matching.com", "*.nonmatchingwildcard.io", "very.specific.com"],
-            vec![make_parent_ref("default", "gw", None)],
-            "/s1",
-            "backend-v1",
-        );
+        let hr = http_route("default", vec!["non.matching.com", "*.nonmatchingwildcard.io", "very.specific.com"], vec![gateway_parent("default", "gw", None)], "/s1", "backend-v1");
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
         assert_eq!(effective.len(), 1);
@@ -5301,16 +5232,10 @@ mod tests {
             &store,
             "default",
             "gw",
-            vec![make_listener("listener-2", Some("*.wildcard.io"))],
+            vec![listener("listener-2", "HTTP", 80, Some("*.wildcard.io"), "Same")],
         );
 
-        let hr = make_http_route(
-            "default",
-            vec!["non.matching.com", "wildcard.io", "foo.wildcard.io", "bar.wildcard.io", "foo.bar.wildcard.io"],
-            vec![make_parent_ref("default", "gw", None)],
-            "/s2",
-            "backend-v2",
-        );
+        let hr = http_route("default", vec!["non.matching.com", "wildcard.io", "foo.wildcard.io", "bar.wildcard.io", "foo.bar.wildcard.io"], vec![gateway_parent("default", "gw", None)], "/s2", "backend-v2");
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
         assert_eq!(effective.len(), 3, "expected 3 matching hosts (multi-level allowed in intersection), got: {:?}", effective);
@@ -5332,16 +5257,10 @@ mod tests {
             &store,
             "default",
             "gw",
-            vec![make_listener("listener-1", Some("very.specific.com"))],
+            vec![listener("listener-1", "HTTP", 80, Some("very.specific.com"), "Same")],
         );
 
-        let hr = make_http_route(
-            "default",
-            vec!["non.matching.com", "*.specific.com"],
-            vec![make_parent_ref("default", "gw", None)],
-            "/s3",
-            "backend-v3",
-        );
+        let hr = http_route("default", vec!["non.matching.com", "*.specific.com"], vec![gateway_parent("default", "gw", None)], "/s3", "backend-v3");
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
         assert_eq!(effective.len(), 1, "expected 1 matching host, got: {:?}", effective);
@@ -5360,16 +5279,10 @@ mod tests {
             &store,
             "default",
             "gw",
-            vec![make_listener("listener-3", Some("*.anotherwildcard.io"))],
+            vec![listener("listener-3", "HTTP", 80, Some("*.anotherwildcard.io"), "Same")],
         );
 
-        let hr = make_http_route(
-            "default",
-            vec!["*.anotherwildcard.io"],
-            vec![make_parent_ref("default", "gw", None)],
-            "/s4",
-            "backend-v1",
-        );
+        let hr = http_route("default", vec!["*.anotherwildcard.io"], vec![gateway_parent("default", "gw", None)], "/s4", "backend-v1");
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
         assert_eq!(effective.len(), 1, "expected 1 matching host, got: {:?}", effective);
@@ -5389,19 +5302,13 @@ mod tests {
             "default",
             "gw",
             vec![
-                make_listener("listener-1", Some("very.specific.com")),
-                make_listener("listener-2", Some("*.wildcard.io")),
-                make_listener("listener-3", Some("*.anotherwildcard.io")),
+                listener("listener-1", "HTTP", 80, Some("very.specific.com"), "Same"),
+                listener("listener-2", "HTTP", 80, Some("*.wildcard.io"), "Same"),
+                listener("listener-3", "HTTP", 80, Some("*.anotherwildcard.io"), "Same"),
             ],
         );
 
-        let hr = make_http_route(
-            "default",
-            vec!["specific.but.wrong.com", "wildcard.io"],
-            vec![make_parent_ref("default", "gw", None)],
-            "/s5",
-            "backend-v2",
-        );
+        let hr = http_route("default", vec!["specific.but.wrong.com", "wildcard.io"], vec![gateway_parent("default", "gw", None)], "/s5", "backend-v2");
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
         assert!(effective.is_empty(), "expected no intersection, got: {:?}", effective);
@@ -5417,16 +5324,10 @@ mod tests {
             &store,
             "default",
             "gw-all",
-            vec![make_listener("listener-1", None)],
+            vec![listener("listener-1", "HTTP", 80, None, "Same")],
         );
 
-        let hr = make_http_route(
-            "default",
-            vec!["first.com", "sub.first.com", "second.com", "sub.second.com"],
-            vec![make_parent_ref("default", "gw-all", None)],
-            "/",
-            "backend-v2",
-        );
+        let hr = http_route("default", vec!["first.com", "sub.first.com", "second.com", "sub.second.com"], vec![gateway_parent("default", "gw-all", None)], "/", "backend-v2");
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
         assert_eq!(effective.len(), 4, "expected all 4 route hostnames, got: {:?}", effective);
@@ -5452,9 +5353,9 @@ mod tests {
             ns,
             "httproute-hostname-intersection",
             vec![
-                make_listener("listener-1", Some("very.specific.com")),
-                make_listener("listener-2", Some("*.wildcard.io")),
-                make_listener("listener-3", Some("*.anotherwildcard.io")),
+                listener("listener-1", "HTTP", 80, Some("very.specific.com"), "Same"),
+                listener("listener-2", "HTTP", 80, Some("*.wildcard.io"), "Same"),
+                listener("listener-3", "HTTP", 80, Some("*.anotherwildcard.io"), "Same"),
             ],
         );
 
@@ -5463,79 +5364,43 @@ mod tests {
             &store,
             ns,
             "httproute-hostname-intersection-all",
-            vec![make_listener("listener-1", None)],
+            vec![listener("listener-1", "HTTP", 80, None, "Same")],
         );
 
         // Route 1: specific-host-matches-listener-specific-host
         store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "specific-host-matches-listener-specific-host".to_string() },
-            make_http_route(
-                ns,
-                vec!["non.matching.com", "*.nonmatchingwildcard.io", "very.specific.com"],
-                vec![make_parent_ref(ns, "httproute-hostname-intersection", None)],
-                "/s1",
-                "infra-backend-v1",
-            ),
+            http_route(ns, vec!["non.matching.com", "*.nonmatchingwildcard.io", "very.specific.com"], vec![gateway_parent(ns, "httproute-hostname-intersection", None)], "/s1", "infra-backend-v1"),
         );
 
         // Route 2: specific-host-matches-listener-wildcard-host
         store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "specific-host-matches-listener-wildcard-host".to_string() },
-            make_http_route(
-                ns,
-                vec!["non.matching.com", "wildcard.io", "foo.wildcard.io", "bar.wildcard.io", "foo.bar.wildcard.io"],
-                vec![make_parent_ref(ns, "httproute-hostname-intersection", None)],
-                "/s2",
-                "infra-backend-v2",
-            ),
+            http_route(ns, vec!["non.matching.com", "wildcard.io", "foo.wildcard.io", "bar.wildcard.io", "foo.bar.wildcard.io"], vec![gateway_parent(ns, "httproute-hostname-intersection", None)], "/s2", "infra-backend-v2"),
         );
 
         // Route 3: wildcard-host-matches-listener-specific-host
         store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "wildcard-host-matches-listener-specific-host".to_string() },
-            make_http_route(
-                ns,
-                vec!["non.matching.com", "*.specific.com"],
-                vec![make_parent_ref(ns, "httproute-hostname-intersection", None)],
-                "/s3",
-                "infra-backend-v3",
-            ),
+            http_route(ns, vec!["non.matching.com", "*.specific.com"], vec![gateway_parent(ns, "httproute-hostname-intersection", None)], "/s3", "infra-backend-v3"),
         );
 
         // Route 4: wildcard-host-matches-listener-wildcard-host
         store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "wildcard-host-matches-listener-wildcard-host".to_string() },
-            make_http_route(
-                ns,
-                vec!["*.anotherwildcard.io"],
-                vec![make_parent_ref(ns, "httproute-hostname-intersection", None)],
-                "/s4",
-                "infra-backend-v1",
-            ),
+            http_route(ns, vec!["*.anotherwildcard.io"], vec![gateway_parent(ns, "httproute-hostname-intersection", None)], "/s4", "infra-backend-v1"),
         );
 
         // Route 5: no-intersecting-hosts (should produce NO routes)
         store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "no-intersecting-hosts".to_string() },
-            make_http_route(
-                ns,
-                vec!["specific.but.wrong.com", "wildcard.io"],
-                vec![make_parent_ref(ns, "httproute-hostname-intersection", None)],
-                "/s5",
-                "infra-backend-v2",
-            ),
+            http_route(ns, vec!["specific.but.wrong.com", "wildcard.io"], vec![gateway_parent(ns, "httproute-hostname-intersection", None)], "/s5", "infra-backend-v2"),
         );
 
         // Route 6: httproute-hostname-intersection-all (no-hostname listener)
         store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "httproute-hostname-intersection-all".to_string() },
-            make_http_route(
-                ns,
-                vec!["first.com", "sub.first.com", "second.com", "sub.second.com"],
-                vec![make_parent_ref(ns, "httproute-hostname-intersection-all", None)],
-                "/",
-                "infra-backend-v2",
-            ),
+            http_route(ns, vec!["first.com", "sub.first.com", "second.com", "sub.second.com"], vec![gateway_parent(ns, "httproute-hostname-intersection-all", None)], "/", "infra-backend-v2"),
         );
 
         let config = compile_config(&store);
@@ -5798,7 +5663,7 @@ mod tests {
 
         store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "good-route".to_string() },
-            make_http_route("default", vec![], vec![parent], "/", "my-svc"),
+            http_route("default", vec![], vec![parent], "/", "my-svc"),
         );
         // Populate endpoint so backend lookup succeeds
         store.services.endpoints.insert(
@@ -6147,9 +6012,9 @@ mod tests {
             "default",
             "port-gw",
             vec![
-                make_listener_on_port("listener-1", Some("foo.com"), 80),
-                make_listener_on_port("listener-2", Some("foo.com"), 8080),
-                make_listener_on_port("listener-3", Some("foo.com"), 8090),
+                listener("listener-1", "HTTP", 80, Some("foo.com"), "Same"),
+                listener("listener-2", "HTTP", 8080, Some("foo.com"), "Same"),
+                listener("listener-3", "HTTP", 8090, Some("foo.com"), "Same"),
             ],
         );
 
@@ -6160,18 +6025,7 @@ mod tests {
         };
         store.routes.http.insert(
             key1,
-            make_http_route(
-                "default",
-                vec!["foo.com"],
-                vec![make_parent_ref_with_port(
-                    "default",
-                    "port-gw",
-                    Some("listener-1"),
-                    80,
-                )],
-                "/",
-                "infra-backend-v1",
-            ),
+            http_route("default", vec!["foo.com"], vec![ParentRefState { port: Some(80), ..gateway_parent("default", "port-gw", Some("listener-1")) }], "/", "infra-backend-v1"),
         );
 
         // Route 2: port 8080 → v2
@@ -6181,18 +6035,7 @@ mod tests {
         };
         store.routes.http.insert(
             key2,
-            make_http_route(
-                "default",
-                vec!["foo.com"],
-                vec![make_parent_ref_with_port(
-                    "default",
-                    "port-gw",
-                    Some("listener-2"),
-                    8080,
-                )],
-                "/",
-                "infra-backend-v2",
-            ),
+            http_route("default", vec!["foo.com"], vec![ParentRefState { port: Some(8080), ..gateway_parent("default", "port-gw", Some("listener-2")) }], "/", "infra-backend-v2"),
         );
 
         // Route 3: port 8090 → v3
@@ -6202,18 +6045,7 @@ mod tests {
         };
         store.routes.http.insert(
             key3,
-            make_http_route(
-                "default",
-                vec!["foo.com"],
-                vec![make_parent_ref_with_port(
-                    "default",
-                    "port-gw",
-                    Some("listener-3"),
-                    8090,
-                )],
-                "/",
-                "infra-backend-v3",
-            ),
+            http_route("default", vec!["foo.com"], vec![ParentRefState { port: Some(8090), ..gateway_parent("default", "port-gw", Some("listener-3")) }], "/", "infra-backend-v3"),
         );
 
         let config = compile_config(&store);
@@ -6265,11 +6097,11 @@ mod tests {
             "default",
             "multi-gw",
             vec![
-                make_listener_on_port("listener-1", Some("foo.com"), 80),
-                make_listener_on_port("listener-2", Some("bar.com"), 80),
-                make_listener_on_port("listener-3", Some("foo.com"), 8080),
-                make_listener_on_port("listener-4", Some("bar.com"), 8080),
-                make_listener_on_port("listener-5", Some("baz.com"), 8090),
+                listener("listener-1", "HTTP", 80, Some("foo.com"), "Same"),
+                listener("listener-2", "HTTP", 80, Some("bar.com"), "Same"),
+                listener("listener-3", "HTTP", 8080, Some("foo.com"), "Same"),
+                listener("listener-4", "HTTP", 8080, Some("bar.com"), "Same"),
+                listener("listener-5", "HTTP", 8090, Some("baz.com"), "Same"),
             ],
         );
 
@@ -6309,28 +6141,22 @@ mod tests {
         // and conflict; per-Gateway slices must each carry exactly their own
         // route and only the backends it references.
         let store = empty_store();
-        setup_gateway_with_listeners(&store, "infra", "same-namespace", vec![make_listener("http", None)]);
-        setup_gateway_with_listeners(&store, "infra", "all-namespaces", vec![make_listener("http", None)]);
+        setup_gateway_with_listeners(&store, "infra", "same-namespace", vec![listener("http", "HTTP", 80, None, "Same")]);
+        setup_gateway_with_listeners(&store, "infra", "all-namespaces", vec![listener("http", "HTTP", 80, None, "Same")]);
         store.routes.http.insert(
             NamespacedName { namespace: "infra".into(), name: "same-dedicated".into() },
-            make_http_route("infra", vec![], vec![make_parent_ref("infra", "same-namespace", None)], "/", "infra-backend-v2"),
+            http_route("infra", vec![], vec![gateway_parent("infra", "same-namespace", None)], "/", "infra-backend-v2"),
         );
         store.routes.http.insert(
             NamespacedName { namespace: "infra".into(), name: "all-dedicated".into() },
-            make_http_route("infra", vec![], vec![make_parent_ref("infra", "all-namespaces", None)], "/", "infra-backend-v3"),
+            http_route("infra", vec![], vec![gateway_parent("infra", "all-namespaces", None)], "/", "infra-backend-v3"),
         );
         store.routes.http.insert(
             NamespacedName { namespace: "infra".into(), name: "shared".into() },
-            make_http_route(
-                "infra",
-                vec![],
-                vec![
-                    make_parent_ref("infra", "same-namespace", None),
-                    make_parent_ref("infra", "all-namespaces", None),
-                ],
-                "/shared",
-                "infra-backend-v1",
-            ),
+            http_route("infra", vec![], vec![
+                    gateway_parent("infra", "same-namespace", None),
+                    gateway_parent("infra", "all-namespaces", None),
+                ], "/shared", "infra-backend-v1"),
         );
 
         let config = compile_config(&store);
@@ -6386,9 +6212,9 @@ mod tests {
             "default",
             "cross-gw",
             vec![
-                make_listener_on_port("listener-3", Some("bar.com"), 8080),
-                make_listener_on_port("listener-4", Some("foo.com"), 8090),
-                make_listener_on_port("listener-5", Some("bar.com"), 8090),
+                listener("listener-3", "HTTP", 8080, Some("bar.com"), "Same"),
+                listener("listener-4", "HTTP", 8090, Some("foo.com"), "Same"),
+                listener("listener-5", "HTTP", 8090, Some("bar.com"), "Same"),
             ],
         );
 
@@ -6399,18 +6225,7 @@ mod tests {
         };
         store.routes.http.insert(
             key,
-            make_http_route(
-                "default",
-                vec!["foo.com"],
-                vec![make_parent_ref_with_port(
-                    "default",
-                    "cross-gw",
-                    Some("listener-4"),
-                    8090,
-                )],
-                "/",
-                "infra-backend-v3",
-            ),
+            http_route("default", vec!["foo.com"], vec![ParentRefState { port: Some(8090), ..gateway_parent("default", "cross-gw", Some("listener-4")) }], "/", "infra-backend-v3"),
         );
 
         let config = compile_config(&store);
@@ -6446,7 +6261,7 @@ mod tests {
             &store,
             "default",
             "grpc-gw",
-            vec![make_listener_on_port("grpc-listener", None, 8080)],
+            vec![listener("grpc-listener", "HTTP", 8080, None, "Same")],
         );
         let key = NamespacedName {
             namespace: "default".to_string(),
@@ -7101,13 +6916,13 @@ mod tests {
             });
             setup_gateway_with_listeners(&store, "default", "gw", listeners.to_vec());
             let key = |n: &str| NamespacedName { namespace: "default".to_string(), name: n.to_string() };
-            store.routes.http.insert(key("http"), make_http_route("default", vec![], vec![make_parent_ref("default", "gw", None)], "/", "web"));
+            store.routes.http.insert(key("http"), http_route("default", vec![], vec![gateway_parent("default", "gw", None)], "/", "web"));
             store.routes.tls.insert(
                 key("tls"),
                 TLSRouteState {
                     namespace: "default".to_string(),
                     hostnames: vec!["echo.example.com".to_string()],
-                    parent_refs: vec![make_parent_ref("default", "gw", None)],
+                    parent_refs: vec![gateway_parent("default", "gw", None)],
                     backend_refs: vec![BackendRefState { namespace: "default".to_string(), name: "echo".to_string(), port: 443, weight: 1, filters: vec![] }],
                     generation: 1,
                     resolved_reason: "ResolvedRefs".to_string(),
@@ -7859,7 +7674,7 @@ mod tests {
         let parent = setup_default_gateway(store);
         store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: route_name.to_string() },
-            make_http_route(ns, vec!["example.com"], vec![parent], "/", backend),
+            http_route(ns, vec!["example.com"], vec![parent], "/", backend),
         );
     }
 
@@ -9195,33 +9010,21 @@ mod tests {
             "default",
             "multi-gw",
             vec![
-                make_listener_on_port("http", None, 80),
-                make_listener_on_port("https", None, 443),
+                listener("http", "HTTP", 80, None, "Same"),
+                listener("https", "HTTP", 443, None, "Same"),
             ],
         );
 
         // Route on "http" listener
         store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "http-route".to_string() },
-            make_http_route(
-                "default",
-                vec!["example.com"],
-                vec![make_parent_ref("default", "multi-gw", Some("http"))],
-                "/",
-                "backend-http",
-            ),
+            http_route("default", vec!["example.com"], vec![gateway_parent("default", "multi-gw", Some("http"))], "/", "backend-http"),
         );
 
         // Route on "https" listener
         store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "https-route".to_string() },
-            make_http_route(
-                "default",
-                vec!["example.com"],
-                vec![make_parent_ref("default", "multi-gw", Some("https"))],
-                "/",
-                "backend-https",
-            ),
+            http_route("default", vec!["example.com"], vec![gateway_parent("default", "multi-gw", Some("https"))], "/", "backend-https"),
         );
 
         // A TrafficPolicy rate limit targets Gateway "multi-gw" with sectionName "http"
@@ -9259,33 +9062,21 @@ mod tests {
             "default",
             "multi-gw",
             vec![
-                make_listener_on_port("http", None, 80),
-                make_listener_on_port("https", None, 443),
+                listener("http", "HTTP", 80, None, "Same"),
+                listener("https", "HTTP", 443, None, "Same"),
             ],
         );
 
         // Route on "http" listener
         store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "http-route".to_string() },
-            make_http_route(
-                "default",
-                vec!["example.com"],
-                vec![make_parent_ref("default", "multi-gw", Some("http"))],
-                "/",
-                "backend-http",
-            ),
+            http_route("default", vec!["example.com"], vec![gateway_parent("default", "multi-gw", Some("http"))], "/", "backend-http"),
         );
 
         // Route on "https" listener
         store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "https-route".to_string() },
-            make_http_route(
-                "default",
-                vec!["example.com"],
-                vec![make_parent_ref("default", "multi-gw", Some("https"))],
-                "/",
-                "backend-https",
-            ),
+            http_route("default", vec!["example.com"], vec![gateway_parent("default", "multi-gw", Some("https"))], "/", "backend-https"),
         );
 
         // A TrafficPolicy rate limit targets Gateway "multi-gw" with NO sectionName
@@ -9319,12 +9110,12 @@ mod tests {
                 &store,
                 "default",
                 "multi-gw",
-                vec![make_listener_on_port("http", None, 80), make_listener_on_port("https", None, 443)],
+                vec![listener("http", "HTTP", 80, None, "Same"), listener("https", "HTTP", 443, None, "Same")],
             );
             for (route, listener, backend) in [("http-route", "http", "backend-http"), ("https-route", "https", "backend-https")] {
                 store.routes.http.insert(
                     NamespacedName { namespace: "default".to_string(), name: route.to_string() },
-                    make_http_route("default", vec!["example.com"], vec![make_parent_ref("default", "multi-gw", Some(listener))], "/", backend),
+                    http_route("default", vec!["example.com"], vec![gateway_parent("default", "multi-gw", Some(listener))], "/", backend),
                 );
             }
             put_traffic(&store, "on-http", listener_created, vec![PolicyTargetKey::of("Gateway", "default", "multi-gw").section("http")], |p| {
@@ -9350,12 +9141,12 @@ mod tests {
             "default",
             "mtls-gw",
             vec![
-                ListenerState { protocol: "HTTPS".to_string(), ..make_listener_on_port("https", None, 443) },
+                ListenerState { protocol: "HTTPS".to_string(), ..listener("https", "HTTP", 443, None, "Same") },
                 ListenerState {
                     protocol: "HTTPS".to_string(),
-                    ..make_listener_on_port("https-with-hostname", Some("second-example.org"), 8443)
+                    ..listener("https-with-hostname", "HTTP", 8443, Some("second-example.org"), "Same")
                 },
-                make_listener_on_port("http", None, 80),
+                listener("http", "HTTP", 80, None, "Same"),
             ],
         );
         store.referenced.config_maps.insert(
@@ -9449,7 +9240,7 @@ mod tests {
     #[test]
     fn test_compile_gateway_backend_tls_and_scope() {
         let store = tls_gateway_store();
-        setup_gateway_with_listeners(&store, "other", "plain-gw", vec![make_listener_on_port("http", None, 80)]);
+        setup_gateway_with_listeners(&store, "other", "plain-gw", vec![listener("http", "HTTP", 80, None, "Same")]);
         store.referenced.secrets.insert(
             NamespacedName { namespace: "default".to_string(), name: "client-cert".to_string() },
             crate::store::SecretState {

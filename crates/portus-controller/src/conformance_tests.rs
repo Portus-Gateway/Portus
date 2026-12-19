@@ -5177,8 +5177,8 @@ mod tests {
                 name: gw.to_string(),
                 namespace: ns.to_string(),
                 listeners: vec![
-                    make_http_listener("gateway-listener-1", 80, Some("gateway-listener-1.com")),
-                    make_http_listener("gateway-listener-2", 80, Some("gateway-listener-2.com")),
+                    crate::test_support::listener("gateway-listener-1", "HTTP", 80, Some("gateway-listener-1.com"), "All"),
+                    crate::test_support::listener("gateway-listener-2", "HTTP", 80, Some("gateway-listener-2.com"), "All"),
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".to_string()),
@@ -5411,7 +5411,7 @@ mod tests {
             GatewayState {
                 name: gw.to_string(),
                 namespace: ns.to_string(),
-                listeners: vec![make_http_listener("gw-l", 80, Some("gw.example.com"))],
+                listeners: vec![crate::test_support::listener("gw-l", "HTTP", 80, Some("gw.example.com"), "All")],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
@@ -5433,7 +5433,7 @@ mod tests {
                     namespace: ns.to_string(),
                     name: gw.to_string(),
                 },
-                listeners: vec![make_http_listener("l1", 80, Some("ls.example.com"))],
+                listeners: vec![crate::test_support::listener("l1", "HTTP", 80, Some("ls.example.com"), "All")],
                 accepted: false,
                 generation: 1,
                 not_accepted_reason: Some("NotAllowed".to_string()),
@@ -5486,13 +5486,13 @@ mod tests {
             GatewayState {
                 name: gw.into(),
                 namespace: gw_ns.into(),
-                listeners: vec![make_http_listener("gateway-listener", 80, Some("gateway-listener.com"))],
+                listeners: vec![crate::test_support::listener("gateway-listener", "HTTP", 80, Some("gateway-listener.com"), "All")],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
                 allowed_listener_match_labels: Vec::new(),
             },
         );
-        let mut same_listener = make_http_listener("listener-set-listener-allowed-routes-cross-ns-same", 80, Some(host));
+        let mut same_listener = crate::test_support::listener("listener-set-listener-allowed-routes-cross-ns-same", "HTTP", 80, Some(host), "All");
         same_listener.allowed_routes = AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None, kinds: None };
         store.gw.listener_sets.insert(
             NamespacedName { namespace: ls_ns.into(), name: ls.into() },
@@ -5885,25 +5885,6 @@ mod tests {
         }
     }
 
-fn make_http_listener(name: &str, port: u16, hostname: Option<&str>) -> crate::store::ListenerState {
-    crate::store::ListenerState {
-        filters: Vec::new(),
-        name: name.to_string(),
-        port,
-        protocol: "HTTP".to_string(),
-        hostname: hostname.map(|s| s.to_string()),
-        accepted: true,
-        conflicted: false,
-        resolved_refs: true,
-        allowed_routes: crate::store::AllowedRoutesState {
-            namespaces_from: "All".to_string(),
-            namespace_selector: None,
-            kinds: None,
-        },
-        tls_cert_refs: vec![],
-        tls_mode: None,
-    }
-}
 
 fn insert_listener_set(
     store: &crate::store::ConfigStore,
@@ -5919,7 +5900,7 @@ fn insert_listener_set(
     };
     let listener_states: Vec<crate::store::ListenerState> = listeners
         .iter()
-        .map(|(n, h)| make_http_listener(n, 80, Some(h)))
+        .map(|(n, h)| crate::test_support::listener(n, "HTTP", 80, Some(h), "All"))
         .collect();
     store.gw.listener_sets.insert(
         key,

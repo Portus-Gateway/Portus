@@ -426,17 +426,14 @@ mod tests {
         TLSBackendRef, TLSRouteRule, TLSRouteSpec, ParentReference,
     };
     use crate::store::{
-        ConfigStore, ListenerState,
+        ConfigStore,
         ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo, ServiceKey,
     };
     use portus_types::BackendEndpoint;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-    fn make_listener(name: &str, protocol: &str, port: u16, hostname: Option<&str>, accepted: bool) -> ListenerState {
-        ListenerState { accepted, ..crate::test_support::listener(name, protocol, port, hostname, "All") }
-    }
 
-    use crate::test_support::make_gateway;
+    use crate::test_support::{listener, make_gateway};
 
     fn make_tls_route(
         name: &str,
@@ -472,7 +469,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 443, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -505,7 +502,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", 80, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -538,7 +535,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 443, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -575,7 +572,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 443, None, "All")]),
         );
 
         // Add grant for cross-namespace
@@ -650,7 +647,7 @@ mod tests {
     fn test_tls_route_bind_honours_allowed_route_kinds() {
         for (kinds, want) in [(None, true), (Some(vec!["TLSRoute".to_string()]), true), (Some(vec![]), false)] {
             let store = ConfigStore::new();
-            let mut listener = make_listener("tls", "TLS", 8443, None, true);
+            let mut listener = listener("tls", "TLS", 8443, None, "All");
             listener.allowed_routes.kinds = kinds.clone();
             store.gw.gateways.insert(
                 NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
@@ -667,7 +664,7 @@ mod tests {
         let store = ConfigStore::new();
         store.gw.gateways.insert(
             NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 8443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 8443, None, "All")]),
         );
         store.gw.listener_sets.insert(
             NamespacedName { namespace: "default".to_string(), name: "extra".to_string() },
@@ -675,7 +672,7 @@ mod tests {
                 name: "extra".to_string(),
                 namespace: "default".to_string(),
                 parent_gateway: NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
-                listeners: vec![make_listener("tls-c", "TLS", 10443, None, true)],
+                listeners: vec![listener("tls-c", "TLS", 10443, None, "All")],
                 accepted: true,
                 generation: 1,
                 not_accepted_reason: None,
@@ -748,7 +745,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 443, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -788,7 +785,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", 80, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -830,7 +827,7 @@ mod tests {
             make_gateway(
                 "my-gw",
                 "default",
-                vec![make_listener("tls", "TLS", 443, Some("other.example.com"), true)],
+                vec![listener("tls", "TLS", 443, Some("other.example.com"), "All")],
             ),
         );
 
@@ -874,7 +871,7 @@ mod tests {
             make_gateway(
                 "gw-wildcard-com",
                 "default",
-                vec![make_listener("tls", "TLS", 443, Some("*.com"), true)],
+                vec![listener("tls", "TLS", 443, Some("*.com"), "All")],
             ),
         );
 
@@ -960,7 +957,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 443, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -1000,7 +997,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 443, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -1038,7 +1035,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 443, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -1076,7 +1073,7 @@ mod tests {
         };
         store.gw.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway("my-gw", "default", vec![listener("tls", "TLS", 443, None, "All")]),
         );
 
         let route = make_tls_route(
@@ -1118,11 +1115,11 @@ mod tests {
             name: "gateway-tlsroute-mixed-termination".to_string(),
         };
 
-        let mut terminate_listener = make_listener("tls-terminate", "TLS", 8883, Some("tls.example.com"), true);
+        let mut terminate_listener = listener("tls-terminate", "TLS", 8883, Some("tls.example.com"), "All");
         terminate_listener.tls_mode = Some("Terminate".to_string());
         terminate_listener.tls_cert_refs = vec![("default".to_string(), "tls-terminate-checks-certificate".to_string())];
 
-        let mut passthrough_listener = make_listener("tls-passthrough", "TLS", 8883, Some("abc.example.com"), true);
+        let mut passthrough_listener = listener("tls-passthrough", "TLS", 8883, Some("abc.example.com"), "All");
         passthrough_listener.tls_mode = Some("Passthrough".to_string());
 
         store.gw.gateways.insert(
@@ -1195,11 +1192,11 @@ mod tests {
             name: "gateway-tlsroute-mixed-termination".to_string(),
         };
 
-        let mut terminate_listener = make_listener("tls-terminate", "TLS", 8883, Some("tls.example.com"), true);
+        let mut terminate_listener = listener("tls-terminate", "TLS", 8883, Some("tls.example.com"), "All");
         terminate_listener.tls_mode = Some("Terminate".to_string());
         terminate_listener.tls_cert_refs = vec![("default".to_string(), "tls-terminate-checks-certificate".to_string())];
 
-        let mut passthrough_listener = make_listener("tls-passthrough", "TLS", 8883, Some("abc.example.com"), true);
+        let mut passthrough_listener = listener("tls-passthrough", "TLS", 8883, Some("abc.example.com"), "All");
         passthrough_listener.tls_mode = Some("Passthrough".to_string());
 
         store.gw.gateways.insert(

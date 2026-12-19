@@ -13,6 +13,7 @@ use crate::types::*;
 
 /// Poll `cond` every 10 ms for up to `within`, for waits on something real
 /// (a file watcher, a socket, another thread); true once it holds.
+#[must_use = "assert the condition was met"]
 pub(crate) fn eventually(within: Duration, cond: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -35,6 +36,7 @@ pub(crate) fn write_until_seen(path: &std::path::Path, contents: impl AsRef<[u8]
 }
 
 /// [`eventually`] for async tests: yields to the runtime between polls.
+#[must_use = "assert the condition was met"]
 pub(crate) async fn eventually_async(within: Duration, cond: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
