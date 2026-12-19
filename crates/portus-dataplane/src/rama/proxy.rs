@@ -1530,7 +1530,7 @@ mod tests {
             use portus_types::proto::portus::ledger::v1::{KeyEntry, KeySnapshot};
             const ECHO_KEY: &str = "portus_sk_echo0000000000000000000000000000000000";
             let entry = KeyEntry { id: 9, hash_sha256: hash_key(ECHO_KEY).to_vec(), tenant: "t".into(), name: "echo-only".into(), allowed_tools: vec!["echo".into()], ..Default::default() };
-            gate.proxy.ledger.as_ref().expect("ledger").keys.store(Arc::new(KeySet::from_snapshot(&KeySnapshot { version: 1, keys: vec![entry], ..Default::default() })));
+            gate.proxy.ledger.as_ref().expect("ledger").keys.store(Arc::new(KeySet::from_snapshot(&KeySnapshot { version: 1, keys: vec![entry] })));
 
             let claims = |extra: serde_json::Value| {
                 let mut c = serde_json::json!({"iss": ISSUER, "aud": "https://tools.example.com", "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": "openid echo", "tools": ["echo"]});
