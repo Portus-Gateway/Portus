@@ -22,8 +22,10 @@ struct RouteSource {
     kind: String,
     namespace: String,
     name: String,
-    /// (gateway_namespace, gateway_name, section_name) per parent ref
-    gateway_refs: Vec<(String, String, Option<String>)>,
+    /// The Gateway this config was compiled onto (a ListenerSet's parent
+    /// Gateway for a ListenerSet), with the Gateway listener it is on; `None`
+    /// for a ListenerSet's listener, which no Gateway `sectionName` names.
+    gateway: (String, String, Option<String>),
 }
 
 /// The name a backend goes by in the compiled config and on the data plane:
@@ -369,13 +371,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // by resolve_backend_refs, so the data plane returns HTTP 500 naturally
     // when no endpoints exist.
     for (route_key, hr) in &http_routes {
-        // Collect gateway refs for Gateway-targeted policy matching. Computed
-        // once per HTTPRoute (invariant across listeners).
-        let gateway_refs: Vec<(String, String, Option<String>)> = hr
-            .parent_refs
-            .iter()
-            .map(|pr| (pr.gateway_namespace.clone(), pr.gateway_name.clone(), pr.section_name.clone()))
-            .collect();
 
         // Track backend keys and cross-namespace namespace mapping ONCE per
         // HTTPRoute, regardless of how many listeners it binds to. Otherwise
@@ -480,6 +475,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     &parent_ref.gateway_name,
                     &ls_map,
                 );
+                let policy_gateway = (
+                    owner_ns.clone(),
+                    owner_name.clone(),
+                    matches!(parent_ref.parent_kind, crate::store::ParentKind::Gateway).then(|| listener.name.clone()),
+                );
 
                 // Effective hosts for THIS listener only (intersect route
                 // hostnames with listener hostname, or default to listener
@@ -562,7 +562,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                 kind: kind.to_string(),
                                 namespace: route_key.namespace.clone(),
                                 name,
-                                gateway_refs: gateway_refs.clone(),
+                                gateway: policy_gateway.clone(),
                             });
                             routes.push(route);
                         }
@@ -575,12 +575,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // Compile Routes from gRPC routes. Same per-(parent_ref, listener) model
     // as HTTP so each compiled RouteConfig carries its listener's hostname.
     for (route_key, gr) in &grpc_routes {
-        // Collect gateway refs once per GRPCRoute
-        let gateway_refs: Vec<(String, String, Option<String>)> = gr
-            .parent_refs
-            .iter()
-            .map(|pr| (pr.gateway_namespace.clone(), pr.gateway_name.clone(), pr.section_name.clone()))
-            .collect();
 
         // Track backend keys ONCE per GRPCRoute
         for rule in &gr.rules {
@@ -674,6 +668,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     &parent_ref.gateway_namespace,
                     &parent_ref.gateway_name,
                     &ls_map,
+                );
+                let policy_gateway = (
+                    owner_ns.clone(),
+                    owner_name.clone(),
+                    matches!(parent_ref.parent_kind, crate::store::ParentKind::Gateway).then(|| listener.name.clone()),
                 );
 
                 let effective_hosts = compute_effective_hostnames_inner(
@@ -770,7 +769,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             kind: "GRPCRoute".to_string(),
                             namespace: route_key.namespace.clone(),
                             name: route_key.name.clone(),
-                            gateway_refs: gateway_refs.clone(),
+                            gateway: policy_gateway.clone(),
                         });
                     } else if rule.backend_refs.is_empty() {
                         // No backends — emit route for matching only
@@ -793,7 +792,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             kind: "GRPCRoute".to_string(),
                             namespace: route_key.namespace.clone(),
                             name: route_key.name.clone(),
-                            gateway_refs: gateway_refs.clone(),
+                            gateway: policy_gateway.clone(),
                         });
                     } else {
                         // Single backend
@@ -833,7 +832,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             kind: "GRPCRoute".to_string(),
                             namespace: route_key.namespace.clone(),
                             name: route_key.name.clone(),
-                            gateway_refs: gateway_refs.clone(),
+                            gateway: policy_gateway.clone(),
                         });
                     }
                         }
@@ -1617,14 +1616,13 @@ fn find_matching_policy<T>(
     let mut whole_gateway = None;
     for &idx in gateway_policies {
         let target = get_target(&policies[idx]);
-        for (gw_ns, gw_name, section) in &source.gateway_refs {
-            if target.namespace == *gw_ns && target.name == *gw_name {
-                match target.section_name.as_deref() {
-                    Some(listener) if section.as_deref() == Some(listener) => return Some(idx),
-                    Some(_) => {}
-                    None => {
-                        whole_gateway.get_or_insert(idx);
-                    }
+        let (gw_ns, gw_name, listener) = &source.gateway;
+        if target.namespace == *gw_ns && target.name == *gw_name {
+            match target.section_name.as_deref() {
+                Some(section) if listener.as_deref() == Some(section) => return Some(idx),
+                Some(_) => {}
+                None => {
+                    whole_gateway.get_or_insert(idx);
                 }
             }
         }
@@ -8550,6 +8548,75 @@ mod tests {
             let config = compile_config(&store);
             assert_eq!(accepted_credentials(&config.routes[0]), Some(credentials), "{case}");
         }
+    }
+
+    fn basic_auth_on(store: &ConfigStore, name: &str, kind: &str, target: &str, section: Option<&str>) {
+        store.secrets.insert(NamespacedName { namespace: "default".into(), name: "creds".into() }, SecretState { data: HashMap::from([("alice".into(), "hash".into())]) });
+        store.basic_auth_policies.insert(
+            NamespacedName { namespace: "default".into(), name: name.into() },
+            BasicAuthPolicyState {
+                target: PolicyTargetKey { group: "gateway.networking.k8s.io".into(), kind: kind.into(), namespace: "default".into(), name: target.into(), section_name: section.map(str::to_string) },
+                secret_namespace: "default".into(),
+                secret_name: "creds".into(),
+                realm: "Restricted".into(),
+                generation: 1,
+                creation_timestamp: None,
+                accepted: true,
+            },
+        );
+    }
+
+    /// A Gateway policy naming a listener covers a route attached to the
+    /// whole Gateway on that listener, and only there.
+    #[test]
+    fn test_gateway_policy_with_section_covers_routes_attached_without_one() {
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        store.gateways.alter(&NamespacedName { namespace: "default".into(), name: "test-gw".into() }, |_, mut gw| {
+            let mut admin = gw.listeners[0].clone();
+            admin.name = "admin".into();
+            admin.port = 8080;
+            gw.listeners.push(admin);
+            gw
+        });
+        insert_prefix_route(&store, &parent, "api", "api.example.com");
+        basic_auth_on(&store, "admin-auth", "Gateway", "test-gw", Some("admin"));
+
+        let config = compile_config(&store);
+        let on = |listener: &str| config.routes.iter().find(|r| r.listener_name == listener).unwrap_or_else(|| panic!("no route on {listener}"));
+        assert!(on("admin").auth.is_some(), "the admin listener is protected");
+        assert!(on("http").auth.is_none(), "the policy names only the admin listener");
+    }
+
+    /// A Gateway policy covers routes attached through a ListenerSet of that
+    /// Gateway.
+    #[test]
+    fn test_gateway_policy_covers_routes_attached_through_a_listener_set() {
+        let store = empty_store();
+        let gw_parent = setup_default_gateway(&store);
+        let mut listener = store.gateways.iter().next().unwrap().listeners[0].clone();
+        listener.name = "extra".into();
+        listener.port = 8081;
+        store.listener_sets.insert(
+            NamespacedName { namespace: "default".into(), name: "ls".into() },
+            ListenerSetState {
+                name: "ls".into(),
+                namespace: "default".into(),
+                parent_gateway: NamespacedName { namespace: "default".into(), name: "test-gw".into() },
+                listeners: vec![listener],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        let ls_parent = ParentRefState { parent_kind: ParentKind::ListenerSet, gateway_name: "ls".into(), ..gw_parent };
+        insert_prefix_route(&store, &ls_parent, "api", "api.example.com");
+        basic_auth_on(&store, "gw-auth", "Gateway", "test-gw", None);
+
+        let config = compile_config(&store);
+        let route = config.routes.iter().find(|r| r.listener_name == "extra").expect("route on the ListenerSet's listener");
+        assert!(route.auth.is_some(), "the Gateway's policy covers its ListenerSet's routes");
     }
 
     // ---- JWTAuthPolicy -------------------------------------------------------
