@@ -92,7 +92,8 @@ pub fn run(boot: Bootstrap) -> ! {
         // Health and metrics on their own ports, bound here like every stack.
         // They answer until the process exits; readiness flips to false the
         // moment the drain starts so the Service stops sending new connections.
-        for (addr, what) in [("0.0.0.0:8081", "health"), ("0.0.0.0:9090", "metrics")] {
+        for (port, what) in [(portus_types::DATAPLANE_HEALTH_PORT, "health"), (portus_types::DATAPLANE_METRICS_PORT, "metrics")] {
+            let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
             let listener = TcpListener::bind_address(addr, plain.clone())
                 .await
                 .unwrap_or_else(|e| fatal(&format!("rama: bind {what} on {addr}: {e}")));

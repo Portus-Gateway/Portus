@@ -368,12 +368,17 @@ pub fn evaluate_listener_set(
         // Accepted/reason depends on what went wrong (priority: NotAllowed >
         // UnsupportedProtocol > PortUnavailable > HostnameConflict / ProtocolConflict >
         // InvalidRouteKinds / RefNotPermitted > Accepted).
+        let reserved_msg = format!(
+            "Port is reserved for the dataplane's health ({}) and metrics ({}) servers; use another port",
+            portus_types::DATAPLANE_HEALTH_PORT,
+            portus_types::DATAPLANE_METRICS_PORT
+        );
         let (accept_reason, accept_msg): (&str, &str) = if !attach_allowed {
             ("NotAllowed", "ListenerSet not allowed on parent Gateway")
         } else if !protocol_supported {
             ("UnsupportedProtocol", "Protocol not supported")
         } else if port_reserved {
-            ("PortUnavailable", "Port is reserved for the dataplane's health (8081) and metrics (9090) servers; use another port")
+            ("PortUnavailable", reserved_msg.as_str())
         } else if has_filters {
             ("UnsupportedValue", "filters.requests: listener filters are not supported on ListenerSet listeners yet")
         } else if hostname_conflicted {
@@ -903,7 +908,8 @@ mod tests {
             let (_, conds, kinds) = &per_listener[0];
             let c = |t: &str| conds.iter().find(|c| c.type_ == t).unwrap();
             assert_eq!((state.listeners[0].accepted, c("Accepted").reason.as_str()), (accepted, reason), "{port}");
-            assert_eq!(c("Programmed").status == "True", accepted, "{port}");
+            let programmed = if accepted { "True/Programmed".to_string() } else { format!("False/{reason}") };
+            assert_eq!(format!("{}/{}", c("Programmed").status, c("Programmed").reason), programmed, "{port}");
             assert_eq!(kinds.is_empty(), !accepted, "{port}");
         }
     }

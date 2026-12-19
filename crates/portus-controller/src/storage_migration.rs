@@ -24,6 +24,11 @@ pub async fn run(client: Client, plurals: &[String]) -> Result<(), String> {
         let name = format!("{plural}.{GROUP}");
         let crd = match crds.get(&name).await {
             Ok(c) => c,
+            // A chart with a feature off doesn't install its CRDs: nothing is stored.
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                log::info!("{name}: not installed");
+                continue;
+            }
             Err(e) => {
                 failures.push(format!("{name}: {e}"));
                 continue;
@@ -41,12 +46,13 @@ pub async fn run(client: Client, plurals: &[String]) -> Result<(), String> {
             }
         };
         match rewrite_all(&client, &crd, &storage).await {
-            Ok(n) => {
-                crds.patch_status(&name, &PatchParams::default(), &Patch::Merge(json!({"status": {"storedVersions": [storage]}})))
-                    .await
-                    .map_err(|e| format!("{name}: rewrote {n} objects but trimming storedVersions failed: {e}"))?;
-                log::info!("{name}: rewrote {n} objects at {storage}; storedVersions is now [{storage}]");
-            }
+            Ok(n) => match crds
+                .patch_status(&name, &PatchParams::default(), &Patch::Merge(json!({"status": {"storedVersions": [storage]}})))
+                .await
+            {
+                Ok(_) => log::info!("{name}: rewrote {n} objects at {storage}; storedVersions is now [{storage}]"),
+                Err(e) => failures.push(format!("{name}: rewrote {n} objects but trimming storedVersions failed: {e}")),
+            },
             Err(errors) => failures.extend(errors),
         }
     }
@@ -144,8 +150,8 @@ mod tests {
     }
 
     /// A fake API server: answers CRD and object reads (404 for a CRD it does
-    /// not have), refuses PUTs to paths in `refuse` with 422, and records
-    /// every write.
+    /// not have), refuses requests to paths in `refuse` (a read with 403, a
+    /// write with 422), and records every write.
     fn server(crds: Vec<serde_json::Value>, objects: Vec<(&'static str, Vec<serde_json::Value>)>, refuse: &'static [&'static str]) -> (Client, Arc<Mutex<Vec<String>>>) {
         let writes = Arc::new(Mutex::new(Vec::new()));
         let seen = writes.clone();
@@ -156,7 +162,9 @@ mod tests {
                 let body = req.into_body().collect_bytes().await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                 let crd_prefix = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/";
                 let not_found = json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "message": "not found", "reason": "NotFound", "code": 404});
-                let (status, reply) = if method == http::Method::GET && path.starts_with(crd_prefix) {
+                let (status, reply) = if method == http::Method::GET && refuse.contains(&path.as_str()) {
+                    (403, json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "message": "forbidden", "reason": "Forbidden", "code": 403}))
+                } else if method == http::Method::GET && path.starts_with(crd_prefix) {
                     let name = &path[crd_prefix.len()..];
                     match crds.iter().find(|c| c["metadata"]["name"] == name) {
                         Some(c) => (200, c.clone()),
@@ -226,15 +234,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_crd_that_cannot_be_checked_fails_and_is_not_touched() {
-        for (crds, want) in [
-            (vec![crd("agents", "Agent", false, &["v1alpha1", "v1beta1"])], "agents.portus-gateway.dev: has no storage version"),
-            (vec![], "agents.portus-gateway.dev: "),
+    async fn a_crd_is_skipped_only_when_not_installed() {
+        const AGENTS_CRD: &str = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/agents.portus-gateway.dev";
+        for (crds, refuse, want) in [
+            (vec![crd("agents", "Agent", false, &["v1alpha1", "v1beta1"])], &[][..], Some("agents.portus-gateway.dev: has no storage version")),
+            (vec![crd("agents", "Agent", true, &["v1alpha1", "v1beta1"])], &[AGENTS_CRD][..], Some("agents.portus-gateway.dev: ")),
+            (vec![], &[][..], None),
         ] {
-            let (client, writes) = server(crds, vec![("agents", vec![object("Agent", "a", "x")])], &[]);
-            let err = run(client, &plurals(&["agents"])).await.unwrap_err();
-            assert!(err.contains(want), "{err}");
-            assert!(writes.lock().unwrap().is_empty(), "{want}: nothing written");
+            let (client, writes) = server(crds, vec![("agents", vec![object("Agent", "a", "x")])], refuse);
+            match (run(client, &plurals(&["agents"])).await, want) {
+                (Err(err), Some(want)) => assert!(err.contains(want), "{err}"),
+                (Ok(()), None) => {}
+                (got, want) => panic!("want {want:?}, got {got:?}"),
+            }
+            assert!(writes.lock().unwrap().is_empty(), "{want:?}: nothing written");
         }
+    }
+
+    /// The chart's Job (and its RBAC) lists every multi-version CRD the chart ships, and nothing else.
+    #[test]
+    fn the_jobs_list_is_every_multi_version_crd_in_the_chart() {
+        let chart = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/helm/templates");
+        let job = std::fs::read_to_string(chart.join("storage-migration.yaml")).unwrap();
+        let line = job.lines().find(|l| l.contains("$resources := list")).expect("storage-migration.yaml defines $resources");
+        let mut listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        listed.sort_unstable();
+        let mut multi_version = Vec::new();
+        for entry in std::fs::read_dir(chart.join("crds")).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            let yaml: String = text.lines().filter(|l| !l.trim_start().starts_with("{{")).map(|l| format!("{l}\n")).collect();
+            let crd: serde_json::Value = serde_saphyr::from_str(&yaml).unwrap();
+            if crd["spec"]["versions"].as_array().unwrap().len() > 1 {
+                multi_version.push(crd["spec"]["names"]["plural"].as_str().unwrap().to_string());
+            }
+        }
+        multi_version.sort_unstable();
+        assert_eq!(listed, multi_version);
+    }
+
+    #[tokio::test]
+    async fn a_failed_trim_fails_the_job_and_the_other_crds_still_migrate() {
+        let (client, writes) = server(
+            vec![crd("airoutes", "AIRoute", true, &["v1alpha1", "v1beta1"]), crd("agents", "Agent", true, &["v1alpha1", "v1beta1"])],
+            vec![("airoutes", vec![object("AIRoute", "a", "one")]), ("agents", vec![object("Agent", "a", "x")])],
+            &["/apis/apiextensions.k8s.io/v1/customresourcedefinitions/airoutes.portus-gateway.dev/status"],
+        );
+        let err = run(client, &plurals(&["airoutes", "agents"])).await.unwrap_err();
+        assert!(err.contains("airoutes.portus-gateway.dev: rewrote 1 objects but trimming storedVersions failed"), "{err}");
+        let writes = writes.lock().unwrap().clone();
+        assert!(writes.iter().any(|w| w.contains("customresourcedefinitions/agents.portus-gateway.dev/status")), "{writes:?}");
     }
 }

@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - **Breaking: `AIProvider.spec.kind` is `spec.type`**, so it no longer shadows the resource's `kind`. The values are unchanged. See Migration.
-- A Gateway listener on 8081 or 9090, the ports every dataplane keeps for health and metrics, is `Accepted: False` with reason `PortUnavailable`. Before, it was accepted and never served.
+- A Gateway or ListenerSet listener on 8081 or 9090, the ports every dataplane keeps for health and metrics, is `Accepted: False` and `Programmed: False` with reason `PortUnavailable`. Before, it was accepted and never served. Every refused Gateway listener now reports `Programmed: False` with its refusal's reason, as ListenerSet listeners already did.
 - `controller.grpcPort` sets the port the controller listens on for the config stream (`PORTUS_GRPC_PORT`). Before, the controller always listened on 50051, so any other value broke the stream.
 
 ### Migration

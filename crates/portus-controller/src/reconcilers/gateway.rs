@@ -658,11 +658,14 @@ fn evaluate_gateway(
         // accepted listener with resolved refs; a refused one is never served.
         let programmed = accepted && is_programmed && resolved_refs;
         if !accepted {
+            // The refusal's own reason and message, as on ListenerSet
+            // listeners (conformance's listenerset-*-conflict tests check it there).
+            let refusal = conditions.iter().find(|c| c.type_ == "Accepted");
             conditions.push(status::build_condition(
                 "Programmed",
                 false,
-                "Invalid",
-                "Listener is not accepted, so it is not served; see its Accepted condition",
+                refusal.map_or("Invalid", |c| c.reason.as_str()),
+                refusal.map_or("Listener is not accepted, so it is not served", |c| c.message.as_str()),
                 generation,
             ));
         } else if programmed {
@@ -1901,7 +1904,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let (state, conditions, _) =
             evaluate_gateway("my-gw", "default", 1, "my-class", &listeners, &GatewayTlsState::default(), None, Vec::new(), &store);
         for (i, (accepted, reason, programmed)) in
-            [(false, "PortUnavailable", "False/Invalid"), (false, "PortUnavailable", "False/Invalid"), (false, "UnsupportedProtocol", "False/Invalid"), (true, "Accepted", "True/Programmed")]
+            [(false, "PortUnavailable", "False/PortUnavailable"), (false, "PortUnavailable", "False/PortUnavailable"), (false, "UnsupportedProtocol", "False/UnsupportedProtocol"), (true, "Accepted", "True/Programmed")]
                 .into_iter()
                 .enumerate()
         {
