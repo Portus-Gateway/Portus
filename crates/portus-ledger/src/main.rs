@@ -216,12 +216,12 @@ static GRANT_LOG: portus_types::mtls::LogLimit = portus_types::mtls::LogLimit::n
 static REFUSED_LOG: portus_types::mtls::LogLimit = portus_types::mtls::LogLimit::new(std::time::Duration::from_secs(10));
 
 impl Scope {
-    fn of<T>(request: &Request<T>, tls: &portus_types::mtls::TlsMaterial) -> Result<Self, Status> {
+    fn of<T>(request: &Request<T>, grants: &Grants) -> Result<Self, Status> {
         let gateway = portus_types::mtls::peer_gateway(request)?;
         let mut namespaces = std::collections::BTreeSet::from([gateway.0.clone()]);
         if let Some(grant) = request.metadata().get_bin(portus_types::mtls::GRANT_METADATA) {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            let granted = grant.to_bytes().map_err(|e| e.to_string()).and_then(|g| tls.verify_grant(&g, &gateway, now));
+            let granted = grant.to_bytes().map_err(|e| e.to_string()).and_then(|g| grants.tls.verify_grant(&g, &gateway, &grants.signer, now));
             match granted {
                 Ok(granted) => namespaces.extend(granted),
                 Err(e) => {
@@ -252,7 +252,18 @@ impl Scope {
     }
 }
 
-struct Ingest(Arc<Shared>, Arc<portus_types::mtls::TlsMaterial>);
+/// Shortest key `POST /v1/keys` imports: 128 bits as hex.
+const MIN_IMPORTED_KEY_LEN: usize = 32;
+
+/// What a grant is checked against: the CA bundle (the ledger's TLS
+/// material) and the DNS name the signing certificate must carry, the
+/// controller's (`PORTUS_GRANT_SIGNER`).
+struct Grants {
+    tls: Arc<portus_types::mtls::TlsMaterial>,
+    signer: String,
+}
+
+struct Ingest(Arc<Shared>, Arc<Grants>);
 
 #[tonic::async_trait]
 impl LedgerIngest for Ingest {
@@ -284,7 +295,7 @@ impl LedgerIngest for Ingest {
     }
 }
 
-struct Spend(Arc<Shared>, Arc<portus_types::mtls::TlsMaterial>);
+struct Spend(Arc<Shared>, Arc<Grants>);
 
 #[tonic::async_trait]
 impl Budget for Spend {
@@ -572,8 +583,10 @@ async fn issue_key(State(shared): State<Arc<Shared>>, headers: HeaderMap, Json(m
     if new.name.is_empty() {
         return (StatusCode::BAD_REQUEST, "name is required").into_response();
     }
-    if new.plaintext.as_deref().is_some_and(|k| k.len() < 16) {
-        return (StatusCode::BAD_REQUEST, "an imported key must be at least 16 characters").into_response();
+    // Every data plane holds every key's SHA-256, so a short key could be
+    // guessed offline from any one of them.
+    if new.plaintext.as_deref().is_some_and(|k| k.len() < MIN_IMPORTED_KEY_LEN) {
+        return (StatusCode::BAD_REQUEST, "an imported key must be at least 32 characters with at least 128 bits of randomness (32 hex digits)").into_response();
     }
     if let Err(e) = keys::validate_labels(&new.labels) {
         return (StatusCode::BAD_REQUEST, e).into_response();
@@ -725,6 +738,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // gRPC mTLS material, re-read while the ledger runs. Required: there is
     // no plaintext gRPC.
     let tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+    let handshakes_per_address = portus_types::mtls::handshakes_per_address()?;
+    let signer = std::env::var("PORTUS_GRANT_SIGNER")
+        .map_err(|_| "PORTUS_GRANT_SIGNER is not set: give the DNS name on the controller's gRPC certificate (the Helm chart sets it)")?;
     let expiry = GRPC_CERT_EXPIRY.get_or_init(Default::default);
     tls.spawn_reloader(move |not_after| expiry.store(not_after, Ordering::Relaxed));
     let db_path = PathBuf::from(env_or("LEDGER_DB_PATH", "/data/ledger.db"));
@@ -829,29 +845,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("ledger gRPC listening on {grpc_addr} (mTLS, data plane certificates only)");
     let listener = tokio::net::TcpListener::bind(grpc_addr).await?;
     let config = tls.server_config();
-    grpc_router(shared, tls).serve_with_incoming(portus_types::mtls::incoming(listener, config)).await?;
+    let grants = Arc::new(Grants { tls, signer });
+    grpc_router(shared, grants).serve_with_incoming(portus_types::mtls::incoming(listener, config, handshakes_per_address)).await?;
     Ok(())
 }
 
 /// The ledger's gRPC services. Every call they serve (report, watch_keys,
 /// sync, declare) is a data plane's; the controller makes none. So only a
 /// client certificate naming a Gateway gets in, and [`Scope`] limits what
-/// it may touch. `tls` (the ledger's own material) verifies grants.
-fn grpc_router(shared: Arc<Shared>, tls: Arc<portus_types::mtls::TlsMaterial>) -> tonic::transport::server::Router {
+/// it may touch, checking grants against `grants`.
+fn grpc_router(shared: Arc<Shared>, grants: Arc<Grants>) -> tonic::transport::server::Router {
     use tonic::service::interceptor::InterceptedService;
     let data_planes_only = |request: Request<()>| -> Result<Request<()>, Status> {
         portus_types::mtls::peer_gateway(&request)?;
         Ok(request)
     };
     tonic::transport::Server::builder()
+        .max_concurrent_streams(portus_types::mtls::MAX_STREAMS_PER_CONNECTION)
         .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
         .add_service(InterceptedService::new(
-            LedgerIngestServer::new(Ingest(Arc::clone(&shared), Arc::clone(&tls))).max_decoding_message_size(16 * 1024 * 1024),
+            LedgerIngestServer::new(Ingest(Arc::clone(&shared), Arc::clone(&grants))).max_decoding_message_size(16 * 1024 * 1024),
             data_planes_only,
         ))
         .add_service(InterceptedService::new(KeyDistributionServer::new(Keys(Arc::clone(&shared))), data_planes_only))
-        .add_service(InterceptedService::new(BudgetServer::new(Spend(shared, tls)), data_planes_only))
+        .add_service(InterceptedService::new(BudgetServer::new(Spend(shared, grants)), data_planes_only))
 }
 
 #[cfg(test)]
@@ -932,7 +950,8 @@ mod tests {
         let server_tls = mtls::TlsMaterial::load(files(&write_dir("ledger", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(grpc_router(shared, Arc::clone(&server_tls)).serve_with_incoming(mtls::incoming(listener, server_tls.server_config())));
+        let grants = Arc::new(Grants { tls: Arc::clone(&server_tls), signer: "controller".into() });
+        tokio::spawn(grpc_router(shared, grants).serve_with_incoming(mtls::incoming(listener, server_tls.server_config(), mtls::DEFAULT_HANDSHAKES_PER_ADDRESS)));
 
         let channel = |uris: &[&str]| {
             let (cert, key) = ca.leaf(&["client"], uris);
@@ -968,11 +987,12 @@ mod tests {
         request
     }
 
-    fn test_tls() -> Arc<portus_types::mtls::TlsMaterial> {
+    fn test_grants() -> Arc<Grants> {
         use portus_types::mtls::testing::*;
         let ca = TestCa::new("ca");
         let (cert, key) = ca.leaf(&["ledger"], &[]);
-        portus_types::mtls::TlsMaterial::load(files(&write_dir("ledger", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap()
+        let tls = portus_types::mtls::TlsMaterial::load(files(&write_dir("ledger", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+        Arc::new(Grants { tls, signer: "controller".into() })
     }
 
     /// A data plane syncs, declares and reports only for its own namespace
@@ -990,7 +1010,8 @@ mod tests {
         let (controller, ledger, forger) = (load(&ca, "controller"), load(&ca, "ledger"), load(&TestCa::new("other"), "controller"));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let apps = |signer: &TlsMaterial, gateway: (&str, &str), not_after: i64| Some(signer.sign_grant(gateway, vec!["apps".into()], not_after).unwrap());
-        let (spend, ingest) = (Spend(Arc::clone(&shared), Arc::clone(&ledger)), Ingest(Arc::clone(&shared), Arc::clone(&ledger)));
+        let grants = Arc::new(Grants { tls: Arc::clone(&ledger), signer: "controller".into() });
+        let (spend, ingest) = (Spend(Arc::clone(&shared), Arc::clone(&grants)), Ingest(Arc::clone(&shared), grants));
         let sync = |policy: &str| SyncRequest { node: "n".into(), policy: policy.into(), subject: "s".into(), window: "DAILY".into(), spent_delta: 1, ..Default::default() };
         let cases = [
             ("own namespace, no grant", "infra/own", None, true),
@@ -1085,10 +1106,11 @@ mod tests {
         assert_eq!(call(&app, "GET", "/v1/keys", Some("Bearer wrong"), None).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"  "}"#)).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"x","key":"short"}"#)).await.0, StatusCode::BAD_REQUEST);
-        let (status, body) = call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"ext","key":"sk-external-0123456789"}"#)).await;
+        assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"x","key":"sk-external-0123456789abcdef012"}"#)).await.0, StatusCode::BAD_REQUEST, "31 characters");
+        let (status, body) = call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"ext","key":"sk-external-0123456789abcdef0123"}"#)).await;
         assert_eq!(status, StatusCode::CREATED);
-        assert!(body.contains("\"external\":true") && body.contains("sk-external-0123456789"));
-        assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"again","key":"sk-external-0123456789"}"#)).await.0, StatusCode::CONFLICT);
+        assert!(body.contains("\"external\":true") && body.contains("sk-external-0123456789abcdef0123"));
+        assert_eq!(call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"name":"again","key":"sk-external-0123456789abcdef0123"}"#)).await.0, StatusCode::CONFLICT);
         assert_eq!(call(&app, "GET", "/healthz", None, None).await, (StatusCode::OK, "ok".to_string()));
         let (status, body) = call(&app, "GET", "/metrics", None, None).await;
         assert_eq!(status, StatusCode::OK);
@@ -1112,7 +1134,7 @@ mod tests {
         let (status, body) = call(&app, "POST", "/v1/keys", Some("Bearer secret-admin"), Some(r#"{"tenant":"team-a","name":"plain"}"#)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         // A data plane syncs the big key's spend under a daily policy.
-        let spend = Spend(Arc::clone(&shared), test_tls());
+        let spend = Spend(Arc::clone(&shared), test_grants());
         let req = SyncRequest { node: "pod".into(), policy: "llm/daily".into(), subject: id.to_string(), window: "DAILY".into(), spent_delta: 1_500, limit: 1_000_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: true, subject_limit: 200_000_000 };
         assert_eq!(spend.sync(from_gateway(req, "llm", None)).await.unwrap().into_inner().spent_total, 1_500);
         let (status, body) = call(&app, "GET", "/v1/limits", Some("Bearer secret-admin"), None).await;

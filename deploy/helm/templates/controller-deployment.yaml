@@ -111,6 +111,8 @@ spec:
               value: {{ .Values.dataplane.resources.requests.memory | quote }}
             - name: PORTUS_DATAPLANE_MEMORY_LIMIT
               value: {{ .Values.dataplane.resources.limits.memory | quote }}
+            - name: GRPC_MAX_HANDSHAKES_PER_ADDRESS
+              value: {{ .Values.grpcTls.maxHandshakesPerAddress | int | quote }}
             - name: GRPC_TLS_CERT
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY

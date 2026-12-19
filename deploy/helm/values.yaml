@@ -85,6 +85,10 @@ grpcTls:
   secretName: ""
   # How long a dataplane certificate is valid (seconds, at least 600).
   dataplaneCertValiditySeconds: 86400
+  # TLS handshakes in flight at once from one IP address, on the controller
+  # and ledger gRPC ports (1 to 256). Pods behind one SNAT address share it:
+  # raise it when many dataplanes reach the controller through one address.
+  maxHandshakesPerAddress: 16
 
 # Portus's own CRDs (policies, AI gateway). The chart installs and upgrades
 # them; they are kept on `helm uninstall`, since deleting a CRD deletes every

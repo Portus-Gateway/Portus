@@ -29,18 +29,19 @@ pub struct ConfigServer {
     pub grants: Arc<portus_types::mtls::TlsMaterial>,
 }
 
-/// The longest a config stream stays open. The data plane then reconnects
-/// with a fresh handshake, so a stream authorized by a CA that was since
-/// removed, or by a certificate that was since replaced, ends within this,
-/// and it gets a freshly signed grant. A reconnect costs one handshake and
-/// one slice per pod per half hour; the data plane keeps serving its last
-/// config meanwhile.
+/// How long a config stream stays open, ±20 % per stream (so pods that
+/// connected together after a controller restart do not reconnect together).
+/// The data plane then reconnects with a fresh handshake, so a stream
+/// authorized by a CA that was since removed, or by a certificate that was
+/// since replaced, ends within 36 minutes, and it gets a freshly signed
+/// grant. A reconnect costs one handshake and one slice per pod per half
+/// hour; the data plane keeps serving its last config meanwhile.
 pub const MAX_STREAM_AGE: std::time::Duration = std::time::Duration::from_secs(1800);
 
-/// How long a ledger grant is valid: twice the longest stream, so the data
-/// plane always holds a current one while it is connected, and a detached
-/// AIRoute's namespace drops out of every grant within the hour.
-const GRANT_TTL_SECS: i64 = 3600;
+/// How long a ledger grant is valid. Every slice carries a fresh one, so this
+/// only matters when the controller is down: a data plane keeps its
+/// cross-namespace budgets for a day, then falls back to its own namespace.
+const GRANT_TTL_SECS: i64 = 24 * 3600;
 
 /// The slice's ledger grant: the namespaces of the AIUsagePolicies on its
 /// routes (an AIRoute's budget lives in the AIRoute's namespace). Empty when
@@ -76,13 +77,14 @@ impl ConfigServer {
     }
 }
 
-/// When a stream opened now must end: at [`MAX_STREAM_AGE`], or when the
+/// When a stream opened now must end: at [`MAX_STREAM_AGE`] (jittered), or when the
 /// client certificate it was opened with expires, whichever is first.
 fn stream_deadline<T>(request: &Request<T>) -> Result<tokio::time::Instant, Status> {
     let not_after = portus_types::mtls::peer(request)?.not_after;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let left = std::time::Duration::from_secs(not_after.saturating_sub(now).max(0) as u64);
-    Ok(tokio::time::Instant::now() + left.min(MAX_STREAM_AGE))
+    let age = MAX_STREAM_AGE.mul_f64(rand::random_range(0.8..1.2));
+    Ok(tokio::time::Instant::now() + left.min(age))
 }
 
 /// Removes the data plane from the store when its config stream ends (pod
@@ -536,7 +538,7 @@ mod tests {
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(ConfigDistributionServer::new(server))
-                .serve_with_incoming(mtls::incoming(listener, server_tls.server_config())),
+                .serve_with_incoming(mtls::incoming(listener, server_tls.server_config(), mtls::DEFAULT_HANDSHAKES_PER_ADDRESS)),
         );
         let connector = mtls::Connector::new(client_tls.client_config(), "controller").unwrap();
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
@@ -627,7 +629,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_config_streams_end_at_certificate_expiry_or_max_age() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        for (cert_left, open_for) in [(120, std::time::Duration::from_secs(120)), (365 * 86_400, std::time::Duration::from_secs(30 * 60))] {
+        let lifetime = async |cert_left: i64| {
             let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
             let store = Arc::new(ConfigStore::new());
             store.gateways.insert(gw("ns", "a"), Default::default());
@@ -636,9 +638,16 @@ mod tests {
             assert_eq!(stream.next().await.unwrap().unwrap().version, 0);
             let opened = tokio::time::Instant::now();
             assert!(stream.next().await.is_none());
-            let lived = opened.elapsed();
-            assert!(lived + std::time::Duration::from_secs(2) >= open_for && lived <= open_for + std::time::Duration::from_secs(2), "certificate valid {cert_left}s: stream lived {lived:?}");
+            opened.elapsed().as_secs()
+        };
+        assert!((118..=122).contains(&lifetime(120).await), "a certificate with 2 minutes left ends the stream then");
+        let mut ages = Vec::new();
+        for _ in 0..8 {
+            ages.push(lifetime(365 * 86_400).await);
         }
+        assert!(ages.iter().all(|a| (24 * 60..=36 * 60).contains(a)), "30 min ± 20 %: {ages:?}");
+        ages.dedup();
+        assert!(ages.len() > 1, "each stream gets its own age: {ages:?}");
     }
 
     #[tokio::test]
@@ -685,10 +694,10 @@ mod tests {
         let attached = vec![route("gw", "apps/daily"), route("gw", "infra/own"), route("other", "elsewhere/b")];
         tx.send(CompiledConfig { version: 1, routes: attached, ..Default::default() }).unwrap();
         let slice = stream.next().await.unwrap().unwrap();
-        assert_eq!(ledger.verify_grant(&slice.ledger_grant, &peer, now), Ok(vec!["apps".to_string()]), "another Gateway's budgets are not granted");
+        assert_eq!(ledger.verify_grant(&slice.ledger_grant, &peer, "controller", now), Ok(vec!["apps".to_string()]), "another Gateway's budgets are not granted");
 
         tx.send(CompiledConfig { version: 2, routes: vec![route("gw", "infra/own")], ..Default::default() }).unwrap();
         let slice = stream.next().await.unwrap().unwrap();
-        assert_eq!(ledger.verify_grant(&slice.ledger_grant, &peer, now), Ok(vec![]), "detached: apps is gone");
+        assert_eq!(ledger.verify_grant(&slice.ledger_grant, &peer, "controller", now), Ok(vec![]), "detached: apps is gone");
     }
 }

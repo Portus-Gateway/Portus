@@ -1773,14 +1773,14 @@ fn apply_policies(
             if let Some(secret) = store.secrets.get(&secret_key) {
                 route.auth = Some(AuthConfig {
                     auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
-                        credentials: secret.data.clone(),
+                        credentials: secret.data.clone().into_iter().collect(),
                         realm: policy.realm.clone(),
                     })),
                 });
             } else {
                 route.auth = Some(AuthConfig {
                     auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
-                        credentials: HashMap::new(),
+                        credentials: Default::default(),
                         realm: policy.realm.clone(),
                     })),
                 });
@@ -2099,11 +2099,11 @@ fn compile_http_rule(
     for filter in &rule.filters {
         match filter {
             HTTPFilterState::RequestHeaderModifier { add, set, remove } => {
-                let mut add_map = std::collections::HashMap::new();
+                let mut add_map = std::collections::BTreeMap::new();
                 for (k, v) in add.iter() {
                     add_map.insert(k.clone(), v.clone());
                 }
-                let mut set_map = std::collections::HashMap::new();
+                let mut set_map = std::collections::BTreeMap::new();
                 for (k, v) in set.iter() {
                     set_map.insert(k.clone(), v.clone());
                 }
@@ -2114,11 +2114,11 @@ fn compile_http_rule(
                 });
             }
             HTTPFilterState::ResponseHeaderModifier { add, set, remove } => {
-                let mut add_map = std::collections::HashMap::new();
+                let mut add_map = std::collections::BTreeMap::new();
                 for (k, v) in add.iter() {
                     add_map.insert(k.clone(), v.clone());
                 }
-                let mut set_map = std::collections::HashMap::new();
+                let mut set_map = std::collections::BTreeMap::new();
                 for (k, v) in set.iter() {
                     set_map.insert(k.clone(), v.clone());
                 }
@@ -2917,6 +2917,13 @@ mod tests {
         );
 
         let config = compile_config(&store);
+        // The provider route carries a header map (host, credential): two
+        // compiles of the same store must give one fingerprint, or every
+        // unrelated recompile re-sends and re-applies the config.
+        let fingerprint = config_fingerprint(&config);
+        for _ in 0..20 {
+            assert_eq!(config_fingerprint(&compile_config(&store)), fingerprint, "compiling the same store again changed the fingerprint");
+        }
         assert_eq!(config.routes.len(), 2, "the LLM route and the federation route");
         let route = config.routes.iter().find(|r| r.host == "llm.example.com").expect("llm route");
         assert!(route.ai_api_keys);

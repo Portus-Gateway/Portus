@@ -13,9 +13,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("cargo:rerun-if-changed={}/opentelemetry", proto_dir);
     println!("cargo:rerun-if-changed=build.rs");
+    // BTreeMap for the config's maps: a HashMap encodes in a different order
+    // each time, so the config fingerprint (a hash of the encoding) would
+    // change between two compiles of the same state.
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        .btree_map(".portus.config.v1")
         .compile_protos(&proto_files, std::slice::from_ref(&proto_dir))?;
     tonic_prost_build::configure()
         .build_server(true)

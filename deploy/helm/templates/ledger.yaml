@@ -120,6 +120,12 @@ spec:
                 secretKeyRef:
                   name: {{ include "portus-gateway.ledgerAdminSecretName" . }}
                   key: token
+            - name: GRPC_MAX_HANDSHAKES_PER_ADDRESS
+              value: {{ .Values.grpcTls.maxHandshakesPerAddress | int | quote }}
+            # Ledger grants count only when signed by a certificate naming
+            # the controller as the dataplanes dial it.
+            - name: PORTUS_GRANT_SIGNER
+              value: {{ regexReplaceAll ":[0-9]+$" (.Values.dataplane.controllerUrl | default (printf "%s.%s" (include "portus-gateway.controllerServiceName" .) .Release.Namespace)) "" | quote }}
             - name: GRPC_TLS_CERT
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY

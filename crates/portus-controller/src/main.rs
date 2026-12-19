@@ -80,6 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // while running, so renewals and CA rotations need no restart).
     reconcilers::gateway::init_dataplane_template()?;
     let grpc_tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+    let handshakes_per_address = portus_types::mtls::handshakes_per_address()?;
 
     // kube-client 4 defaults `read_timeout` to None. Restore the kube 3 safety net
     // so a dead connection cannot hang a request indefinitely; watches are bounded
@@ -515,6 +516,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 grants: Arc::clone(&grpc_tls),
             };
             let router = tonic::transport::Server::builder()
+                .max_concurrent_streams(portus_types::mtls::MAX_STREAMS_PER_CONNECTION)
                 .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
                 .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
                 .http2_adaptive_window(Some(true))
@@ -525,7 +527,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let served = match tokio::net::TcpListener::bind(addr).await {
                 Ok(listener) => {
                     log::info!("controller gRPC server listening on {addr} (mTLS, client certificates required)");
-                    router.serve_with_incoming(portus_types::mtls::incoming(listener, grpc_tls.server_config())).await
+                    router.serve_with_incoming(portus_types::mtls::incoming(listener, grpc_tls.server_config(), handshakes_per_address)).await
                 }
                 Err(e) => {
                     log::error!("failed to bind gRPC server on {addr}: {e}");
