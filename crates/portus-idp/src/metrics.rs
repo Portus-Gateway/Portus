@@ -27,6 +27,9 @@ pub struct Metrics {
     /// Tokens for services and Agents by grant: client_credentials,
     /// token_exchange (acting for a user), id_jag.
     pub agent_tokens: IntCounterVec,
+    /// Back-channel logout deliveries by result: ok, failed (refused, or no
+    /// answer after the last retry), dropped (the queue was full).
+    pub backchannel_logouts: IntCounterVec,
 }
 
 pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
@@ -39,6 +42,8 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let logouts = IntCounterVec::new(Opts::new("portus_idp_logouts_total", "Logouts by result"), &["result"]).expect("metric");
     let consents = IntCounterVec::new(Opts::new("portus_idp_consents_total", "Consent page answers"), &["decision"]).expect("metric");
     let agent_tokens = IntCounterVec::new(Opts::new("portus_idp_agent_tokens_total", "Tokens issued without a browser, by grant"), &["grant"]).expect("metric");
+    let backchannel_logouts =
+        IntCounterVec::new(Opts::new("portus_idp_backchannel_logout_total", "Back-channel logout token deliveries by result"), &["result"]).expect("metric");
     let revocations = IntCounterVec::new(Opts::new("portus_idp_revocations_total", "Tokens revoked at the revocation endpoint by kind"), &["kind"]).expect("metric");
     for c in [
         Box::new(logins.clone()) as Box<dyn prometheus::core::Collector>,
@@ -50,8 +55,9 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         Box::new(revocations.clone()),
         Box::new(consents.clone()),
         Box::new(agent_tokens.clone()),
+        Box::new(backchannel_logouts.clone()),
     ] {
         let _ = r.register(c);
     }
-    Metrics { logins, tokens, code_replays, denials, refreshes, logouts, revocations, consents, agent_tokens }
+    Metrics { logins, tokens, code_replays, denials, refreshes, logouts, revocations, consents, agent_tokens, backchannel_logouts }
 });

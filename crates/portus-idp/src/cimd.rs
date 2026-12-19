@@ -151,6 +151,7 @@ fn validate(doc: Document, client_id: &str, host: &str) -> Result<MetadataClient
             require_pkce: true,
             post_logout_redirect_uris: doc.post_logout_redirect_uris,
             exchange_agents: Vec::new(),
+            backchannel_logout_uri: None,
         },
         name,
         host: host.to_string(),

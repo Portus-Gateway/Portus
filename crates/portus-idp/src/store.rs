@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::oidc::sha256_hex;
+use crate::oidc::{public_sid, sha256_hex};
 
 /// A login handed to the upstream, waiting for its callback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +66,9 @@ pub struct Code {
     /// The session's upstream refresh token, sealed.
     #[serde(default)]
     pub upstream_refresh: Option<String>,
+    /// The session's public id (`sid`), for its ID tokens and back-channel logout.
+    #[serde(default)]
+    pub sid: Option<String>,
 }
 
 /// What became of a code presented at the token endpoint.
@@ -98,6 +101,9 @@ pub struct RefreshGrant {
     pub claims: serde_json::Value,
     pub auth_time: u64,
     pub resource: Option<String>,
+    /// The public id of the session the family started in.
+    #[serde(default)]
+    pub sid: Option<String>,
 }
 
 /// A live refresh token, as found.
@@ -176,6 +182,15 @@ pub trait Store: Send + Sync {
     async fn put_session(&self, id: &str, s: &Session) -> R<()>;
     async fn session(&self, id: &str, provider: &str, now: u64) -> R<Option<Session>>;
     async fn delete_session(&self, id: &str) -> R<()>;
+    /// Remember that `client_id` got tokens in the session whose public id
+    /// is `sid`, until `expires`. False, and nothing recorded, when that
+    /// session has ended: a logout racing this either finds the record or
+    /// makes this false.
+    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64, now: u64) -> R<bool>;
+    /// The clients that got tokens in session `sid`, once: they are
+    /// forgotten as they are read, so a logout notifies each client once
+    /// whichever replica handles it.
+    async fn take_session_clients(&self, sid: &str) -> R<Vec<String>>;
     async fn put_code(&self, code: &str, c: &Code) -> R<()>;
     /// Use a code. Only the first use returns the grant; a second returns
     /// the tokens the first produced, so they can be revoked (RFC 6749 §4.1.2).
@@ -258,17 +273,24 @@ impl Sqlite {
              CREATE INDEX IF NOT EXISTS refresh_family ON refresh (family);
              CREATE TABLE IF NOT EXISTS consent_pending (id_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (provider, sub, client_id));
-             CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS session_clients (sid TEXT NOT NULL, client_id TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY (sid, client_id));",
         )
         .map_err(e)?;
         // Columns added after the first release of these tables.
-        for alter in ["ALTER TABLE codes ADD COLUMN family TEXT", "ALTER TABLE grants ADD COLUMN family TEXT", "ALTER TABLE codes ADD COLUMN replayed INTEGER NOT NULL DEFAULT 0"] {
+        for alter in [
+            "ALTER TABLE codes ADD COLUMN family TEXT",
+            "ALTER TABLE grants ADD COLUMN family TEXT",
+            "ALTER TABLE codes ADD COLUMN replayed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sessions ADD COLUMN sid TEXT",
+        ] {
             if let Err(err) = db.execute(alter, [])
                 && !err.to_string().contains("duplicate column")
             {
                 return Err(e(err));
             }
         }
+        db.execute("CREATE INDEX IF NOT EXISTS sessions_sid ON sessions (sid)", []).map_err(e)?;
         Ok(Self { db: Mutex::new(db), refreshing: Mutex::new(HashMap::new()) })
     }
 
@@ -294,7 +316,10 @@ impl Store for Sqlite {
 
     async fn put_session(&self, id: &str, s: &Session) -> R<()> {
         let body = serde_json::to_string(s).map_err(e)?;
-        self.with(|db| db.execute("INSERT OR REPLACE INTO sessions VALUES (?1, ?2, ?3)", params![sha256_hex(id), body, s.expires as i64]).map(drop))
+        self.with(|db| {
+            db.execute("INSERT OR REPLACE INTO sessions (id_hash, body, expires, sid) VALUES (?1, ?2, ?3, ?4)", params![sha256_hex(id), body, s.expires as i64, public_sid(id)])
+                .map(drop)
+        })
     }
 
     async fn session(&self, id: &str, provider: &str, now: u64) -> R<Option<Session>> {
@@ -348,6 +373,24 @@ impl Store for Sqlite {
 
     async fn delete_session(&self, id: &str) -> R<()> {
         self.with(|db| db.execute("DELETE FROM sessions WHERE id_hash = ?1", params![sha256_hex(id)]).map(drop))
+    }
+
+    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64, now: u64) -> R<bool> {
+        self.with(|db| {
+            db.execute(
+                "INSERT INTO session_clients SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sessions WHERE sid = ?1 AND expires > ?4)
+                 ON CONFLICT (sid, client_id) DO UPDATE SET expires = MAX(expires, excluded.expires)",
+                params![sid, client_id, expires as i64, now as i64],
+            )
+            .map(|n| n == 1)
+        })
+    }
+
+    async fn take_session_clients(&self, sid: &str) -> R<Vec<String>> {
+        self.with(|db| {
+            let mut stmt = db.prepare("DELETE FROM session_clients WHERE sid = ?1 RETURNING client_id")?;
+            stmt.query_map(params![sid], |r| r.get(0))?.collect()
+        })
     }
 
     async fn put_family(&self, family: &str, expires: u64, upstream_refresh: Option<&str>, token: &str, grant: &RefreshGrant) -> R<()> {
@@ -475,6 +518,7 @@ impl Store for Sqlite {
             n += db.execute("DELETE FROM consent_pending WHERE expires <= ?1", params![now])?;
             n += db.execute("DELETE FROM consents WHERE expires <= ?1", params![now])?;
             n += db.execute("DELETE FROM assertions WHERE expires <= ?1", params![now])?;
+            n += db.execute("DELETE FROM session_clients WHERE expires <= ?1", params![now])?;
             Ok(n)
         })
     }
@@ -605,7 +649,30 @@ mod tests {
         the_store_answers_a_ping,
         a_replay_before_the_first_use_records_its_tokens_is_reported_to_it,
         a_revoked_family_neither_rotates_nor_gets_live_access_tokens,
+        a_session_s_clients_are_taken_once_and_lapse,
     );
+
+    async fn a_session_s_clients_are_taken_once_and_lapse(s: &dyn Store) {
+        for id in ["id1", "id2"] {
+            s.put_session(id, &s_clone()).await.unwrap();
+        }
+        let (sid1, sid2) = (public_sid("id1"), public_sid("id2"));
+        assert!(s.add_session_client(&sid1, "a", 100, 10).await.unwrap());
+        assert!(s.add_session_client(&sid1, "b", 100, 10).await.unwrap());
+        assert!(s.add_session_client(&sid1, "a", 50, 10).await.unwrap());
+        assert!(s.add_session_client(&sid2, "a", 100, 10).await.unwrap());
+        assert!(!s.add_session_client(&sid2, "a", 100, 100).await.unwrap(), "the session has expired");
+        s.delete_session("id1").await.unwrap();
+        assert!(!s.add_session_client(&sid1, "c", 100, 10).await.unwrap(), "the session has ended");
+        assert!(!s.add_session_client("unknown", "a", 100, 10).await.unwrap());
+        let mut got = s.take_session_clients(&sid1).await.unwrap();
+        got.sort();
+        assert_eq!(got, ["a", "b"], "each client once");
+        assert!(s.take_session_clients(&sid1).await.unwrap().is_empty(), "taken");
+        assert_eq!(s.purge(99, 0).await.unwrap(), 0, "a later login's shorter expiry does not shorten it");
+        assert_eq!(s.purge(100, 0).await.unwrap(), 2, "lapsed with the session (and the session id2)");
+        assert!(s.take_session_clients(&sid2).await.unwrap().is_empty());
+    }
 
     async fn the_store_answers_a_ping(s: &dyn Store) {
         s.ping().await.unwrap();
@@ -647,6 +714,7 @@ mod tests {
             auth_time: 1,
             expires: 100,
             upstream_refresh: None,
+            sid: None,
         }
     }
 
@@ -706,7 +774,7 @@ mod tests {
     }
 
     fn rgrant() -> RefreshGrant {
-        RefreshGrant { provider: "p".into(), client_id: "c".into(), sub: "u".into(), scope: "openid offline_access".into(), claims: serde_json::json!({}), auth_time: 1, resource: None }
+        RefreshGrant { provider: "p".into(), client_id: "c".into(), sub: "u".into(), scope: "openid offline_access".into(), claims: serde_json::json!({}), auth_time: 1, resource: None, sid: None }
     }
 
     async fn a_refresh_token_rotates_once_and_its_reuse_names_the_family(s: &dyn Store) {

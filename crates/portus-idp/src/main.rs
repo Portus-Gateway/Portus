@@ -13,11 +13,15 @@
 //!   replicas can share. `IDP_DB_PATH` is then unused. With it, either
 //!   `IDP_POSTGRES_CA_FILE` (PEM: TLS required, the server's certificate
 //!   verified against it) or `IDP_POSTGRES_PLAINTEXT=true`.
+//! - `IDP_BACKCHANNEL_CA_FILE` (PEM, optional): CA certificates that
+//!   back-channel logout receivers' certificates may chain to, besides the
+//!   public roots.
 //! - `IDP_CONFIG_SECRET` (default `portus-idp-config`) in `IDP_NAMESPACE`:
 //!   the Secret the controller writes; watched. Or `IDP_CONFIG_FILE`: a file
 //!   with the same JSON, re-read every few seconds (local runs and tests).
 
 mod agents;
+mod backchannel;
 mod certs;
 mod cimd;
 mod config;
@@ -112,7 +116,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             workload::Workloads::Off
         }
     };
-    let app = Arc::new(App::new(open_store().await?, upstream::Upstreams::new(http), workloads));
+    let backchannel_ca = match std::env::var("IDP_BACKCHANNEL_CA_FILE").ok().filter(|v| !v.is_empty()) {
+        Some(path) => Some(std::fs::read(&path).map_err(|e| format!("reading the back-channel logout CA file {path}: {e}"))?),
+        None => None,
+    };
+    let backchannel = backchannel::Sender::new(backchannel::http_client(backchannel_ca.as_deref())?);
+    let app = Arc::new(App::new(open_store().await?, upstream::Upstreams::new(http), workloads, backchannel));
 
     match std::env::var("IDP_CONFIG_FILE").ok().filter(|v| !v.is_empty()) {
         Some(path) => {

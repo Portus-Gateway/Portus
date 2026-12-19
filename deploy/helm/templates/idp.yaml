@@ -13,6 +13,7 @@ belongs to (TokenReview) when an Agent logs in.
 {{- $pgPassword := $pg.passwordSecret | default dict }}
 {{- $pgTLS := $pg.tls | default dict }}
 {{- $pgCA := $pgTLS.caSecret | default dict }}
+{{- $bclCA := (.Values.idp.backchannelLogout | default dict).caSecret }}
 {{- if and (gt $replicas 1) (not $pg.url) }}
 {{- fail (printf "idp.replicas is %d, but SQLite has one writer: set idp.storage.postgres.url and idp.storage.postgres.passwordSecret to share state in Postgres, or set idp.replicas to 1" $replicas) }}
 {{- end }}
@@ -201,6 +202,10 @@ spec:
             {{- end }}
             - name: IDP_NAMESPACE
               value: {{ .Release.Namespace }}
+            {{- if $bclCA }}
+            - name: IDP_BACKCHANNEL_CA_FILE
+              value: /etc/portus-idp/backchannel-ca/ca.crt
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -215,29 +220,44 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.idp.resources | nindent 12 }}
-          {{- if not $pg.url }}
+          {{- if or (not $pg.url) $pgCA.name $bclCA }}
           volumeMounts:
+            {{- if not $pg.url }}
             - name: data
               mountPath: /data
-          {{- else if $pgCA.name }}
-          volumeMounts:
+            {{- else if $pgCA.name }}
             - name: postgres-ca
               mountPath: /etc/portus-idp/postgres-ca
               readOnly: true
+            {{- end }}
+            {{- if $bclCA }}
+            - name: backchannel-ca
+              mountPath: /etc/portus-idp/backchannel-ca
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if not $pg.url }}
+      {{- if or (not $pg.url) $pgCA.name $bclCA }}
       volumes:
+        {{- if not $pg.url }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "portus-gateway.idpServiceName" . }}
-      {{- else if $pgCA.name }}
-      volumes:
+        {{- else if $pgCA.name }}
         - name: postgres-ca
           secret:
             secretName: {{ $pgCA.name }}
             items:
               - key: {{ $pgCA.key | default "ca.crt" }}
                 path: ca.crt
+        {{- end }}
+        {{- if $bclCA }}
+        - name: backchannel-ca
+          secret:
+            secretName: {{ $bclCA }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
       {{- end }}
       {{- if gt $replicas 1 }}
       # Replicas on different nodes where the cluster has them, so losing a

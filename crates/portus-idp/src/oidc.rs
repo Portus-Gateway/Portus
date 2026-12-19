@@ -21,7 +21,8 @@
 //! presented again revokes its whole family. With `revalidate` on, each
 //! refresh first asks the upstream (with the upstream's own refresh token,
 //! kept encrypted) whether the user may still log in, and fails closed.
-//! `/revoke` is RFC 7009; `/logout` is OpenID RP-Initiated Logout.
+//! `/revoke` is RFC 7009; `/logout` is OpenID RP-Initiated Logout, and tells
+//! the session's clients by Back-Channel Logout ([`crate::backchannel`]).
 //!
 //! Besides the registered OIDCClients, an issuer may accept clients that
 //! identify themselves by a metadata-document URL ([`crate::cimd`]). They are
@@ -67,11 +68,13 @@ pub struct App {
     pub cimd: crate::cimd::Fetcher,
     /// Who a workload's service-account token belongs to.
     pub workloads: crate::workload::Workloads,
+    /// Logout tokens on their way to clients.
+    pub backchannel: crate::backchannel::Sender,
 }
 
 impl App {
-    pub fn new(store: Box<dyn Store>, upstreams: Upstreams, workloads: crate::workload::Workloads) -> Self {
-        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), workloads }
+    pub fn new(store: Box<dyn Store>, upstreams: Upstreams, workloads: crate::workload::Workloads, backchannel: crate::backchannel::Sender) -> Self {
+        Self { runtime: ArcSwap::from_pointee(Runtime::empty()), store, upstreams, cimd: crate::cimd::Fetcher::new(), workloads, backchannel }
     }
 
     /// A registered client, or one known by its metadata document; None when
@@ -107,6 +110,13 @@ fn b64url(b: &[u8]) -> String {
 pub fn random_token() -> String {
     let bytes: [u8; 32] = rand::random();
     b64url(&bytes)
+}
+
+/// A session's public id: the `sid` claim of its ID tokens and logout
+/// tokens. Derived one way from the session id, which is the browser's
+/// cookie and must stay secret.
+pub fn public_sid(session_id: &str) -> String {
+    b64url(&Sha256::digest(format!("portus-idp/sid/{session_id}").as_bytes()))
 }
 
 /// The PKCE S256 challenge of a verifier.
@@ -336,6 +346,8 @@ pub fn discovery(p: &ProviderRt) -> Response {
         "revocation_endpoint": p.url("/revoke"),
         "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "end_session_endpoint": p.url("/logout"),
+        "backchannel_logout_supported": true,
+        "backchannel_logout_session_supported": true,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", crate::agents::TOKEN_EXCHANGE, crate::agents::JWT_BEARER],
@@ -345,7 +357,7 @@ pub fn discovery(p: &ProviderRt) -> Response {
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none", "tls_client_auth"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": ["openid", "profile", "email", "address", "phone", "groups", "offline_access"],
-        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "at_hash", "azp", "name", "family_name", "given_name", "middle_name", "nickname",
+        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "auth_time", "nonce", "at_hash", "azp", "sid", "name", "family_name", "given_name", "middle_name", "nickname",
             "preferred_username", "profile", "picture", "website", "gender", "birthdate", "zoneinfo", "locale", "updated_at", "email", "email_verified", "address",
             "phone_number", "phone_number_verified", "groups"],
         "claims_parameter_supported": false,
@@ -549,7 +561,7 @@ async fn grant(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, 
         log::info!("{}: sub={} is in none of client {}'s allowedGroups", p.cfg.key, session.sub, req.client_id);
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "access_denied", "you are not in a group allowed to use this application (its OIDCClient's allowedGroups)", &cookies);
     }
-    let Some(meta) = &known.metadata else { return issue_code(app, p, req, session, cookies).await };
+    let Some(meta) = &known.metadata else { return issue_code(app, p, req, session, sid, cookies).await };
     let consented = match app.store.consented(&p.cfg.key, &session.sub, &req.client_id, now()).await {
         Ok(c) => c,
         Err(e) => {
@@ -559,7 +571,7 @@ async fn grant(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, 
     };
     let covered = req.scope.split(' ').filter(|s| !s.is_empty()).all(|s| consented.iter().any(|c| c == s));
     if covered && !req.prompt_consent {
-        return issue_code(app, p, req, session, cookies).await;
+        return issue_code(app, p, req, session, sid, cookies).await;
     }
     if prompt_none {
         return client_error(p, &req.redirect_uri, req.state.as_deref(), "consent_required", "the user has not agreed to this client yet", &cookies);
@@ -640,7 +652,7 @@ async fn consent(app: &App, p: &ProviderRt, body: &str, headers: &HeaderMap) -> 
     }
     METRICS.consents.with_label_values(&["allowed"]).inc();
     log::info!("{}: sub={} allowed client {} scopes {:?}", p.cfg.key, session.sub, req.client_id, req.scope);
-    issue_code(app, p, req, &session, Vec::new()).await
+    issue_code(app, p, req, &session, sid, Vec::new()).await
 }
 
 /// RFC 6749 §3.3 scope tokens, space-separated.
@@ -653,7 +665,7 @@ fn valid_resource(r: &str) -> bool {
     r.len() <= 2048 && reqwest::Url::parse(r).is_ok_and(|u| u.fragment().is_none())
 }
 
-async fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, cookies: Vec<String>) -> Response {
+async fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Session, session_id: &str, cookies: Vec<String>) -> Response {
     let code = random_token();
     let grant = Code {
         provider: p.cfg.key.clone(),
@@ -668,6 +680,7 @@ async fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Sess
         auth_time: session.auth_time,
         expires: now() + CODE_TTL,
         upstream_refresh: session.upstream_refresh.clone(),
+        sid: Some(public_sid(session_id)),
     };
     if let Err(e) = app.store.put_code(&code, &grant).await {
         log::error!("{}: {e}", p.cfg.key);
@@ -718,6 +731,8 @@ struct Mint<'a> {
     audience: &'a str,
     nonce: Option<&'a str>,
     family: Option<&'a str>,
+    /// The browser session's public id, for the ID token.
+    sid: Option<&'a str>,
 }
 
 /// Sign an access token (and an ID token with `openid`), and record the
@@ -753,6 +768,9 @@ async fn mint(app: &App, p: &ProviderRt, m: &Mint<'_>, now: u64) -> R<(Value, St
         }
         if let Some(n) = m.nonce {
             id.insert("nonce".into(), json!(n));
+        }
+        if let Some(sid) = m.sid {
+            id.insert("sid".into(), json!(sid));
         }
         response["id_token"] = json!(jwt::sign(p, "JWT", &Value::Object(id), now)?);
     }
@@ -860,6 +878,15 @@ async fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
     if has_scope(&grant.scope, "offline_access") && family.is_none() {
         log::warn!("{}: no refresh token for client {}: the upstream gave none to revalidate with (ask it for offline_access)", p.cfg.key, client_id);
     }
+    // Recorded before any token exists, and only while the session lives,
+    // so a logout always reaches a client holding tokens from this session.
+    if let Some(sid) = &grant.sid {
+        match app.store.add_session_client(sid, client_id, now + p.cfg.session_ttl_secs, now).await {
+            Ok(true) => {}
+            Ok(false) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", &format!("the browser session {sid} this code was issued in has ended; sign in again")),
+            Err(e) => return server_error(p, &e),
+        }
+    }
     let m = Mint {
         client_id,
         sub: &grant.sub,
@@ -869,6 +896,7 @@ async fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
         audience: &audience,
         nonce: grant.nonce.as_deref(),
         family: family.as_deref(),
+        sid: grant.sid.as_deref(),
     };
     let (mut response, jti) = match mint(app, p, &m, now).await {
         Ok(r) => r,
@@ -884,6 +912,7 @@ async fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
             claims: grant.claims.clone(),
             auth_time: grant.auth_time,
             resource: grant.resource.clone().or_else(|| form.get("resource").cloned()),
+            sid: grant.sid.clone(),
         };
         if let Err(e) = app.store.put_family(family, now + p.cfg.refresh_ttl_secs, grant.upstream_refresh.as_deref(), &token, &rg).await {
             return server_error(p, &e);
@@ -987,7 +1016,7 @@ async fn refresh_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>
         Ok(false) => return end_family(app, p, &family, "reused", "the refresh token was already used").await,
         Err(e) => return server_error(p, &e),
     }
-    let m = Mint { client_id, sub: &grant.sub, scope: &scope, claims: &grant.claims, auth_time: grant.auth_time, audience: &audience, nonce: None, family: Some(&family) };
+    let m = Mint { client_id, sub: &grant.sub, scope: &scope, claims: &grant.claims, auth_time: grant.auth_time, audience: &audience, nonce: None, family: Some(&family), sid: grant.sid.as_deref() };
     let (mut response, _) = match mint(app, p, &m, now).await {
         Ok(r) => r,
         Err(e) => return server_error(p, &e),
@@ -1104,12 +1133,24 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
     };
     let mut upstream_hint = None;
     if let Some(sid) = cookie(headers, &session_cookie_name(p)) {
-        if let Ok(Some(s)) = app.store.session(sid, &p.cfg.key, now()).await {
+        let session = match app.store.session(sid, &p.cfg.key, now()).await {
+            Ok(s) => s,
+            Err(e) => {
+                // Who to tell cannot be known; the cookie is still cleared.
+                METRICS.backchannel_logouts.with_label_values(&["failed"]).inc();
+                log::error!("{}: logout: the session could not be read, so no back-channel logout is sent: {e}", p.cfg.key);
+                None
+            }
+        };
+        if let Some(s) = &session {
             log::info!("{}: logout sub={}", p.cfg.key, s.sub);
             upstream_hint = s.upstream_logout.as_deref().and_then(|h| p.open(h));
         }
         if let Err(e) = app.store.delete_session(sid).await {
             log::error!("{}: {e}", p.cfg.key);
+        }
+        if let Some(s) = &session {
+            crate::backchannel::notify(app, p, &s.sub, &public_sid(sid)).await;
         }
     }
     let mut cookies = vec![set_cookie(p, &session_cookie_name(p), "", 0)];
@@ -1418,6 +1459,7 @@ mod tests {
                 require_pkce: true,
                 post_logout_redirect_uris: Vec::new(),
                 exchange_agents: Vec::new(),
+                backchannel_logout_uri: None,
             });
             edit(&mut p);
             let workloads = crate::workload::Workloads::Fixed(
@@ -1426,7 +1468,7 @@ mod tests {
                     .map(|(t, sa)| (t.to_string(), crate::workload::Workload { id: sa.into(), pod: Some(format!("{t}-pod")), client_cert: None }))
                     .collect(),
             );
-            let mut app = App::new(store, Upstreams::new(portus_types::jwks::client()), workloads);
+            let mut app = App::new(store, Upstreams::new(portus_types::jwks::client()), workloads, backchannel());
             app.cimd = crate::cimd::Fetcher::allowing_private();
             let app = Arc::new(app);
             app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
@@ -1436,7 +1478,7 @@ mod tests {
 
         /// Another replica: same configuration and upstream, its own store.
         fn replica(&self, store: Box<dyn Store>) -> Self {
-            let app = Arc::new(App::new(store, Upstreams::new(portus_types::jwks::client()), crate::workload::Workloads::Off));
+            let app = Arc::new(App::new(store, Upstreams::new(portus_types::jwks::client()), crate::workload::Workloads::Off, backchannel()));
             app.runtime.store(self.app.runtime.load_full());
             let router = Router::new().fallback(handle).with_state(app.clone());
             Self { app, router, upstream: self.upstream.clone(), ctl: self.ctl.clone() }
@@ -2139,6 +2181,127 @@ mod tests {
         let (status, headers, body) = h.get("/logout", &session).await;
         assert_eq!((status, body.contains("logged out")), (StatusCode::OK, true));
         assert!(!cookies(&headers).contains("pidp-logout-"));
+    }
+
+    fn backchannel() -> crate::backchannel::Sender {
+        crate::backchannel::Sender::new(crate::backchannel::http_client(None).unwrap())
+    }
+
+    /// An application's back-channel logout endpoint: the path and the
+    /// `logout_token` of every POST it gets.
+    async fn logout_receiver() -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let g = got.clone();
+        let router = Router::new().fallback(move |uri: Uri, body: String| {
+            let g = g.clone();
+            async move {
+                let form = params(&body).unwrap();
+                g.lock().unwrap().push((uri.path().to_string(), form["logout_token"].clone()));
+                StatusCode::OK
+            }
+        });
+        tokio::spawn(axum::serve(listener, router).into_future());
+        (base, got)
+    }
+
+    /// R-5, R-6: one browser session signs in to two clients; only the one
+    /// with a back-channel URI gets a logout token, within 5 s, carrying the
+    /// ID token's `sid`, which is not the session cookie.
+    #[tokio::test]
+    async fn a_logout_posts_a_logout_token_to_each_client_of_the_session_with_a_backchannel_uri() {
+        let (receiver, received) = logout_receiver().await;
+        let h = Harness::new(|p| {
+            p.clients[0].backchannel_logout_uri = Some(format!("{receiver}/notes/bcl"));
+            p.clients.push(Client { client_id: "wiki.wiki".into(), secret_sha256: Some(sha256_hex("s3cret")), redirect_uris: vec![REDIRECT.into()], ..Default::default() });
+        })
+        .await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (_, notes) = exchange(&h, &query_of(&back)["code"], "").await;
+        let (_, headers, _) = h.get(&authorize_path("").replace("notes.notes", "wiki.wiki"), &session).await;
+        let code = query_of(&location(&headers))["code"].clone();
+        let basic = base64::engine::general_purpose::STANDARD.encode("wiki.wiki:s3cret");
+        let body = format!("grant_type=authorization_code&code={code}&redirect_uri={}", form_encode(REDIRECT));
+        let (status, _, wiki) = h.send(Method::POST, "/token", &[("authorization", format!("Basic {basic}"))], &body).await;
+        assert_eq!(status, StatusCode::OK, "{wiki}");
+        let wiki: Value = serde_json::from_str(&wiki).unwrap();
+
+        let p = h.app.runtime.load().providers[0].clone();
+        let id = jwt::verify(&p, notes["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let wiki_id = jwt::verify(&p, wiki["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let sid = id["sid"].as_str().expect("the ID token carries sid").to_string();
+        assert_eq!(wiki_id["sid"], json!(sid), "one browser session, one sid");
+        let cookie = session.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap();
+        assert!(!sid.contains(cookie) && !cookie.contains(&sid), "sid is public; the cookie is the session's secret");
+
+        let ok = || METRICS.backchannel_logouts.with_label_values(&["ok"]).get();
+        let before = ok();
+        let (status, _, _) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!received.lock().unwrap().is_empty(), "delivered within 5 s");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let received = received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1, "one token, to the client with a URI: {received:?}");
+        assert_eq!(received[0].0, "/notes/bcl");
+        let token = &received[0].1;
+        assert!(!token.contains(cookie));
+        let claims = jwt::verify(&p, token, "logout+jwt").expect("signed by the issuer, typ logout+jwt");
+        assert_eq!((claims["aud"].as_str(), claims["sub"].as_str(), claims["sid"].as_str()), (Some("notes.notes"), Some("alice"), Some(sid.as_str())));
+        assert_eq!(claims["events"], json!({ "http://schemas.openid.net/event/backchannel-logout": {} }));
+        assert!(claims["iat"].is_u64() && claims["jti"].is_string() && claims.get("nonce").is_none(), "{claims}");
+        assert!(ok() > before, "counted");
+
+        let (_, headers, _) = h.get(&authorize_path("&prompt=none"), &session).await;
+        assert_eq!(query_of(&location(&headers))["error"], "login_required");
+    }
+
+    fn session_id(cookies: &str) -> &str {
+        cookies.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap()
+    }
+
+    /// A code issued before the logout and exchanged after it would give the
+    /// client tokens for a session nobody will tell it has ended.
+    #[tokio::test]
+    async fn a_code_from_a_session_that_has_ended_is_refused() {
+        let h = Harness::new(|_| {}).await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (status, _, _) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, err) = exchange(&h, &query_of(&back)["code"], "").await;
+        let sid = public_sid(session_id(&session));
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{err}");
+        assert!(err["error_description"].as_str().unwrap().contains(&sid), "{err}");
+        assert!(h.app.store.take_session_clients(&sid).await.unwrap().is_empty(), "no client recorded on the ended session");
+    }
+
+    /// D-12: the login goes through one replica, the logout through another
+    /// (one SQLite file shared, as Postgres is), and the client is told.
+    #[tokio::test]
+    async fn a_logout_on_another_replica_reaches_the_clients_of_the_session() {
+        let (receiver, received) = logout_receiver().await;
+        let db = std::env::temp_dir().join(format!("portus-idp-d12-{}.db", random_token()));
+        let a = Harness::with_store(Box::new(crate::store::Sqlite::open(&db).unwrap()), |p| p.clients[0].backchannel_logout_uri = Some(format!("{receiver}/bcl"))).await;
+        let b = a.replica(Box::new(crate::store::Sqlite::open(&db).unwrap()));
+        let (back, session) = login(&a, &authorize_path(""), alice()).await;
+        let (status, _) = exchange(&a, &query_of(&back)["code"], "").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = b.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let got = received.lock().unwrap().clone();
+        let _ = std::fs::remove_file(&db);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let p = a.app.runtime.load().providers[0].clone();
+        let claims = jwt::verify(&p, &got[0].1, "logout+jwt").unwrap();
+        assert_eq!(claims["sid"], json!(public_sid(session_id(&session))));
     }
 
     // ---- Clients known by their metadata documents ----
