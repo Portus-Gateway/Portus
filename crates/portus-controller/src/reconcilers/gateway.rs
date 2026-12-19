@@ -554,402 +554,30 @@ fn evaluate_gateway(
         })
         .collect();
 
-    let conflicts = detect_listener_conflicts(&listener_tuples);
-    let protocol_conflicts = detect_protocol_conflicts(&listener_tuples);
-
-    // Programmed means a data plane serving this Gateway is actually running
-    // its current compiled config: data planes report every applied config (by
-    // content fingerprint) over ReportApplied, and the store compares against
-    // the latest compile of this Gateway's slice (or the global config for a
-    // shared data plane).
-    let is_programmed = store.is_programmed_for(&NamespacedName {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-    });
+    let facts = GatewayFacts {
+        namespace,
+        generation,
+        gateway_class_name,
+        gc_accepted,
+        gateway_tls,
+        conflicts: detect_listener_conflicts(&listener_tuples),
+        protocol_conflicts: detect_protocol_conflicts(&listener_tuples),
+        // Programmed means a data plane serving this Gateway is actually running
+        // its current compiled config: data planes report every applied config (by
+        // content fingerprint) over ReportApplied, and the store compares against
+        // the latest compile of this Gateway's slice (or the global config for a
+        // shared data plane).
+        is_programmed: store.is_programmed_for(&NamespacedName {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        }),
+    };
 
     let mut listener_states = Vec::new();
     let mut per_listener_conditions = Vec::new();
-
     for l in listeners {
-        let mut accepted = true;
-        let mut resolved_refs = true;
-        let mut resolved_refs_reason = "ResolvedRefs";
-        let mut resolved_refs_message = "All references resolved";
-        let protocol_conflicted = protocol_conflicts.contains(&l.name);
-        let conflicted = protocol_conflicted || *conflicts.get(&l.name).unwrap_or(&false);
-        let mut tls_cert_refs: Vec<(String, String)> = Vec::new();
-
-        let mut conditions = Vec::new();
-        // Listener filters (GEP-5224): what Portus cannot run rejects the
-        // listener; an unresolved reference fails ResolvedRefs (and the
-        // filter fails closed in the data plane).
-        let filter_resolution = crate::reconcilers::listener_filters::resolve(store, namespace, l);
-
-        if !gc_accepted {
-            // GatewayClass not accepted -- reject all listeners
-            accepted = false;
-            conditions.push(status::build_condition(
-                "Accepted",
-                false,
-                "InvalidGatewayClass",
-                &format!(
-                    "GatewayClass '{}' is not accepted by this controller",
-                    gateway_class_name
-                ),
-                generation,
-            ));
-        } else {
-            // Protocol check
-            match l.protocol.as_str() {
-                "HTTP" | "HTTPS" | "TLS" | "TCP" | "UDP" => {}
-                _ => {
-                    accepted = false;
-                    conditions.push(status::build_condition(
-                        "Accepted",
-                        false,
-                        "UnsupportedProtocol",
-                        &format!("Protocol '{}' is not supported", l.protocol),
-                        generation,
-                    ));
-                }
-            }
-
-            if accepted && super::provisioner::is_reserved_port(l.port) {
-                accepted = false;
-                conditions.push(status::build_condition(
-                    "Accepted",
-                    false,
-                    "PortUnavailable",
-                    &format!("Port {} is reserved for the dataplane's health and metrics servers; use another port", l.port),
-                    generation,
-                ));
-            }
-
-            if accepted && protocol_conflicted {
-                accepted = false;
-                conditions.push(status::build_condition(
-                    "Accepted",
-                    false,
-                    "ProtocolConflict",
-                    &format!("Port {} has a TCP listener and an HTTP, HTTPS or TLS listener; none of them is accepted", l.port),
-                    generation,
-                ));
-            }
-
-            if accepted && let Some((reason, message)) = &filter_resolution.rejected {
-                accepted = false;
-                conditions.push(status::build_condition("Accepted", false, reason, message, generation));
-            }
-
-            if accepted {
-                conditions.push(status::build_condition(
-                    "Accepted",
-                    true,
-                    "Accepted",
-                    "Listener accepted",
-                    generation,
-                ));
-            }
-        }
-
-        // Determine supported route kinds for this listener based on protocol.
-        // If the listener was rejected (e.g., unsupported TLS mode), report empty kinds.
-        let default_kinds: Vec<(&str, &str)> = if !accepted {
-            vec![]
-        } else {
-            match l.protocol.as_str() {
-            "HTTP" => vec![
-                ("gateway.networking.k8s.io", "HTTPRoute"),
-                ("gateway.networking.k8s.io", "GRPCRoute"),
-            ],
-            "HTTPS" => vec![
-                ("gateway.networking.k8s.io", "HTTPRoute"),
-                ("gateway.networking.k8s.io", "GRPCRoute"),
-            ],
-            "TLS" => vec![("gateway.networking.k8s.io", "TLSRoute")],
-            "TCP" => vec![("gateway.networking.k8s.io", "TCPRoute")],
-            "UDP" => vec![("gateway.networking.k8s.io", "UDPRoute")],
-            _ => vec![],
-        }
-        };
-
-        // If allowedRoutes.kinds is specified, filter to only supported kinds
-        let supported_kinds: Vec<(String, String)> = if let Some(ref ar) = l.allowed_routes {
-            if !ar.kinds.is_empty() {
-                let mut valid = Vec::new();
-                let mut has_invalid = false;
-                for rgk in &ar.kinds {
-                    let group = rgk.group.as_deref().unwrap_or("gateway.networking.k8s.io");
-                    let kind = rgk.kind.as_str();
-                    if default_kinds.iter().any(|(g, k)| *g == group && *k == kind) {
-                        valid.push((group.to_string(), kind.to_string()));
-                    } else {
-                        has_invalid = true;
-                    }
-                }
-                if has_invalid && valid.is_empty() {
-                    // All specified kinds are invalid
-                    resolved_refs = false;
-                    resolved_refs_reason = "InvalidRouteKinds";
-                    resolved_refs_message = "None of the specified route kinds are supported for this listener protocol";
-                } else if has_invalid {
-                    resolved_refs = false;
-                    resolved_refs_reason = "InvalidRouteKinds";
-                    resolved_refs_message = "Some specified route kinds are not supported for this listener protocol";
-                }
-                valid
-            } else {
-                default_kinds.iter().map(|(g, k)| (g.to_string(), k.to_string())).collect()
-            }
-        } else {
-            default_kinds.iter().map(|(g, k)| (g.to_string(), k.to_string())).collect()
-        };
-
-        // Validate certificateRefs for HTTPS/TLS listeners
-        if resolved_refs && matches!(l.protocol.as_str(), "HTTPS" | "TLS") {
-            if let Some(ref tls_config) = l.tls {
-                let mode = tls_config.mode.as_deref().unwrap_or("Terminate");
-                if mode == "Terminate" {
-                    if tls_config.certificate_refs.is_empty() {
-                        resolved_refs = false;
-                        resolved_refs_reason = "InvalidCertificateRef";
-                        resolved_refs_message = "No certificateRefs specified for Terminate mode listener";
-                    } else {
-                        for cert_ref in &tls_config.certificate_refs {
-                            let group = cert_ref.group.as_deref().unwrap_or("");
-                            let kind = cert_ref.kind.as_deref().unwrap_or("Secret");
-                            // Only core group Secrets are supported
-                            if !group.is_empty() || kind != "Secret" {
-                                resolved_refs = false;
-                                resolved_refs_reason = "InvalidCertificateRef";
-                                resolved_refs_message = "CertificateRef must reference a core Secret";
-                                break;
-                            }
-                            // Check cross-namespace reference permission
-                            let cert_ns = cert_ref.namespace.as_deref().unwrap_or(namespace);
-                            if cert_ns != namespace {
-                                // Cross-namespace ref requires a ReferenceGrant in the target namespace
-                                let has_grant = store.reference_grants.iter().any(|entry| {
-                                    let rg = entry.value();
-                                    rg.namespace == cert_ns
-                                        && rg.from.iter().any(|f| {
-                                            f.group == "gateway.networking.k8s.io"
-                                                && f.kind == "Gateway"
-                                                && f.namespace == namespace
-                                        })
-                                        && rg.to.iter().any(|t| {
-                                            t.group.is_empty()
-                                                && t.kind == "Secret"
-                                                && t.name.as_deref().is_none_or(|n| n == cert_ref.name)
-                                        })
-                                });
-                                if !has_grant {
-                                    resolved_refs = false;
-                                    resolved_refs_reason = "RefNotPermitted";
-                                    resolved_refs_message = "Cross-namespace certificate reference not permitted by ReferenceGrant";
-                                    break;
-                                }
-                            }
-                            // Check if the secret exists in the store
-                            let secret_key = NamespacedName {
-                                namespace: cert_ns.to_string(),
-                                name: cert_ref.name.clone(),
-                            };
-                            let Some(secret_data) = store.secrets.get(&secret_key) else {
-                                resolved_refs = false;
-                                resolved_refs_reason = "InvalidCertificateRef";
-                                resolved_refs_message = "Referenced Secret not found";
-                                break;
-                            };
-                            // Validate that the PEM data in the Secret is well-formed
-                            let cert_pem = secret_data.data.get("tls.crt").map(|v| v.as_str()).unwrap_or("");
-                            let key_pem = secret_data.data.get("tls.key").map(|v| v.as_str()).unwrap_or("");
-                            let cert_valid = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-                                .next()
-                                .is_some_and(|r| r.is_ok());
-                            let key_valid = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).is_ok();
-                            if !cert_valid || !key_valid {
-                                resolved_refs = false;
-                                resolved_refs_reason = "InvalidCertificateRef";
-                                resolved_refs_message = "Referenced Secret contains malformed TLS certificate or key data";
-                                break;
-                            }
-                            tls_cert_refs.push((cert_ns.to_string(), cert_ref.name.clone()));
-                        }
-                    }
-                }
-            } else {
-                // HTTPS/TLS listener without TLS config
-                resolved_refs = false;
-                resolved_refs_reason = "InvalidCertificateRef";
-                resolved_refs_message = "HTTPS/TLS listener requires TLS configuration";
-            }
-        }
-
-        // Frontend client certificate validation (spec.tls.frontend) applies to
-        // HTTPS listeners: a per-port override or the default. An unusable CA
-        // reference fails ResolvedRefs; no usable CA at all also rejects the
-        // listener with NoValidCACertificate.
-        let mut client_validation_message = String::new();
-        if resolved_refs && l.protocol == "HTTPS" {
-            match gateway_tls.frontend_validation_for_port(l.port) {
-                Some(ClientValidationOutcome::Invalid { reason, message }) => {
-                    resolved_refs = false;
-                    resolved_refs_reason = reason.as_str();
-                    client_validation_message = message.clone();
-                    accepted = false;
-                    if let Some(c) = conditions.iter_mut().find(|c| c.type_ == "Accepted") {
-                        *c = status::build_condition(
-                            "Accepted",
-                            false,
-                            "NoValidCACertificate",
-                            "No valid CA certificate for frontend client certificate validation",
-                            generation,
-                        );
-                    }
-                }
-                Some(ClientValidationOutcome::Valid(v)) => {
-                    if let Some((reason, message)) = v.ref_error.as_ref() {
-                        resolved_refs = false;
-                        resolved_refs_reason = reason.as_str();
-                        client_validation_message = message.clone();
-                    }
-                }
-                None => {}
-            }
-        }
-        if !client_validation_message.is_empty() {
-            resolved_refs_message = client_validation_message.as_str();
-        }
-        if resolved_refs && let Some((reason, message)) = &filter_resolution.unresolved {
-            resolved_refs = false;
-            resolved_refs_reason = reason;
-            resolved_refs_message = message.as_str();
-        }
-
-        // A data plane running this Gateway's current config serves every
-        // accepted listener with resolved refs; a refused one is never served.
-        let programmed = accepted && is_programmed && resolved_refs;
-        if !accepted {
-            // The refusal's own reason and message, as on ListenerSet
-            // listeners (conformance's listenerset-*-conflict tests check it there).
-            let refusal = conditions.iter().find(|c| c.type_ == "Accepted");
-            conditions.push(status::build_condition(
-                "Programmed",
-                false,
-                refusal.map_or("Invalid", |c| c.reason.as_str()),
-                refusal.map_or("Listener is not accepted, so it is not served", |c| c.message.as_str()),
-                generation,
-            ));
-        } else if programmed {
-            conditions.push(status::build_condition(
-                "Programmed",
-                true,
-                "Programmed",
-                "Configuration compiled and available to data plane",
-                generation,
-            ));
-        } else {
-            conditions.push(status::build_condition(
-                "Programmed",
-                false,
-                "Pending",
-                "Waiting for initial configuration compilation",
-                generation,
-            ));
-        }
-
-        // Conflict condition
-        if protocol_conflicted {
-            conditions.push(status::build_condition(
-                "Conflicted",
-                true,
-                "ProtocolConflict",
-                "A TCP listener shares this port with an HTTP, HTTPS or TLS listener",
-                generation,
-            ));
-        } else if conflicted {
-            conditions.push(status::build_condition(
-                "Conflicted",
-                true,
-                "HostnameConflict",
-                "Listener hostname conflicts with another listener on the same port and protocol",
-                generation,
-            ));
-        } else {
-            conditions.push(status::build_condition(
-                "Conflicted",
-                false,
-                "NoConflicts",
-                "No conflicts detected",
-                generation,
-            ));
-        }
-
-        // ResolvedRefs condition
-        conditions.push(status::build_condition(
-            "ResolvedRefs",
-            resolved_refs,
-            resolved_refs_reason,
-            resolved_refs_message,
-            generation,
-        ));
-
-        // AllowedRoutes defaults. The selector (for `Selector` mode) and the
-        // kinds the listener supports are kept so route binding checks both.
-        let allowed_routes = l
-            .allowed_routes
-            .as_ref()
-            .map(|ar| {
-                let namespaces_from = ar
-                    .namespaces
-                    .as_ref()
-                    .and_then(|ns| ns.from.clone())
-                    .unwrap_or_else(|| "Same".to_string());
-                let namespace_selector = ar
-                    .namespaces
-                    .as_ref()
-                    .and_then(|ns| ns.selector.clone());
-                let kinds = (!ar.kinds.is_empty()).then(|| supported_kinds.iter().map(|(_, k)| k.clone()).collect());
-                AllowedRoutesState {
-                    namespaces_from,
-                    namespace_selector,
-                    kinds,
-                }
-            })
-            .unwrap_or(AllowedRoutesState {
-                namespaces_from: "Same".to_string(),
-                namespace_selector: None,
-                kinds: None,
-            });
-
-        // Extract TLS mode for TLS protocol listeners
-        let tls_mode = if l.protocol == "TLS" {
-            Some(
-                l.tls
-                    .as_ref()
-                    .and_then(|t| t.mode.as_deref())
-                    .unwrap_or("Terminate") // Gateway API default is Terminate
-                    .to_string(),
-            )
-        } else {
-            None
-        };
-
-        listener_states.push(ListenerState {
-            name: l.name.clone(),
-            port: l.port,
-            protocol: l.protocol.clone(),
-            hostname: l.hostname.clone(),
-            accepted,
-            conflicted,
-            resolved_refs,
-            allowed_routes,
-            tls_cert_refs,
-            tls_mode,
-            filters: filter_resolution.filters,
-        });
-
+        let (state, conditions, supported_kinds) = evaluate_listener(l, &facts, store);
+        listener_states.push(state);
         per_listener_conditions.push((l.name.clone(), conditions, supported_kinds));
     }
 
@@ -963,6 +591,424 @@ fn evaluate_gateway(
     };
 
     (gateway_state, per_listener_conditions, gc_accepted)
+}
+
+/// A listener's `ResolvedRefs=False` (reason, message).
+type RefsError = (&'static str, &'static str);
+
+/// What every listener of one Gateway is evaluated against.
+struct GatewayFacts<'a> {
+    namespace: &'a str,
+    generation: i64,
+    gateway_class_name: &'a str,
+    gc_accepted: bool,
+    gateway_tls: &'a GatewayTlsState,
+    /// Listener name → whether its hostname conflicts on its port.
+    conflicts: HashMap<String, bool>,
+    /// Listeners sharing a port with one of another protocol family.
+    protocol_conflicts: HashSet<String>,
+    /// A data plane runs this Gateway's current config.
+    is_programmed: bool,
+}
+
+/// One listener's state, its status conditions and the route kinds it
+/// supports.
+fn evaluate_listener(
+    l: &crate::gateway_types::Listener,
+    facts: &GatewayFacts<'_>,
+    store: &ConfigStore,
+) -> (ListenerState, Vec<Condition>, Vec<(String, String)>) {
+    let generation = facts.generation;
+    let protocol_conflicted = facts.protocol_conflicts.contains(&l.name);
+    let conflicted = protocol_conflicted || *facts.conflicts.get(&l.name).unwrap_or(&false);
+    // Listener filters (GEP-5224): what Portus cannot run rejects the
+    // listener; an unresolved reference fails ResolvedRefs (and the
+    // filter fails closed in the data plane).
+    let filter_resolution = crate::reconcilers::listener_filters::resolve(store, facts.namespace, l);
+    let (mut accepted, mut conditions) = listener_acceptance(l, facts, protocol_conflicted, &filter_resolution);
+
+    let mut resolved_refs = true;
+    let mut resolved_refs_reason = "ResolvedRefs";
+    let mut resolved_refs_message = "All references resolved";
+    let (supported_kinds, kinds_error) = supported_route_kinds(l, accepted);
+    if let Some((reason, message)) = kinds_error {
+        resolved_refs = false;
+        resolved_refs_reason = reason;
+        resolved_refs_message = message;
+    }
+
+    // Validate certificateRefs for HTTPS/TLS listeners
+    let mut tls_cert_refs: Vec<(String, String)> = Vec::new();
+    if resolved_refs && matches!(l.protocol.as_str(), "HTTPS" | "TLS") {
+        let (refs, error) = certificate_refs(l, facts.namespace, store);
+        tls_cert_refs = refs;
+        if let Some((reason, message)) = error {
+            resolved_refs = false;
+            resolved_refs_reason = reason;
+            resolved_refs_message = message;
+        }
+    }
+
+    // Frontend client certificate validation (spec.tls.frontend) applies to
+    // HTTPS listeners: a per-port override or the default. An unusable CA
+    // reference fails ResolvedRefs; no usable CA at all also rejects the
+    // listener with NoValidCACertificate.
+    let mut client_validation_message = String::new();
+    if resolved_refs && l.protocol == "HTTPS" {
+        match facts.gateway_tls.frontend_validation_for_port(l.port) {
+            Some(ClientValidationOutcome::Invalid { reason, message }) => {
+                resolved_refs = false;
+                resolved_refs_reason = reason.as_str();
+                client_validation_message = message.clone();
+                accepted = false;
+                if let Some(c) = conditions.iter_mut().find(|c| c.type_ == "Accepted") {
+                    *c = status::build_condition(
+                        "Accepted",
+                        false,
+                        "NoValidCACertificate",
+                        "No valid CA certificate for frontend client certificate validation",
+                        generation,
+                    );
+                }
+            }
+            Some(ClientValidationOutcome::Valid(v)) => {
+                if let Some((reason, message)) = v.ref_error.as_ref() {
+                    resolved_refs = false;
+                    resolved_refs_reason = reason.as_str();
+                    client_validation_message = message.clone();
+                }
+            }
+            None => {}
+        }
+    }
+    if !client_validation_message.is_empty() {
+        resolved_refs_message = client_validation_message.as_str();
+    }
+    if resolved_refs && let Some((reason, message)) = &filter_resolution.unresolved {
+        resolved_refs = false;
+        resolved_refs_reason = reason;
+        resolved_refs_message = message.as_str();
+    }
+
+    // A data plane running this Gateway's current config serves every
+    // accepted listener with resolved refs; a refused one is never served.
+    let programmed = accepted && facts.is_programmed && resolved_refs;
+    push_programmed(&mut conditions, accepted, programmed, generation);
+    push_conflicted(&mut conditions, protocol_conflicted, conflicted, generation);
+    conditions.push(status::build_condition(
+        "ResolvedRefs",
+        resolved_refs,
+        resolved_refs_reason,
+        resolved_refs_message,
+        generation,
+    ));
+
+    // Extract TLS mode for TLS protocol listeners
+    let tls_mode = if l.protocol == "TLS" {
+        Some(
+            l.tls
+                .as_ref()
+                .and_then(|t| t.mode.as_deref())
+                .unwrap_or("Terminate") // Gateway API default is Terminate
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let state = ListenerState {
+        name: l.name.clone(),
+        port: l.port,
+        protocol: l.protocol.clone(),
+        hostname: l.hostname.clone(),
+        accepted,
+        conflicted,
+        resolved_refs,
+        allowed_routes: allowed_routes_state(l, &supported_kinds),
+        tls_cert_refs,
+        tls_mode,
+        filters: filter_resolution.filters,
+    };
+    (state, conditions, supported_kinds)
+}
+
+/// Whether the listener is accepted, with its `Accepted` condition (or
+/// none, as for a listener rejected only later for its frontend CA).
+fn listener_acceptance(
+    l: &crate::gateway_types::Listener,
+    facts: &GatewayFacts<'_>,
+    protocol_conflicted: bool,
+    filter_resolution: &crate::reconcilers::listener_filters::Resolution,
+) -> (bool, Vec<Condition>) {
+    let generation = facts.generation;
+    let mut accepted = true;
+    let mut conditions = Vec::new();
+    if !facts.gc_accepted {
+        // GatewayClass not accepted -- reject all listeners
+        accepted = false;
+        conditions.push(status::build_condition(
+            "Accepted",
+            false,
+            "InvalidGatewayClass",
+            &format!(
+                "GatewayClass '{}' is not accepted by this controller",
+                facts.gateway_class_name
+            ),
+            generation,
+        ));
+        return (accepted, conditions);
+    }
+    // Protocol check
+    match l.protocol.as_str() {
+        "HTTP" | "HTTPS" | "TLS" | "TCP" | "UDP" => {}
+        _ => {
+            accepted = false;
+            conditions.push(status::build_condition(
+                "Accepted",
+                false,
+                "UnsupportedProtocol",
+                &format!("Protocol '{}' is not supported", l.protocol),
+                generation,
+            ));
+        }
+    }
+
+    if accepted && super::provisioner::is_reserved_port(l.port) {
+        accepted = false;
+        conditions.push(status::build_condition(
+            "Accepted",
+            false,
+            "PortUnavailable",
+            &format!("Port {} is reserved for the dataplane's health and metrics servers; use another port", l.port),
+            generation,
+        ));
+    }
+
+    if accepted && protocol_conflicted {
+        accepted = false;
+        conditions.push(status::build_condition(
+            "Accepted",
+            false,
+            "ProtocolConflict",
+            &format!("Port {} has a TCP listener and an HTTP, HTTPS or TLS listener; none of them is accepted", l.port),
+            generation,
+        ));
+    }
+
+    if accepted && let Some((reason, message)) = &filter_resolution.rejected {
+        accepted = false;
+        conditions.push(status::build_condition("Accepted", false, reason, message, generation));
+    }
+
+    if accepted {
+        conditions.push(status::build_condition(
+            "Accepted",
+            true,
+            "Accepted",
+            "Listener accepted",
+            generation,
+        ));
+    }
+    (accepted, conditions)
+}
+
+/// The route kinds the listener supports: its protocol's, narrowed to its
+/// `allowedRoutes.kinds` when set, with the ResolvedRefs failure when some
+/// of those are not supported. A rejected listener supports none.
+fn supported_route_kinds(
+    l: &crate::gateway_types::Listener,
+    accepted: bool,
+) -> (Vec<(String, String)>, Option<RefsError>) {
+    let default_kinds: Vec<(&str, &str)> = if !accepted {
+        vec![]
+    } else {
+        match l.protocol.as_str() {
+            "HTTP" => vec![
+                ("gateway.networking.k8s.io", "HTTPRoute"),
+                ("gateway.networking.k8s.io", "GRPCRoute"),
+            ],
+            "HTTPS" => vec![
+                ("gateway.networking.k8s.io", "HTTPRoute"),
+                ("gateway.networking.k8s.io", "GRPCRoute"),
+            ],
+            "TLS" => vec![("gateway.networking.k8s.io", "TLSRoute")],
+            "TCP" => vec![("gateway.networking.k8s.io", "TCPRoute")],
+            "UDP" => vec![("gateway.networking.k8s.io", "UDPRoute")],
+            _ => vec![],
+        }
+    };
+    let all = || default_kinds.iter().map(|(g, k)| (g.to_string(), k.to_string())).collect();
+
+    // If allowedRoutes.kinds is specified, filter to only supported kinds
+    let Some(ar) = l.allowed_routes.as_ref().filter(|ar| !ar.kinds.is_empty()) else {
+        return (all(), None);
+    };
+    let mut valid = Vec::new();
+    let mut has_invalid = false;
+    for rgk in &ar.kinds {
+        let group = rgk.group.as_deref().unwrap_or("gateway.networking.k8s.io");
+        let kind = rgk.kind.as_str();
+        if default_kinds.iter().any(|(g, k)| *g == group && *k == kind) {
+            valid.push((group.to_string(), kind.to_string()));
+        } else {
+            has_invalid = true;
+        }
+    }
+    let error = if has_invalid && valid.is_empty() {
+        // All specified kinds are invalid
+        Some(("InvalidRouteKinds", "None of the specified route kinds are supported for this listener protocol"))
+    } else if has_invalid {
+        Some(("InvalidRouteKinds", "Some specified route kinds are not supported for this listener protocol"))
+    } else {
+        None
+    };
+    (valid, error)
+}
+
+/// The certificateRefs of an HTTPS or TLS Terminate listener that resolve
+/// to well-formed TLS Secrets it may read, in order up to the first that
+/// does not, with that one's ResolvedRefs (reason, message).
+fn certificate_refs(
+    l: &crate::gateway_types::Listener,
+    namespace: &str,
+    store: &ConfigStore,
+) -> (Vec<(String, String)>, Option<RefsError>) {
+    let mut tls_cert_refs = Vec::new();
+    let Some(ref tls_config) = l.tls else {
+        // HTTPS/TLS listener without TLS config
+        return (tls_cert_refs, Some(("InvalidCertificateRef", "HTTPS/TLS listener requires TLS configuration")));
+    };
+    let mode = tls_config.mode.as_deref().unwrap_or("Terminate");
+    if mode != "Terminate" {
+        return (tls_cert_refs, None);
+    }
+    if tls_config.certificate_refs.is_empty() {
+        return (tls_cert_refs, Some(("InvalidCertificateRef", "No certificateRefs specified for Terminate mode listener")));
+    }
+    for cert_ref in &tls_config.certificate_refs {
+        let group = cert_ref.group.as_deref().unwrap_or("");
+        let kind = cert_ref.kind.as_deref().unwrap_or("Secret");
+        // Only core group Secrets are supported
+        if !group.is_empty() || kind != "Secret" {
+            return (tls_cert_refs, Some(("InvalidCertificateRef", "CertificateRef must reference a core Secret")));
+        }
+        // Check cross-namespace reference permission
+        let cert_ns = cert_ref.namespace.as_deref().unwrap_or(namespace);
+        if cert_ns != namespace {
+            // Cross-namespace ref requires a ReferenceGrant in the target namespace
+            let has_grant = store.reference_grants.iter().any(|entry| {
+                let rg = entry.value();
+                rg.namespace == cert_ns
+                    && rg.from.iter().any(|f| {
+                        f.group == "gateway.networking.k8s.io"
+                            && f.kind == "Gateway"
+                            && f.namespace == namespace
+                    })
+                    && rg.to.iter().any(|t| {
+                        t.group.is_empty()
+                            && t.kind == "Secret"
+                            && t.name.as_deref().is_none_or(|n| n == cert_ref.name)
+                    })
+            });
+            if !has_grant {
+                return (tls_cert_refs, Some(("RefNotPermitted", "Cross-namespace certificate reference not permitted by ReferenceGrant")));
+            }
+        }
+        // Check if the secret exists in the store
+        let secret_key = NamespacedName {
+            namespace: cert_ns.to_string(),
+            name: cert_ref.name.clone(),
+        };
+        let Some(secret_data) = store.secrets.get(&secret_key) else {
+            return (tls_cert_refs, Some(("InvalidCertificateRef", "Referenced Secret not found")));
+        };
+        // Validate that the PEM data in the Secret is well-formed
+        let cert_pem = secret_data.data.get("tls.crt").map(|v| v.as_str()).unwrap_or("");
+        let key_pem = secret_data.data.get("tls.key").map(|v| v.as_str()).unwrap_or("");
+        let cert_valid = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .next()
+            .is_some_and(|r| r.is_ok());
+        let key_valid = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).is_ok();
+        if !cert_valid || !key_valid {
+            return (tls_cert_refs, Some(("InvalidCertificateRef", "Referenced Secret contains malformed TLS certificate or key data")));
+        }
+        tls_cert_refs.push((cert_ns.to_string(), cert_ref.name.clone()));
+    }
+    (tls_cert_refs, None)
+}
+
+/// The listener's `Programmed` condition.
+fn push_programmed(conditions: &mut Vec<Condition>, accepted: bool, programmed: bool, generation: i64) {
+    if !accepted {
+        // The refusal's own reason and message, as on ListenerSet
+        // listeners (conformance's listenerset-*-conflict tests check it there).
+        let refusal = conditions.iter().find(|c| c.type_ == "Accepted");
+        let condition = status::build_condition(
+            "Programmed",
+            false,
+            refusal.map_or("Invalid", |c| c.reason.as_str()),
+            refusal.map_or("Listener is not accepted, so it is not served", |c| c.message.as_str()),
+            generation,
+        );
+        conditions.push(condition);
+    } else if programmed {
+        conditions.push(status::build_condition(
+            "Programmed",
+            true,
+            "Programmed",
+            "Configuration compiled and available to data plane",
+            generation,
+        ));
+    } else {
+        conditions.push(status::build_condition(
+            "Programmed",
+            false,
+            "Pending",
+            "Waiting for initial configuration compilation",
+            generation,
+        ));
+    }
+}
+
+/// The listener's `Conflicted` condition.
+fn push_conflicted(conditions: &mut Vec<Condition>, protocol_conflicted: bool, conflicted: bool, generation: i64) {
+    let (status, reason, message) = if protocol_conflicted {
+        (true, "ProtocolConflict", "A TCP listener shares this port with an HTTP, HTTPS or TLS listener")
+    } else if conflicted {
+        (true, "HostnameConflict", "Listener hostname conflicts with another listener on the same port and protocol")
+    } else {
+        (false, "NoConflicts", "No conflicts detected")
+    };
+    conditions.push(status::build_condition("Conflicted", status, reason, message, generation));
+}
+
+/// AllowedRoutes defaults. The selector (for `Selector` mode) and the kinds
+/// the listener supports are kept so route binding checks both.
+fn allowed_routes_state(l: &crate::gateway_types::Listener, supported_kinds: &[(String, String)]) -> AllowedRoutesState {
+    l.allowed_routes
+        .as_ref()
+        .map(|ar| {
+            let namespaces_from = ar
+                .namespaces
+                .as_ref()
+                .and_then(|ns| ns.from.clone())
+                .unwrap_or_else(|| "Same".to_string());
+            let namespace_selector = ar
+                .namespaces
+                .as_ref()
+                .and_then(|ns| ns.selector.clone());
+            let kinds = (!ar.kinds.is_empty()).then(|| supported_kinds.iter().map(|(_, k)| k.clone()).collect());
+            AllowedRoutesState {
+                namespaces_from,
+                namespace_selector,
+                kinds,
+            }
+        })
+        .unwrap_or(AllowedRoutesState {
+            namespaces_from: "Same".to_string(),
+            namespace_selector: None,
+            kinds: None,
+        })
 }
 
 /// How often a Gateway whose dataplane Service is not yet reachable re-probes
