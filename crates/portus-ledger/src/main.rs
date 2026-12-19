@@ -65,9 +65,14 @@ struct Stats {
     events_dropped: AtomicU64,
     /// Usage rows dropped because they lie outside the reporter's scope.
     out_of_scope: AtomicU64,
-    /// Sum of the data planes' own drop counters, as last reported per node.
-    dataplane_dropped: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// The data planes' own drop counters, as last reported, per Gateway and
+    /// node (the node name is the client's: at most MAX_NODES_PER_GATEWAY).
+    dataplane_dropped: std::sync::Mutex<std::collections::HashMap<(String, String), std::collections::HashMap<String, u64>>>,
 }
+
+/// Node names tracked per Gateway for `dataplane_dropped`, as the controller
+/// bounds the node ids it tracks.
+const MAX_NODES_PER_GATEWAY: usize = 256;
 
 type Done<T> = oneshot::Sender<rusqlite::Result<T>>;
 
@@ -318,12 +323,18 @@ impl LedgerIngest for Ingest {
                 log::warn!("dropped {dropped} usage rows from Gateway {ns}/{name}: a host not on its AI routes, an unknown key or one of another tenant, or a budget outside the namespaces it may use ({held} similar refusals held back)");
             }
         }
+        if let Ok(mut m) = self.0.stats.dataplane_dropped.lock() {
+            let nodes = m.entry(scope.gateway.clone()).or_default();
+            if nodes.len() < MAX_NODES_PER_GATEWAY || nodes.contains_key(&batch.node) {
+                nodes.insert(batch.node.clone(), batch.dropped_total);
+            } else if let Some(held) = REFUSED_LOG.allow() {
+                let (ns, name) = &scope.gateway;
+                log::warn!("not tracking the drop counter of node {:?} of Gateway {ns}/{name}: max {MAX_NODES_PER_GATEWAY} nodes per Gateway ({held} similar lines held back)", batch.node);
+            }
+        }
         // Rows say which Gateway reported them; the node name alone is the client's.
         batch.node = format!("{}/{}/{}", scope.gateway.0, scope.gateway.1, batch.node);
         let n = batch.records.len();
-        if let Ok(mut m) = self.0.stats.dataplane_dropped.lock() {
-            m.insert(batch.node.clone(), batch.dropped_total);
-        }
         match self.0.run(|done| Op::Write { node: batch.node, records: batch.records, done }).await {
             Ok(written) => {
                 self.0.stats.batches.fetch_add(1, Ordering::Relaxed);
@@ -460,7 +471,7 @@ static GRPC_CERT_EXPIRY: std::sync::OnceLock<std::sync::atomic::AtomicI64> = std
 
 async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
     let stored = shared.run(Op::Count).await.unwrap_or(0);
-    let dropped: u64 = shared.stats.dataplane_dropped.lock().map(|m| m.values().sum()).unwrap_or(0);
+    let dropped: u64 = shared.stats.dataplane_dropped.lock().map(|m| m.values().flat_map(|nodes| nodes.values()).sum()).unwrap_or(0);
     let live_keys = shared.keys.borrow().keys.len();
     let mut body = format!(
         "# TYPE ledger_batches_total counter\nledger_batches_total {}\n\
@@ -1123,6 +1134,18 @@ mod tests {
         assert_eq!(accepted, Ok(0), "without a grant no host is the Gateway's");
         let rows = shared.run(|done| Op::Export { since: 0, after_id: None, limit: 100, done }).await.unwrap();
         assert!(!rows.is_empty() && rows.iter().all(|r| r.node == "infra/gw/pod"), "rows name the reporting Gateway: {:?}", rows.iter().map(|r| &r.node).collect::<Vec<_>>());
+
+        // Node names are the client's: one Gateway tracks at most
+        // MAX_NODES_PER_GATEWAY drop counters, and a known node still updates.
+        for i in 0..MAX_NODES_PER_GATEWAY + 10 {
+            let batch = UsageBatch { node: format!("n{i}"), records: vec![], dropped_total: 1 };
+            ingest.report(from_gateway(batch, "infra", Some(&grant))).await.unwrap();
+        }
+        let batch = UsageBatch { node: "n0".into(), records: vec![], dropped_total: 5 };
+        ingest.report(from_gateway(batch, "infra", Some(&grant))).await.unwrap();
+        let m = shared.stats.dataplane_dropped.lock().unwrap();
+        let nodes = &m[&("infra".to_string(), "gw".to_string())];
+        assert_eq!((nodes.len(), nodes["n0"]), (MAX_NODES_PER_GATEWAY, 5), "node names per Gateway are capped");
     }
 
     async fn call(app: &Router, method: &str, uri: &str, auth: Option<&str>, body: Option<&str>) -> (StatusCode, String) {
