@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- A data plane stays Ready while its stream to the controller is down, for any length of time; it is unready only before its first config and while draining. In 0.9.0 it went unready once the stream was down and its last config change was over 120 s old, so stopping the controller on a quiet cluster took every Gateway out of its Service within seconds. Alert on `grpc_stream_connected == 0` instead.
+- On SIGTERM a data plane reports unready at once and keeps accepting new connections for `PORTUS_DRAIN_DELAY_SECONDS` (default 5), then stops accepting and waits up to `PORTUS_DRAIN_SECONDS` (25) for requests in flight. Before, it stopped accepting at once and refused connections the Service still sent it during a rollout. Dataplane pods' `terminationGracePeriodSeconds` is 35 (was 30).
+- With `dataplane.replicasPerGateway` of 2 or more, a Gateway's dataplane pods carry a preferred pod anti-affinity on `kubernetes.io/hostname` and a topology spread on `topology.kubernetes.io/zone` (`ScheduleAnyway`).
+
 ## [0.9.0] - 2026-12-19
 
 ### Security

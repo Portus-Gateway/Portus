@@ -267,18 +267,21 @@ The controller hardcodes the gRPC listen address to `[::]:50051`. This is not co
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
-| `PORTUS_DRAIN_SECONDS` | `25` | Rama stack: how long a pod keeps serving requests already in flight after SIGTERM. The provisioner sets the pod's `terminationGracePeriodSeconds` to 30, so raise both together. |
+| `PORTUS_DRAIN_DELAY_SECONDS` | `5` | How long a pod keeps accepting new connections after SIGTERM while reporting unready, so the Service and load balancers drop it before it stops accepting. |
+| `PORTUS_DRAIN_SECONDS` | `25` | How long a pod then waits for requests already in flight. The provisioner sets the pod's `terminationGracePeriodSeconds` to 35, which must exceed the two together. |
 
 ## Health Checks
 
 The dataplane exposes health and readiness endpoints on port 8081:
 
 - **`/healthz`** -- always returns 200. The process is alive.
-- **`/readyz`** -- returns 200 if the dataplane has received at least one config from the controller AND either the gRPC stream is connected or the last config was received within the last 120 seconds (stale grace period). Returns 503 otherwise.
+- **`/readyz`** -- returns 200 once the dataplane has applied its first config, until it starts draining on SIGTERM. Returns 503 before the first config and while draining.
 
-The readiness probe has a 120-second grace period for gRPC disconnects. This means a brief controller restart or network blip won't cause the dataplane to go unready and stop receiving traffic -- it will keep serving with its last known config. If the stream stays down for more than 2 minutes, the pod goes unready.
+Readiness does not depend on the controller. A dataplane whose stream to the controller is down keeps serving its last config, Ready, for as long as the controller is away; the stream reconnects on its own. A controller outage therefore shows only in the metrics (`grpc_stream_connected`, see [Key Metrics to Alert On](#key-metrics-to-alert-on)), never as a Gateway leaving its Service.
 
-On SIGTERM (a rollout, a scale-down, a node drain) a Rama-stack pod stops accepting connections, reports 503 on `/readyz` so the Service stops sending it new ones, lets idle keep-alive connections close and requests in flight finish, and exits 0 once they have, or 1 after `PORTUS_DRAIN_SECONDS`. Rollouts therefore lose no requests that had already reached the pod.
+On SIGTERM (a rollout, a scale-down, a node drain) a pod reports 503 on `/readyz` at once but keeps accepting new connections for `PORTUS_DRAIN_DELAY_SECONDS` (5 s), while the Service and load balancers stop sending it traffic. It then stops accepting, lets idle keep-alive connections close and requests in flight finish, and exits 0 once they have, or 1 after `PORTUS_DRAIN_SECONDS` more. Rollouts therefore neither refuse new connections nor lose requests that had already reached the pod.
+
+With `dataplane.replicasPerGateway` of 2 or more, a Gateway's pods prefer different nodes (pod anti-affinity on `kubernetes.io/hostname`) and spread across zones (`topology.kubernetes.io/zone`, `ScheduleAnyway`). Both are preferences: pods still schedule when there are fewer nodes or zones than replicas.
 
 On cold start, the dataplane waits up to 60 seconds for the first config from the controller. If no config arrives within that deadline, the process exits with an error. This prevents the dataplane from starting with an empty route table.
 
@@ -311,7 +314,7 @@ The dataplane exposes Prometheus metrics on port 9090 (configurable via `datapla
 
 #### Key Metrics to Alert On
 
-The two most important operational metrics are `grpc_stream_connected` and `config_last_update_timestamp`. If `grpc_stream_connected` drops to 0 and stays there, the dataplane is running on stale config. If `config_last_update_timestamp` stops advancing, the compilation loop in the controller may have stalled (see Troubleshooting below).
+The two most important operational metrics are `grpc_stream_connected` and `config_last_update_timestamp`. Alert on `grpc_stream_connected == 0` for more than 5 minutes: the dataplane keeps serving and stays Ready, but runs on its last config and sees no route, endpoint or certificate change until the stream is back. If `config_last_update_timestamp` stops advancing, the compilation loop in the controller may have stalled (see Troubleshooting below).
 
 With the AI gateway on, also alert on `proxy_ledger_connected{stream="keys"} == 0` and on a growing `proxy_ledger_pending_records`. A ledger outage does not fail requests (usage is buffered, then the oldest is dropped and counted in `proxy_ledger_records_discarded_total`), so the metrics are where it shows. Keys issued while the ledger is unreachable do not reach the data plane.
 

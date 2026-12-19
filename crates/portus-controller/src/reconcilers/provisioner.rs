@@ -18,9 +18,10 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment};
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, PodSecurityContext, PodSpec,
-    PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource, SecurityContext, Service,
-    ServicePort, ServiceSpec, Volume, VolumeMount,
+    Affinity, Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, PodAffinityTerm, PodAntiAffinity,
+    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource,
+    SecurityContext, Service, ServicePort, ServiceSpec, TopologySpreadConstraint, Volume, VolumeMount,
+    WeightedPodAffinityTerm,
 };
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -519,6 +520,36 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         ..Default::default()
     };
 
+    // Preferred, never required: a Gateway with more replicas than nodes or
+    // zones still schedules every pod.
+    let (affinity, topology_spread_constraints) = if tpl.replicas >= 2 {
+        let pods = Some(LabelSelector { match_labels: Some(selector.clone()), ..Default::default() });
+        let affinity = Affinity {
+            pod_anti_affinity: Some(PodAntiAffinity {
+                preferred_during_scheduling_ignored_during_execution: Some(vec![WeightedPodAffinityTerm {
+                    weight: 100,
+                    pod_affinity_term: PodAffinityTerm {
+                        topology_key: "kubernetes.io/hostname".into(),
+                        label_selector: pods.clone(),
+                        ..Default::default()
+                    },
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spread = TopologySpreadConstraint {
+            max_skew: 1,
+            topology_key: "topology.kubernetes.io/zone".into(),
+            when_unsatisfiable: "ScheduleAnyway".into(),
+            label_selector: pods,
+            ..Default::default()
+        };
+        (Some(affinity), Some(vec![spread]))
+    } else {
+        (None, None)
+    };
+
     let mut pod_annotations = gw.infra_annotations.clone();
     pod_annotations.insert("prometheus.io/scrape".into(), "true".into());
     pod_annotations.insert("prometheus.io/port".into(), METRICS_PORT.to_string());
@@ -545,10 +576,12 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
-                    // Long enough for the dataplane to drain in-flight
-                    // requests (it stops accepting at once and waits up to
-                    // 25 s for responses, LLM streams included).
-                    termination_grace_period_seconds: Some(30),
+                    // Longer than the dataplane's shutdown: 5 s unready but
+                    // still accepting, then up to 25 s for responses in
+                    // flight, LLM streams included.
+                    termination_grace_period_seconds: Some(35),
+                    affinity,
+                    topology_spread_constraints,
                     service_account_name: tpl.service_account.clone(),
                     automount_service_account_token: Some(false),
                     security_context: Some(PodSecurityContext {
@@ -883,7 +916,7 @@ mod tests {
         assert_eq!(ru.max_unavailable, Some(IntOrString::Int(0)));
         let pod = spec.template.spec.unwrap();
         assert_eq!(pod.automount_service_account_token, Some(false));
-        assert_eq!(pod.termination_grace_period_seconds, Some(30));
+        assert_eq!(pod.termination_grace_period_seconds, Some(35));
         assert_eq!(pod.service_account_name.as_deref(), Some("portus-dataplane"));
         let c = &pod.containers[0];
         let readiness = c.readiness_probe.as_ref().unwrap();
@@ -918,6 +951,32 @@ mod tests {
         let pod_labels = spec.template.metadata.unwrap().labels.unwrap();
         for (k, v) in spec.selector.match_labels.unwrap() {
             assert_eq!(pod_labels.get(&k), Some(&v));
+        }
+    }
+
+    #[test]
+    fn two_or_more_replicas_spread_across_nodes_and_zones() {
+        for (replicas, spread) in [(1, false), (2, true), (3, true)] {
+            let mut t = tpl();
+            t.replicas = replicas;
+            let pod = desired_deployment(&gw(), &t).spec.template.spec.unwrap();
+            if !spread {
+                assert!(pod.affinity.is_none() && pod.topology_spread_constraints.is_none(), "replicas={replicas}");
+                continue;
+            }
+            let selector = Some(LabelSelector { match_labels: Some(pod_selector(&gw())), ..Default::default() });
+            let anti = pod.affinity.and_then(|a| a.pod_anti_affinity).expect("pod anti-affinity");
+            assert!(anti.required_during_scheduling_ignored_during_execution.is_none(), "preferred, never required");
+            let preferred = anti.preferred_during_scheduling_ignored_during_execution.expect("preferred terms");
+            assert_eq!(preferred.len(), 1);
+            assert_eq!(preferred[0].pod_affinity_term.topology_key, "kubernetes.io/hostname");
+            assert_eq!(preferred[0].pod_affinity_term.label_selector, selector);
+            let spread = pod.topology_spread_constraints.expect("topology spread");
+            assert_eq!(spread.len(), 1);
+            assert_eq!(spread[0].topology_key, "topology.kubernetes.io/zone");
+            assert_eq!(spread[0].when_unsatisfiable, "ScheduleAnyway");
+            assert_eq!(spread[0].max_skew, 1);
+            assert_eq!(spread[0].label_selector, selector);
         }
     }
 

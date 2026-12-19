@@ -24,7 +24,7 @@ where
                 None => break,
             },
             () = guard.cancelled() => {
-                info!("rama: shutdown signalled, no longer accepting connections");
+                info!("rama: drain delay over, no longer accepting connections");
                 break;
             }
         };

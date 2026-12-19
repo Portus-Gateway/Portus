@@ -1826,7 +1826,6 @@ pub async fn config_stream_loop(
     readiness: Arc<Readiness>,
     metrics: Arc<crate::metrics::ProxyMetrics>,
 ) {
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     let mut backoff_ms: u64 = 1000;
@@ -1854,7 +1853,6 @@ pub async fn config_stream_loop(
     let mut applied = AppliedConfig::default();
 
     loop {
-        readiness.grpc_connected.store(false, Ordering::Release);
         metrics.grpc_stream_connected.set(0.0);
 
         match connect_and_stream(
@@ -1965,8 +1963,7 @@ async fn connect_and_stream(
     metrics: &Arc<crate::metrics::ProxyMetrics>,
     applied: &mut AppliedConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     let endpoint = grpc_client_endpoint(controller_addr)?;
 
@@ -1998,7 +1995,6 @@ async fn connect_and_stream(
 
     let mut stream = client.stream_config(request).await?.into_inner();
 
-    readiness.grpc_connected.store(true, Ordering::Release);
     metrics.grpc_stream_connected.set(1.0);
     log::info!("gRPC config stream connected to {}", controller_addr);
 
@@ -2025,13 +2021,7 @@ async fn connect_and_stream(
                     "heartbeat received (v{} fingerprint {:#x} already applied), skipping apply",
                     config.version, config.fingerprint
                 );
-                // Still update timestamp for staleness tracking
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-                readiness.last_config_time.store(now, Ordering::Release);
-                metrics.config_last_update_timestamp.set(now as f64);
+                metrics.config_last_update_timestamp.set(crate::readiness::unix_now() as f64);
                 continue;
             }
             ApplyDecision::Stale => {
@@ -2100,16 +2090,10 @@ async fn connect_and_stream(
             }
         }
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        readiness.last_config_time.store(now, Ordering::Release);
-        metrics.config_last_update_timestamp.set(now as f64);
-        readiness.config_received.store(true, Ordering::Release);
+        metrics.config_last_update_timestamp.set(crate::readiness::unix_now() as f64);
+        readiness.mark_configured();
     }
 
-    readiness.grpc_connected.store(false, Ordering::Release);
     metrics.grpc_stream_connected.set(0.0);
     Ok(())
 }
