@@ -1599,7 +1599,8 @@ mod tests {
             rules.insert(0, canary);
             rules.insert(1, post);
             rules.push(make_path_route("/exact", PathMatchType::Exact));
-            rules.swap(3, 17);
+            // Longest path first, as the config receiver orders them.
+            rules.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
             for (i, rule) in rules.iter_mut().enumerate() {
                 rule.service_name = Arc::from(format!("r{i}"));
             }
@@ -1611,7 +1612,7 @@ mod tests {
 
         let mut canary_headers = http::HeaderMap::new();
         canary_headers.insert("x-env", http::HeaderValue::from_static("canary"));
-        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b"];
+        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/a/x", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b"];
         for path in paths {
             for method in ["GET", "POST"] {
                 for headers in [&http::HeaderMap::new(), &canary_headers] {
