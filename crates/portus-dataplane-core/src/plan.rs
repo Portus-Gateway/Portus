@@ -1220,9 +1220,7 @@ mod tests {
         }]));
         for bucket in snap.listeners_by_port.get_mut(&80).unwrap() {
             for hr in bucket.exact.values_mut() {
-                for r in &mut hr.rules {
-                    r.auth_config = Some(AuthConfig::Jwt(Arc::clone(&auth)));
-                }
+                hr.edit_rules(|r| r.auth_config = Some(AuthConfig::Jwt(Arc::clone(&auth))));
             }
         }
         let plan_with = |authorization: Option<String>| {
@@ -1309,9 +1307,7 @@ mod tests {
             });
             for bucket in snap.listeners_by_port.get_mut(&80).unwrap() {
                 for hr in bucket.exact.values_mut() {
-                    for r in &mut hr.rules {
-                        r.ext_auth = Some(Arc::clone(&ext));
-                    }
+                    hr.edit_rules(|r| r.ext_auth = Some(Arc::clone(&ext)));
                 }
             }
             snap

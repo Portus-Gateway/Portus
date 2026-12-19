@@ -355,8 +355,9 @@ pub struct HostRoutes {
     /// Exact path → routes for O(1) lookup. Multiple routes may share a path
     /// (differentiated by headers/method/query).
     pub exact_map: HashMap<Arc<str>, Vec<PathRoute>>,
-    /// Prefix and regex rules in precedence order: the first that matches wins.
-    pub rules: Vec<PathRoute>,
+    /// Prefix and regex rules in precedence order: the first that matches
+    /// wins. Private so `index` cannot go stale; read with [`Self::rules`].
+    rules: Vec<PathRoute>,
     /// Catch-all when no paths are specified.
     pub catch_all: Option<PathRoute>,
     /// At least one route matches on a request body field
@@ -375,18 +376,23 @@ pub struct HostRoutes {
 /// below it a scan is cheaper than the lookups.
 const INDEX_MIN_RULES: usize = 16;
 
-/// Positions in `HostRoutes::rules`, by what can match a request path. A
-/// request's candidates, in position order, are exactly the rules whose
-/// path matches, so the first of them that matches on the other dimensions
-/// is the one a scan of `rules` would find.
+/// Positions in `HostRoutes::rules`, by what can match a request path.
+/// Every list is ascending, so the first rule of each list that matches is
+/// that list's best, and the lowest of those is the rule a scan of `rules`
+/// would find.
 struct RuleIndex {
-    /// Prefix rules by prefix: a path looks up each of its own prefixes that
-    /// ends at a segment boundary.
+    /// Prefix rules by prefix: a path looks up its own prefixes of the
+    /// lengths in `prefix_lens` that end at a segment boundary.
     prefixes: HashMap<Arc<str>, Vec<usize>>,
+    /// Distinct lengths of the keys of `prefixes`, ascending, so a lookup
+    /// costs at most the rules' lengths, never the path's.
+    prefix_lens: Vec<usize>,
     /// Anchored regex rules by the literal every match starts with
     /// ([`regex_literal_prefix`]): a path looks up its first bytes, and runs
     /// only the regexes found.
     regex_prefixes: HashMap<Box<str>, Vec<usize>>,
+    /// Distinct lengths of the keys of `regex_prefixes`, ascending.
+    regex_lens: Vec<usize>,
     /// Rules no index serves (exact, and regexes without a literal start),
     /// checked one by one.
     scanned: Vec<usize>,
@@ -416,42 +422,62 @@ fn regex_literal_prefix(pattern: &str) -> Option<&str> {
 
 impl RuleIndex {
     fn new(rules: &[PathRoute]) -> Self {
-        let mut index = Self { prefixes: HashMap::new(), regex_prefixes: HashMap::new(), scanned: Vec::new() };
+        let mut prefixes: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
+        let mut regex_prefixes: HashMap<Box<str>, Vec<usize>> = HashMap::new();
+        let mut scanned = Vec::new();
         for (pos, rule) in rules.iter().enumerate() {
             match &rule.match_type {
-                PathMatchType::Prefix => index.prefixes.entry(Arc::clone(&rule.path)).or_default().push(pos),
+                PathMatchType::Prefix => prefixes.entry(Arc::clone(&rule.path)).or_default().push(pos),
                 PathMatchType::RegularExpression(re) => match regex_literal_prefix(re.as_str()) {
-                    Some(literal) => index.regex_prefixes.entry(Box::from(literal)).or_default().push(pos),
-                    None => index.scanned.push(pos),
+                    Some(literal) => regex_prefixes.entry(Box::from(literal)).or_default().push(pos),
+                    None => scanned.push(pos),
                 },
-                PathMatchType::Exact => index.scanned.push(pos),
+                PathMatchType::Exact => scanned.push(pos),
             }
         }
-        index
+        let lens = |keys: &mut dyn Iterator<Item = usize>| {
+            let mut lens: Vec<usize> = keys.collect();
+            lens.sort_unstable();
+            lens.dedup();
+            lens
+        };
+        let prefix_lens = lens(&mut prefixes.keys().map(|k| k.len()));
+        let regex_lens = lens(&mut regex_prefixes.keys().map(|k| k.len()));
+        Self { prefixes, prefix_lens, regex_prefixes, regex_lens, scanned }
     }
 
-    /// Positions of the rules whose path matches `path`, ascending.
-    fn candidates(&self, rules: &[PathRoute], path: &str) -> Vec<usize> {
-        let mut out: Vec<usize> = self.scanned.iter().copied().filter(|&p| path_matches(&rules[p], path)).collect();
-        let bytes = path.as_bytes();
-        // `path_matches` for a prefix of length i: the path ends there, a
-        // segment starts there, or the prefix itself ends with '/'.
-        for i in 0..=bytes.len() {
-            if (i == bytes.len() || bytes[i] == b'/' || (i > 0 && bytes[i - 1] == b'/'))
-                && let Some(found) = self.prefixes.get(&path[..i])
+    /// Position of the first rule whose path matches `path` and that
+    /// `accept` takes, without allocating.
+    fn first_match(&self, rules: &[PathRoute], path: &str, mut accept: impl FnMut(&PathRoute) -> bool) -> Option<usize> {
+        let mut best = usize::MAX;
+        let mut take = |positions: &[usize], check_path: bool| {
+            if let Some(&p) = positions
+                .iter()
+                .take_while(|&&p| p < best)
+                .find(|&&p| (!check_path || path_matches(&rules[p], path)) && accept(&rules[p]))
             {
-                out.extend_from_slice(found);
+                best = p;
+            }
+        };
+        take(&self.scanned, true);
+        let bytes = path.as_bytes();
+        for &len in self.prefix_lens.iter().take_while(|&&len| len <= bytes.len()) {
+            // `path_matches` for a prefix of this length: the path ends
+            // there, a segment starts there, or the prefix ends with '/'.
+            if (len == bytes.len() || bytes[len] == b'/' || (len > 0 && bytes[len - 1] == b'/'))
+                && let Some(found) = self.prefixes.get(&path[..len])
+            {
+                take(found, false);
             }
         }
-        if !self.regex_prefixes.is_empty() {
-            for i in (1..=bytes.len().min(REGEX_PREFIX_MAX)).filter(|&i| path.is_char_boundary(i)) {
-                if let Some(found) = self.regex_prefixes.get(&path[..i]) {
-                    out.extend(found.iter().copied().filter(|&p| path_matches(&rules[p], path)));
-                }
+        for &len in self.regex_lens.iter().take_while(|&&len| len <= bytes.len()) {
+            if path.is_char_boundary(len)
+                && let Some(found) = self.regex_prefixes.get(&path[..len])
+            {
+                take(found, true);
             }
         }
-        out.sort_unstable();
-        out
+        (best != usize::MAX).then_some(best)
     }
 }
 
@@ -551,6 +577,27 @@ impl HostRoutes {
         Self { exact_map, rules, catch_all, needs_body, oauth, index }
     }
 
+    /// Prefix and regex rules in precedence order. Read-only, so the index
+    /// built from them cannot go stale:
+    ///
+    /// ```compile_fail
+    /// fn add(host: &mut portus_dataplane_core::router::HostRoutes, rule: portus_dataplane_core::router::PathRoute) {
+    ///     host.rules.push(rule);
+    /// }
+    /// ```
+    pub fn rules(&self) -> &[PathRoute] {
+        &self.rules
+    }
+
+    /// Changes every rule, then rebuilds the host so its index and the
+    /// flags derived from the rules stay true.
+    #[cfg(test)]
+    pub(crate) fn edit_rules(&mut self, edit: impl FnMut(&mut PathRoute)) {
+        let mut rules = std::mem::take(&mut self.rules);
+        rules.iter_mut().for_each(edit);
+        *self = Self::new(std::mem::take(&mut self.exact_map), rules, self.catch_all.take());
+    }
+
     /// Find an existing rate limiter for a path/type/rps combo (for reuse across rebuilds).
     pub fn find_rate_limiter(
         &self,
@@ -632,10 +679,8 @@ impl HostRoutes {
         // Prefix and regex rules, in precedence order
         let hit = match &self.index {
             Some(index) => index
-                .candidates(&self.rules, request_path)
-                .into_iter()
-                .map(|pos| &self.rules[pos])
-                .find(|rule| self.extra_dimensions_match(rule, method, headers, query, body)),
+                .first_match(&self.rules, request_path, |rule| self.extra_dimensions_match(rule, method, headers, query, body))
+                .map(|pos| &self.rules[pos]),
             None => self
                 .rules
                 .iter()
@@ -1639,6 +1684,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A long path of slashes is a segment boundary at every byte: the
+    /// lookups are bounded by the rules' lengths, not the path's (once
+    /// 491 ms for 64 KiB, where a scan takes well under a millisecond).
+    #[test]
+    fn a_long_path_of_slashes_costs_an_indexed_host_no_more_than_a_scan() {
+        let build = || (0..32).map(|i| make_path_route(&format!("/p{i:02}"), PathMatchType::Prefix)).collect::<Vec<_>>();
+        let indexed = HostRoutes::new(HashMap::new(), build(), None);
+        assert!(indexed.index.is_some());
+        let path = "/".repeat(64 * 1024);
+        let headers = http::HeaderMap::new();
+        let started = std::time::Instant::now();
+        assert!(indexed.match_request(&path, "GET", &headers, None).is_none());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_millis(20), "64 KiB of slashes took {took:?}");
     }
 
     #[test]

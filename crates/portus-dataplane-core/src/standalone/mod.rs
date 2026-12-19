@@ -1805,7 +1805,7 @@ mod pipeline_tests {
 
         let snap = state.snapshot.load();
         let bucket = &snap.listeners_by_port[&80][0];
-        let route = bucket.exact["api.example.com"].catch_all.as_ref().or_else(|| bucket.exact["api.example.com"].rules.first()).unwrap();
+        let route = bucket.exact["api.example.com"].catch_all.as_ref().or_else(|| bucket.exact["api.example.com"].rules().first()).unwrap();
         let mut weights: Vec<u32> = route.weighted_backends.iter().map(|wb| wb.weight).collect();
         weights.sort_unstable();
         assert_eq!(weights, vec![1, 3]);

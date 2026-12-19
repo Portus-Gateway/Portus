@@ -1396,7 +1396,7 @@ fn collect_per_ip_limiters(
                 collect_from_route(pr, seen);
             }
         }
-        for pr in &hr.rules {
+        for pr in hr.rules() {
             collect_from_route(pr, seen);
         }
         if let Some(ref ca) = hr.catch_all {
@@ -2550,7 +2550,7 @@ mod tests {
         let first_rl = first_map
             .get("api.example.com")
             .unwrap()
-            .rules[0]
+            .rules()[0]
             .rate_limiter
             .as_ref()
             .unwrap()
@@ -2562,7 +2562,7 @@ mod tests {
         let second_rl = second_map
             .get("api.example.com")
             .unwrap()
-            .rules[0]
+            .rules()[0]
             .rate_limiter
             .as_ref()
             .unwrap()
@@ -2738,7 +2738,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.header_matches.len(), 1);
         assert_eq!(route.header_matches[0].name.as_str(), "x-api-key");
@@ -2762,7 +2762,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.method_match, Some(http::Method::POST));
     }
@@ -2791,7 +2791,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("old.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.has_redirect());
         let redir = route.redirect.as_ref().unwrap();
@@ -2918,7 +2918,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.url_rewrite.is_some());
         let rw = route.url_rewrite.as_ref().unwrap();
@@ -2948,7 +2948,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.query_param_matches.len(), 1);
         assert_eq!(route.query_param_matches[0].name, "version");
@@ -2977,7 +2977,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("grpc.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         // gRPC service/method selection is compiled into the path rule by the
         // controller; the dataplane only needs to know the backend speaks gRPC.
@@ -3001,7 +3001,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.listener_name.as_ref(), "http-listener");
     }
@@ -5266,7 +5266,7 @@ mod tests {
 
         let (route_map, _, _) = build_routes(routes);
         let hr = route_map.get("example.com").unwrap();
-        let route = &hr.rules[0];
+        let route = &hr.rules()[0];
 
         assert_eq!(route.request_headers_add.len(), 1, "should have 1 add header");
         assert_eq!(route.request_headers_add[0].0.as_str(), "x-added");
@@ -6007,7 +6007,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("secure.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.ip_allow_cidrs.len(), 1);
         assert_eq!(route.ip_deny_cidrs.len(), 1);
@@ -6038,7 +6038,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.max_request_body_bytes, 1048576);
     }
@@ -6060,7 +6060,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.retry_on.len(), 2);
         assert_eq!(route.retry_on[0], "5xx");
@@ -6081,7 +6081,7 @@ mod tests {
             ..Default::default()
         }];
         let (result, _, _) = build_route_map_from_proto(&routes, HashMap::new(), &HashMap::new(), &HashMap::new());
-        let route = &result.get("retry.example.com").unwrap().rules[0];
+        let route = &result.get("retry.example.com").unwrap().rules()[0];
         assert_eq!(route.max_retries, 2);
         assert_eq!(*route.retry_codes, vec![500u16, 502, 503, 504], "out-of-range codes are dropped");
     }
@@ -6102,7 +6102,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.ip_allow_cidrs.is_empty(), "ip_allow_cidrs should be empty by default");
         assert!(route.ip_deny_cidrs.is_empty(), "ip_deny_cidrs should be empty by default");
@@ -6819,7 +6819,7 @@ mod tests {
             .flatten()
             .chain(snap.any_port_listeners.iter())
             .flat_map(|b| b.exact.values().chain(b.catch_all.iter()))
-            .flat_map(|hr| hr.rules.iter().chain(hr.exact_map.values().flatten()).chain(hr.catch_all.iter()))
+            .flat_map(|hr| hr.rules().iter().chain(hr.exact_map.values().flatten()).chain(hr.catch_all.iter()))
             .collect();
         let jwt = routes
             .iter()
