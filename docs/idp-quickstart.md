@@ -131,6 +131,8 @@ secret/sso-tls created
 configmap/sso-ca created
 ```
 
+`openssl` also prints a line of `.+++` progress dots while it makes the key.
+
 A self-signed certificate is fine for trying Portus out. Your browser warns
 about it on each host the first time ("Your connection is not private" in
 Chrome, "Warning: Potential Security Risk Ahead" in Firefox); choose
@@ -147,6 +149,7 @@ kubectl apply -f cluster-dns.yaml
 kubectl rollout restart deployment coredns -n kube-system
 kubectl rollout status deployment coredns -n kube-system --timeout=120s
 kubectl wait gateway sso -n sso --for=condition=Programmed --timeout=180s
+kubectl wait pods -n sso -l gateway.portus.dev/name=sso --for=condition=Ready --timeout=180s
 ```
 
 ```text
@@ -154,7 +157,11 @@ configmap/coredns-custom created
 deployment.apps/coredns restarted
 deployment "coredns" successfully rolled out
 gateway.gateway.networking.k8s.io/sso condition met
+pod/sso-...  condition met
 ```
+
+`Programmed` means Portus has configured the Gateway; the second wait is for
+the Gateway's own pods to start serving.
 
 If the wait times out instead, run `kubectl describe gateway sso -n sso`: the
 listener conditions name the problem, often a missing `sso-tls` Secret. If
@@ -284,15 +291,16 @@ wrong](#when-somethings-wrong)).
 The issuer now serves its discovery document:
 
 ```sh
-curl -skf --max-time 10 https://login.sso.localhost/.well-known/openid-configuration
+for i in $(seq 15); do curl -skf --max-time 10 https://login.sso.localhost/.well-known/openid-configuration && break; sleep 2; done
 ```
 
 ```text
 {"authorization_endpoint":"https://login.sso.localhost/authorize", ... ,"issuer":"https://login.sso.localhost", ...}
 ```
 
-If curl prints nothing and exits with 22 instead, the issuer's route is not
-serving yet: wait a few seconds and run it again.
+The loop tries for up to 30 s, because the issuer's route takes a few seconds
+to reach the Gateway. If it prints nothing, see the IdentityProvider's
+conditions above and [When something's wrong](#when-somethings-wrong).
 
 ## 6. Register Grafana
 
@@ -404,7 +412,9 @@ what it could not do: `kubectl logs -n sso deployment/whoami -c oauth2-proxy`.
 
 ## 8. Log in once, use both apps
 
-1. Open <https://grafana.sso.localhost> and choose **Sign in with Portus**.
+1. Open <https://grafana.sso.localhost> and choose **Sign in with Portus**
+   (the button's address is <https://grafana.sso.localhost/login/generic_oauth>,
+   if you script the login).
    The browser goes to the issuer, then to the upstream. The mock signs you
    in at once; your own provider asks for your password. You land on
    Grafana's home page as `alice`, an Editor.
@@ -499,4 +509,5 @@ portus-idp logs the reason for each refused login:
 
 ```sh
 k3d cluster delete portus-quickstart
+rm -f sso.key sso.crt
 ```

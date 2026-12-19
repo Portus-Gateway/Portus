@@ -132,6 +132,7 @@ kubectl apply -f cluster-dns.yaml
 kubectl rollout restart deployment coredns -n kube-system
 kubectl rollout status deployment coredns -n kube-system --timeout=120s
 kubectl wait gateway sso -n sso --for=condition=Programmed --timeout=180s
+kubectl wait pods -n sso -l gateway.portus.dev/name=sso --for=condition=Ready --timeout=180s
 code=$(retry 30 curl -sk --max-time 10 https://login.sso.localhost/ -o /dev/null -w '%{http_code}\n' | tail -1) || true  # asserted below
 echo "$code"
 [[ $code == 404 ]] || fail "the Gateway answered $code on https://login.sso.localhost/, want 404"
@@ -145,8 +146,8 @@ kubectl apply -f identityprovider.yaml
 kubectl wait identityprovider login -n portus --for=condition=Programmed --timeout=120s
 kubectl get identityprovider -n portus
 kubectl get identityprovider login -n portus -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
-retry 30 curl -skf --max-time 10 https://login.sso.localhost/.well-known/openid-configuration >"$WORK/discovery" \
-  || fail "no discovery document at https://login.sso.localhost/.well-known/openid-configuration"
+for i in $(seq 15); do curl -skf --max-time 10 https://login.sso.localhost/.well-known/openid-configuration && break; sleep 2; done >"$WORK/discovery"
+[[ -s $WORK/discovery ]] || fail "no discovery document at https://login.sso.localhost/.well-known/openid-configuration"
 head -c 120 "$WORK/discovery"; echo " ..."
 
 step "6. Register Grafana"
