@@ -48,6 +48,7 @@ fn evaluate_gateway_class(
     let state = GatewayClassState {
         accepted: true,
         generation,
+        parameters: None,
     };
 
     let conditions = vec![
@@ -106,7 +107,8 @@ pub async fn reconcile_gateway_class(
             forget(&ctx.store, name);
             Ok(Action::await_change())
         }
-        Some((state, desired_conditions)) => {
+        Some((mut state, desired_conditions)) => {
+            state.parameters = super::gateway_parameters::class_reference(gc.spec.parameters_ref.as_ref());
             // Accept this GatewayClass; its Gateways re-run on the event.
             if ctx.store.insert_and_notify(&ctx.store.gateway_classes, name.to_string(), state) {
                 ctx.store.publish(Event::GatewayClass(name.to_string()));
@@ -195,6 +197,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                parameters: None,
             },
         );
         assert!(store.gateway_classes.get("changing").is_some());

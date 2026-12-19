@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - CI (`.github/workflows/ci.yml`): `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every pull request and push to `main`. A release tag builds no image until it passes.
 - Released images carry an SBOM and a provenance attestation, and each image's manifest list is signed with cosign (keyless, the release workflow's GitHub OIDC identity); `release.yml` shows the `cosign verify` command. The attestations sit in each image index as extra `unknown/unknown` platform entries (the way buildx stores them); container runtimes skip them, and they show in `docker buildx imagetools inspect` and on the GHCR package page.
 - `portus_controller_compile_panics_total` on the controller's `/metrics`.
+- `GatewayParameters` (`portus-gateway.dev/v1alpha1`) sizes and exposes each Gateway: replicas or a CPU HorizontalPodAutoscaler (min, max, target), resources, Service type, annotations, `loadBalancerClass`, `externalTrafficPolicy`, nodeSelector and tolerations. A Gateway's `infrastructure.parametersRef` overrides its GatewayClass's `parametersRef`, which overrides the chart's `dataplane.*` values, field by field. A reference that does not resolve leaves the Gateway `Accepted: False`, reason `InvalidParameters`. The controller needs `get/list/watch` on `gatewayparameters` and write access to `horizontalpodautoscalers`, which the chart's ClusterRole now grants. See `docs/deployment.md` (Sizing and exposing each Gateway).
+- A Gateway `spec.addresses` entry of type `IPAddress` with a value sets its Service's `loadBalancerIP`; the Gateway reports it once the load balancer does.
 
 ### Changed
 - Release builds unwind on panic instead of aborting. A panic while compiling the config is logged and counted, and the data planes keep the last config; a panic while serving a request answers 500, a panic while its response body streams ends that response with an error, a panic while its body is sent upstream answers 502, and the data plane keeps serving. Any other panic still aborts the process (controller, data plane, ledger, portus-idp), so the pod restarts rather than run on without the thread or task that panicked.
@@ -18,12 +20,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `make build` builds all four images; `build-proxy` and `build-proxy-linux` are gone.
 - Every Dockerfile in `deploy/docker` needs `--build-arg WORKTREE="$PWD"` (`make build` passes it): each checkout gets its own cargo target cache, so a build from one worktree can no longer ship another worktree's binary.
 - An ExtAuthPolicy whose `extAuth.path`, or a listener `ExternalAuth` filter whose `http.path`, is not a valid URI path is refused when applied (`Accepted: False`, reason `Invalid` or `InvalidListenerFilter`) instead of failing every request.
+- A Gateway asking for a static address is now `Accepted`; whether the address can be used is reported on `Programmed` (`AddressNotUsable`, `AddressNotAssigned`), as Gateway API specifies. Before, any static value made the Gateway `Accepted: False`, reason `AddressNotUsable`.
 - A BackendTLSPolicy with `subjectAltNames` whose CA certificates cannot be used refuses every connection to the backend; before, the connection was verified against the CA and SNI only, without the subjectAltNames check.
 
 ### Fixed
 - An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.
 - A data plane whose clock read before 1970 panicked while applying a config; it now logs the error and keeps the last config time it recorded.
 - Errors that were dropped are logged: a backend CA certificate rustls refuses, a connection that ends with an error, and metric registration failures.
+
+### Migration
+- A GatewayClass `parametersRef` is now read. One that names anything other than a `portus-gateway.dev` GatewayParameters (with `namespace` set) that exists and is valid leaves every Gateway of the class `Accepted: False`, reason `InvalidParameters`, and stops their dataplane objects from being updated. Before upgrading, remove such a `parametersRef` or point it at a GatewayParameters: `kubectl get gatewayclass -o custom-columns=NAME:.metadata.name,REF:.spec.parametersRef`.
 
 ## [0.9.0] - 2026-12-19
 

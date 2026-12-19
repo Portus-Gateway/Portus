@@ -73,14 +73,16 @@ pub fn detect_listener_conflicts(
 /// Returns (GatewayState, per-listener conditions) for the store and status writes.
 /// The Gateway-level `Accepted` condition: (status, reason, message).
 ///
-/// Gateway API semantics: an unknown `infrastructure.parametersRef` kind is
-/// `InvalidParameters`; otherwise the Gateway is accepted iff at least one
+/// Gateway API semantics: a `parametersRef` (the Gateway's or its class's)
+/// that does not resolve is `InvalidParameters` (`parameters_error` says
+/// why), an address type other than IPAddress and Hostname is
+/// `UnsupportedAddress`; otherwise the Gateway is accepted iff at least one
 /// listener is accepted, and the reason is `ListenersNotValid` whenever any
 /// listener was rejected (even when the Gateway itself is still accepted).
 fn gateway_accepted_condition(
     gc_accepted: bool,
     gc_reject_msg: &str,
-    parameters_ref: Option<&crate::gateway_types::LocalParametersReference>,
+    parameters_error: Option<&str>,
     addresses: &[crate::gateway_types::GatewayAddress],
     listener_count: usize,
     accepted_listeners: usize,
@@ -88,41 +90,17 @@ fn gateway_accepted_condition(
     if !gc_accepted {
         return (false, "InvalidGatewayClass", gc_reject_msg.to_string());
     }
-    if let Some(pr) = parameters_ref {
-        // This controller defines no Gateway parameters object; any reference
-        // is to something it cannot interpret.
+    if let Some(why) = parameters_error {
+        return (false, "InvalidParameters", why.to_string());
+    }
+    // Whether a supported address can be honoured is a Programmed matter
+    // (`static_address`, `static_address_outcome`).
+    if let Some(ty) = addresses.iter().map(|a| a.type_.as_deref().unwrap_or("IPAddress")).find(|t| !matches!(*t, "IPAddress" | "Hostname")) {
         return (
             false,
-            "InvalidParameters",
-            format!(
-                "infrastructure.parametersRef {}/{} '{}' is not a supported parameters kind",
-                pr.group, pr.kind, pr.name
-            ),
+            "UnsupportedAddress",
+            format!("address type '{}' is not supported (IPAddress, Hostname)", ty),
         );
-    }
-    // spec.addresses: an address with a supported type and no value asks the
-    // implementation to assign one (GatewayAddressEmpty) - the per-Gateway
-    // Service does exactly that. Requesting a specific value (static
-    // addresses) is not supported yet, nor are non-standard address types.
-    for addr in addresses {
-        let ty = addr.type_.as_deref().unwrap_or("IPAddress");
-        if !matches!(ty, "IPAddress" | "Hostname") {
-            return (
-                false,
-                "UnsupportedAddress",
-                format!("address type '{}' is not supported (IPAddress, Hostname)", ty),
-            );
-        }
-        if !addr.value.is_empty() {
-            return (
-                false,
-                "AddressNotUsable",
-                format!(
-                    "static address {} '{}' cannot be assigned; leave the value empty to have one assigned",
-                    ty, addr.value
-                ),
-            );
-        }
     }
     if listener_count > 0 && accepted_listeners == 0 {
         return (false, "ListenersNotValid", "No listener is accepted".to_string());
@@ -135,6 +113,47 @@ fn gateway_accepted_condition(
         );
     }
     (true, "Accepted", "Gateway accepted".to_string())
+}
+
+/// The static IP a Gateway's `spec.addresses` asks for, as the load balancer
+/// IP of its Service. An empty value asks for an assigned address
+/// (GatewayAddressEmpty) and is not static. A static Hostname, more than one
+/// static IP, or a value that is not an IP cannot be honoured: `Err` is the
+/// `AddressNotUsable` message.
+fn static_address(addresses: &[crate::gateway_types::GatewayAddress]) -> Result<Option<String>, String> {
+    let mut ip = None;
+    for addr in addresses.iter().filter(|a| !a.value.is_empty()) {
+        if addr.type_.as_deref().unwrap_or("IPAddress") != "IPAddress" {
+            return Err(format!("static Hostname '{}' cannot be assigned; only an IPAddress can", addr.value));
+        }
+        if addr.value.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("'{}' is not an IP address", addr.value));
+        }
+        if ip.replace(addr.value.clone()).is_some() {
+            return Err("only one static IPAddress per Gateway can be assigned".to_string());
+        }
+    }
+    Ok(ip)
+}
+
+/// Whether the Service holds the static IP `requested`: `Ok` once its load
+/// balancer reports it, else the `Programmed: False` (reason, message).
+fn static_address_outcome(requested: &str, svc: &k8s_openapi::api::core::v1::Service) -> Result<(), (&'static str, String)> {
+    let service_type = svc.spec.as_ref().and_then(|s| s.type_.as_deref()).unwrap_or("ClusterIP");
+    if service_type != "LoadBalancer" {
+        return Err((
+            "AddressNotUsable",
+            format!("static address {requested} needs a LoadBalancer Service; this Gateway's is {service_type}"),
+        ));
+    }
+    if super::provisioner::load_balancer_pending(svc) {
+        return Err(("AddressNotAssigned", format!("waiting for the load balancer to assign {requested}")));
+    }
+    if super::provisioner::addresses_from_service(svc).iter().any(|a| a.value == requested) {
+        Ok(())
+    } else {
+        Err(("AddressNotUsable", format!("the load balancer did not assign {requested}")))
+    }
 }
 
 /// True when a ReferenceGrant in `to_ns` allows `from_kind` objects in
@@ -1062,11 +1081,13 @@ pub async fn reconcile_gateway(
         .filter(|(_, conds, _)| conds.iter().any(|c| c.type_ == "Accepted" && c.status == "True"))
         .count();
     let gc_reject_msg = format!("GatewayClass '{}' is not accepted", gateway_class_name);
+    let template = dataplane_template();
+    let params = super::gateway_parameters::resolve(&ctx.store, &gw, &template.service_type);
     let (gw_accepted, gw_reason, gw_message): (bool, &str, String) =
         gateway_accepted_condition(
             _gc_accepted,
             &gc_reject_msg,
-            gw.spec.infrastructure.as_ref().and_then(|i| i.parameters_ref.as_ref()),
+            params.as_ref().err().map(String::as_str),
             &gw.spec.addresses,
             per_listener_conditions.len(),
             accepted_listeners,
@@ -1113,7 +1134,10 @@ pub async fn reconcile_gateway(
 
     // Gateway addresses: the provisioner owns a Deployment, Service and PDB
     // per Gateway and the Service's address is reported.
-    let template = dataplane_template();
+    let static_ip = static_address(&gw.spec.addresses);
+    // Programmed: False with this (reason, message) when a static address
+    // cannot be (or is not yet) honoured.
+    let mut address_problem: Option<(&'static str, String)> = static_ip.as_ref().err().map(|why| ("AddressNotUsable", why.clone()));
     // Set when a Gateway's address is being held back until its dataplane is
     // reachable; drives a fast requeue.
     let mut addresses_withheld = false;
@@ -1141,7 +1165,9 @@ pub async fn reconcile_gateway(
                         .collect::<Vec<_>>()
                 }),
         );
-        match super::provisioner::gateway_ref(&gw, ports) {
+        let params = params.clone().unwrap_or_default();
+        let load_balancer_ip = static_ip.clone().ok().flatten();
+        match super::provisioner::gateway_ref(&gw, ports, params, load_balancer_ip.clone()) {
             Some(gw_ref) => match super::provisioner::apply(&ctx.client, &gw_ref, template).await {
                 Ok(svc) => {
                     // Publishing the ClusterIP before the node can route to it
@@ -1178,6 +1204,14 @@ pub async fn reconcile_gateway(
                     if !reachable {
                         addresses_withheld = true;
                         Vec::new()
+                    } else if let Some(ip) = &load_balancer_ip {
+                        match static_address_outcome(ip, &svc) {
+                            Ok(()) => vec![json!({"type": "IPAddress", "value": ip})],
+                            Err(problem) => {
+                                address_problem = Some(problem);
+                                Vec::new()
+                            }
+                        }
                     } else {
                         if super::provisioner::load_balancer_pending(&svc) {
                             log::info!(
@@ -1202,6 +1236,12 @@ pub async fn reconcile_gateway(
         // A Gateway that is not accepted gets no dataplane and therefore no address.
         Vec::new()
     };
+
+    if let Some((reason, message)) = &address_problem
+        && let Some(programmed) = gateway_conditions.iter_mut().find(|c| c.type_ == "Programmed")
+    {
+        *programmed = status::build_condition("Programmed", false, reason, message, generation);
+    }
 
     // Count accepted ListenerSets whose parent Gateway is this one. The
     // count is reported as `attachedListenerSets` in status per Gateway API
@@ -1362,17 +1402,12 @@ mod tests {
         assert!(ok);
         assert_eq!(reason, "Accepted");
         // gateway-invalid-parameters-ref: unknown parametersRef → False/InvalidParameters
-        let pr = crate::gateway_types::LocalParametersReference {
-            group: "invalid.io".into(),
-            kind: "InvalidParameters".into(),
-            name: "invalid".into(),
-        };
-        let (ok, reason, msg) = gateway_accepted_condition(true, "", Some(&pr), &[], 1, 1);
+        let (ok, reason, msg) = gateway_accepted_condition(true, "", Some("GatewayParameters infra/p not found"), &[], 1, 1);
         assert!(!ok);
         assert_eq!(reason, "InvalidParameters");
-        assert!(msg.contains("invalid.io/InvalidParameters"));
+        assert_eq!(msg, "GatewayParameters infra/p not found");
         // GatewayClass rejection wins over everything
-        let (ok, reason, _) = gateway_accepted_condition(false, "no class", Some(&pr), &[], 1, 1);
+        let (ok, reason, _) = gateway_accepted_condition(false, "no class", Some("x"), &[], 1, 1);
         assert!(!ok);
         assert_eq!(reason, "InvalidGatewayClass");
 
@@ -1390,12 +1425,51 @@ mod tests {
         let (ok, reason, _) = gateway_accepted_condition(true, "", None, &weird, 1, 1);
         assert!(!ok);
         assert_eq!(reason, "UnsupportedAddress");
-        // a specific value we cannot honour → False/AddressNotUsable
+        // a static value is accepted; whether it is usable is Programmed's call
         let fixed = [GatewayAddress { type_: Some("IPAddress".into()), value: "203.0.113.9".into() }];
-        let (ok, reason, msg) = gateway_accepted_condition(true, "", None, &fixed, 1, 1);
-        assert!(!ok);
-        assert_eq!(reason, "AddressNotUsable");
-        assert!(msg.contains("203.0.113.9"));
+        assert_eq!(gateway_accepted_condition(true, "", None, &fixed, 1, 1), (true, "Accepted", "Gateway accepted".to_string()));
+    }
+
+    #[test]
+    fn static_addresses_become_the_load_balancer_ip_or_say_why_not() {
+        use crate::gateway_types::GatewayAddress;
+        let addr = |ty: Option<&str>, v: &str| GatewayAddress { type_: ty.map(Into::into), value: v.into() };
+        let cases: [(&[GatewayAddress], Result<Option<&str>, &str>); 7] = [
+            (&[], Ok(None)),
+            (&[addr(Some("IPAddress"), "")], Ok(None)),
+            (&[addr(Some("IPAddress"), "203.0.113.9")], Ok(Some("203.0.113.9"))),
+            (&[addr(None, "2001:db8::1"), addr(Some("Hostname"), "")], Ok(Some("2001:db8::1"))),
+            (&[addr(Some("Hostname"), "gw.example.com")], Err("static Hostname")),
+            (&[addr(Some("IPAddress"), "203.0.113.9"), addr(None, "203.0.113.10")], Err("only one static IPAddress")),
+            (&[addr(Some("IPAddress"), "not-an-ip")], Err("not an IP address")),
+        ];
+        for (addrs, want) in cases {
+            match (static_address(addrs), want) {
+                (Ok(got), Ok(want)) => assert_eq!(got.as_deref(), want, "{addrs:?}"),
+                (Err(got), Err(want)) => assert!(got.contains(want), "{addrs:?}: {got}"),
+                (got, want) => panic!("{addrs:?}: got {got:?}, want {want:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_static_address_is_programmed_only_once_the_load_balancer_reports_it() {
+        use k8s_openapi::api::core::v1::{LoadBalancerIngress, LoadBalancerStatus, Service, ServiceSpec, ServiceStatus};
+        let svc = |type_: &str, ingress: Option<&[&str]>| Service {
+            spec: Some(ServiceSpec { type_: Some(type_.into()), cluster_ip: Some("10.43.0.9".into()), ..Default::default() }),
+            status: ingress.map(|ips| ServiceStatus {
+                load_balancer: Some(LoadBalancerStatus {
+                    ingress: Some(ips.iter().map(|ip| LoadBalancerIngress { ip: Some(ip.to_string()), ..Default::default() }).collect()),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reason = |svc: &Service| static_address_outcome("203.0.113.9", svc).err().map(|(r, _)| r);
+        assert_eq!(reason(&svc("LoadBalancer", Some(&["203.0.113.9"]))), None);
+        assert_eq!(reason(&svc("LoadBalancer", None)), Some("AddressNotAssigned"));
+        assert_eq!(reason(&svc("LoadBalancer", Some(&["172.18.0.2"]))), Some("AddressNotUsable"));
+        assert_eq!(reason(&svc("ClusterIP", None)), Some("AddressNotUsable"), "loadBalancerIP means nothing on a ClusterIP Service");
     }
     use std::sync::atomic::Ordering;
 
@@ -1592,6 +1666,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                parameters: None,
             },
         );
         store

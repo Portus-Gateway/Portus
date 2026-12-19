@@ -131,6 +131,45 @@ The stream between controller and dataplanes carries the compiled routing config
 - A pod can only mount Secrets from its own namespace, so the controller copies the three keys into a Gateway-owned Secret (named like the Deployment) in each Gateway's namespace and mounts that. Changing the source Secret re-provisions every Gateway; the controller itself reads its certificate at start, so restart it after rotating.
 - `grpcTls.enabled: false` sends the stream in plaintext. Local development only.
 
+### Sizing and exposing each Gateway
+
+The `dataplane.*` values apply to every Gateway. To size or expose one Gateway (or every Gateway of a class) differently, create a `GatewayParameters` (`portus-gateway.dev/v1alpha1`) and reference it:
+
+```yaml
+apiVersion: portus-gateway.dev/v1alpha1
+kind: GatewayParameters
+metadata:
+  name: edge
+  namespace: infra
+spec:
+  autoscaling: {minReplicas: 2, maxReplicas: 10, targetCPUUtilizationPercentage: 70}   # or replicas: 3
+  resources:
+    requests: {cpu: "1", memory: 512Mi}
+    limits: {memory: 1Gi}
+  service:
+    type: LoadBalancer            # ClusterIP, NodePort or LoadBalancer
+    annotations: {service.beta.kubernetes.io/aws-load-balancer-type: nlb}
+    loadBalancerClass: service.k8s.aws/nlb
+    externalTrafficPolicy: Local  # Cluster or Local
+  nodeSelector: {pool: edge}
+  tolerations: [{key: dedicated, operator: Equal, value: edge, effect: NoSchedule}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: public, namespace: infra}
+spec:
+  gatewayClassName: portus-gateway
+  infrastructure:
+    parametersRef: {group: portus-gateway.dev, kind: GatewayParameters, name: edge}
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+```
+
+- **Precedence.** A Gateway's `infrastructure.parametersRef` (a GatewayParameters in the Gateway's namespace) overrides its GatewayClass's `parametersRef` (which must set `namespace`), which overrides the chart's `dataplane.*` values, field by field: a field left out comes from the next level. `service` fields override one by one; `replicas` and `autoscaling` are one choice, taken from the highest level that sets either.
+- **Autoscaling** creates a HorizontalPodAutoscaler on CPU (named like the Deployment, owned by the Gateway) and leaves the Deployment's replica count to it. It needs metrics-server. The PodDisruptionBudget keeps one pod available when the floor (`minReplicas` or `replicas`) is above 1, and none at 1, so a single-pod Gateway can still be drained.
+- `resources`, `service.annotations`, `nodeSelector` and `tolerations` replace the chart's values; they are not merged with them. The Gateway's `infrastructure.annotations` are still added to the Service.
+- **A reference that does not resolve** (missing object, another kind, a GatewayParameters that fails validation, `loadBalancerClass` without a LoadBalancer Service, `externalTrafficPolicy` on a ClusterIP Service) leaves the Gateway `Accepted: False`, reason `InvalidParameters`, with the reason in the message. Its dataplane objects are not updated until it resolves.
+- **Static address.** A Gateway `spec.addresses` entry of type `IPAddress` with a value becomes the Service's `loadBalancerIP`. The Gateway is `Programmed` with that address once the load balancer reports it; until then `Programmed: False`, reason `AddressNotAssigned`, and `AddressNotUsable` when the load balancer assigned another address, the Service is not a LoadBalancer, or the entries cannot be honoured (a Hostname with a value, more than one IP). An address type other than `IPAddress` and `Hostname` leaves the Gateway `Accepted: False`, reason `UnsupportedAddress`.
+
 ### Cloud LoadBalancers
 
 `dataplane.service.type` defaults to `LoadBalancer`, so every Gateway gets its own external address from the cloud provider. `dataplane.service.annotations` (rendered onto every generated Service) carries provider settings such as the load balancer type or scheme. Node security groups must allow every Gateway listener port from the VPC CIDR: ClusterIP traffic between nodes uses the node network, and a group that only allows the NodePort range shows up as intermittent 502s (same-node requests work, cross-node ones do not). The controller talks only to the Kubernetes API and needs no cloud IAM permissions; `serviceAccount.annotations` is there for clusters that require an identity on every pod.
@@ -152,7 +191,7 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.image.repository` | `ghcr.io/portus-gateway/dataplane` | Dataplane image the controller provisions |
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `dataplane.image.pullPolicy` | `IfNotPresent` | Image pull policy |
-| `dataplane.replicasPerGateway` | `2` | Pods per Gateway; the PDB keeps one available |
+| `dataplane.replicasPerGateway` | `2` | Pods per Gateway; the PDB keeps one available. A GatewayParameters overrides this and the other `dataplane.resources` / `dataplane.service.*` values per Gateway ([Sizing](#sizing-and-exposing-each-gateway)) |
 | `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |

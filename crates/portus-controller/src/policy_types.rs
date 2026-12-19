@@ -435,6 +435,66 @@ fn default_hc_timeout() -> u32 { 5 }
 fn default_hc_healthy() -> u32 { 1 }
 fn default_hc_unhealthy() -> u32 { 3 }
 
+// ---- GatewayParameters ----
+
+/// How the dataplane of a Gateway is sized and exposed. Named by a
+/// GatewayClass `parametersRef` (defaults for its Gateways) or a Gateway's
+/// `infrastructure.parametersRef` (override). A field left out falls through
+/// to the next level: Gateway, then GatewayClass, then the chart's values.
+#[derive(CustomResource, Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[kube(
+    group = "portus-gateway.dev",
+    version = "v1alpha1",
+    kind = "GatewayParameters",
+    plural = "gatewayparameters",
+    namespaced,
+    derive = "Default"
+)]
+pub struct GatewayParametersSpec {
+    /// Fixed dataplane replicas. Not together with `autoscaling`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<i32>,
+    /// A HorizontalPodAutoscaler instead of fixed replicas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoscaling: Option<GatewayAutoscaling>,
+    /// The dataplane container's requests and limits, replacing the chart's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<k8s_openapi::api::core::v1::ResourceRequirements>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<GatewayServiceParameters>,
+    #[serde(rename = "nodeSelector", default, skip_serializing_if = "Option::is_none")]
+    pub node_selector: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerations: Option<Vec<k8s_openapi::api::core::v1::Toleration>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayAutoscaling {
+    #[serde(rename = "minReplicas")]
+    pub min_replicas: i32,
+    #[serde(rename = "maxReplicas")]
+    pub max_replicas: i32,
+    /// Average CPU utilisation (percent of the request) the HPA aims for.
+    #[serde(rename = "targetCPUUtilizationPercentage")]
+    pub target_cpu_utilization_percentage: i32,
+}
+
+/// The per-Gateway Service. Each field overrides on its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayServiceParameters {
+    /// ClusterIP, NodePort or LoadBalancer.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub type_: Option<String>,
+    /// Replaces the chart's Service annotations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(rename = "loadBalancerClass", default, skip_serializing_if = "Option::is_none")]
+    pub load_balancer_class: Option<String>,
+    /// Cluster or Local.
+    #[serde(rename = "externalTrafficPolicy", default, skip_serializing_if = "Option::is_none")]
+    pub external_traffic_policy: Option<String>,
+}
+
 // ---- Conflict resolution ----
 
 /// Determines if the existing policy wins over a new policy targeting the same resource.
@@ -473,7 +533,7 @@ mod crd_manifest_tests {
         }
         of!(TrafficPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy,
             ExtAuthPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy, AIProvider, AIRoute,
-            AIUsagePolicy, RequestFilter, IdentityProvider, OIDCClient, Agent)
+            AIUsagePolicy, RequestFilter, IdentityProvider, OIDCClient, Agent, GatewayParameters)
     }
 
     /// The chart's CRD manifests with the `crds.install` guard stripped.

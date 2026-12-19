@@ -1,0 +1,115 @@
+{{- if .Values.crds.install }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    # A CRD deletion deletes every object of its kind: uninstall keeps them.
+    helm.sh/resource-policy: keep
+  name: gatewayparameters.portus-gateway.dev
+spec:
+  group: portus-gateway.dev
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            How a Gateway's dataplane is sized and exposed. Named by a
+            GatewayClass spec.parametersRef (defaults for its Gateways, with
+            the namespace set) or a Gateway's spec.infrastructure.parametersRef
+            (override, same namespace), with group portus-gateway.dev and kind
+            GatewayParameters. A field left out falls through: Gateway, then
+            GatewayClass, then the chart's dataplane values.
+          properties:
+            spec:
+              type: object
+              x-kubernetes-validations:
+                - message: set replicas or autoscaling, not both
+                  rule: "!(has(self.replicas) && has(self.autoscaling))"
+              properties:
+                replicas:
+                  type: integer
+                  format: int32
+                  minimum: 1
+                  description: Fixed dataplane replicas.
+                autoscaling:
+                  type: object
+                  description: A HorizontalPodAutoscaler on CPU instead of fixed replicas.
+                  required: [minReplicas, maxReplicas, targetCPUUtilizationPercentage]
+                  x-kubernetes-validations:
+                    - message: minReplicas must not exceed maxReplicas
+                      rule: self.minReplicas <= self.maxReplicas
+                  properties:
+                    minReplicas:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                    maxReplicas:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                    targetCPUUtilizationPercentage:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      description: Average CPU utilisation, in percent of the CPU request.
+                resources:
+                  type: object
+                  description: The dataplane container's requests and limits; replaces the chart's.
+                  properties:
+                    requests:
+                      type: object
+                      additionalProperties:
+                        x-kubernetes-int-or-string: true
+                        anyOf: [{type: integer}, {type: string}]
+                    limits:
+                      type: object
+                      additionalProperties:
+                        x-kubernetes-int-or-string: true
+                        anyOf: [{type: integer}, {type: string}]
+                service:
+                  type: object
+                  description: The Gateway's Service. Each field overrides on its own.
+                  properties:
+                    type:
+                      type: string
+                      enum: [ClusterIP, NodePort, LoadBalancer]
+                    annotations:
+                      type: object
+                      description: Replaces the chart's Service annotations.
+                      additionalProperties:
+                        type: string
+                    loadBalancerClass:
+                      type: string
+                    externalTrafficPolicy:
+                      type: string
+                      enum: [Cluster, Local]
+                nodeSelector:
+                  type: object
+                  additionalProperties:
+                    type: string
+                tolerations:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      key:
+                        type: string
+                      operator:
+                        type: string
+                      value:
+                        type: string
+                      effect:
+                        type: string
+                      tolerationSeconds:
+                        type: integer
+                        format: int64
+  scope: Namespaced
+  names:
+    plural: gatewayparameters
+    singular: gatewayparameters
+    kind: GatewayParameters
+    shortNames: [gwp]
+{{- end }}

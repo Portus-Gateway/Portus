@@ -28,8 +28,8 @@ use crate::ai_types::{AIProvider, AIRoute, AIUsagePolicy};
 use crate::gateway_types::{GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute, UDPRoute};
 use crate::policy_types::{
     APIKeyAuthPolicy, BasicAuthPolicy, CircuitBreakerPolicy, ConnectionPolicy,
-    ExtAuthPolicy, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RequestBodySizeLimitPolicy, RequestFilter,
-    TrafficPolicy,
+    ExtAuthPolicy, GatewayParameters, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RequestBodySizeLimitPolicy,
+    RequestFilter, TrafficPolicy,
 };
 use crate::gateway_types::BackendTLSPolicy;
 use crate::reconcilers::backend_tls_policy::reconcile_backend_tls_policy;
@@ -322,6 +322,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::request_filter::forget(store, ns.unwrap_or_default(), name))),
     );
+    // GatewayParameters: their Gateways re-run through Event::GatewayParameters.
+    let gp_reader = spawn(
+        "GatewayParameters",
+        controller::<GatewayParameters>(&client),
+        reconcilers::gateway_parameters::reconcile_gateway_parameters,
+        ctx.clone(),
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::gateway_parameters::forget(store, ns.unwrap_or_default(), name))),
+    );
     // Portus as an OpenID provider: IdentityProviders (keys, issuer route)
     // and the OIDCClients registered with them; OIDCClients re-run when
     // their IdentityProvider changes. bundle_loop hands portus-idp the result.
@@ -445,6 +453,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             jwt_auth_policies: jwt_reader,
             ext_auth_policies: eap_reader,
             request_filters: rf_reader,
+            gateway_parameters: gp_reader,
             identity_providers: idp_reader,
             oidc_clients: oc_reader,
             agents: ag_reader,
@@ -623,6 +632,7 @@ struct PruneReaders {
     jwt_auth_policies: kube::runtime::reflector::Store<JWTAuthPolicy>,
     ext_auth_policies: kube::runtime::reflector::Store<ExtAuthPolicy>,
     request_filters: kube::runtime::reflector::Store<RequestFilter>,
+    gateway_parameters: kube::runtime::reflector::Store<GatewayParameters>,
     identity_providers: kube::runtime::reflector::Store<crate::idp_types::IdentityProvider>,
     oidc_clients: kube::runtime::reflector::Store<crate::idp_types::OIDCClient>,
     agents: kube::runtime::reflector::Store<crate::idp_types::Agent>,
@@ -707,6 +717,7 @@ impl PruneReaders {
         self.jwt_auth_policies.wait_until_ready().await?;
         self.ext_auth_policies.wait_until_ready().await?;
         self.request_filters.wait_until_ready().await?;
+        self.gateway_parameters.wait_until_ready().await?;
         self.identity_providers.wait_until_ready().await?;
         self.oidc_clients.wait_until_ready().await?;
         self.agents.wait_until_ready().await?;
@@ -747,6 +758,11 @@ impl PruneReaders {
         pruned += prune_map(&store.jwt_auth_policies, &live_names(&self.jwt_auth_policies), "JWTAuthPolicy");
         pruned += prune_map(&store.ext_auth_policies, &live_names(&self.ext_auth_policies), "ExtAuthPolicy");
         pruned += prune_map(&store.request_filters, &live_names(&self.request_filters), "RequestFilter");
+        let live_params = live_names(&self.gateway_parameters);
+        let stale_params: Vec<_> = store.gateway_parameters.iter().map(|e| e.key().clone()).filter(|k| !live_params.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        for k in stale_params {
+            pruned += usize::from(reconcilers::gateway_parameters::forget(store, &k.namespace, &k.name));
+        }
         // These two clean up after themselves (issuer keys, portus-idp's config).
         let live_idps = live_names(&self.identity_providers);
         let stale_idps: Vec<_> = store.identity_providers.iter().map(|e| e.key().clone()).filter(|k| !live_idps.contains(&(k.namespace.clone(), k.name.clone()))).collect();
