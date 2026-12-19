@@ -1184,7 +1184,10 @@ mod tests {
         fn token_for(key: &jsonwebtoken::EncodingKey, scope: &str, aud: &str) -> String {
             let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
             header.kid = Some("k1".into());
-            let claims = serde_json::json!({"iss": ISSUER, "sub": "alice", "aud": aud, "exp": unix_now() + 600, "groups": ["eng"], "scope": scope});
+            let mut claims = serde_json::json!({"iss": ISSUER, "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": scope});
+            if !aud.is_empty() {
+                claims["aud"] = aud.into();
+            }
             jsonwebtoken::encode(&header, &claims, key).expect("sign")
         }
 
@@ -1334,6 +1337,20 @@ mod tests {
             assert_eq!(status, 403);
             assert!(challenge.is_some_and(|c| c.contains("insufficient_scope")));
             assert_eq!(body, r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"tool shell.run is not granted to this token: claim \"scope\" (auth.jwt.toolsClaim) holds [openid, github.read]"}}"#);
+        }
+
+        /// An AIRoute with `auth.jwt.audience` refuses a token naming no
+        /// audience; one without an audience accepts it.
+        #[tokio::test]
+        async fn an_ai_route_with_an_audience_refuses_a_token_without_aud() {
+            const WITH: &str = "with-aud.example.com";
+            const WITHOUT: &str = "without-aud.example.com";
+            let (key, jwks) = issuer_keys();
+            let gate = Gate::new().await;
+            gate.apply(&[(WITH, AiJwt { audience: "https://a".into(), ..policy(ISSUER) }), (WITHOUT, policy(ISSUER))], Some(&jwks));
+            let no_aud = token_for(&key, "openid", "");
+            assert_eq!(call_on(&gate.proxy, WITH, Some(&no_aud), INITIALIZE).await.0, 401, "an audience is configured and the token names none");
+            assert_eq!(call_on(&gate.proxy, WITHOUT, Some(&no_aud), INITIALIZE).await.0, 200, "no audience configured: accepted");
         }
 
         /// A token verified once is reused only by a route, and a config,

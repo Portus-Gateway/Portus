@@ -138,13 +138,16 @@ pub fn verify_claims(token: &str, issuer: &str, audiences: &[impl ToString], jwk
     let keys = jwks.issuers.get(issuer)?;
     let mut validation = Validation::new(header.alg);
     validation.set_issuer(&[issuer]);
+    validation.validate_nbf = true;
     if audiences.is_empty() {
         validation.validate_aud = false;
+        validation.set_required_spec_claims(&["exp", "iss", "sub"]);
     } else {
         validation.set_audience(audiences);
+        // jsonwebtoken checks `aud` only when the token carries one: without
+        // this, a token with no `aud` would pass an audience requirement.
+        validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
     }
-    validation.validate_nbf = true;
-    validation.set_required_spec_claims(&["exp", "iss", "sub"]);
     let candidates = keys.keys.iter().filter(|(kid, alg, _)| {
         *alg == header.alg
             && match (&header.kid, kid) {
