@@ -159,6 +159,7 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
 | `dataplane.accessLog` | `false` | One line per request on the `portus_dataplane::access` target (`PORTUS_ACCESS_LOG`) |
+| `dataplane.bodyBufferMiB` | `256` | MiB of request bodies a pod holds at once while reading them for AI routing and tool checks (up to 8 MiB each, before authentication; `PORTUS_BODY_BUFFER_MIB`). Past it a request gets 503 with `Retry-After`; a body not read within 10 s gets 408 |
 | `dataplane.tracing.endpoint` | `""` | OTLP/gRPC collector for request spans (`http://` or `https://`); empty turns tracing off. See [Tracing](#tracing) |
 | `dataplane.tracing.sampler` / `.samplerArg` | `""` / `""` | `OTEL_TRACES_SAMPLER` and its ratio; empty is `parentbased_always_on` |
 | `dataplane.controllerUrl` | `""` | `host:port` the dataplanes dial; empty means the controller Service (`<release>-portus-gateway-controller.<namespace>:<grpcPort>`) |
@@ -270,6 +271,7 @@ The controller listens for the config stream on `[::]:$PORTUS_GRPC_PORT` (defaul
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
+| `PORTUS_BODY_BUFFER_MIB` | `256` | MiB of request bodies held at once for AI body scanning; past it 503 with `Retry-After`. The provisioner sets it from `dataplane.bodyBufferMiB`. |
 | `PORTUS_DRAIN_DELAY_SECONDS` | `5` | How long the data plane keeps accepting new connections after SIGTERM while reporting unready, so the Service and load balancers drop it before it stops accepting. The provisioner sets it from `dataplane.drainDelaySeconds`. |
 | `PORTUS_DRAIN_SECONDS` | `25` | Standalone mode. How long it then waits for requests and TCP sessions already in flight. |
 | `PORTUS_TERMINATION_GRACE_SECONDS` | `35` | The pod's `terminationGracePeriodSeconds`; the provisioner sets both to the delay plus 30. The data plane refuses to start unless delay + drain is less than this, or if any of the three is not a whole number of seconds. |

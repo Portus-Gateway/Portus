@@ -306,14 +306,15 @@ cases.
 |---|---|---|
 | No key or unknown key | 401 `authentication_error` | 401, JSON-RPC error `-32001` |
 | Model not in `allowed_models` | 403 `permission_error` | n/a |
-| Tool not in `allowed_tools` | n/a | 200, JSON-RPC error `-32002` with the request's `id` |
-| `tools/call` whose `params.name` is missing or not a string, on an `auth.jwt` route, by a token not granted `*` | n/a | 403, JSON-RPC error `-32002` with the request's `id` |
-| Body a server could read differently from the gateway's tool check: a JSON-RPC batch (array), invalid or cut-off JSON, anything but whitespace after the object, a key with an escape, or a repeated `method`, `id`, `params` or `params.name` (federated routes included) | n/a | 400, JSON-RPC error `-32600`, `id` null |
+| Tool not granted (key `allowed_tools`, token claims or groups, Agent `spec.tools`), or `params.name` missing or not a string without `*` | n/a | 403, JSON-RPC error `-32002` with the request's `id` |
+| Body a server could read differently from the gateway's tool check: a JSON-RPC batch (array), a `Content-Encoding`, invalid or cut-off JSON, anything but whitespace after the object, a key with an escape, or a repeated `method`, `id`, `params` or `params.name` (federated routes included); the message names which | n/a | 400, JSON-RPC error `-32600`, `id` null |
+| Scanned bodies held by the pod over `dataplane.bodyBufferMiB` | 503, `Retry-After` | 503, `Retry-After` |
+| Body not read within 10 s | 408 | 408 |
 | Budget spent or too small for the request | 429 `rate_limit_error` / `insufficient_quota`, `Retry-After` | 200, JSON-RPC error `-32003` with the request's `id`, `Retry-After` |
 | Provider's minted credential not held (`credential.oauth2`) | 503 `api_error` / `upstream_credential_unavailable` | 503, JSON-RPC error `-32005` |
 
-MCP policy refusals are 200s on purpose: a non-2xx inside a session makes clients tear
-the session down. Every refusal is recorded in the ledger with its reason
+MCP budget refusals are 200s on purpose: a non-2xx inside a session makes clients tear
+the session down. A tool refusal is a 403 so status-based metrics and alerts count it. Every refusal is recorded in the ledger with its reason
 (`unauthenticated`, `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`,
 `upstream_credential_unavailable`) and the
 rule behind it (`rule`: the AIUsagePolicy's `namespace/name`, or `key`/`jwt` for an

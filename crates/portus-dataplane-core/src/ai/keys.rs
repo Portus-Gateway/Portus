@@ -222,12 +222,11 @@ impl Refusal {
         let (status, body) = match dialect {
             Dialect::Anthropic => (status, format!(r#"{{"type":"error","error":{{"type":"{kind}","message":{quoted}}}}}"#)),
             Dialect::OpenAi => (status, format!(r#"{{"error":{{"message":{quoted},"type":"{kind}","code":null}}}}"#)),
-            // Authentication is refused at the transport level (401, as the
-            // MCP spec has it); a policy refusal inside a session is a
-            // JSON-RPC error on 200 so the client keeps its session.
+            // The JSON-RPC error rides on the HTTP status (401, 403), so
+            // status-based metrics and alerts see a refusal, not a success.
             Dialect::Mcp => match self {
                 Refusal::Unauthenticated => (401, super::mcp::error_body(request_id, super::mcp::CODE_UNAUTHENTICATED, message)),
-                Refusal::ModelNotAllowed | Refusal::ToolNotAllowed => (200, super::mcp::error_body(request_id, super::mcp::CODE_NOT_ALLOWED, message)),
+                Refusal::ModelNotAllowed | Refusal::ToolNotAllowed => (403, super::mcp::error_body(request_id, super::mcp::CODE_NOT_ALLOWED, message)),
             },
         };
         Reply::json(status, body)
@@ -485,12 +484,12 @@ mod tests {
     }
 
     #[test]
-    fn mcp_refusals_are_json_rpc_errors_and_only_authentication_is_non_2xx() {
+    fn mcp_refusals_are_json_rpc_errors_on_401_and_403() {
         let r = Refusal::Unauthenticated.reply(Dialect::Mcp, None, Some("1"));
         assert_eq!(r.status, 401);
         assert_eq!(std::str::from_utf8(&r.body).unwrap(), r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"invalid or missing Portus API key"}}"#);
         let r = Refusal::ToolNotAllowed.reply(Dialect::Mcp, Some("shell.run"), Some("\"abc\""));
-        assert_eq!(r.status, 200);
+        assert_eq!(r.status, 403);
         assert_eq!(std::str::from_utf8(&r.body).unwrap(), r#"{"jsonrpc":"2.0","id":"abc","error":{"code":-32002,"message":"this API key may not call tool shell.run"}}"#);
         let r = Refusal::ToolNotAllowed.reply(Dialect::Mcp, None, None);
         assert!(std::str::from_utf8(&r.body).unwrap().contains(r#""id":null"#));

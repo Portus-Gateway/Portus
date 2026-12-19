@@ -118,6 +118,8 @@ pub struct FieldScanner {
     /// differently: see [`FieldScanner::strict`].
     strict: bool,
     ambiguity: Option<String>,
+    /// Why the scan ended [`Progress::Invalid`].
+    invalid: Option<&'static str>,
 }
 
 impl FieldScanner {
@@ -137,6 +139,7 @@ impl FieldScanner {
             feeding_inner: false,
             strict: false,
             ambiguity: None,
+            invalid: None,
         }
     }
 
@@ -156,6 +159,12 @@ impl FieldScanner {
     /// the body, if it could.
     pub fn ambiguity(&self) -> Option<&str> {
         self.ambiguity.as_deref()
+    }
+
+    /// Why the body is [`Progress::Invalid`]: a batch, not an object, not
+    /// valid JSON, or data after the object.
+    pub fn invalid_reason(&self) -> Option<&'static str> {
+        self.invalid
     }
 
     /// Where the scan stands: `NeedMore` until it finished.
@@ -218,8 +227,10 @@ impl FieldScanner {
                     if i >= chunk.len() {
                         break;
                     }
-                    if chunk[i] != b'{' {
-                        return self.finish(Progress::Invalid);
+                    match chunk[i] {
+                        b'{' => {}
+                        b'[' => return self.reject("the body is a JSON array (a JSON-RPC batch); send one request per POST"),
+                        _ => return self.reject("the body is not a JSON object"),
                     }
                     i += 1;
                     self.state = State::ExpectKey;
@@ -236,7 +247,7 @@ impl FieldScanner {
                         }
                         b'}' if self.strict => self.state = State::Trailing,
                         b'}' => return self.finish(Progress::Complete),
-                        _ => return self.finish(Progress::Invalid),
+                        _ => return self.reject("the body is not valid JSON"),
                     }
                     i += 1;
                 }
@@ -257,7 +268,7 @@ impl FieldScanner {
                         break;
                     }
                     if chunk[i] != b':' {
-                        return self.finish(Progress::Invalid);
+                        return self.reject("the body is not valid JSON");
                     }
                     i += 1;
                     self.state = State::ExpectValue;
@@ -294,7 +305,7 @@ impl FieldScanner {
                             i += 1;
                             self.state = State::InNested { depth: 1, in_string: false, escaped: false };
                         }
-                        b',' | b'}' | b']' | b':' => return self.finish(Progress::Invalid),
+                        b',' | b'}' | b']' | b':' => return self.reject("the body is not valid JSON"),
                         _ => self.state = State::InBare { wanted },
                     }
                 }
@@ -309,7 +320,7 @@ impl FieldScanner {
                         StringEnd::Closed => {
                             if let Some(w) = wanted {
                                 let Some(s) = unescape(&self.token) else {
-                                    return self.finish(Progress::Invalid);
+                                    return self.reject("the body is not valid JSON");
                                 };
                                 self.record(w, Scalar::Str(s));
                                 if self.all_found() {
@@ -334,7 +345,7 @@ impl FieldScanner {
                         break;
                     }
                     let Some(value) = bare_value(&self.token) else {
-                        return self.finish(Progress::Invalid);
+                        return self.reject("the body is not valid JSON");
                     };
                     if let Some(w) = wanted {
                         self.record(w, value);
@@ -381,14 +392,14 @@ impl FieldScanner {
                         b',' => self.state = State::ExpectKey,
                         b'}' if self.strict => self.state = State::Trailing,
                         b'}' => return self.finish(Progress::Complete),
-                        _ => return self.finish(Progress::Invalid),
+                        _ => return self.reject("the body is not valid JSON"),
                     }
                     i += 1;
                 }
                 State::Trailing => {
                     i = skip_ws(chunk, i);
                     if i < chunk.len() {
-                        return self.finish(Progress::Invalid);
+                        return self.reject("data follows the JSON object");
                     }
                 }
                 State::Done(p) => return p,
@@ -402,6 +413,11 @@ impl FieldScanner {
         if let (Some(why), None) = (inner.ambiguity(), self.ambiguity.as_ref()) {
             self.ambiguity = Some(format!("{}: {why}", self.keys[key]));
         }
+    }
+
+    fn reject(&mut self, why: &'static str) -> Progress {
+        self.invalid = Some(why);
+        self.finish(Progress::Invalid)
     }
 
     fn finish(&mut self, p: Progress) -> Progress {

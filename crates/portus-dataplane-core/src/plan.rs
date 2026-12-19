@@ -91,13 +91,13 @@ pub fn body_scanner(need: &BodyNeed) -> FieldScanner {
 }
 
 /// Why a JSON-RPC server could read the scanned body differently from the
-/// fields the scanner extracted: not one JSON object (a batch, invalid or
-/// cut-off JSON, data after the object), a key with an escape, or a
-/// repeated key, `params.name` included. An empty body has nothing to
-/// disagree on. Call once the scanner finished or the body ended.
+/// fields the scanner extracted, naming the problem: a batch, not an
+/// object, invalid or cut-off JSON, data after the object, a key with an
+/// escape, or a repeated key, `params.name` included. An empty body has
+/// nothing to disagree on. Call once the scanner finished or the body ended.
 pub fn unreadable_body(scanner: &FieldScanner) -> Option<String> {
     match scanner.progress() {
-        Progress::Invalid => Some("the body is not a single JSON object (JSON-RPC batches and data after the object are not accepted)".into()),
+        Progress::Invalid => Some(scanner.invalid_reason().unwrap_or("the body is not valid JSON").into()),
         Progress::NeedMore if scanner.consumed() == 0 => None,
         Progress::NeedMore => Some("the body ends before its JSON object closes".into()),
         Progress::Complete => scanner.ambiguity().map(str::to_string),
@@ -1005,16 +1005,17 @@ mod tests {
     fn a_body_a_server_could_read_differently_is_unreadable() {
         let need = BodyNeed { keys: AI_BODY_KEYS, max_bytes: AI_BODY_SCAN_LIMIT };
         let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"name":"x"}}}"#;
-        let cases: [(&str, Option<&str>); 15] = [
+        let cases: [(&str, Option<&str>); 16] = [
             (call, None),
             ("", None),
             (" ", Some("ends before")),
-            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell"}}"#, Some("data after the object")),
-            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}} x"#, Some("data after the object")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell"}}"#, Some("data follows the JSON object")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}} x"#, Some("data follows the JSON object")),
             (r#"{"model":"m","stream":true,"max_tokens":1,"method":"ping","id":1,"params":{}}"#, None),
-            (r#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}}]"#, Some("not a single JSON object")),
+            (r#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}}]"#, Some("a JSON-RPC batch")),
+            ("\u{1f}\u{8b}\u{8}", Some("the body is not a JSON object")),
             (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}"#, Some("ends before")),
-            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call" "params":{}}"#, Some("not a single JSON object")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call" "params":{}}"#, Some("not valid JSON")),
             (r#"{"jsonrpc":"2.0","id":1,"me\u0074hod":"tools/call","params":{"name":"shell"}}"#, Some("contains an escape")),
             (r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"name":"shell"},"method":"tools/call"}"#, Some(r#"the key "method" appears twice"#)),
             (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","id":2,"params":{"name":"echo"}}"#, Some(r#"the key "id" appears twice"#)),

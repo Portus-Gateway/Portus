@@ -17,7 +17,7 @@ use rama::extensions::ExtensionsRef;
 use rama::http::body::util::{BodyExt, Full};
 use rama::http::io::upgrade::handle_upgrade;
 use rama::http::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE,
+    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, RETRY_AFTER, CONTENT_ENCODING, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE,
     X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
 };
 use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, StreamingBody, Version};
@@ -40,7 +40,7 @@ use portus_dataplane_core::plan::{
 use portus_dataplane_core::router::{access_log_enabled, attempt_budget, should_retry_status, BodyFields, Credential, RequestHeaders, SnapshotSlot};
 use portus_dataplane_core::types::BackendProtocol;
 
-use super::body::scan_body;
+use super::body::{body_budget, scan_body};
 use super::client::{Upstream, UpstreamTarget};
 use super::usage::{observe, record_refusal, RequestSide};
 use portus_dataplane_core::ai::usage::RefusalKind;
@@ -259,21 +259,33 @@ impl ProxyService {
                         return status_response(StatusCode::INTERNAL_SERVER_ERROR);
                     }
                     let (parts, body) = req.into_parts();
-                    match scan_body(body, need).await {
+                    match scan_body(body, need, body_budget()).await {
                         Ok(scanned) => {
                             body_fields = Some(scanned.fields);
                             unreadable = scanned.unreadable;
                             req = Request::from_parts(parts, scanned.body);
                         }
-                        Err(status) => return status_response(status),
+                        Err(status) => {
+                            let mut resp = status_response(status);
+                            if status == StatusCode::SERVICE_UNAVAILABLE {
+                                resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("1"));
+                            }
+                            return resp;
+                        }
                     }
                 }
             }
         };
         // R-64: the tool check reads the fields above, the server reads the
         // body (a federation forwards it whole for all but tools/call);
-        // refuse a body they could disagree on.
-        if let (Some(why), Some(ai)) = (unreadable.as_deref(), plan.ai.as_ref())
+        // refuse a body they could disagree on. A content-encoded body was
+        // scanned as its compressed bytes, which the server decodes first.
+        let encoding = req.headers().get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()).filter(|e| !e.trim().eq_ignore_ascii_case("identity"));
+        let why = match (encoding, body_fields.is_some()) {
+            (Some(e), true) => Some(format!("the body is content-encoded ({e}); send MCP requests uncompressed")),
+            _ => unreadable,
+        };
+        if let (Some(why), Some(ai)) = (why.as_deref(), plan.ai.as_ref())
             && ai.dialect == Dialect::Mcp
         {
             plan.finish(400);
@@ -385,9 +397,7 @@ impl ProxyService {
                     let mut reply = match (refusal, ai.jwt.as_ref(), known.as_ref(), subject) {
                         (Refusal::ToolNotAllowed, Some(policy), Some(info), Some(tool)) if via_jwt => refusal.reply_with(ai.dialect, &tool_refusal(policy, info, tool), request_id),
                         (Refusal::ToolNotAllowed, _, Some(info), Some(tool)) if !via_jwt => refusal.reply_with(ai.dialect, &key_tool_refusal(info, tool), request_id),
-                        // No scope could grant a call without a readable tool
-                        // name, so there is no step-up challenge; still 403.
-                        (Refusal::ToolNotAllowed, Some(_), Some(_), None) if via_jwt => Reply { status: 403, ..refusal.reply_with(ai.dialect, UNNAMED_TOOL_REFUSAL, request_id) },
+                        (Refusal::ToolNotAllowed, Some(_), Some(_), None) if via_jwt => refusal.reply_with(ai.dialect, UNNAMED_TOOL_REFUSAL, request_id),
                         (Refusal::Unauthenticated, ..) => refusal.reply_with(ai.dialect, ai.unauthenticated_message(), request_id),
                         _ => refusal.reply(ai.dialect, subject, request_id),
                     };
@@ -412,7 +422,6 @@ impl ProxyService {
                         let scheme = if socket_is_tls { "https" } else { "http" };
                         let path_only = req.uri().path().map(|p| p.as_encoded_str().into_owned()).unwrap_or_else(|| "/".to_string());
                         if let Some(v) = step_up_header(scheme, host, &path_only, policy, &info.allowed_tools, tool).and_then(|h| http::HeaderValue::from_str(&h).ok()) {
-                            reply.status = 403;
                             reply = reply.with_header(http::header::WWW_AUTHENTICATE, v);
                         }
                     }
@@ -1202,13 +1211,17 @@ mod tests {
         }
 
         fn token_for(key: &jsonwebtoken::EncodingKey, scope: &str, aud: &str) -> String {
-            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-            header.kid = Some("k1".into());
             let mut claims = serde_json::json!({"iss": ISSUER, "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": scope});
             if !aud.is_empty() {
                 claims["aud"] = aud.into();
             }
-            jsonwebtoken::encode(&header, &claims, key).expect("sign")
+            sign(key, &claims)
+        }
+
+        fn sign(key: &jsonwebtoken::EncodingKey, claims: &serde_json::Value) -> String {
+            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+            header.kid = Some("k1".into());
+            jsonwebtoken::encode(&header, claims, key).expect("sign")
         }
 
         /// A backend that answers every request with 200 and a JSON body.
@@ -1396,11 +1409,21 @@ mod tests {
                 assert_eq!(status, want, "{body}: {reply}");
                 assert_eq!(call_streamed(&proxy, Some(&t), body).await.0, want, "no Content-Length: {body}");
                 if want == 400 {
+                    assert!(!reply.contains("batch") || body.starts_with('['), "the message names the problem: {body}: {reply}");
+                }
+                if want == 400 {
                     let v: serde_json::Value = serde_json::from_str(&reply).expect("json");
                     assert_eq!((v["id"].is_null(), v["error"]["code"].as_i64()), (true, Some(-32600)), "{reply}");
                     assert!(v["error"]["message"].as_str().is_some_and(|m| m.starts_with("the request body cannot be read unambiguously: ")), "{reply}");
                 }
             }
+            // A content-encoded body is refused by name, even one that reads as JSON.
+            let echo = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+            let mut req = Request::new(Body::from(echo));
+            req.headers_mut().insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            let (status, _, reply) = send(&proxy, TOOLS_HOST, Some(&t), req).await;
+            assert_eq!(status, 400, "{reply}");
+            assert!(reply.contains("the body is content-encoded (gzip); send MCP requests uncompressed"), "{reply}");
         }
 
         /// A tools/call whose params.name cannot be read is refused 403 on a
@@ -1464,6 +1487,74 @@ mod tests {
                 let (status, _, reply) = call(&gate.proxy, Some(&t), body).await;
                 assert_eq!(status, 400, "{body}: {reply}");
                 assert!(reply.contains("-32600"), "{reply}");
+            }
+        }
+
+        /// Every MCP tool refusal is a 403 carrying the JSON-RPC error,
+        /// whichever credential was refused and whether or not a step-up
+        /// could help.
+        #[tokio::test]
+        async fn every_mcp_tool_refusal_is_a_403_with_the_json_rpc_error() {
+            const KEYS: &str = "keys.example.com";
+            const CLAIM: &str = "claim.example.com";
+            let (key, jwks) = issuer_keys();
+            let gate = Gate::new().await;
+            // Two JWT routes (tools from scope, tools from a `tools` claim) and
+            // an API-key route, with a key allowed only echo.
+            let port = u32::from(gate.port);
+            apply_config(
+                CompiledConfig {
+                    routes: [(TOOLS_HOST, Some(policy(ISSUER)), false), (CLAIM, Some(AiJwt { tools_claim: "tools".into(), ..policy(ISSUER) }), false), (KEYS, None, true)]
+                        .into_iter()
+                        .map(|(host, jwt, api_keys)| RouteConfig {
+                            host: host.to_string(),
+                            paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                            service_name: "tools".into(),
+                            port,
+                            ai_dialect: "mcp".into(),
+                            ai_provider: "tools".into(),
+                            ai_jwt: jwt,
+                            ai_api_keys: api_keys,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    backends: vec![BackendGroup { service_name: "tools".into(), port, endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port }], health_check: None, backend_tls: None }],
+                    issuer_keys: vec![IssuerKeys { issuer: ISSUER.into(), jwks_json: jwks, ..Default::default() }],
+                    ..Default::default()
+                },
+                &gate.state,
+            );
+            use portus_dataplane_core::ai::keys::{hash_key, KeySet};
+            use portus_types::proto::portus::ledger::v1::{KeyEntry, KeySnapshot};
+            const ECHO_KEY: &str = "portus_sk_echo0000000000000000000000000000000000";
+            let entry = KeyEntry { id: 9, hash_sha256: hash_key(ECHO_KEY).to_vec(), tenant: "t".into(), name: "echo-only".into(), allowed_tools: vec!["echo".into()], ..Default::default() };
+            gate.proxy.ledger.as_ref().expect("ledger").keys.store(Arc::new(KeySet::from_snapshot(&KeySnapshot { version: 1, keys: vec![entry], ..Default::default() })));
+
+            let claims = |extra: serde_json::Value| {
+                let mut c = serde_json::json!({"iss": ISSUER, "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": "openid echo", "tools": ["echo"]});
+                c.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
+                sign(&key, &c)
+            };
+            let user = claims(serde_json::json!({}));
+            let agent = claims(serde_json::json!({"agent_tools": ["other"], "act": {"sub": "agent:apps/helper"}}));
+            let call_tool = |tool: &str| format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#);
+            let unnamed = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":7}}"#.to_string();
+            for (case, host, credential, body, want) in [
+                ("API key: granted", KEYS, ECHO_KEY, call_tool("echo"), 200),
+                ("API key: other tool", KEYS, ECHO_KEY, call_tool("shell"), 403),
+                ("API key: no readable name", KEYS, ECHO_KEY, unnamed.clone(), 403),
+                ("JWT scope: granted", TOOLS_HOST, user.as_str(), call_tool("echo"), 200),
+                ("JWT scope: other tool (step-up)", TOOLS_HOST, user.as_str(), call_tool("shell"), 403),
+                ("JWT scope: no readable name", TOOLS_HOST, user.as_str(), unnamed.clone(), 403),
+                ("JWT toolsClaim tools: other tool", CLAIM, user.as_str(), call_tool("shell"), 403),
+                ("Agent ceiling: echo outside agent_tools", TOOLS_HOST, agent.as_str(), call_tool("echo"), 403),
+            ] {
+                let (status, _, reply) = call_on(&gate.proxy, host, Some(credential), &body).await;
+                assert_eq!(status, want, "{case}: {reply}");
+                if want == 403 {
+                    let v: serde_json::Value = serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{case}: {e}: {reply}"));
+                    assert_eq!((v["id"].as_i64(), v["error"]["code"].as_i64()), (Some(7), Some(-32002)), "{case}: {reply}");
+                }
             }
         }
 

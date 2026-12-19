@@ -54,6 +54,11 @@ dataplane:
   # Per-request access log (one line per request on stderr). Off by default:
   # at 100k+ requests/s it costs measurable CPU and floods the log pipeline.
   accessLog: false
+  # MiB of request bodies a dataplane pod holds at once while it reads them
+  # for AI routing and tool checks (up to 8 MiB each, before authentication).
+  # Past it a request gets 503 with Retry-After; keep it well under the
+  # memory limit. A body must be read within 10 s or it gets 408.
+  bodyBufferMiB: 256
   # Proxy worker threads per dataplane pod. Empty: sized from the pod's cgroup
   # CPU limit if one is set, else the node's CPU count (the pods have no CPU
   # limit by default, so they can use spare cores under load).
