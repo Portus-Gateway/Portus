@@ -335,6 +335,14 @@ pub async fn reconcile_ai_provider(provider: Arc<AIProvider>, ctx: Arc<Reconcile
     // A minted credential is fetched before the provider lands in the store,
     // so the first config that routes to it already carries the token.
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
+    let credential = provider.spec.credential.as_ref();
+    let secret_names = credential
+        .and_then(|c| c.secret_ref.as_ref().map(|r| &r.name))
+        .into_iter()
+        .chain(credential.and_then(|c| c.oauth2.as_ref()).map(|o| &o.client_secret_ref.name));
+    for secret in secret_names {
+        super::referenced::ensure::<k8s_openapi::api::core::v1::Secret>(&ctx.client, &ctx.store, namespace, secret.trim()).await?;
+    }
     match credential_state(&provider.spec, namespace, &ctx.store) {
         Ok(Some(AICredentialState { source: AICredentialSource::OAuth2(settings), .. })) => {
             super::ai_credential::ensure(&ctx.store, &key, &settings).await;

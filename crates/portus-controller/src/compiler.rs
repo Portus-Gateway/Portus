@@ -2444,12 +2444,26 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
 /// Compilations that panicked since the controller started.
 pub static COMPILE_PANICS: AtomicU64 = AtomicU64::new(0);
 
+/// Compilations run since the controller started.
+pub static COMPILES: AtomicU64 = AtomicU64::new(0);
+
 /// Prometheus text for the compiler's own counters.
 pub fn render_metrics() -> String {
     format!(
-        "# TYPE portus_controller_compile_panics_total counter\nportus_controller_compile_panics_total {}\n",
-        COMPILE_PANICS.load(Ordering::Relaxed)
+        "# TYPE portus_controller_compile_panics_total counter\nportus_controller_compile_panics_total {}\n# TYPE portus_controller_compiles_total counter\nportus_controller_compiles_total {}\n",
+        COMPILE_PANICS.load(Ordering::Relaxed),
+        COMPILES.load(Ordering::Relaxed)
     )
+}
+
+/// The Services a compiled config has backends for.
+fn compiled_services(config: &CompiledConfig) -> std::collections::HashSet<NamespacedName> {
+    config
+        .backends
+        .iter()
+        .filter_map(|b| service_of(&b.service_name))
+        .map(|(namespace, name)| NamespacedName { namespace: namespace.to_string(), name: name.to_string() })
+        .collect()
 }
 
 async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>, compile: impl Fn(&ConfigStore) -> CompiledConfig) {
@@ -2465,14 +2479,24 @@ async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
                 break;
             }
         }
+        // Raised before the store is read, so an endpoint write racing this
+        // compile wakes the next one (`ConfigStore::endpoints_matter`).
+        store.compiling.store(true, std::sync::atomic::Ordering::SeqCst);
         // Clear the dirty flag *before* compiling so writes that race with this
         // compilation are picked up by the next wake.
         if !store.take_dirty() {
+            store.compiling.store(false, std::sync::atomic::Ordering::SeqCst);
             continue;
         }
         iterations += 1;
+        COMPILES.fetch_add(1, Ordering::Relaxed);
 
-        let config = match portus_types::panic::catch(|| compile(&store)) {
+        let compiled = portus_types::panic::catch(|| compile(&store));
+        if let Ok(config) = &compiled {
+            *store.compiled_services.write().unwrap_or_else(std::sync::PoisonError::into_inner) = compiled_services(config);
+        }
+        store.compiling.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut config = match compiled {
             Ok(config) => config,
             Err(e) => {
                 COMPILE_PANICS.fetch_add(1, Ordering::Relaxed);
@@ -2488,66 +2512,73 @@ async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         // Order-independent fingerprint for change detection. No clone needed —
         // wrapping-add of per-element hashes is immune to DashMap iteration order.
         let fp = config_fingerprint(&config);
+        let changed = fp != last_fingerprint || version == 0;
+        if changed {
+            version += 1;
+            last_fingerprint = fp;
+            log::info!(
+                "compiled config v{}: {} routes, {} backends, {} listeners, {} tls_passthrough",
+                version,
+                config.routes.len(),
+                config.backends.len(),
+                config.listeners.len(),
+                config.tls_passthrough_routes.len(),
+            );
+            // Published BEFORE any slice is sent so that when a data plane
+            // applies it and reports back, is_programmed() already compares
+            // against it.
+            store.compiled_version.store(version, Ordering::Release);
+            store.compiled_fingerprint.store(fp, Ordering::Release);
+        }
+        config.version = version;
+        config.fingerprint = fp;
 
-        // Refresh per-Gateway slice fingerprints on every compile, not only
-        // when the global config changed. A Gateway that contributes nothing to
-        // the compiled config (all listeners invalid, or its content identical
-        // to what a departing Gateway contributed) would otherwise never get an
-        // entry here, and `is_programmed_for` would report it unprogrammed for
-        // ever. The store publishes `Programmed` only when a Gateway's answer
-        // moves; a data plane still on the previous slice keeps it Programmed
-        // for `PROGRAMMED_GRACE`, after which the scheduled check reports a
-        // data plane that never caught up.
+        // Each Gateway's slice, computed once per compile. Its fingerprint is
+        // refreshed on every compile, not only when the global config changed:
+        // a Gateway that contributes nothing to the compiled config (all
+        // listeners invalid, or its content identical to what a departing
+        // Gateway contributed) would otherwise never get an entry, and
+        // `is_programmed_for` would report it unprogrammed for ever. The store
+        // publishes `Programmed` only when a Gateway's answer moves; a data
+        // plane still on the previous slice keeps it Programmed for
+        // `PROGRAMMED_GRACE`, after which the scheduled check reports a data
+        // plane that never caught up. A slice reaches the Gateway's data planes
+        // only when its own fingerprint changed.
         {
-            let live: Vec<NamespacedName> = store.gateways.iter().map(|e| e.key().clone()).collect();
+            let live: std::collections::HashSet<NamespacedName> = store.gateways.iter().map(|e| e.key().clone()).collect();
             let departed: Vec<NamespacedName> = store
                 .compiled_gateway_fingerprints
                 .iter()
                 .map(|e| e.key().clone())
                 .filter(|k| !live.contains(k))
                 .collect();
-            for key in departed {
-                store.remove_compiled_slice(&key);
+            for key in &departed {
+                store.remove_compiled_slice(key);
             }
-            for key in live {
-                let slice_fp = scope_config(&config, &key.namespace, &key.name).fingerprint;
-                if store.set_compiled_slice(&key, slice_fp) {
+            for key in &live {
+                let slice = scope_config(&config, &key.namespace, &key.name);
+                if store.set_compiled_slice(key, slice.fingerprint) {
                     let store = Arc::clone(&store);
+                    let key = key.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(crate::store::PROGRAMMED_GRACE).await;
                         store.expire_programmed_grace(&key);
                     });
                 }
+                store.publish_slice(key, slice);
             }
+            // Data planes of a departed Gateway still connected get its empty slice.
+            let listened: Vec<NamespacedName> =
+                store.gateway_slices.iter().map(|e| e.key().clone()).filter(|k| !live.contains(k)).collect();
+            for key in listened {
+                store.publish_slice(&key, scope_config(&config, &key.namespace, &key.name));
+            }
+            store.retire_slices(&live);
         }
 
-        if fp == last_fingerprint && version > 0 {
-            continue;
+        if changed {
+            let _ = tx.send(config);
         }
-
-        version += 1;
-        last_fingerprint = fp;
-        let route_count = config.routes.len();
-        let backend_count = config.backends.len();
-        let tls_passthrough_count = config.tls_passthrough_routes.len();
-        let listener_count = config.listeners.len();
-        log::info!(
-            "compiled config v{}: {} routes, {} backends, {} listeners, {} tls_passthrough",
-            version, route_count, backend_count, listener_count, tls_passthrough_count,
-        );
-        // Publish version and fingerprint BEFORE sending so that when a data
-        // plane applies this config and reports back, is_programmed() already
-        // compares against it.
-        store
-            .compiled_version
-            .store(version, std::sync::atomic::Ordering::Release);
-        store
-            .compiled_fingerprint
-            .store(fp, std::sync::atomic::Ordering::Release);
-        let mut broadcast = config;
-        broadcast.version = version;
-        broadcast.fingerprint = fp;
-        let _ = tx.send(broadcast);
     }
 }
 
@@ -9231,5 +9262,54 @@ mod tests {
         }
         let informational = CompiledConfig { version: 9, fingerprint: 9, ..Default::default() };
         assert_eq!(config_fingerprint(&informational), config_fingerprint(&base), "version and fingerprint are not content");
+    }
+
+    /// R-22: each Gateway's slice is computed by the compile loop and reaches
+    /// its data planes only when the slice's fingerprint changed: a route
+    /// change on Gateway A sends nothing to Gateway B.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_on_one_gateway_sends_nothing_to_another() {
+        let store = Arc::new(empty_store());
+        for gw in ["a", "b"] {
+            store.gateways.insert(
+                NamespacedName { namespace: "ns".into(), name: gw.into() },
+                GatewayState { name: gw.into(), namespace: "ns".into(), listeners: vec![], generation: 1, allowed_listener_namespaces_from: None, allowed_listener_match_labels: Vec::new() },
+            );
+        }
+        let a = NamespacedName { namespace: "ns".into(), name: "a".into() };
+        let b = NamespacedName { namespace: "ns".into(), name: "b".into() };
+        let mut rx_a = store.subscribe_slice(&a);
+        let mut rx_b = store.subscribe_slice(&b);
+        assert_eq!(rx_a.borrow_and_update().version, 0, "placeholder before the first compile");
+        rx_b.borrow_and_update();
+
+        let a_service = Arc::new(std::sync::Mutex::new("svc-1"));
+        let current = Arc::clone(&a_service);
+        let (tx, _rx) = watch::channel(CompiledConfig::default());
+        tokio::spawn(run_compilation_loop(Arc::clone(&store), tx, move |_| {
+            let route = |gw: &str, svc: &str| RouteConfig { service_name: svc.into(), gateway_namespace: "ns".into(), gateway_name: gw.into(), ..Default::default() };
+            CompiledConfig { routes: vec![route("a", *current.lock().unwrap()), route("b", "svc-b")], ..Default::default() }
+        }));
+        let wait = Duration::from_secs(5);
+        let sends = |gw: &NamespacedName| store.gateway_slices.get(gw).unwrap().sends.load(Ordering::Relaxed);
+
+        store.notify_change();
+        tokio::time::timeout(wait, rx_a.changed()).await.expect("A's first slice").expect("alive");
+        tokio::time::timeout(wait, rx_b.changed()).await.expect("B's first slice").expect("alive");
+        assert_eq!(rx_a.borrow_and_update().routes[0].service_name, "svc-1");
+        assert_eq!(rx_b.borrow_and_update().routes[0].service_name, "svc-b");
+        assert_eq!((sends(&a), sends(&b)), (1, 1));
+
+        *a_service.lock().unwrap() = "svc-2";
+        store.notify_change();
+        tokio::time::timeout(wait, rx_a.changed()).await.expect("A's new slice").expect("alive");
+        assert_eq!(rx_a.borrow_and_update().routes[0].service_name, "svc-2");
+        assert!(!rx_b.has_changed().expect("alive"), "B's slice was not resent");
+        assert_eq!((sends(&a), sends(&b)), (2, 1));
+        assert!(store.render_slice_metrics().contains("portus_controller_slice_sends_total{gateway=\"ns/b\"} 1\n"));
+
+        store.notify_change();
+        tokio::time::sleep(COMPILE_DEBOUNCE * 2).await;
+        assert!(!rx_a.has_changed().expect("alive"), "an identical recompile sends nothing");
     }
 }

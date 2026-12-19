@@ -806,6 +806,9 @@ pub async fn reconcile_gateway(
     }
 
     log::info!("reconciling Gateway {}/{} (class={}, gen={:?})", namespace, name, gateway_class_name, gw.metadata.generation);
+    let (secret_refs, config_map_refs) = super::referenced::gateway_refs(&gw);
+    super::referenced::ensure_all::<k8s_openapi::api::core::v1::Secret>(&ctx.client, &ctx.store, &secret_refs).await?;
+    super::referenced::ensure_all::<k8s_openapi::api::core::v1::ConfigMap>(&ctx.client, &ctx.store, &config_map_refs).await?;
 
     // Kubernetes sets metadata.generation ≥ 1 on creation, but the informer
     // cache may deliver 0 or None for CRDs. Clamp to minimum 1 to avoid writing

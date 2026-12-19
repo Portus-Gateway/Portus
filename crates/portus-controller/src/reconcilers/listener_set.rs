@@ -549,6 +549,8 @@ pub async fn reconcile_listener_set(
         .map(|v| v.value().clone())
         .unwrap_or_default();
 
+    let cert_refs = super::referenced::listener_secret_refs(&namespace, &ls.spec.listeners);
+    super::referenced::ensure_all::<k8s_openapi::api::core::v1::Secret>(&ctx.client, &ctx.store, &cert_refs).await?;
     let (state, top_conditions, per_listener) =
         evaluate_listener_set(&ls, &ctx.store, &ns_labels);
 

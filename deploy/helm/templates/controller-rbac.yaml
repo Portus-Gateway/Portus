@@ -19,7 +19,9 @@ metadata:
     {{- include "portus-gateway.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 rules:
-  # Gateway API resources (read)
+  # Every verb below is one the controller calls; docs/deployment.md (RBAC)
+  # names the call. Watches list and watch; status is written by server-side
+  # apply (patch); an apply that creates its object also needs create.
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:
       - gatewayclasses
@@ -32,8 +34,7 @@ rules:
       - referencegrants
       - backendtlspolicies
       - listenersets
-    verbs: ["get", "list", "watch"]
-  # Gateway API resources (status write)
+    verbs: ["list", "watch"]
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:
       - gatewayclasses/status
@@ -45,8 +46,7 @@ rules:
       - udproutes/status
       - backendtlspolicies/status
       - listenersets/status
-    verbs: ["get", "patch", "update"]
-  # Policy CRDs - portus-gateway.dev (read)
+    verbs: ["patch"]
   - apiGroups: ["portus-gateway.dev"]
     resources:
       - trafficpolicies
@@ -66,8 +66,7 @@ rules:
       - identityproviders
       - oidcclients
       - agents
-    verbs: ["get", "list", "watch"]
-  # Policy CRDs - portus-gateway.dev (status write)
+    verbs: ["list", "watch"]
   - apiGroups: ["portus-gateway.dev"]
     resources:
       - trafficpolicies/status
@@ -87,60 +86,54 @@ rules:
       - identityproviders/status
       - oidcclients/status
       - agents/status
-    verbs: ["get", "patch", "update"]
-  # HTTPRoutes the controller owns: one per IdentityProvider, routing its
-  # issuer URL to portus-idp (server-side apply).
+    verbs: ["patch"]
+  # The HTTPRoute routing each IdentityProvider's issuer URL to portus-idp.
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:
       - httproutes
-    verbs: ["create", "patch", "update"]
-  # Services: read for port mapping (service port → target port); write for
-  # the per-Gateway Services the provisioner owns.
+    verbs: ["create", "patch"]
+  # Services: port mapping and the provisioner's owned Services.
   - apiGroups: [""]
     resources:
       - services
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
-  # Per-Gateway dataplane Deployments and PodDisruptionBudgets
+    verbs: ["list", "watch", "create", "patch"]
+  # The provisioner's dataplane Deployments and PodDisruptionBudgets.
   - apiGroups: ["apps"]
     resources:
       - deployments
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+    verbs: ["list", "watch", "create", "patch"]
   - apiGroups: ["policy"]
     resources:
       - poddisruptionbudgets
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
-  # Secrets: read for Gateway TLS certificates and auth policies (the kube-rs
-  # informer cache needs cluster-wide list+watch); write for the per-Gateway
-  # copies of the gRPC TLS Secret the provisioner owns.
+    verbs: ["create", "patch"]
+  # Secrets: names watched cluster-wide (metadata only), data read only for the
+  # Secrets a Gateway, policy or Portus object references; written for the
+  # dataplanes' gRPC TLS copies, IdentityProvider keys and OIDCClient
+  # credentials.
   - apiGroups: [""]
     resources:
       - secrets
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
-  # ConfigMaps (for BackendTLSPolicy CA certificate references)
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+  # ConfigMaps: names watched cluster-wide (metadata only), data read only for
+  # referenced CA bundles.
   - apiGroups: [""]
     resources:
       - configmaps
     verbs: ["get", "list", "watch"]
-  # ClusterTrustBundles (an IdentityProvider's workload CAs)
+  # An IdentityProvider's workload CAs.
   - apiGroups: ["certificates.k8s.io"]
     resources:
       - clustertrustbundles
     verbs: ["get"]
-  # Namespaces (for ListenerSet allowedListeners selector label matching)
+  # Namespace labels for allowedRoutes / allowedListeners selectors.
   - apiGroups: [""]
     resources:
       - namespaces
     verbs: ["get", "list", "watch"]
-  # EndpointSlices (for backend resolution)
   - apiGroups: ["discovery.k8s.io"]
     resources:
       - endpointslices
-    verbs: ["get", "list", "watch"]
-  # Events (for status reporting)
-  - apiGroups: [""]
-    resources:
-      - events
-    verbs: ["create", "patch"]
+    verbs: ["list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -170,7 +163,7 @@ metadata:
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "create", "update", "patch"]
+    verbs: ["get", "create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -186,6 +186,9 @@ pub async fn reconcile_basic_auth_policy(
     policy: Arc<BasicAuthPolicy>,
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ReconcileError> {
+    let secret = &policy.spec.basic_auth.secret_ref;
+    let policy_ns = policy.metadata.namespace.as_deref().unwrap_or_default();
+    super::referenced::ensure::<k8s_openapi::api::core::v1::Secret>(&ctx.client, &ctx.store, secret.namespace.as_deref().unwrap_or(policy_ns), &secret.name).await?;
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
         &ctx.store.basic_auth_policies,

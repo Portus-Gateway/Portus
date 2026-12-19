@@ -1,11 +1,12 @@
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
-use portus_types::BackendEndpoint;
+use portus_types::{BackendEndpoint, CompiledConfig};
 
 /// Central shared state for all reconcilers. Each reconciler writes validated
 /// state into the appropriate DashMap. The compilation task reads all maps to
@@ -69,10 +70,15 @@ pub struct ConfigStore {
     pub ai_credential_status: DashMap<NamespacedName, crate::ai_types::AICredentialStatus>,
     /// The minting state behind `ai_provider_tokens` (refresh tokens, backoff).
     pub ai_minters: crate::reconcilers::ai_credential::Minters,
+    /// Data of the Secrets something references (`reconcilers::referenced`).
     pub secrets: DashMap<NamespacedName, SecretState>,
-    /// ConfigMap data, keyed by namespace/name. Used by BackendTLSPolicy and
-    /// Gateway frontend validation to resolve CA certificate references.
+    /// Data of the ConfigMaps something references: BackendTLSPolicy and
+    /// Gateway frontend validation CA bundles.
     pub config_maps: DashMap<NamespacedName, SecretState>,
+    /// Secrets and ConfigMaps (by kind) a reconcile asked for with
+    /// `referenced::ensure`, and when it last asked: their watch events fetch
+    /// data even before the referencing state is stored.
+    pub wanted_data: DashMap<(&'static str, NamespacedName), Instant>,
     /// Gateway-wide TLS settings (`spec.tls`), keyed by Gateway. Written by the
     /// Gateway reconciler next to `gateways`; absent = no mTLS on that Gateway.
     pub gateway_tls: DashMap<NamespacedName, GatewayTlsState>,
@@ -118,6 +124,15 @@ pub struct ConfigStore {
     /// (None = shared data plane that receives everything) and the fingerprint
     /// of the config it has applied.
     pub data_plane_applied: DashMap<String, AppliedState>,
+    /// Each Gateway's slice of the compiled config, as its data planes receive
+    /// it (see [`Self::subscribe_slice`]).
+    pub gateway_slices: DashMap<NamespacedName, GatewaySlice>,
+    /// Services the last compiled config has backends for; see
+    /// [`Self::endpoints_matter`].
+    pub compiled_services: RwLock<HashSet<NamespacedName>>,
+    /// True from just before the compile loop reads the store until it has
+    /// replaced `compiled_services`.
+    pub compiling: AtomicBool,
     /// Signaled when any reconciler writes new state (triggers compilation).
     pub change_notify: Notify,
     /// Set by `notify_change`, cleared by the compilation loop right before it
@@ -258,6 +273,7 @@ impl ConfigStore {
             ai_minters: Default::default(),
             secrets: DashMap::new(),
             config_maps: DashMap::new(),
+            wanted_data: DashMap::new(),
             gateway_tls: DashMap::new(),
             service_port_map: DashMap::new(),
             service_app_protocols: DashMap::new(),
@@ -270,6 +286,9 @@ impl ConfigStore {
             compiled_gateway_fingerprints: DashMap::new(),
             superseded_slices: DashMap::new(),
             data_plane_applied: DashMap::new(),
+            gateway_slices: DashMap::new(),
+            compiled_services: RwLock::new(HashSet::new()),
+            compiling: AtomicBool::new(false),
             change_notify: Notify::new(),
             dirty: AtomicBool::new(true),
             events: broadcast::channel(EVENT_CAPACITY).0,
@@ -506,50 +525,104 @@ impl ConfigStore {
         true
     }
 
-    /// Returns true if the given secret (namespace, name) is referenced by any
-    /// Gateway (certificateRefs), BasicAuthPolicy, or APIKeyAuthPolicy in the store.
-    /// Used by the secret reconciler to avoid storing unreferenced secrets.
+    /// The Secrets the stored state references: listener certificates
+    /// (Gateways and ListenerSets), Gateway backend client certificates,
+    /// BasicAuth and APIKeyAuth credentials, AIProvider credentials.
+    pub fn referenced_secrets(&self) -> HashSet<NamespacedName> {
+        let key = |namespace: &str, name: &str| NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
+        let mut refs = HashSet::new();
+        let listener_certs = |listeners: &[ListenerState], refs: &mut HashSet<NamespacedName>| {
+            refs.extend(listeners.iter().flat_map(|l| &l.tls_cert_refs).map(|(ns, name)| key(ns, name)));
+        };
+        for gw in self.gateways.iter() {
+            listener_certs(&gw.listeners, &mut refs);
+        }
+        for ls in self.listener_sets.iter() {
+            listener_certs(&ls.listeners, &mut refs);
+        }
+        refs.extend(self.gateway_tls.iter().filter_map(|t| t.backend_client_cert_ref.clone()));
+        refs.extend(self.basic_auth_policies.iter().map(|p| key(&p.secret_namespace, &p.secret_name)));
+        refs.extend(self.api_key_auth_policies.iter().map(|p| key(&p.secret_namespace, &p.secret_name)));
+        refs.extend(self.ai_providers.iter().filter_map(|p| {
+            let name = match &p.credential.as_ref()?.source {
+                AICredentialSource::Secret { name, .. } => name,
+                AICredentialSource::OAuth2(settings) => &settings.secret_name,
+            };
+            Some(key(&p.namespace, name))
+        }));
+        refs
+    }
+
+    /// Whether the stored state references Secret `namespace/name`
+    /// ([`Self::referenced_secrets`]).
     pub fn is_secret_referenced(&self, namespace: &str, name: &str) -> bool {
-        // Check Gateway TLS certificate references
-        for entry in self.gateways.iter() {
-            for listener in &entry.value().listeners {
-                for (cert_ns, cert_name) in &listener.tls_cert_refs {
-                    if cert_ns == namespace && cert_name == name {
-                        return true;
-                    }
-                }
-            }
-        }
+        self.referenced_secrets().contains(&NamespacedName { namespace: namespace.to_string(), name: name.to_string() })
+    }
 
-        // Check Gateway backend client certificate references
-        for entry in self.gateway_tls.iter() {
-            if entry
-                .value()
-                .backend_client_cert_ref
-                .as_ref()
-                .is_some_and(|r| r.namespace == namespace && r.name == name)
-            {
-                return true;
-            }
-        }
+    /// Whether a change to `service`'s endpoints can change the compiled
+    /// config: the last compile has backends for it, or a compile is reading
+    /// the store right now (it may be the one adding the first route to it).
+    /// The EndpointSlice reconciler wakes the compiler only then; any later
+    /// compile reads the endpoints it wrote.
+    pub fn endpoints_matter(&self, service: &NamespacedName) -> bool {
+        self.compiling.load(Ordering::SeqCst)
+            || self.compiled_services.read().unwrap_or_else(PoisonError::into_inner).contains(service)
+    }
 
-        // Check BasicAuthPolicy secret references
-        for entry in self.basic_auth_policies.iter() {
-            let policy = entry.value();
-            if policy.secret_namespace == namespace && policy.secret_name == name {
-                return true;
-            }
-        }
+    /// The config stream for `gateway`'s data planes: its current slice at
+    /// once (a version-0 placeholder before its first compile), then every
+    /// slice whose fingerprint differs from the last one sent.
+    pub fn subscribe_slice(&self, gateway: &NamespacedName) -> tokio::sync::watch::Receiver<Arc<CompiledConfig>> {
+        self.gateway_slices.entry(gateway.clone()).or_default().tx.subscribe()
+    }
 
-        // Check APIKeyAuthPolicy secret references
-        for entry in self.api_key_auth_policies.iter() {
-            let policy = entry.value();
-            if policy.secret_namespace == namespace && policy.secret_name == name {
-                return true;
+    /// Send `slice` to `gateway`'s data planes if its fingerprint differs from
+    /// the slice they have. Returns whether it was sent.
+    pub fn publish_slice(&self, gateway: &NamespacedName, slice: CompiledConfig) -> bool {
+        let entry = self.gateway_slices.entry(gateway.clone()).or_default();
+        let sent = entry.tx.send_if_modified(|current| {
+            if current.fingerprint == slice.fingerprint {
+                return false;
             }
+            *current = Arc::new(slice);
+            true
+        });
+        if sent {
+            entry.sends.fetch_add(1, Ordering::Relaxed);
         }
+        sent
+    }
 
-        false
+    /// Drop the streams of Gateways that are gone and that no data plane
+    /// listens to any more, so departed Gateways do not accumulate.
+    pub fn retire_slices(&self, live: &HashSet<NamespacedName>) {
+        self.gateway_slices.retain(|gateway, slice| live.contains(gateway) || slice.tx.receiver_count() > 0);
+    }
+
+    /// Prometheus text: slices sent per Gateway.
+    pub fn render_slice_metrics(&self) -> String {
+        let mut rows: Vec<(String, u64)> =
+            self.gateway_slices.iter().map(|e| (e.key().to_string(), e.sends.load(Ordering::Relaxed))).collect();
+        rows.sort();
+        let mut out = String::from("# TYPE portus_controller_slice_sends_total counter\n");
+        for (gateway, sends) in rows {
+            out.push_str(&format!("portus_controller_slice_sends_total{{gateway=\"{gateway}\"}} {sends}\n"));
+        }
+        out
+    }
+}
+
+/// One Gateway's config stream: the slice its data planes run and how many
+/// slices were sent.
+pub struct GatewaySlice {
+    tx: tokio::sync::watch::Sender<Arc<CompiledConfig>>,
+    pub sends: AtomicU64,
+}
+
+impl Default for GatewaySlice {
+    fn default() -> Self {
+        let placeholder = CompiledConfig { schema_version: "1.0.0".to_string(), ..Default::default() };
+        Self { tx: tokio::sync::watch::channel(Arc::new(placeholder)).0, sends: AtomicU64::new(0) }
     }
 }
 
