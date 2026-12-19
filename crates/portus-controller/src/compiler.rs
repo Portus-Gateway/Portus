@@ -1974,8 +1974,6 @@ fn ai_routes_as_http_routes(store: &ConfigStore) -> Vec<(NamespacedName, HTTPRou
         .collect()
 }
 
-/// Compile a single HTTPRoute rule into RouteConfig entries.
-///
 /// Convert a RequestHeaderModifier filter state into a HeaderMutation proto.
 fn filters_to_request_header_mutation(filters: &[HTTPFilterState]) -> Option<HeaderMutation> {
     for filter in filters {
