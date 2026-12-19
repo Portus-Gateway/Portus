@@ -334,9 +334,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Portus as an OpenID provider: IdentityProviders (keys, issuer route)
     // and the OIDCClients registered with them; OIDCClients re-run when
     // their IdentityProvider changes. bundle_loop hands portus-idp the result.
+    // An IdentityProvider's delete or issuer change re-runs those waiting for its issuer.
+    let idp_ctrl = controller::<crate::idp_types::IdentityProvider>(&client);
+    let idp_event_reader = idp_ctrl.store();
+    let idp_store = ctx.store.clone();
+    let idp_ctrl = idp_ctrl.reconcile_on(on_events(&ctx.store, idp_event_reader, move |event, reader| match event {
+        Event::IdentityProvider(_) => {
+            let all = reader.state();
+            reconcilers::identity_provider::waiting_for_an_issuer(&idp_store, all.iter().map(AsRef::as_ref)).into_iter().map(ObjectRef::from_obj).collect()
+        }
+        _ => Vec::new(),
+    }));
     let idp_reader = spawn(
         "IdentityProvider",
-        controller::<crate::idp_types::IdentityProvider>(&client),
+        idp_ctrl,
         reconcilers::identity_provider::reconcile_identity_provider,
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::identity_provider::forget(store, ns.unwrap_or_default(), name))),

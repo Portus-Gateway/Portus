@@ -36,7 +36,9 @@ form_urlencoded = "1"
 rand = "0.10"
 
 [dev-dependencies]
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { workspace = true }
+# Serves the controller's fetches from loopback in tests (*.test.svc).
+portus-types = { path = "../portus-types", features = ["test-util"] }
 serde-saphyr = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 http = { workspace = true }

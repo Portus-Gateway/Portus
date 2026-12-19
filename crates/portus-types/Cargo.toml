@@ -22,10 +22,16 @@ webpki-root-certs = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 aws-lc-rs = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
+# jwks: resolves JWKS hosts itself, to refuse link-local and metadata addresses.
+tokio = { workspace = true, features = ["net"], optional = true }
 
 [features]
-# Fetching issuers' JWKS (controller and ledger).
-jwks = ["dep:reqwest", "dep:serde_json", "dep:rustls", "dep:webpki-root-certs"]
+# The bundled-roots HTTPS client every outbound client builds on.
+https-client = ["dep:reqwest", "dep:rustls", "dep:webpki-root-certs"]
+# Fetching from user-named URLs within the rules (controller): JWKS, token endpoints.
+jwks = ["https-client", "dep:serde_json", "dep:tokio"]
+# Tests serve those fetches from loopback under *.test.svc names; dev-dependencies only.
+test-util = []
 # The controller -> portus-idp configuration document.
 idp = ["dep:serde", "dep:serde_json", "dep:aws-lc-rs", "dep:base64"]
 

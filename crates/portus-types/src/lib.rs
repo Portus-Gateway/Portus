@@ -8,6 +8,8 @@ pub const DATAPLANE_RESERVED_PORTS: [u16; 2] = [DATAPLANE_HEALTH_PORT, DATAPLANE
 
 pub mod panic;
 
+#[cfg(feature = "https-client")]
+pub mod https;
 #[cfg(feature = "jwks")]
 pub mod jwks;
 #[cfg(feature = "idp")]

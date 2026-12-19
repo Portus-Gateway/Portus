@@ -39,4 +39,4 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 # Signs the tokens the proxy's auth.jwt gate verifies in tests; already built for portus-dataplane-core.
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { workspace = true }

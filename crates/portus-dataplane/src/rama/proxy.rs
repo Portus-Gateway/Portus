@@ -329,12 +329,8 @@ impl ProxyService {
                     match (credential, ai.jwt.as_ref(), bearer) {
                         (Credential::Jwt, Some(policy), Some(token)) => {
                             via_jwt = true;
-                            // A Portus IdentityProvider's keys (and its denied agents)
-                            // come with the config; other issuers' with the ledger's
-                            // key snapshot.
                             let config = self.snapshot.load();
-                            let jwks = if config.jwks.has(&policy.issuer) { config.jwks.as_ref() } else { &keys.jwks };
-                            ledger.tokens.get_or_verify(token, client_cert.as_deref(), policy, jwks, unix_now()).ok_or(Refusal::Unauthenticated)
+                            ledger.tokens.get_or_verify(token, client_cert.as_deref(), policy, &config.jwks, unix_now()).ok_or(Refusal::Unauthenticated)
                         }
                         (Credential::ApiKey, _, _) => authorize(&keys, &request_headers, Access::Other, unix_now()).cloned(),
                         _ => Err(Refusal::Unauthenticated),
@@ -1261,7 +1257,7 @@ mod tests {
                             health_check: None,
                             backend_tls: None,
                         }],
-                        issuer_keys: jwks.map(|j| IssuerKeys { issuer: ISSUER.into(), jwks_json: j.to_string(), ..Default::default() }).into_iter().collect(),
+                        issuer_keys: jwks.map(|j| IssuerKeys { issuer: ISSUER.into(), key_set: ISSUER.into(), jwks_json: j.to_string(), ..Default::default() }).into_iter().collect(),
                         ..Default::default()
                     },
                     &self.state,
@@ -1277,7 +1273,7 @@ mod tests {
         }
 
         fn policy(issuer: &str) -> AiJwt {
-            AiJwt { issuer: issuer.into(), tenant_claim: "groups".into(), groups_claim: "groups".into(), tools_claim: "scope".into(), ..Default::default() }
+            AiJwt { issuer: issuer.into(), key_set: issuer.into(), audience: "https://tools.example.com".into(), tenant_claim: "groups".into(), groups_claim: "groups".into(), tools_claim: "scope".into(), ..Default::default() }
         }
 
         async fn call(proxy: &ProxyService, bearer: Option<&str>, body: &str) -> (u16, Option<String>, String) {
@@ -1339,18 +1335,20 @@ mod tests {
             assert_eq!(body, r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"tool shell.run is not granted to this token: claim \"scope\" (auth.jwt.toolsClaim) holds [openid, github.read]"}}"#);
         }
 
-        /// An AIRoute with `auth.jwt.audience` refuses a token naming no
-        /// audience; one without an audience accepts it.
+        /// R-11: an AIRoute refuses a token naming no audience or another
+        /// one, and a route compiled without an audience accepts no token.
         #[tokio::test]
-        async fn an_ai_route_with_an_audience_refuses_a_token_without_aud() {
+        async fn an_ai_route_refuses_a_token_without_its_audience() {
             const WITH: &str = "with-aud.example.com";
             const WITHOUT: &str = "without-aud.example.com";
             let (key, jwks) = issuer_keys();
             let gate = Gate::new().await;
-            gate.apply(&[(WITH, AiJwt { audience: "https://a".into(), ..policy(ISSUER) }), (WITHOUT, policy(ISSUER))], Some(&jwks));
-            let no_aud = token_for(&key, "openid", "");
-            assert_eq!(call_on(&gate.proxy, WITH, Some(&no_aud), INITIALIZE).await.0, 401, "an audience is configured and the token names none");
-            assert_eq!(call_on(&gate.proxy, WITHOUT, Some(&no_aud), INITIALIZE).await.0, 200, "no audience configured: accepted");
+            gate.apply(&[(WITH, AiJwt { audience: "https://a".into(), ..policy(ISSUER) }), (WITHOUT, AiJwt { audience: String::new(), ..policy(ISSUER) })], Some(&jwks));
+            assert_eq!(call_on(&gate.proxy, WITH, Some(&token_for(&key, "openid", "")), INITIALIZE).await.0, 401, "the token names no audience");
+            assert_eq!(call_on(&gate.proxy, WITH, Some(&token_for(&key, "openid", "https://b")), INITIALIZE).await.0, 401, "another audience");
+            assert_eq!(call_on(&gate.proxy, WITH, Some(&token_for(&key, "openid", "https://a")), INITIALIZE).await.0, 200);
+            assert_eq!(call_on(&gate.proxy, WITHOUT, Some(&token_for(&key, "openid", "")), INITIALIZE).await.0, 401, "no audience configured: nothing passes");
+            assert_eq!(call_on(&gate.proxy, WITHOUT, Some(&token_for(&key, "openid", "https://a")), INITIALIZE).await.0, 401);
         }
 
         /// A token verified once is reused only by a route, and a config,

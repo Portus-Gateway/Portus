@@ -21,15 +21,16 @@ use aws_lc_rs::rsa::{KeyPair, KeySize};
 use aws_lc_rs::signature::KeyPair as _;
 use base64::Engine as _;
 use k8s_openapi::api::core::v1::Secret;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, OwnerReference, Time};
 use k8s_openapi::ByteString;
-use kube::api::{Api, Patch, PatchParams, PostParams};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::Resource;
 use portus_types::idp::{self, IdpConfig, Provider, SigningKey, Upstream};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::jwt_auth_policy::idp_key_set;
 use super::{ReconcileContext, ReconcileError};
 use crate::idp_types::{AllowedClients, IdentityProvider, IdentityProviderSpec};
 use crate::status;
@@ -515,25 +516,34 @@ pub fn issuer_route(idp: &IdentityProvider, valid: &ValidSpec, service: &(String
 }
 
 /// Store the provider, its issuer's keys, and tell its clients and portus-idp.
-pub fn publish(store: &ConfigStore, key: &NamespacedName, state: IdentityProviderState) {
+/// The oldest IdentityProvider naming an issuer serves it: `Err` is the older
+/// one serving it now, and nothing is stored; younger ones serving it yield.
+pub fn publish(store: &ConfigStore, key: &NamespacedName, state: IdentityProviderState) -> Result<(), NamespacedName> {
+    // The claim is checked here, not only before the reconcile's API calls:
+    // two reconciles racing for one issuer must not both serve it.
+    let _claims = store.idp_claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for younger in claim_issuer(store, key, &state.creation_timestamp, &state.issuer)? {
+        release(store, &younger);
+    }
     let jwks = state.provider.as_ref().and_then(|p| idp::public_jwks(&p.keys).ok());
     if let Some(prev) = store.identity_providers.get(key).map(|s| s.issuer.clone())
         && prev != state.issuer
     {
-        store.idp_issuers.remove(&prev);
-        store.remove_and_notify(&store.issuer_keys, &prev);
+        release_issuer(store, &prev, key);
     }
     store.idp_issuers.insert(state.issuer.clone(), key.clone());
-    let keys_changed = store.issuer_keys.get(&state.issuer).map(|k| k.jwks_json.clone()) != Some(jwks.clone());
+    let set = idp_key_set(&state.issuer);
+    let keys_changed = store.issuer_keys.get(&set).map(|k| k.jwks_json.clone()) != Some(jwks.clone());
     if keys_changed {
         let error = if jwks.is_none() { Some(format!("IdentityProvider {key} is not serving")) } else { None };
-        store.issuer_keys.insert(state.issuer.clone(), IssuerKeysState { jwks_uri: None, jwks_json: jwks, error, fetched_at: std::time::Instant::now() });
+        store.issuer_keys.insert(set, IssuerKeysState { issuer: state.issuer.clone(), jwks_json: jwks, error, fetched_at: std::time::Instant::now(), failures: 0 });
         store.notify_change();
     }
     if store.insert_and_notify(&store.identity_providers, key.clone(), state) {
         store.idp_changed.notify_one();
         store.publish(Event::IdentityProvider(key.clone()));
     }
+    Ok(())
 }
 
 /// Why an `identityProviderRef` did not resolve, with the IdentityProviders
@@ -557,15 +567,66 @@ pub fn not_found_conditions(store: &ConfigStore, missing: &NamespacedName, gener
     ]
 }
 
+/// Whether `me` (created at `created`) may serve `issuer`. The oldest
+/// IdentityProvider naming an issuer serves it, ties going to the name:
+/// `Err` is the older one `me` yields to, `Ok` the younger ones it displaces.
+pub fn claim_issuer(store: &ConfigStore, me: &NamespacedName, created: &Option<Time>, issuer: &str) -> Result<Vec<NamespacedName>, NamespacedName> {
+    let mut younger = Vec::new();
+    for e in store.identity_providers.iter().filter(|e| e.key() != me && e.issuer == issuer) {
+        if crate::policy_types::is_policy_winner(&e.creation_timestamp, e.key(), created, me) {
+            return Err(e.key().clone());
+        }
+        younger.push(e.key().clone());
+    }
+    Ok(younger)
+}
+
 /// Eviction hook: the IdentityProvider is gone.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
-    let Some((_, gone)) = store.remove_and_notify(&store.identity_providers, &key) else { return false };
-    store.idp_issuers.remove(&gone.issuer);
-    store.remove_and_notify(&store.issuer_keys, &gone.issuer);
+    let _claims = store.idp_claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    release(store, &key)
+}
+
+/// Drop `key` and the issuer it serves. Hold `idp_claims`.
+fn release(store: &ConfigStore, key: &NamespacedName) -> bool {
+    let Some((_, gone)) = store.remove_and_notify(&store.identity_providers, key) else { return false };
+    release_issuer(store, &gone.issuer, key);
     store.idp_changed.notify_one();
-    store.publish(Event::IdentityProvider(key));
+    store.publish(Event::IdentityProvider(key.clone()));
     true
+}
+
+/// Drop `issuer` and its keys if `owner` serves it: another IdentityProvider
+/// may have taken it since.
+fn release_issuer(store: &ConfigStore, issuer: &str, owner: &NamespacedName) {
+    if store.idp_issuers.remove_if(issuer, |_, k| k == owner).is_some() {
+        store.remove_and_notify(&store.issuer_keys, &idp_key_set(issuer));
+    }
+}
+
+/// IdentityProviders waiting for an issuer nobody serves: an
+/// IdentityProvider's delete or issuer change frees its issuer for them.
+pub fn waiting_for_an_issuer<'a>(store: &ConfigStore, idps: impl IntoIterator<Item = &'a IdentityProvider>) -> Vec<&'a IdentityProvider> {
+    idps.into_iter()
+        .filter(|idp| {
+            let key = NamespacedName { namespace: idp.metadata.namespace.clone().unwrap_or_default(), name: idp.metadata.name.clone().unwrap_or_default() };
+            !store.identity_providers.contains_key(&key) && validate(&idp.spec).is_ok_and(|v| !store.idp_issuers.contains_key(&v.issuer))
+        })
+        .collect()
+}
+
+/// A Conflicted IdentityProvider: it serves nothing, so its issuer route goes.
+async fn conflicted(ctx: &ReconcileContext, key: &NamespacedName, older: &NamespacedName, issuer: &str, generation: i64) -> Vec<Condition> {
+    forget(&ctx.store, &key.namespace, &key.name);
+    let routes: Api<crate::gateway_types::HTTPRoute> = Api::namespaced(ctx.client.clone(), &key.namespace);
+    match status::with_write_timeout("delete issuer route", routes.delete(&format!("idp-{}", key.name), &DeleteParams::default())).await {
+        Ok(_) => {}
+        Err(kube::Error::Api(e)) if e.code == 404 => {}
+        Err(e) => log::warn!("IdentityProvider {key}: deleting HTTPRoute idp-{}: {e}", key.name),
+    }
+    let msg = format!("IdentityProvider {older} already serves issuer {issuer}; the oldest IdentityProvider naming an issuer serves it");
+    vec![status::build_condition("Accepted", false, "Conflicted", &msg, generation)]
 }
 
 pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
@@ -575,6 +636,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
     let key = NamespacedName { namespace: namespace.clone(), name: name.clone() };
     let cond = |t: &str, ok: bool, reason: &str, msg: &str| status::build_condition(t, ok, reason, msg, generation);
 
+    let claim = validate(&idp.spec).map(|v| claim_issuer(&ctx.store, &key, &idp.metadata.creation_timestamp, &v.issuer));
     let conditions: Vec<Condition> = match validate(&idp.spec) {
         Err(why) => {
             forget(&ctx.store, &namespace, &name);
@@ -585,6 +647,7 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
             let msg = format!("IdentityProviders must live in the {} namespace, where portus-idp runs", portus_namespace());
             vec![cond("Accepted", false, "WrongNamespace", &msg)]
         }
+        Ok(valid) if let Ok(Err(older)) = &claim => conflicted(&ctx, &key, older, &valid.issuer, generation).await,
         Ok(valid) => {
             let secrets: Api<Secret> = Api::namespaced(ctx.client.clone(), &namespace);
             let up = &idp.spec.upstream.oidc;
@@ -658,16 +721,20 @@ pub async fn reconcile_identity_provider(idp: Arc<IdentityProvider>, ctx: Arc<Re
                 }
                 None => conditions.push(cond("Programmed", false, "NotDeployed", "portus-idp is not deployed (chart value idp.enabled)")),
             }
-            publish(&ctx.store, &key, IdentityProviderState {
-                    issuer: valid.issuer.clone(),
-                    provider,
-                    allowed_clients: valid.allowed_clients.clone(),
-                    allowed_agents: valid.allowed_agents.clone(),
-                    allowed_delegation: valid.allowed_delegation.clone(),
-                    spiffe_id_prefixes: valid.spiffe_id_prefixes.clone(),
-                },
-            );
-            conditions
+            let state = IdentityProviderState {
+                issuer: valid.issuer.clone(),
+                creation_timestamp: idp.metadata.creation_timestamp.clone(),
+                provider,
+                allowed_clients: valid.allowed_clients.clone(),
+                allowed_agents: valid.allowed_agents.clone(),
+                allowed_delegation: valid.allowed_delegation.clone(),
+                spiffe_id_prefixes: valid.spiffe_id_prefixes.clone(),
+            };
+            match publish(&ctx.store, &key, state) {
+                Ok(()) => conditions,
+                // An older IdentityProvider took the issuer during the API calls above.
+                Err(older) => conflicted(&ctx, &key, &older, &valid.issuer, generation).await,
+            }
         }
     };
 
@@ -1084,8 +1151,8 @@ mod tests {
         let store = ConfigStore::new();
         let key = NamespacedName { namespace: "portus".into(), name: "corp".into() };
         let mut rx = store.events.subscribe();
-        publish(&store, &key, state("https://login.example.com", vec![generate_key(1, 1).unwrap()]));
-        let held = store.issuer_keys.get("https://login.example.com").unwrap().clone();
+        publish(&store, &key, state("https://login.example.com", vec![generate_key(1, 1).unwrap()])).unwrap();
+        let held = store.issuer_keys.get(&idp_key_set("https://login.example.com")).unwrap().clone();
         assert!(held.jwks_json.as_deref().is_some_and(portus_types::jwks::looks_like_jwks));
         assert_eq!(store.idp_issuers.get("https://login.example.com").map(|k| k.clone()), Some(key.clone()));
         assert_eq!(rx.try_recv().unwrap(), Event::IdentityProvider(key.clone()));
@@ -1093,22 +1160,127 @@ mod tests {
         // An issuer that cannot serve publishes no keys: its routes refuse everything.
         let mut down = state("https://login.example.com", Vec::new());
         down.provider = None;
-        publish(&store, &key, down);
-        assert!(store.issuer_keys.get("https://login.example.com").unwrap().jwks_json.is_none());
+        publish(&store, &key, down).unwrap();
+        assert!(store.issuer_keys.get(&idp_key_set("https://login.example.com")).unwrap().jwks_json.is_none());
 
         assert!(forget(&store, "portus", "corp"));
-        assert!(store.issuer_keys.get("https://login.example.com").is_none());
+        assert!(store.issuer_keys.get(&idp_key_set("https://login.example.com")).is_none());
         assert!(store.idp_issuers.is_empty());
+    }
+
+    /// The review of S-3: two IdentityProviders naming one issuer: the
+    /// oldest serves it (ties to the name), the other is refused or yields.
+    #[test]
+    fn the_oldest_identity_provider_naming_an_issuer_serves_it() {
+        let at = |s: i64| Some(Time(k8s_openapi::jiff::Timestamp::from_second(s).unwrap()));
+        let key = |n: &str| NamespacedName { namespace: "portus".into(), name: n.into() };
+        let store = ConfigStore::new();
+        let mut held = state("https://login.example.com", Vec::new());
+        held.creation_timestamp = at(2_000);
+        publish(&store, &key("b"), held).unwrap();
+        let issuer = "https://login.example.com";
+        assert_eq!(claim_issuer(&store, &key("c"), &at(3_000), issuer), Err(key("b")), "younger: refused");
+        assert_eq!(claim_issuer(&store, &key("c"), &at(2_000), issuer), Err(key("b")), "same age: the name decides");
+        assert_eq!(claim_issuer(&store, &key("a"), &at(2_000), issuer), Ok(vec![key("b")]), "same age, earlier name: b yields");
+        assert_eq!(claim_issuer(&store, &key("a"), &at(1_000), issuer), Ok(vec![key("b")]), "older: b yields");
+        assert_eq!(claim_issuer(&store, &key("b"), &at(2_000), issuer), Ok(vec![]), "itself is no rival");
+        assert_eq!(claim_issuer(&store, &key("c"), &at(3_000), "https://other.example.com"), Ok(vec![]));
+    }
+
+    /// The review of S-3 (round 2): two reconciles racing for one issuer.
+    /// The younger cannot take it at publish, and its forget or issuer
+    /// change leaves the older one's issuer and keys alone.
+    #[test]
+    fn a_younger_identity_provider_cannot_take_or_drop_an_older_one_s_issuer() {
+        let at = |s: i64| Some(Time(k8s_openapi::jiff::Timestamp::from_second(s).unwrap()));
+        let key = |n: &str| NamespacedName { namespace: "portus".into(), name: n.into() };
+        let issuer = "https://login.example.com";
+        let aged = |t: i64| IdentityProviderState { creation_timestamp: at(t), ..state(issuer, vec![generate_key(1, 1).unwrap()]) };
+        let held = |store: &ConfigStore| (store.idp_issuers.get(issuer).map(|k| k.clone()), store.issuer_keys.contains_key(&idp_key_set(issuer)));
+        let store = ConfigStore::new();
+        publish(&store, &key("old"), aged(1_000)).unwrap();
+        assert_eq!(publish(&store, &key("new"), aged(2_000)), Err(key("old")), "checked at publish, not only before the API calls");
+        assert_eq!(held(&store), (Some(key("old")), true));
+
+        // Both passed the early check and the younger was stored first:
+        // the older's publish displaces it, and its late forget drops nothing.
+        let store = ConfigStore::new();
+        publish(&store, &key("new"), aged(2_000)).unwrap();
+        publish(&store, &key("old"), aged(1_000)).unwrap();
+        assert!(!store.identity_providers.contains_key(&key("new")));
+        assert!(!forget(&store, "portus", "new"));
+        assert_eq!(held(&store), (Some(key("old")), true));
+
+        // A stale entry naming the issuer it no longer serves, forgotten or moved to another issuer.
+        store.identity_providers.insert(key("stale"), aged(3_000));
+        assert!(forget(&store, "portus", "stale"));
+        assert_eq!(held(&store), (Some(key("old")), true));
+        store.identity_providers.insert(key("stale"), aged(3_000));
+        publish(&store, &key("stale"), IdentityProviderState { creation_timestamp: at(3_000), ..state("https://other.example.com", Vec::new()) }).unwrap();
+        assert_eq!(held(&store), (Some(key("old")), true));
+    }
+
+    /// The review of S-3 (round 2): an IdentityProvider's delete or issuer
+    /// change re-runs those waiting for its issuer, not five minutes later.
+    #[test]
+    fn identity_providers_waiting_for_a_freed_issuer_are_re_run() {
+        let idp = |name: &str, issuer: &str| {
+            let mut i = IdentityProvider::new(name, IdentityProviderSpec { issuer: issuer.into(), ..spec() });
+            i.metadata.namespace = Some("portus".into());
+            i
+        };
+        let all = [idp("old", "https://login.example.com"), idp("late", "https://login.example.com/"), idp("bad", "not a url")];
+        let names = |store: &ConfigStore| waiting_for_an_issuer(store, &all).iter().map(|i| i.metadata.name.clone().unwrap()).collect::<Vec<_>>();
+        let store = ConfigStore::new();
+        let old = NamespacedName { namespace: "portus".into(), name: "old".into() };
+        publish(&store, &old, state("https://login.example.com", Vec::new())).unwrap();
+        assert!(names(&store).is_empty(), "the issuer is served: nobody to re-run");
+        publish(&store, &old, state("https://elsewhere.example.com", Vec::new())).unwrap();
+        assert_eq!(names(&store), ["late"], "issuer changed: the one waiting for it re-runs");
+        publish(&store, &old, state("https://login.example.com", Vec::new())).unwrap();
+        assert!(forget(&store, "portus", "old"));
+        assert_eq!(names(&store), ["old", "late"], "deleted (its reflector entry would be gone too)");
+    }
+
+    /// The review of S-3 (round 2): a Conflicted IdentityProvider's issuer
+    /// route is deleted, so its host and path stop reaching portus-idp twice.
+    #[tokio::test]
+    async fn a_conflicted_identity_provider_deletes_its_issuer_route() {
+        use kube::client::Body;
+        let mut idp = IdentityProvider::new("late", spec());
+        idp.metadata.namespace = Some("portus".into());
+        idp.metadata.generation = Some(1);
+        idp.metadata.creation_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::from_second(2_000).unwrap()));
+        let echo = serde_json::to_vec(&idp).unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen = requests.clone();
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            seen.lock().unwrap().push((req.method().to_string(), req.uri().path().to_string()));
+            let body = match *req.method() {
+                http::Method::DELETE => br#"{"kind":"Status","apiVersion":"v1","status":"Success"}"#.to_vec(),
+                _ => echo.clone(),
+            };
+            async move { Ok::<_, std::convert::Infallible>(http::Response::builder().status(200).header("content-type", "application/json").body(Body::from(body)).unwrap()) }
+        });
+        let store = Arc::new(ConfigStore::new());
+        let old = NamespacedName { namespace: "portus".into(), name: "old".into() };
+        let issuer = validate(&spec()).unwrap().issuer;
+        publish(&store, &old, IdentityProviderState { creation_timestamp: Some(Time(k8s_openapi::jiff::Timestamp::from_second(1_000).unwrap())), ..state(&issuer, Vec::new()) }).unwrap();
+        let ctx = Arc::new(ReconcileContext { store: store.clone(), client: kube::Client::new(svc, "default") });
+        reconcile_identity_provider(Arc::new(idp), ctx).await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests.contains(&("DELETE".into(), "/apis/gateway.networking.k8s.io/v1/namespaces/portus/httproutes/idp-late".into())), "{requests:?}");
+        assert_eq!(store.idp_issuers.get(&issuer).map(|k| k.clone()), Some(old));
     }
 
     #[test]
     fn the_config_lists_serving_providers_with_their_clients_only() {
         let store = ConfigStore::new();
         let corp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
-        publish(&store, &corp, state("https://login.example.com", Vec::new()));
+        publish(&store, &corp, state("https://login.example.com", Vec::new())).unwrap();
         let mut down = state("https://other.example.com", Vec::new());
         down.provider = None;
-        publish(&store, &NamespacedName { namespace: "portus".into(), name: "down".into() }, down);
+        publish(&store, &NamespacedName { namespace: "portus".into(), name: "down".into() }, down).unwrap();
         let client = |id: &str, idp: &NamespacedName| crate::store::OidcClientState {
             identity_provider: idp.clone(),
             client: portus_types::idp::Client { client_id: id.into(), ..Default::default() },

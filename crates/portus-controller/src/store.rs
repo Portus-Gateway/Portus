@@ -49,9 +49,14 @@ pub struct ConfigStore {
     /// Issuer URL -> the IdentityProvider serving it. These issuers' keys
     /// come from the IdentityProvider, never from a fetch.
     pub idp_issuers: DashMap<String, NamespacedName>,
+    /// Held while an IdentityProvider claims or releases an issuer, so two
+    /// reconciles cannot both serve one.
+    pub idp_claims: std::sync::Mutex<()>,
     /// Signalled when what portus-idp serves changed (providers or clients).
     pub idp_changed: Notify,
-    /// Issuers' public keys for JWTAuthPolicies, by issuer, as last fetched.
+    /// JWT key sets, by key set id (`reconcilers::jwt_auth_policy::key_set`):
+    /// fetched per (namespace, issuer, JWKS URI), or an IdentityProvider's.
+    /// At most `MAX_KEY_SETS` fetched ones.
     pub issuer_keys: DashMap<String, IssuerKeysState>,
     pub ip_allowlist_policies: DashMap<NamespacedName, IPAllowlistPolicyState>,
     pub request_body_size_limit_policies: DashMap<NamespacedName, RequestBodySizeLimitPolicyState>,
@@ -246,6 +251,7 @@ impl ConfigStore {
             oidc_clients: DashMap::new(),
             agents: DashMap::new(),
             idp_issuers: DashMap::new(),
+            idp_claims: std::sync::Mutex::new(()),
             idp_changed: Notify::new(),
             issuer_keys: DashMap::new(),
             ip_allowlist_policies: DashMap::new(),
@@ -725,7 +731,8 @@ pub struct AIJwtState {
     pub issuer: String,
     /// The IdentityProvider whose issuer this is, resolved at compile time.
     pub identity_provider: Option<NamespacedName>,
-    pub audience: Option<String>,
+    /// Required; empty only on an invalid `auth.jwt`, which refuses every token.
+    pub audience: String,
     pub tenant_claim: String,
     /// None: no claim grants tools.
     pub tools_claim: Option<String>,
@@ -1295,6 +1302,8 @@ pub struct ExtAuthPolicyState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdentityProviderState {
     pub issuer: String,
+    /// Decides which of two IdentityProviders naming one issuer serves it.
+    pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
     /// What portus-idp serves for it, without clients; None while it cannot
     /// serve (upstream secret missing), so it fails closed.
     pub provider: Option<portus_types::idp::Provider>,
@@ -1333,16 +1342,18 @@ pub struct OidcClientState {
     pub client: portus_types::idp::Client,
 }
 
-/// One issuer's keys as the controller last fetched them.
+/// One key set as the controller last fetched it (or an IdentityProvider
+/// published it).
 #[derive(Debug, Clone)]
 pub struct IssuerKeysState {
-    /// The JWKS URI the keys came from (`None` = OpenID discovery).
-    pub jwks_uri: Option<String>,
+    pub issuer: String,
     /// The last JWKS document fetched; kept when a later fetch fails.
     pub jwks_json: Option<String>,
-    /// Why the last fetch failed, if it did.
+    /// Why the last fetch failed, if it did: the failure's class only.
     pub error: Option<String>,
     pub fetched_at: std::time::Instant,
+    /// Fetches failed in a row; sets the retry backoff.
+    pub failures: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]

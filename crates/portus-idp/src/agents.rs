@@ -388,7 +388,7 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
         return token_error(StatusCode::BAD_REQUEST, "invalid_request", "only access tokens are issued");
     }
     let now = now();
-    let Ok(claims) = jwt::verify(p, subject, "at+jwt") else { return bad("subject_token is not a live token from this issuer") };
+    let Ok(claims) = jwt::verify(p, subject, jwt::Accept::Live("at+jwt")) else { return bad("subject_token is not a live token from this issuer") };
     let user_grant = match claims.get("jti").and_then(Value::as_str) {
         Some(j) => app.store.grant(j, now).await.ok().flatten(),
         None => None,
@@ -481,7 +481,7 @@ async fn handoff(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c: &
         return token_error(StatusCode::BAD_REQUEST, "invalid_request", "no actor_token; only access tokens are issued");
     }
     let now = now();
-    let Ok(claims) = jwt::verify(p, subject, "at+jwt") else { return bad("subject_token is not a live token from this issuer") };
+    let Ok(claims) = jwt::verify(p, subject, jwt::Accept::Live("at+jwt")) else { return bad("subject_token is not a live token from this issuer") };
     let user_grant = match claims.get("jti").and_then(Value::as_str) {
         Some(j) => app.store.grant(j, now).await.ok().flatten(),
         None => None,

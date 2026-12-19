@@ -601,7 +601,8 @@ pub fn build_listener_buckets_from_proto(
                         session_affinity: spec.ai_session_affinity,
                         jwt: spec.ai_jwt.as_ref().map(|j| crate::ai::jwt::JwtPolicy {
                             issuer: Arc::from(j.issuer.as_str()),
-                            audience: Some(j.audience.as_str()).filter(|a| !a.is_empty()).map(Arc::from),
+                            key_set: Arc::from(j.key_set.as_str()),
+                            audience: Arc::from(j.audience.as_str()),
                             tenant_claim: Arc::from(j.tenant_claim.as_str()),
                             tools_claim: Some(j.tools_claim.as_str()).filter(|c| !c.is_empty()).map(Arc::from),
                             tools_any: j.tools_any,
@@ -886,6 +887,7 @@ fn jwt_auth_from_proto(jwt: &portus_types::JwtAuthConfig) -> crate::jwt::JwtAuth
         .iter()
         .map(|p| crate::jwt::Provider {
             issuer: Arc::from(p.issuer.as_str()),
+            key_set: Arc::from(p.key_set.as_str()),
             audiences: p.audiences.clone(),
             claim_headers: p
                 .claim_to_headers
@@ -897,10 +899,10 @@ fn jwt_auth_from_proto(jwt: &portus_types::JwtAuthConfig) -> crate::jwt::JwtAuth
     crate::jwt::JwtAuth::new(providers)
 }
 
-/// Every issuer's keys with its denied subjects and subject cut-offs.
+/// Every key set with its denied subjects and subject cut-offs, by key set.
 pub fn jwks_from_proto(issuer_keys: &[portus_types::IssuerKeys]) -> crate::jwt::Jwks {
     let cutoffs: Vec<Vec<(String, u64)>> = issuer_keys.iter().map(|k| k.revoked_before.iter().map(|c| (c.subject.clone(), c.issued_before)).collect()).collect();
-    crate::jwt::Jwks::from_issuer_rules(issuer_keys.iter().zip(&cutoffs).map(|(k, c)| (k.issuer.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice(), c.as_slice())))
+    crate::jwt::Jwks::from_issuer_rules(issuer_keys.iter().zip(&cutoffs).map(|(k, c)| (k.key_set.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice(), c.as_slice())))
 }
 
 /// MCP federations as the stack fans out to them; members keep the pool key
@@ -7144,6 +7146,7 @@ mod tests {
                         portus_types::JwtClaimHeader { claim: "sub".to_string(), header: "X-User".to_string() },
                         portus_types::JwtClaimHeader { claim: "bad".to_string(), header: "not a header".to_string() },
                     ],
+                    key_set: "default https://dex.example.com ".to_string(),
                 }],
             })),
         };
@@ -7152,14 +7155,15 @@ mod tests {
             version: 1,
             routes: vec![RouteConfig { auth: Some(auth), ..backend_route("gw", "api", 80) }],
             issuer_keys: vec![
-                portus_types::IssuerKeys { issuer: "https://dex.example.com".to_string(), jwks_json: jwks, ..Default::default() },
-                portus_types::IssuerKeys { issuer: "https://down.example.com".to_string(), jwks_json: String::new(), ..Default::default() },
+                portus_types::IssuerKeys { issuer: "https://dex.example.com".to_string(), jwks_json: jwks, key_set: "default https://dex.example.com ".to_string(), ..Default::default() },
+                portus_types::IssuerKeys { issuer: "https://down.example.com".to_string(), jwks_json: String::new(), key_set: "default https://down.example.com ".to_string(), ..Default::default() },
             ],
             ..Default::default()
         };
         apply_config(config, &state);
         let snap = state.snapshot.load();
-        assert_eq!(snap.jwks.issuer_count(), 1, "an issuer the controller could not fetch has no keys");
+        assert!(snap.jwks.fingerprint("default https://down.example.com ").is_none(), "an issuer the controller could not fetch has no keys");
+        assert!(snap.jwks.fingerprint("default https://dex.example.com ").is_some(), "keys are found by key set");
         let routes: Vec<&PathRoute> = snap
             .listeners_by_port
             .values()
