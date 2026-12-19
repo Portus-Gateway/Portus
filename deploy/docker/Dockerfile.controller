@@ -12,9 +12,13 @@ COPY proto/ proto/
 # builds, so a code change recompiles only the crates that changed instead of
 # the whole dependency graph (~30 min cold on a laptop, seconds warm).
 # Each binary gets its own target cache so parallel builds do not block.
+# One target cache per checkout: cargo judges freshness by file mtimes, so a
+# cache shared between worktrees can ship one worktree's binary from another.
+ARG WORKTREE
+RUN test -n "$WORKTREE" || { echo 'pass --build-arg WORKTREE="$PWD" (the target cache is per checkout)'; exit 1; }
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=cargo-target-controller-release,target=/src/target \
+    --mount=type=cache,id=cargo-target-controller-release-${WORKTREE},target=/src/target \
     cargo build --release --locked -p portus-controller \
     && mkdir -p /out && cp /src/target/release/portus-controller /out/portus-controller
 

@@ -11,14 +11,17 @@ mod proxy;
 mod serve;
 mod tls;
 
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use log::{error, info};
-use rama::http::layer::catch_panic::{CatchPanic, CatchPanicLayer, DefaultResponseForPanic};
+use rama::http::core::server::conn::auto::Builder as AutoBuilder;
+use rama::http::server::service::HttpService;
 use rama::http::server::HttpServer;
+use rama::http::{Body, Request, Response, StatusCode};
 use rama::rt::Executor;
 use rama::tcp::server::TcpListener;
-use rama::Layer;
+use rama::Service;
 
 use portus_dataplane_core::bootstrap::{fatal, Bootstrap};
 use portus_dataplane_core::h2::{H2_CONNECTION_WINDOW, H2_STREAM_WINDOW};
@@ -36,10 +39,50 @@ const H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 const H1_MAX_BUF_SIZE: usize = 64 * 1024;
 
-/// A request whose handler panics is answered 500 (and logged); the
-/// connection and every other request carry on.
-fn catch_panics<S>(proxy: S) -> CatchPanic<S, DefaultResponseForPanic> {
-    CatchPanicLayer::new().into_layer(proxy)
+/// The proxy as an HTTP/1.1 + HTTP/2 (prior knowledge or ALPN) server with
+/// the windows every stack advertises; a request whose handler panics is
+/// answered 500.
+fn proxy_server<S: Clone>(exec: Executor, proxy: S) -> HttpService<AutoBuilder, CatchPanics<S>> {
+    let mut server = HttpServer::auto(exec);
+    let h2 = server.h2_mut();
+    h2.set_initial_stream_window_size(H2_STREAM_WINDOW);
+    h2.set_initial_connection_window_size(H2_CONNECTION_WINDOW);
+    h2.set_max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+    h2.set_max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
+    h2.set_max_frame_size(H2_MAX_FRAME_SIZE);
+    h2.set_adaptive_window(true);
+    // hyper grows the HTTP/1 read buffer to 400 KiB per connection under
+    // load; 64 KiB keeps 256 connections at 16 MiB instead of 100.
+    if let Err(e) = server.http1_mut().try_set_max_buf_size(H1_MAX_BUF_SIZE) {
+        fatal(&format!("rama: http1 max_buf_size: {e}"));
+    }
+    server.service(CatchPanics(proxy))
+}
+
+/// Answers 500 for a request whose handler panicked; the connection and
+/// every other request carry on. The one place a data plane catches a panic
+/// (see [`portus_types::panic`]).
+#[derive(Clone)]
+struct CatchPanics<S>(S);
+
+impl<S> Service<Request> for CatchPanics<S>
+where
+    S: Service<Request, Output = Response, Error = Infallible>,
+{
+    type Output = Response;
+    type Error = Infallible;
+
+    async fn serve(&self, req: Request) -> Result<Response, Infallible> {
+        match portus_types::panic::catch_future(self.0.serve(req)).await {
+            Ok(answer) => answer,
+            Err(e) => {
+                error!("rama: request handler panicked ({}); answered 500", portus_types::panic::message(&*e));
+                let mut response = Response::new(Body::from("internal error"));
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                Ok(response)
+            }
+        }
+    }
 }
 
 /// Serve forever on Rama.
@@ -62,25 +105,6 @@ pub fn run(boot: Bootstrap) -> ! {
         let shutdown = rama::graceful::Shutdown::default();
         let exec = Executor::graceful(shutdown.guard());
         let plain = Executor::default();
-        // An HTTP/1.1 + HTTP/2 (prior knowledge or ALPN) server with the
-        // windows every stack advertises.
-        let http_server = |exec: Executor| {
-            let mut server = HttpServer::auto(exec);
-            let h2 = server.h2_mut();
-            h2.set_initial_stream_window_size(H2_STREAM_WINDOW);
-            h2.set_initial_connection_window_size(H2_CONNECTION_WINDOW);
-            h2.set_max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
-            h2.set_max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
-            h2.set_max_frame_size(H2_MAX_FRAME_SIZE);
-            h2.set_adaptive_window(true);
-            // hyper grows the HTTP/1 read buffer to 400 KiB per connection under
-            // load; 64 KiB keeps 256 connections at 16 MiB instead of 100.
-            if let Err(e) = server.http1_mut().try_set_max_buf_size(H1_MAX_BUF_SIZE) {
-                fatal(&format!("rama: http1 max_buf_size: {e}"));
-            }
-            server
-        };
-
         // Usage records for AI routes go to the ledger when one is configured.
         let ledger = portus_dataplane_core::ai::ledger::LedgerReporter::from_env();
         if let Some(l) = ledger.as_ref() {
@@ -88,8 +112,8 @@ pub fn run(boot: Bootstrap) -> ! {
         }
         let proxy = Arc::new(ProxyService::new(snapshot, metrics, outliers, client::Upstream::new(plain.clone()), ledger));
 
-        let http = http_server(exec.clone()).service(catch_panics(proxy.clone()));
-        let https = PortTlsAcceptor::new(Arc::new(tls), http_server(exec.clone()).service(catch_panics(proxy)));
+        let http = proxy_server(exec.clone(), proxy.clone());
+        let https = PortTlsAcceptor::new(Arc::new(tls), proxy_server(exec.clone(), proxy));
 
         exec.spawn_task(serve::handoff_loop(http_handoff, http, exec.clone(), shutdown.guard()));
         exec.spawn_task(serve::handoff_loop(https_handoff, https, exec.clone(), shutdown.guard()));

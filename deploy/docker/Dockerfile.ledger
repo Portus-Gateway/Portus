@@ -8,9 +8,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY proto/ proto/
 
+# One target cache per checkout: cargo judges freshness by file mtimes, so a
+# cache shared between worktrees can ship one worktree's binary from another.
+ARG WORKTREE
+RUN test -n "$WORKTREE" || { echo 'pass --build-arg WORKTREE="$PWD" (the target cache is per checkout)'; exit 1; }
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=cargo-target-ledger-release,target=/src/target \
+    --mount=type=cache,id=cargo-target-ledger-release-${WORKTREE},target=/src/target \
     cargo build --release --locked -p portus-ledger \
     && mkdir -p /out && cp /src/target/release/portus-ledger /out/portus-ledger
 

@@ -66,6 +66,8 @@ jobs:
         with:
           context: .
           file: deploy/docker/Dockerfile.${{ matrix.component }}
+          # Each runner starts empty; the per-checkout cache key only matters on a laptop.
+          build-args: WORKTREE=ci
           platforms: linux/${{ matrix.arch }}
           # Attestations ride in the image index as unknown/unknown entries.
           provenance: mode=max

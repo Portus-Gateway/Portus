@@ -27,6 +27,7 @@ fn init_logging() {
 }
 
 fn main() {
+    portus_types::panic::abort_on_uncaught_panic();
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");

@@ -2453,18 +2453,14 @@ async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         }
         iterations += 1;
 
-        let config = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(&store))) {
+        let config = match portus_types::panic::catch(|| compile(&store)) {
             Ok(config) => config,
             Err(e) => {
                 COMPILE_PANICS.fetch_add(1, Ordering::Relaxed);
-                let msg = e
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| e.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unknown panic");
                 log::error!(
                     "PANIC in compile_config (iteration {}): {} — loop continues with last good config",
-                    iterations, msg
+                    iterations,
+                    portus_types::panic::message(&*e)
                 );
                 continue;
             }
@@ -9151,14 +9147,17 @@ mod tests {
         assert_ne!(own.fingerprint, scope_config(&rotated, "default", "mtls-gw").fingerprint);
     }
 
-    #[tokio::test]
+    // Paused clock: the loop's quiet-period timers and the waits below advance
+    // only once every task is idle, so each wait ends after the loop has acted.
+    #[tokio::test(start_paused = true)]
     async fn a_panic_in_compile_keeps_the_last_config_counts_and_the_loop_goes_on() {
         let store = Arc::new(empty_store());
         let (tx, mut rx) = watch::channel(CompiledConfig::default());
-        let calls = std::sync::atomic::AtomicU32::new(0);
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = Arc::clone(&calls);
         // Each call compiles a different config; the second one panics.
         tokio::spawn(run_compilation_loop(Arc::clone(&store), tx, move |_| {
-            let n = calls.fetch_add(1, Ordering::Relaxed);
+            let n = counted.fetch_add(1, Ordering::Relaxed);
             assert_ne!(n, 1, "injected compile panic");
             CompiledConfig { listeners: vec![Listener { port: 1000 + n, ..Default::default() }], ..Default::default() }
         }));
@@ -9170,7 +9169,8 @@ mod tests {
         assert_eq!(rx.borrow_and_update().listeners[0].port, 1000);
 
         store.notify_change();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(COMPILE_DEBOUNCE * 2).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "the panicking compile ran");
         assert!(!rx.has_changed().expect("loop alive"), "a panicking compile published a config");
         assert_eq!(rx.borrow().listeners[0].port, 1000, "the last config stays");
         assert_eq!(COMPILE_PANICS.load(Ordering::Relaxed), before + 1);

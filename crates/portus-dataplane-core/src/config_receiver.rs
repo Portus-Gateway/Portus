@@ -1958,6 +1958,19 @@ pub fn grpc_client_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Bo
     Ok(endpoint)
 }
 
+/// Record a config (or heartbeat) as received at `now`. A clock before 1970
+/// is logged and leaves the last recorded time in place: 0 would read as a
+/// config received in 1970.
+fn record_config_time(readiness: &Readiness, metrics: &crate::metrics::ProxyMetrics, now: std::time::SystemTime) {
+    match now.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => {
+            readiness.last_config_time.store(since.as_secs(), std::sync::atomic::Ordering::Release);
+            metrics.config_last_update_timestamp.set(since.as_secs() as f64);
+        }
+        Err(e) => log::error!("system clock reads before 1970 ({e}); the last config time is not updated"),
+    }
+}
+
 async fn connect_and_stream(
     controller_addr: &str,
     state: &Arc<ProxyState>,
@@ -1966,7 +1979,7 @@ async fn connect_and_stream(
     applied: &mut AppliedConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime};
 
     let endpoint = grpc_client_endpoint(controller_addr)?;
 
@@ -2026,11 +2039,7 @@ async fn connect_and_stream(
                     config.version, config.fingerprint
                 );
                 // Still update timestamp for staleness tracking
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                readiness.last_config_time.store(now, Ordering::Release);
-                metrics.config_last_update_timestamp.set(now as f64);
+                record_config_time(readiness, metrics, SystemTime::now());
                 continue;
             }
             ApplyDecision::Stale => {
@@ -2099,11 +2108,7 @@ async fn connect_and_stream(
             }
         }
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        readiness.last_config_time.store(now, Ordering::Release);
-        metrics.config_last_update_timestamp.set(now as f64);
+        record_config_time(readiness, metrics, SystemTime::now());
         readiness.config_received.store(true, Ordering::Release);
     }
 
@@ -2115,6 +2120,18 @@ async fn connect_and_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_before_1970_keeps_the_last_config_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let readiness = Readiness::default();
+        let metrics = crate::metrics::shared_metrics();
+        record_config_time(&readiness, metrics, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        assert_eq!(readiness.last_config_time.load(std::sync::atomic::Ordering::Relaxed), 1_700_000_000);
+        record_config_time(&readiness, metrics, UNIX_EPOCH - Duration::from_secs(5));
+        assert_eq!(readiness.last_config_time.load(std::sync::atomic::Ordering::Relaxed), 1_700_000_000, "not reset to 0");
+        assert_eq!(metrics.config_last_update_timestamp.get(), 1_700_000_000.0);
+    }
 
     #[test]
     fn parse_client_cert_key_tells_missing_from_malformed_pem() {

@@ -125,18 +125,18 @@ k3d-down:
 build: build-controller build-dataplane build-ledger build-idp
 
 build-controller: disk-check
-	$(DOCKER) build -t $(CONTROLLER_IMAGE) -f deploy/docker/Dockerfile.controller .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(CONTROLLER_IMAGE) -f deploy/docker/Dockerfile.controller .
 
 build-dataplane: disk-check
-	$(DOCKER) build -t $(DATAPLANE_IMAGE) -f deploy/docker/Dockerfile.dataplane .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(DATAPLANE_IMAGE) -f deploy/docker/Dockerfile.dataplane .
 
 # The AI gateway ledger (deployed by the chart when aiGateway.enabled).
 build-ledger: disk-check
-	$(DOCKER) build -t $(LEDGER_IMAGE) -f deploy/docker/Dockerfile.ledger .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(LEDGER_IMAGE) -f deploy/docker/Dockerfile.ledger .
 
 # The OpenID provider (deployed by the chart when idp.enabled).
 build-idp: disk-check
-	$(DOCKER) build -t $(IDP_IMAGE) -f deploy/docker/Dockerfile.idp .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(IDP_IMAGE) -f deploy/docker/Dockerfile.idp .
 
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 

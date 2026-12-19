@@ -137,14 +137,15 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
                 log::warn!("backend TLS: CA certificate refused for {:?}: {e}", info.subject_alt_names);
             }
         }
-        WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .inspect_err(|e| log::warn!("backend TLS: no verifier for {:?}: {e}", info.subject_alt_names))
-            .ok()
-            .map(|delegate| {
-                Arc::new(SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names)))
-                    as Arc<dyn ServerCertVerifier>
-            })
+        match WebPkiServerVerifier::builder(Arc::new(roots)).build() {
+            Ok(delegate) => Some(Arc::new(SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names))) as Arc<dyn ServerCertVerifier>),
+            Err(e) => {
+                // Without a verifier the SAN requirement would go unchecked:
+                // refuse the backend instead.
+                log::error!("backend TLS: no verifier for {:?} ({e}); every connection is refused", info.subject_alt_names);
+                Some(Arc::new(RefuseAll(format!("no usable CA certificate for the required subjectAltNames: {e}"))) as Arc<dyn ServerCertVerifier>)
+            }
+        }
     };
     let trust = match TlsServerTrustAnchors::try_new(certs) {
         Ok(anchors) => TlsServerTrust::custom(anchors),
@@ -153,6 +154,46 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
         Err(_) => TlsServerTrust::default_roots(),
     };
     UpstreamTls { trust, verifier, key }
+}
+
+/// Rejects every server certificate: a BackendTLSPolicy whose verifier could
+/// not be built.
+#[derive(Debug)]
+struct RefuseAll(String);
+
+impl ServerCertVerifier for RefuseAll {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::General(self.0.clone()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(self.0.clone()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(self.0.clone()))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
+    }
 }
 
 /// The Gateway's backend client certificate as Rama's `ClientAuth`, built
@@ -290,5 +331,29 @@ mod tests {
         assert_eq!(seen.thumbprint.as_ref(), portus_dataplane_core::jwt::cert_thumbprint(&client.0));
         assert_eq!(seen.header.as_ref(), portus_dataplane_core::jwt::client_cert_header([client.0.as_slice()]), "the chain the client sent: here its leaf alone");
         assert!(recorded_cert(None, &pki).await.is_none(), "no certificate, nothing recorded");
+    }
+
+    #[test]
+    fn a_san_requirement_without_a_usable_ca_refuses_every_certificate() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (ca, (server_cert, _), _) = pki();
+        let verify = |ca_der: Vec<u8>| {
+            let info = BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![ca_der]),
+                hostname: Arc::from("localhost"),
+                subject_alt_names: Arc::new(vec![("Hostname".into(), "localhost".into())]),
+                stack: Default::default(),
+            };
+            let verifier = upstream_tls_for(&info).verifier.clone().expect("required SANs always install a verifier");
+            verifier.verify_server_cert(
+                &CertificateDer::from(server_cert.clone()),
+                &[],
+                &rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+                &[],
+                rustls_pki_types::UnixTime::now(),
+            )
+        };
+        assert!(verify(ca).is_ok(), "the CA that signed the server certificate");
+        assert!(verify(b"not a certificate".to_vec()).is_err(), "no usable CA: the SAN check must not be skipped");
     }
 }

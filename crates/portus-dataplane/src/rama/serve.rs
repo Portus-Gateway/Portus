@@ -156,7 +156,7 @@ mod tests {
                 Ok::<_, std::convert::Infallible>(Response::new(rama::http::Body::from("ok")))
             }
         });
-        let server = HttpServer::auto(exec.clone()).service(crate::rama::catch_panics(handler));
+        let server = crate::rama::proxy_server(exec.clone(), handler);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         exec.spawn_task(handoff_loop(rx, server, exec.clone(), shutdown.guard()));
 
