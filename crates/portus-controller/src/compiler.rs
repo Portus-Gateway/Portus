@@ -2050,11 +2050,11 @@ fn filters_to_request_header_mutation(filters: &[HTTPFilterState]) -> Option<Hea
     None
 }
 
-/// Gateway API spec: multiple match entries within a rule's `matches` array
-/// are OR'd — each match entry produces its own RouteConfig(s). Multiple
-/// fields within a single match entry (path + headers + method + query params)
-/// are AND'd within that RouteConfig.
-#[allow(deprecated)] // mirror_backend (field 21) is still populated for older dataplanes
+/// Lower one HTTPRoute rule (`portus_types::lower`, shared with standalone
+/// mode). Gateway API spec: multiple match entries within a rule's `matches`
+/// array are OR'd — each match entry produces its own RouteConfig. Multiple
+/// fields within a single match entry (path + headers + method + query
+/// params) are AND'd within that RouteConfig.
 fn compile_http_rule(
     rule: &HTTPRouteRuleState,
     default_host: &str,
@@ -2062,41 +2062,58 @@ fn compile_http_rule(
     listener_port: u16,
     listener_hostname: &str,
 ) -> Vec<RouteConfig> {
-    let mut result = Vec::new();
-
-    // Process filters (shared across all match entries)
-    let mut request_headers: Option<HeaderMutation> = None;
-    let mut response_headers: Option<HeaderMutation> = None;
-    let mut redirect: Option<RedirectFilter> = None;
-    let mut url_rewrite: Option<UrlRewriteFilter> = None;
-    let mut mirror_backends: Vec<MirrorBackend> = Vec::new();
-    let mut cors: Option<CorsConfig> = None;
-
+    let mut lowered = portus_types::lower::Rule {
+        matches: rule
+            .matches
+            .iter()
+            .map(|m| portus_types::lower::Match {
+                paths: m
+                    .path
+                    .iter()
+                    .map(|(path, match_type)| PathRule { path: path.clone(), match_type: match_type.clone() })
+                    .collect(),
+                headers: m
+                    .headers
+                    .iter()
+                    .map(|(name, value, match_type)| HeaderMatch { name: name.clone(), value: value.clone(), match_type: match_type.clone() })
+                    .collect(),
+                method: m.method.clone().unwrap_or_default(),
+                query_params: m
+                    .query_params
+                    .iter()
+                    .map(|(name, value, match_type)| QueryParamMatch { name: name.clone(), value: value.clone(), match_type: match_type.clone() })
+                    .collect(),
+            })
+            .collect(),
+        backends: rule
+            .backend_refs
+            .iter()
+            .map(|b| WeightedBackend {
+                service_name: backend_id(&b.namespace, &b.name),
+                port: b.port as u32,
+                weight: b.weight,
+                request_headers: filters_to_request_header_mutation(&b.filters),
+            })
+            .collect(),
+        request_timeout_ms: rule.request_timeout_ms.unwrap_or(0),
+        backend_request_timeout_ms: rule.backend_request_timeout_ms.unwrap_or(0),
+        // Rule-level retry (`HTTPRouteRetryCodes`): attempts bound the retries,
+        // codes say which upstream statuses trigger one. A RetryPolicy on the
+        // route is applied later only when the rule has no retry of its own.
+        max_retries: rule.retry.as_ref().map_or(0, |r| r.attempts),
+        retry_codes: rule.retry.as_ref().map(|r| r.codes.iter().map(|c| u32::from(*c)).collect()).unwrap_or_default(),
+        ..Default::default()
+    };
     for filter in &rule.filters {
         match filter {
             HTTPFilterState::RequestHeaderModifier { add, set, remove } => {
-                request_headers = Some(HeaderMutation {
-                    add: add.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    set: set.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    remove: remove.clone(),
-                });
+                lowered.request_headers = Some(HeaderMutation { add: add.iter().cloned().collect(), set: set.iter().cloned().collect(), remove: remove.clone() });
             }
             HTTPFilterState::ResponseHeaderModifier { add, set, remove } => {
-                response_headers = Some(HeaderMutation {
-                    add: add.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    set: set.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    remove: remove.clone(),
-                });
+                lowered.response_headers = Some(HeaderMutation { add: add.iter().cloned().collect(), set: set.iter().cloned().collect(), remove: remove.clone() });
             }
-            HTTPFilterState::RequestRedirect {
-                scheme,
-                hostname,
-                port,
-                path,
-                path_type,
-                status_code,
-            } => {
-                redirect = Some(RedirectFilter {
+            HTTPFilterState::RequestRedirect { scheme, hostname, port, path, path_type, status_code } => {
+                lowered.redirect = Some(RedirectFilter {
                     scheme: scheme.clone().unwrap_or_default(),
                     hostname: hostname.clone().unwrap_or_default(),
                     port: port.unwrap_or(0) as u32,
@@ -2105,38 +2122,22 @@ fn compile_http_rule(
                     status_code: *status_code as u32,
                 });
             }
-            HTTPFilterState::URLRewrite {
-                hostname,
-                path,
-                path_type,
-            } => {
-                url_rewrite = Some(UrlRewriteFilter {
+            HTTPFilterState::URLRewrite { hostname, path, path_type } => {
+                lowered.url_rewrite = Some(UrlRewriteFilter {
                     hostname: hostname.clone().unwrap_or_default(),
                     path: path.clone().unwrap_or_default(),
                     path_type: path_type.clone().unwrap_or_default(),
                 });
             }
-            HTTPFilterState::RequestMirror {
-                backend_namespace,
-                backend_name,
-                backend_port,
-                percent,
-            } => {
-                mirror_backends.push(MirrorBackend {
+            HTTPFilterState::RequestMirror { backend_namespace, backend_name, backend_port, percent } => {
+                lowered.mirrors.push(MirrorBackend {
                     service_name: backend_id(backend_namespace, backend_name),
                     port: *backend_port as u32,
                     percent: *percent,
                 });
             }
-            HTTPFilterState::CORS {
-                allow_origins,
-                allow_methods,
-                allow_headers,
-                expose_headers,
-                allow_credentials,
-                max_age,
-            } => {
-                cors = Some(CorsConfig {
+            HTTPFilterState::CORS { allow_origins, allow_methods, allow_headers, expose_headers, allow_credentials, max_age } => {
+                lowered.cors = Some(CorsConfig {
                     allow_origins: allow_origins.clone(),
                     allow_methods: allow_methods.clone(),
                     allow_headers: allow_headers.clone(),
@@ -2147,184 +2148,8 @@ fn compile_http_rule(
             }
         }
     }
-
-    // Build weighted backends list (triggered by multiple backends, non-default weights,
-    // or any per-backend filters)
-    let has_backend_filters = rule.backend_refs.iter().any(|b| !b.filters.is_empty());
-    let weighted_backends: Vec<WeightedBackend> = if rule.backend_refs.len() > 1
-        || rule.backend_refs.iter().any(|b| b.weight != 1)
-        || has_backend_filters
-    {
-        rule.backend_refs
-            .iter()
-            .map(|b| WeightedBackend {
-                service_name: backend_id(&b.namespace, &b.name),
-                port: b.port as u32,
-                weight: b.weight,
-                request_headers: filters_to_request_header_mutation(&b.filters),
-            })
-            .collect()
-    } else {
-        vec![]
-    };
-
-    // Timeouts from rule state
-    let request_timeout_ms = rule.request_timeout_ms.unwrap_or(0);
-    let backend_request_timeout_ms = rule.backend_request_timeout_ms.unwrap_or(0);
-    // Rule-level retry (`HTTPRouteRetryCodes`): attempts bound the retries, codes
-    // say which upstream statuses trigger one. A RetryPolicy on the route is
-    // applied later only when the rule has no retry of its own.
-    let (max_retries, retry_codes): (u32, Vec<u32>) = rule
-        .retry
-        .as_ref()
-        .map(|r| (r.attempts, r.codes.iter().map(|c| u32::from(*c)).collect()))
-        .unwrap_or_default();
-
-    // Gateway API OR semantics: each match entry produces its own RouteConfig(s).
-    // If there are no match entries, produce one RouteConfig with no match criteria.
-    let match_entries: Vec<_> = if rule.matches.is_empty() {
-        // No matches: single entry with no criteria
-        vec![None]
-    } else {
-        rule.matches.iter().map(Some).collect()
-    };
-
-    for match_entry in &match_entries {
-        // Extract per-match-entry fields
-        let paths: Vec<PathRule> = match_entry
-            .and_then(|m| {
-                m.path.as_ref().map(|(path, match_type)| PathRule {
-                    path: path.clone(),
-                    match_type: match_type.clone(),
-                })
-            })
-            .into_iter()
-            .collect();
-
-        let header_matches: Vec<HeaderMatch> = match_entry
-            .map(|m| {
-                m.headers
-                    .iter()
-                    .map(|(name, value, match_type)| HeaderMatch {
-                        name: name.clone(),
-                        value: value.clone(),
-                        match_type: match_type.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let method_match = match_entry
-            .and_then(|m| m.method.clone())
-            .unwrap_or_default();
-
-        let query_param_matches: Vec<QueryParamMatch> = match_entry
-            .map(|m| {
-                m.query_params
-                    .iter()
-                    .map(|(name, value, match_type)| QueryParamMatch {
-                        name: name.clone(),
-                        value: value.clone(),
-                        match_type: match_type.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // When there are multiple weighted backends, emit a single RouteConfig
-        // using the first backend as primary. The data plane uses weighted_backends
-        // for traffic splitting.
-        if !weighted_backends.is_empty() {
-            let primary = &rule.backend_refs[0];
-            result.push(RouteConfig {
-                host: default_host.to_string(),
-                paths: paths.clone(),
-                service_name: backend_id(&primary.namespace, &primary.name),
-                port: primary.port as u32,
-                protocol: "HTTP".to_string(),
-                header_matches: header_matches.clone(),
-                method_match: method_match.clone(),
-                query_param_matches: query_param_matches.clone(),
-                request_headers: request_headers.clone(),
-                response_headers: response_headers.clone(),
-                redirect: redirect.clone(),
-                url_rewrite: url_rewrite.clone(),
-                listener_name: listener_name.to_string(),
-                listener_port: listener_port as u32,
-                listener_hostname: listener_hostname.to_string(),
-                mirror_backend: mirror_backends.first().cloned(),
-                mirror_backends: mirror_backends.clone(),
-                weighted_backends: weighted_backends.clone(),
-                request_timeout_ms,
-                backend_request_timeout_ms,
-                max_retries,
-                retry_codes: retry_codes.clone(),
-                cors: cors.clone(),
-                ..Default::default()
-            });
-        } else if rule.backend_refs.is_empty() {
-            // Redirect-only (or filter-only) rules have no backends.
-            // Emit a single RouteConfig with empty service_name so the
-            // data plane can still match the route and execute the filter.
-            result.push(RouteConfig {
-                host: default_host.to_string(),
-                paths: paths.clone(),
-                service_name: String::new(),
-                port: 0,
-                protocol: "HTTP".to_string(),
-                header_matches: header_matches.clone(),
-                method_match: method_match.clone(),
-                query_param_matches: query_param_matches.clone(),
-                request_headers: request_headers.clone(),
-                response_headers: response_headers.clone(),
-                redirect: redirect.clone(),
-                url_rewrite: url_rewrite.clone(),
-                listener_name: listener_name.to_string(),
-                listener_port: listener_port as u32,
-                listener_hostname: listener_hostname.to_string(),
-                mirror_backend: mirror_backends.first().cloned(),
-                mirror_backends: mirror_backends.clone(),
-                weighted_backends: vec![],
-                request_timeout_ms,
-                backend_request_timeout_ms,
-                max_retries,
-                retry_codes: retry_codes.clone(),
-                cors: cors.clone(),
-                ..Default::default()
-            });
-        } else {
-            for backend_ref in &rule.backend_refs {
-                result.push(RouteConfig {
-                    host: default_host.to_string(),
-                    paths: paths.clone(),
-                    service_name: backend_id(&backend_ref.namespace, &backend_ref.name),
-                    port: backend_ref.port as u32,
-                    protocol: "HTTP".to_string(),
-                    header_matches: header_matches.clone(),
-                    method_match: method_match.clone(),
-                    query_param_matches: query_param_matches.clone(),
-                    request_headers: request_headers.clone(),
-                    response_headers: response_headers.clone(),
-                    redirect: redirect.clone(),
-                    url_rewrite: url_rewrite.clone(),
-                    listener_name: listener_name.to_string(),
-                    listener_port: listener_port as u32,
-                    listener_hostname: listener_hostname.to_string(),
-                    mirror_backend: mirror_backends.first().cloned(),
-                    mirror_backends: mirror_backends.clone(),
-                    weighted_backends: vec![],
-                    request_timeout_ms,
-                    backend_request_timeout_ms,
-                    max_retries,
-                    retry_codes: retry_codes.clone(),
-                    cors: cors.clone(),
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
-    result
+    let listener = portus_types::lower::Listener { name: listener_name, port: listener_port as u32, hostname: listener_hostname };
+    portus_types::lower::lower_rule(&lowered, default_host, listener)
 }
 
 /// Compute an order-independent fingerprint for a CompiledConfig.
@@ -9967,6 +9792,160 @@ mod tests {
                 .map(|r| r.service_name.strip_prefix("default/").unwrap())
                 .collect();
             assert_eq!(order, expected, "{host}");
+        }
+    }
+
+    /// R-44: standalone mode and the controller lower a rule the same way.
+    /// Each case is a standalone YAML route; the controller gets the HTTPRoute
+    /// that says the same thing. Both compile, and the routes must be equal
+    /// once front-end names are replaced by what they lead to (a backend's
+    /// endpoints) or dropped (listener and Gateway names).
+    #[test]
+    #[allow(deprecated)] // mirror_backend (field 21) is still compared
+    fn standalone_and_controller_lower_a_rule_the_same_way() {
+        use portus_dataplane_core::standalone::{to_compiled_config, StandaloneConfig, YamlRoute};
+
+        let cases: &[(&str, &str)] = &[
+            ("prefix to one backend", "paths: [{path: /api, type: Prefix}]\nbackends: [{address: '10.0.0.1:8080'}]"),
+            (
+                "exact path, headers, method and query",
+                "paths: [{path: /exact, type: Exact}]\nmethod: POST\nheaders: [{name: x-env, value: canary}]\nquery_params: [{name: v, value: '2'}]\nbackends: [{address: '10.0.0.1:8080'}]",
+            ),
+            ("weighted split", "paths: [{path: /, type: Prefix}]\nbackends: [{address: '10.0.0.1:8080', weight: 80}, {address: '10.0.0.2:8080', weight: 20}]"),
+            ("redirect with no backend", "hosts: [old.example.com]\npaths: [{path: /, type: Prefix}]\nredirect: {scheme: https, hostname: new.example.com, status_code: 301}"),
+            (
+                "rewrite and header modifiers",
+                "paths: [{path: /v1, type: Prefix}]\nrewrite: {path: /v2, path_type: ReplacePrefixMatch}\nrequest_headers: {set: {x-a: '1'}, remove: [x-b]}\nresponse_headers: {add: {x-c: '3'}}\nbackends: [{address: '10.0.0.1:8080'}]",
+            ),
+            ("mirror", "paths: [{path: /, type: Prefix}]\nmirrors: [{address: '10.0.0.9:9000', percent: 50}]\nbackends: [{address: '10.0.0.1:8080'}]"),
+            ("retries", "paths: [{path: /, type: Prefix}]\nretries: {max: 3, codes: [502, 503]}\nbackends: [{address: '10.0.0.1:8080'}]"),
+            (
+                "cors",
+                "paths: [{path: /, type: Prefix}]\ncors: {allow_origins: ['https://a.example.com'], allow_methods: [GET], allow_credentials: true, max_age: 60}\nbackends: [{address: '10.0.0.1:8080'}]",
+            ),
+        ];
+
+        // Service names differ by front end; the endpoints they reach do not.
+        fn normalized(mut config: CompiledConfig) -> Vec<RouteConfig> {
+            let reach = |service: &str, port: u32| -> String {
+                config
+                    .backends
+                    .iter()
+                    .find(|b| b.service_name == service && b.port == port)
+                    .map(|b| b.endpoints.iter().map(|e| format!("{}:{}", e.address, e.port)).collect::<Vec<_>>().join(","))
+                    .unwrap_or_default()
+            };
+            let mut routes = std::mem::take(&mut config.routes);
+            for r in &mut routes {
+                r.service_name = reach(&r.service_name, r.port);
+                for w in &mut r.weighted_backends {
+                    w.service_name = reach(&w.service_name, w.port);
+                }
+                for m in r.mirror_backends.iter_mut().chain(r.mirror_backend.as_mut()) {
+                    m.service_name = reach(&m.service_name, m.port);
+                }
+                r.listener_name.clear();
+                r.gateway_namespace.clear();
+                r.gateway_name.clear();
+            }
+            routes
+        }
+
+        // The HTTPRoute saying what `route` says; a backend `a.b.c.d:port` is
+        // Service `svc-a-b-c-d` with that address as its one endpoint.
+        fn http_route(store: &ConfigStore, parent: ParentRefState, route: &YamlRoute) -> HTTPRouteState {
+            let service = |address: &str| {
+                let (ip, port) = address.split_once(':').unwrap();
+                let port: u16 = port.parse().unwrap();
+                let name = format!("svc-{}", ip.replace('.', "-"));
+                store.endpoints.insert(
+                    ServiceKey { namespace: "default".into(), name: name.clone(), port },
+                    vec![BackendEndpoint { address: ip.into(), port: port.into() }],
+                );
+                (name, port)
+            };
+            let mut filters = Vec::new();
+            if let Some(r) = &route.redirect {
+                filters.push(HTTPFilterState::RequestRedirect {
+                    scheme: r.scheme.clone(),
+                    hostname: r.hostname.clone(),
+                    port: r.port.map(|p| p as u16),
+                    path: r.path.clone(),
+                    path_type: r.path_type.clone(),
+                    status_code: r.status_code as u16,
+                });
+            }
+            if let Some(r) = &route.rewrite {
+                filters.push(HTTPFilterState::URLRewrite { hostname: r.hostname.clone(), path: r.path.clone(), path_type: r.path_type.clone() });
+            }
+            let sorted = |m: &std::collections::HashMap<String, String>| {
+                let mut v: Vec<(String, String)> = m.clone().into_iter().collect();
+                v.sort();
+                v
+            };
+            if let Some(h) = &route.request_headers {
+                filters.push(HTTPFilterState::RequestHeaderModifier { add: sorted(&h.add), set: sorted(&h.set), remove: h.remove.clone() });
+            }
+            if let Some(h) = &route.response_headers {
+                filters.push(HTTPFilterState::ResponseHeaderModifier { add: sorted(&h.add), set: sorted(&h.set), remove: h.remove.clone() });
+            }
+            for m in &route.mirrors {
+                let (name, port) = service(&m.address);
+                filters.push(HTTPFilterState::RequestMirror { backend_namespace: "default".into(), backend_name: name, backend_port: port, percent: m.percent });
+            }
+            if let Some(c) = &route.cors {
+                filters.push(HTTPFilterState::CORS {
+                    allow_origins: c.allow_origins.clone(),
+                    allow_methods: c.allow_methods.clone(),
+                    allow_headers: c.allow_headers.clone(),
+                    expose_headers: c.expose_headers.clone(),
+                    allow_credentials: c.allow_credentials,
+                    max_age: Some(c.max_age),
+                });
+            }
+            let triple = |(n, v, t): (&String, &String, &String)| (n.clone(), v.clone(), t.clone());
+            HTTPRouteState {
+                namespace: "default".into(),
+                hostnames: route.hosts.clone(),
+                parent_refs: vec![parent],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![HTTPRouteMatchState {
+                        path: route.paths.first().map(|p| (p.path.clone(), p.match_type.clone())),
+                        headers: route.headers.iter().map(|h| triple((&h.name, &h.value, &h.match_type))).collect(),
+                        method: route.method.clone(),
+                        query_params: route.query_params.iter().map(|q| triple((&q.name, &q.value, &q.match_type))).collect(),
+                    }],
+                    filters,
+                    backend_refs: route
+                        .backends
+                        .iter()
+                        .map(|b| {
+                            let (name, port) = service(&b.address);
+                            BackendRefState { namespace: "default".into(), name, port, weight: b.weight, filters: vec![] }
+                        })
+                        .collect(),
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: route.retries.as_ref().map(|r| RouteRetryState { attempts: r.max.unwrap_or(0), codes: r.codes.clone() }),
+                }],
+                generation: 1,
+                creation_timestamp: None,
+            }
+        }
+
+        for (name, route_yaml) in cases {
+            let indented: String = route_yaml.lines().map(|l| format!("      {l}\n")).collect();
+            let yaml = format!("listeners:\n  - port: 80\n    routes:\n    - {}", indented.trim_start());
+            let standalone: StandaloneConfig = serde_saphyr::from_str(&yaml).unwrap_or_else(|e| panic!("{name}: {e}\n{yaml}"));
+            let from_standalone = to_compiled_config(&standalone, &Default::default()).expect(name).config;
+
+            let store = empty_store();
+            let parent = setup_default_gateway(&store);
+            let route = http_route(&store, parent, &standalone.listeners[0].routes[0]);
+            store.http_routes.insert(NamespacedName { namespace: "default".into(), name: "r".into() }, route);
+            let from_controller = compile_config(&store);
+
+            assert_eq!(normalized(from_controller), normalized(from_standalone), "{name}");
         }
     }
 }

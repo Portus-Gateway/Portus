@@ -6,6 +6,7 @@ pub const DATAPLANE_METRICS_PORT: u16 = 9090;
 /// refused (`PortUnavailable`) and the listener manager never binds one.
 pub const DATAPLANE_RESERVED_PORTS: [u16; 2] = [DATAPLANE_HEALTH_PORT, DATAPLANE_METRICS_PORT];
 
+pub mod lower;
 pub mod panic;
 
 #[cfg(feature = "https-client")]
