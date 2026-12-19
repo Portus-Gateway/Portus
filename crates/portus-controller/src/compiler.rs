@@ -157,14 +157,9 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
     // Federations the slice's routes fan out to.
     let wanted: std::collections::HashSet<&str> = routes.iter().map(|r| r.ai_federation.as_str()).filter(|f| !f.is_empty()).collect();
     let mcp_federations: Vec<portus_types::McpFederation> = config.mcp_federations.iter().filter(|f| wanted.contains(f.name.as_str())).cloned().collect();
-    // Keys of the issuers the slice's routes trust.
-    let wanted: std::collections::HashSet<&str> = routes
-        .iter()
-        .flat_map(jwt_issuers)
-        .chain(routes.iter().filter_map(ai_jwt_issuer))
-        .chain(listeners.iter().flat_map(listener_jwt_issuers))
-        .collect();
-    let issuer_keys: Vec<IssuerKeys> = config.issuer_keys.iter().filter(|k| wanted.contains(k.issuer.as_str())).cloned().collect();
+    // The key sets the slice's routes and listener filters verify with.
+    let wanted: std::collections::HashSet<&str> = key_sets_named(&routes, &listeners).map(|(set, _)| set).collect();
+    let issuer_keys: Vec<IssuerKeys> = config.issuer_keys.iter().filter(|k| wanted.contains(k.key_set.as_str())).cloned().collect();
     let mut scoped = CompiledConfig {
         schema_version: config.schema_version.clone(),
         version: config.version,
@@ -179,6 +174,7 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         gateway_backend_tls,
         mcp_federations,
         issuer_keys,
+        ledger_grant: Vec::new(),
     };
     scoped.fingerprint = config_fingerprint(&scoped);
     scoped
@@ -930,15 +926,23 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         .iter()
         .filter_map(|e| {
             let j = e.value().jwt.as_ref()?;
+            // An IdentityProvider that is gone names no issuer: every token is refused.
+            let issuer = match &j.identity_provider {
+                Some(idp) => store.identity_providers.get(idp).map(|s| s.issuer.clone()).unwrap_or_default(),
+                None => j.issuer.clone(),
+            };
+            let key_set = match &j.identity_provider {
+                _ if issuer.is_empty() => String::new(),
+                // Named by reference: that IdentityProvider's keys, wherever the route lives.
+                Some(idp) if store.idp_issuers.get(&issuer).is_some_and(|k| *k == *idp) => crate::reconcilers::jwt_auth_policy::idp_key_set(&issuer),
+                _ => crate::reconcilers::jwt_auth_policy::key_set(store, &e.key().namespace, (&issuer, None)),
+            };
             Some((
                 (e.key().namespace.clone(), e.key().name.clone()),
                 portus_types::AiJwt {
-                    // An IdentityProvider that is gone names no issuer: every token is refused.
-                    issuer: match &j.identity_provider {
-                        Some(idp) => store.identity_providers.get(idp).map(|s| s.issuer.clone()).unwrap_or_default(),
-                        None => j.issuer.clone(),
-                    },
-                    audience: j.audience.clone().unwrap_or_default(),
+                    issuer,
+                    key_set,
+                    audience: j.audience.clone(),
                     tenant_claim: j.tenant_claim.clone(),
                     tools_claim: j.tools_claim.clone().unwrap_or_default(),
                     tools_any: j.tools_any,
@@ -1228,7 +1232,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
     let issuer_keys = compile_issuer_keys(store, &routes, &listeners);
     CompiledConfig {
-        schema_version: "1.0.0".to_string(),
+        schema_version: portus_types::SCHEMA_VERSION.to_string(),
         version,
         routes,
         backends,
@@ -1244,22 +1248,16 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     }
 }
 
-/// The issuers JWTAuthPolicies on `routes` trust, each once, sorted, with the
-/// keys the controller last fetched (empty when it has none yet).
+/// Every key set `routes` and `listeners` verify tokens with, each once,
+/// sorted, with the keys the controller last fetched (empty when it has
+/// none yet: those tokens are refused).
 fn compile_issuer_keys(store: &ConfigStore, routes: &[RouteConfig], listeners: &[Listener]) -> Vec<IssuerKeys> {
-    // AIRoutes' issuers travel here only when the controller holds their
-    // keys (Portus IdentityProviders); the ledger brings the others'.
-    let issuers: std::collections::BTreeSet<&str> = routes
-        .iter()
-        .flat_map(jwt_issuers)
-        .chain(listeners.iter().flat_map(listener_jwt_issuers))
-        .chain(routes.iter().filter_map(ai_jwt_issuer).filter(|i| store.idp_issuers.contains_key(*i)))
-        .collect();
-    issuers
-        .into_iter()
-        .map(|issuer| IssuerKeys {
+    let sets: std::collections::BTreeMap<&str, &str> = key_sets_named(routes, listeners).collect();
+    sets.into_iter()
+        .map(|(key_set, issuer)| IssuerKeys {
             issuer: issuer.to_string(),
-            jwks_json: store.issuer_keys.get(issuer).and_then(|k| k.jwks_json.clone()).unwrap_or_default(),
+            key_set: key_set.to_string(),
+            jwks_json: store.issuer_keys.get(key_set).and_then(|k| k.jwks_json.clone()).unwrap_or_default(),
             denied_subjects: denied_agents(store, issuer),
             revoked_before: revoked_agents(store, issuer),
         })
@@ -1318,7 +1316,7 @@ fn compile_listener_filters(store: &ConfigStore, filters: &[crate::store::Listen
                 }
                 ListenerFilterState::RequestFilter(key) => match store.request_filters.get(key).map(|e| e.value().clone()) {
                     Some(RequestFilterState::SetHeader { name, value }) => Kind::SetHeader(SetRequestHeader { name, value }),
-                    Some(RequestFilterState::Jwt(providers)) => Kind::Jwt(JwtAuthConfig { providers: providers.iter().map(jwt_provider).collect() }),
+                    Some(RequestFilterState::Jwt(providers)) => Kind::Jwt(JwtAuthConfig { providers: providers.iter().map(|p| jwt_provider(store, &key.namespace, p)).collect() }),
                     Some(RequestFilterState::Invalid(_)) | None => unresolved.clone(),
                 },
                 ListenerFilterState::Unresolved => unresolved.clone(),
@@ -1328,11 +1326,13 @@ fn compile_listener_filters(store: &ConfigStore, filters: &[crate::store::Listen
         .collect()
 }
 
-fn jwt_provider(p: &crate::store::JwtProviderState) -> JwtProvider {
+/// A provider of a `jwt` block in `namespace`, with the key set it verifies with.
+fn jwt_provider(store: &ConfigStore, namespace: &str, p: &crate::store::JwtProviderState) -> JwtProvider {
     JwtProvider {
         issuer: p.issuer.clone(),
         audiences: p.audiences.clone(),
         claim_to_headers: p.claim_to_headers.iter().map(|(claim, header)| JwtClaimHeader { claim: claim.clone(), header: header.clone() }).collect(),
+        key_set: crate::reconcilers::jwt_auth_policy::key_set(store, namespace, (&p.issuer, p.jwks_uri.as_deref())),
     }
 }
 
@@ -1344,29 +1344,19 @@ fn listener_ext_auths(listener: &Listener) -> impl Iterator<Item = &ExtAuthConfi
     })
 }
 
-/// The issuers a listener's JWT RequestFilters trust.
-fn listener_jwt_issuers(listener: &Listener) -> impl Iterator<Item = &str> {
-    listener
-        .request_filters
-        .iter()
-        .filter_map(|f| match &f.kind {
-            Some(listener_filter::Kind::Jwt(j)) => Some(j.providers.iter().map(|p| p.issuer.as_str())),
-            _ => None,
-        })
-        .flatten()
-}
-
-/// The issuers a route's JWTAuthPolicy names.
-fn ai_jwt_issuer(route: &RouteConfig) -> Option<&str> {
-    route.ai_jwt.as_ref().map(|j| j.issuer.as_str()).filter(|i| !i.is_empty())
-}
-
-fn jwt_issuers(route: &RouteConfig) -> impl Iterator<Item = &str> {
-    let providers = match route.auth.as_ref().and_then(|a| a.auth_type.as_ref()) {
-        Some(auth_config::AuthType::Jwt(jwt)) => jwt.providers.as_slice(),
-        _ => &[],
-    };
-    providers.iter().map(|p| p.issuer.as_str())
+/// `(key set, issuer)` of every JWT provider on `routes` (JWTAuthPolicy,
+/// AIRoute `auth.jwt`) and `listeners` (RequestFilter `jwt`).
+fn key_sets_named<'a>(routes: &'a [RouteConfig], listeners: &'a [Listener]) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let policies = routes.iter().filter_map(|r| match r.auth.as_ref().and_then(|a| a.auth_type.as_ref()) {
+        Some(auth_config::AuthType::Jwt(jwt)) => Some(jwt.providers.as_slice()),
+        _ => None,
+    });
+    let filters = listeners.iter().flat_map(|l| &l.request_filters).filter_map(|f| match &f.kind {
+        Some(listener_filter::Kind::Jwt(j)) => Some(j.providers.as_slice()),
+        _ => None,
+    });
+    let ai = routes.iter().filter_map(|r| r.ai_jwt.as_ref()).map(|j| (j.key_set.as_str(), j.issuer.as_str()));
+    policies.chain(filters).flatten().map(|p| (p.key_set.as_str(), p.issuer.as_str())).chain(ai).filter(|(set, _)| !set.is_empty())
 }
 
 /// TCPRoutes (`protocol` "TCP") or UDPRoutes ("UDP") into L4 proxy routes: one
@@ -1787,7 +1777,7 @@ fn apply_policies(
             let p = &basic_auths[idx];
             route.auth = Some(AuthConfig {
                 auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
-                    credentials: secret_of("BasicAuthPolicy", &p.target.namespace, &p.secret_namespace, &p.secret_name),
+                    credentials: secret_of("BasicAuthPolicy", &p.target.namespace, &p.secret_namespace, &p.secret_name).into_iter().collect(),
                     realm: p.realm.clone(),
                 })),
             });
@@ -1808,13 +1798,14 @@ fn apply_policies(
             });
         }
 
-        // JWTAuthPolicy: keys travel once per issuer in `issuer_keys`.
+        // JWTAuthPolicy: keys travel once per key set in `issuer_keys`.
         if route.auth.is_none()
             && let Some(idx) = find_matching_policy(&jwt_auths, &jw_ri, &jw_gi, source, |p| &p.target)
         {
+            let policy = &jwt_auths[idx];
             route.auth = Some(AuthConfig {
                 auth_type: Some(auth_config::AuthType::Jwt(JwtAuthConfig {
-                    providers: jwt_auths[idx].providers.iter().map(jwt_provider).collect(),
+                    providers: policy.providers.iter().map(|p| jwt_provider(store, &policy.target.namespace, p)).collect(),
                 })),
             });
         }
@@ -2097,32 +2088,16 @@ fn compile_http_rule(
     for filter in &rule.filters {
         match filter {
             HTTPFilterState::RequestHeaderModifier { add, set, remove } => {
-                let mut add_map = std::collections::HashMap::new();
-                for (k, v) in add.iter() {
-                    add_map.insert(k.clone(), v.clone());
-                }
-                let mut set_map = std::collections::HashMap::new();
-                for (k, v) in set.iter() {
-                    set_map.insert(k.clone(), v.clone());
-                }
                 request_headers = Some(HeaderMutation {
-                    add: add_map,
-                    set: set_map,
+                    add: add.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    set: set.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     remove: remove.clone(),
                 });
             }
             HTTPFilterState::ResponseHeaderModifier { add, set, remove } => {
-                let mut add_map = std::collections::HashMap::new();
-                for (k, v) in add.iter() {
-                    add_map.insert(k.clone(), v.clone());
-                }
-                let mut set_map = std::collections::HashMap::new();
-                for (k, v) in set.iter() {
-                    set_map.insert(k.clone(), v.clone());
-                }
                 response_headers = Some(HeaderMutation {
-                    add: add_map,
-                    set: set_map,
+                    add: add.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    set: set.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     remove: remove.clone(),
                 });
             }
@@ -2417,11 +2392,20 @@ pub const COMPILE_DEBOUNCE: Duration = Duration::from_millis(100);
 /// is no timer. A panic inside compile_config is logged and counted in
 /// [`COMPILE_PANICS`]; the data planes keep the last config and the loop goes on.
 ///
-/// Nothing compiles before `first_compile` resolves: after a restart a route
-/// compiled before its auth policy is in the store would be served open.
-pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>, first_compile: impl std::future::Future<Output = ()>) {
+/// Nothing compiles before `health` says every watched kind has listed (a
+/// partial cache would compile a partial config), nor before `first_compile`
+/// resolves: after a restart a route compiled before its auth policy is in
+/// the store would be served open. Each cycle is reported to `health` for
+/// the liveness probe.
+pub async fn compilation_loop(
+    store: Arc<ConfigStore>,
+    tx: watch::Sender<CompiledConfig>,
+    health: Arc<crate::health::Health>,
+    first_compile: impl std::future::Future<Output = ()>,
+) {
+    health.wait_synced().await;
     first_compile.await;
-    run_compilation_loop(store, tx, compile_config).await
+    run_compilation_loop(store, tx, health, compile_config).await
 }
 
 /// Compilations that panicked since the controller started.
@@ -2435,12 +2419,20 @@ pub fn render_metrics() -> String {
     )
 }
 
-async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>, compile: impl Fn(&ConfigStore) -> CompiledConfig) {
+async fn run_compilation_loop(
+    store: Arc<ConfigStore>,
+    tx: watch::Sender<CompiledConfig>,
+    health: Arc<crate::health::Health>,
+    compile: impl Fn(&ConfigStore) -> CompiledConfig,
+) {
     let mut version: u64 = 0;
     let mut last_fingerprint: u64 = 0;
     let mut iterations: u64 = 0;
     loop {
+        // Every `continue` below lands here: the previous cycle is over.
+        health.cycle_done();
         store.change_notify.notified().await;
+        health.cycle_started();
         // tokio's clock, the same one the quiet-period timeout runs on.
         let deadline = tokio::time::Instant::now() + COMPILE_DEBOUNCE;
         while let Ok(()) = tokio::time::timeout(COMPILE_QUIET, store.change_notify.notified()).await {
@@ -2531,6 +2523,7 @@ async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         broadcast.version = version;
         broadcast.fingerprint = fp;
         let _ = tx.send(broadcast);
+        health.set_compiled();
     }
 }
 
@@ -2598,7 +2591,7 @@ mod tests {
     fn test_compile_empty_store() {
         let store = empty_store();
         let config = compile_config(&store);
-        assert_eq!(config.schema_version, "1.0.0");
+        assert_eq!(config.schema_version, portus_types::SCHEMA_VERSION);
         assert_eq!(config.version, 0); // version is set by compilation_loop, not compile_config
         assert!(config.routes.is_empty());
         assert!(config.backends.is_empty());
@@ -2681,7 +2674,7 @@ mod tests {
                 parent_refs: vec![parent],
                 rules: vec![AIRouteRuleState { matches: vec![], backend_refs: vec![], provider: NamespacedName { namespace: "default".into(), name: "mcp".into() }, filters: vec![] }],
                 api_keys: true,
-                jwt: Some(AIJwtState { issuer: String::new(), identity_provider: Some(idp.clone()), audience: Some("https://mcp.example.com/mcp".into()), tenant_claim: "groups".into(), tools_claim: Some("scope".into()), tools_any: false, scopes: "openid mcp".into(), groups_claim: "groups".into(), tools_by_group: vec![] }),
+                jwt: Some(AIJwtState { issuer: String::new(), identity_provider: Some(idp.clone()), audience: "https://mcp.example.com/mcp".into(), tenant_claim: "groups".into(), tools_claim: Some("scope".into()), tools_any: false, scopes: "openid mcp".into(), groups_claim: "groups".into(), tools_by_group: vec![] }),
                 on_behalf_of: None,
                 generation: 1,
             },
@@ -2693,7 +2686,7 @@ mod tests {
 
         store.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
         store.idp_issuers.insert("https://login.example.com".into(), idp);
-        keys(&store, "https://login.example.com", Some(r#"{"keys":[]}"#));
+        keys_in(&store, &crate::reconcilers::jwt_auth_policy::idp_key_set("https://login.example.com"), "https://login.example.com", Some(r#"{"keys":[]}"#));
         let config = compile_config(&store);
         assert_eq!(issuer(&config).as_deref(), Some("https://login.example.com"));
         assert_eq!(config.issuer_keys.iter().map(|k| (k.issuer.as_str(), k.jwks_json.as_str())).collect::<Vec<_>>(), vec![("https://login.example.com", r#"{"keys":[]}"#)]);
@@ -2762,11 +2755,11 @@ mod tests {
             (r.ai_api_keys, r.ai_jwt.map(|j| (j.tools_claim, j.tools_any)))
         };
         // auth.jwt alone: the route is authenticated by its JWT and accepts no key.
-        assert_eq!(compiled("{jwt: {issuer: 'https://login.example.com', toolsClaim: scope}}"), (false, Some(("scope".to_string(), false))));
-        assert_eq!(compiled("{jwt: {issuer: 'https://login.example.com', tools: Any}}"), (false, Some((String::new(), true))));
+        assert_eq!(compiled("{jwt: {issuer: 'https://login.example.com', audience: mcp, toolsClaim: scope}}"), (false, Some(("scope".to_string(), false))));
+        assert_eq!(compiled("{jwt: {issuer: 'https://login.example.com', audience: mcp, tools: Any}}"), (false, Some((String::new(), true))));
         assert_eq!(compiled("{apiKeys: {}}"), (true, None), "Portus keys only");
-        assert_eq!(compiled("{apiKeys: {}, jwt: {issuer: 'https://login.example.com'}}"), (true, Some((String::new(), false))), "either credential; no tools claim unless named");
-        assert_eq!(compiled("{}"), (false, None), "names no credential: open");
+        assert_eq!(compiled("{apiKeys: {}, jwt: {issuer: 'https://login.example.com', audience: mcp}}"), (true, Some((String::new(), false))), "either credential; no tools claim unless named");
+        assert_eq!(compiled("{none: {}}"), (false, None), "says none: open");
         // An auth.jwt that fails validation is not served open: it compiles to
         // a policy with no issuer (every token refused) and drops the keys.
         let config = |auth: &str| {
@@ -2829,7 +2822,7 @@ mod tests {
                     filters: vec![crate::store::HTTPFilterState::URLRewrite { hostname: None, path: Some("/mcp".into()), path_type: Some("ReplaceFullPath".into()) }],
                 }],
                 api_keys: true,
-                jwt: Some(crate::store::AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: None, tenant_claim: "groups".into(), tools_claim: Some("scope".into()), tools_any: false, scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: vec![("eng".into(), vec!["github.*".into()])] }),
+                jwt: Some(crate::store::AIJwtState { issuer: "https://dex.example.com".into(), identity_provider: None, audience: "portus".into(), tenant_claim: "groups".into(), tools_claim: Some("scope".into()), tools_any: false, scopes: "openid profile email groups".into(), groups_claim: "groups".into(), tools_by_group: vec![("eng".into(), vec!["github.*".into()])] }),
                 on_behalf_of: Some(crate::store::AIOnBehalfOfState { header: "x-portus-on-behalf-of".into(), trusted_keys: vec!["default/hub".into()] }),
                 generation: 1,
             },
@@ -2923,12 +2916,24 @@ mod tests {
         );
 
         let config = compile_config(&store);
+        // The provider route carries a header map (host, credential): two
+        // compiles of the same store must give one fingerprint, or every
+        // unrelated recompile re-sends and re-applies the config.
+        let fingerprint = config_fingerprint(&config);
+        for _ in 0..20 {
+            assert_eq!(config_fingerprint(&compile_config(&store)), fingerprint, "compiling the same store again changed the fingerprint");
+        }
         assert_eq!(config.routes.len(), 2, "the LLM route and the federation route");
         let route = config.routes.iter().find(|r| r.host == "llm.example.com").expect("llm route");
         assert!(route.ai_api_keys);
-        assert_eq!(route.ai_jwt.as_ref().map(|j| (j.issuer.as_str(), j.audience.as_str(), j.tenant_claim.as_str(), j.tools_claim.as_str())), Some(("https://dex.example.com", "", "groups", "scope")));
+        assert_eq!(route.ai_jwt.as_ref().map(|j| (j.issuer.as_str(), j.audience.as_str(), j.tenant_claim.as_str(), j.tools_claim.as_str())), Some(("https://dex.example.com", "portus", "groups", "scope")));
         assert_eq!(route.ai_jwt.as_ref().map(|j| (j.groups_claim.as_str(), j.tools_by_group.iter().map(|g| (g.group.as_str(), g.tools.clone())).collect::<Vec<_>>())), Some(("groups", vec![("eng", vec!["github.*".to_string()])])));
-        assert!(config.issuer_keys.is_empty(), "the ledger brings a non-Portus issuer's keys");
+        assert_eq!(
+            config.issuer_keys.iter().map(|k| (k.key_set.as_str(), k.jwks_json.as_str())).collect::<Vec<_>>(),
+            vec![("default https://dex.example.com ", "")],
+            "the controller brings the issuer's keys, held for the route's namespace (none fetched here)"
+        );
+        assert_eq!(route.ai_jwt.as_ref().unwrap().key_set, "default https://dex.example.com ");
         assert_eq!(route.request_timeout_ms, 600_000, "a TrafficPolicy targeting the AIRoute applies");
         assert_eq!(route.rate_limit.as_ref().map(|r| (r.requests_per_second, r.per_client)), Some((5, true)), "its rate limit applies, the HTTPRoute policy's does not");
         let budget = route.ai_budget.as_ref().expect("budget attached");
@@ -4393,7 +4398,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx, std::future::ready(())).await;
+            compilation_loop(store_clone, tx, crate::health::Health::synced(), std::future::ready(())).await;
         });
 
         // Signal a change
@@ -4407,7 +4412,7 @@ mod tests {
         let config = rx.borrow_and_update().clone();
 
         assert_eq!(config.version, 1);
-        assert_eq!(config.schema_version, "1.0.0");
+        assert_eq!(config.schema_version, portus_types::SCHEMA_VERSION);
         assert_eq!(
             store
                 .compiled_version
@@ -4415,6 +4420,39 @@ mod tests {
             1
         );
 
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn compilation_loop_waits_for_every_cache_to_list_before_its_first_compile() {
+        let store = Arc::new(ConfigStore::new());
+        let health = Arc::new(crate::health::Health::default());
+        health.set_label_cleared();
+        health.set_leader();
+        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, Arc::clone(&health), std::future::ready(())));
+        let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.insert_and_notify(&store.gateways, gw_key, bench_gateway(&[80]));
+        assert!(tokio::time::timeout(COMPILE_DEBOUNCE * 3, rx.changed()).await.is_err(), "compiled before the caches listed");
+        assert!(!health.ready());
+
+        health.mark_synced(&store);
+        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("first compile").unwrap();
+        assert_eq!(rx.borrow_and_update().listeners.len(), 1);
+        assert!(health.ready());
+        handle.abort();
+
+        // An empty cluster still gets its first compile, and so readiness.
+        let store = Arc::new(ConfigStore::new());
+        let health = Arc::new(crate::health::Health::default());
+        health.set_label_cleared();
+        health.set_leader();
+        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, Arc::clone(&health), std::future::ready(())));
+        health.mark_synced(&store);
+        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("first compile of an empty cluster").unwrap();
+        assert_eq!(rx.borrow_and_update().version, 1);
+        assert!(health.ready());
         handle.abort();
     }
 
@@ -4449,7 +4487,7 @@ mod tests {
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let (open, gate) = tokio::sync::oneshot::channel::<()>();
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, async move { gate.await.unwrap() }));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced(), async move { gate.await.unwrap() }));
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
         store.insert_and_notify(&store.gateways, gw_key, bench_gateway(&[80]));
         assert!(tokio::time::timeout(COMPILE_DEBOUNCE * 2, rx.changed()).await.is_err(), "compiled before the gate opened");
@@ -4466,7 +4504,7 @@ mod tests {
         // compile; back-to-back single writes each propagate quickly.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, std::future::ready(())));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced(), std::future::ready(())));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
 
@@ -4505,7 +4543,7 @@ mod tests {
         // stretched the churn past the receive timeout and made this flaky.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, std::future::ready(())));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced(), std::future::ready(())));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
         let churn = tokio::spawn({
@@ -4574,7 +4612,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx, std::future::ready(())).await;
+            compilation_loop(store_clone, tx, crate::health::Health::synced(), std::future::ready(())).await;
         });
 
         // Step 1: Add an HTTPRoute
@@ -4655,7 +4693,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx, std::future::ready(())).await;
+            compilation_loop(store_clone, tx, crate::health::Health::synced(), std::future::ready(())).await;
         });
 
         // First notify: empty store → version 1
@@ -7552,7 +7590,7 @@ mod tests {
         let comp_tx = tx.clone();
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, comp_tx, std::future::ready(())).await;
+            compilation_loop(store_clone, comp_tx, crate::health::Health::synced(), std::future::ready(())).await;
         });
 
         // Simulate what reconcilers do: add gateway + TLS route + endpoints
@@ -8648,7 +8686,7 @@ mod tests {
         };
         let jwt = JWTAuthPolicy {
             metadata: meta("jwt"),
-            spec: JWTAuthPolicySpec { target_ref: target.clone(), jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "https://dex.example.com".into(), ..Default::default() }] } },
+            spec: JWTAuthPolicySpec { target_ref: target.clone(), jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "https://dex.example.com".into(), audiences: vec!["portus".into()], ..Default::default() }] } },
             status: None,
         };
         let accepted = |c: Vec<Condition>| {
@@ -8686,7 +8724,7 @@ mod tests {
             metadata: ObjectMeta { name: Some("jwt".into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() },
             spec: JWTAuthPolicySpec {
                 target_ref: PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None },
-                jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "https://dex.example.com".into(), ..Default::default() }] },
+                jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "https://dex.example.com".into(), audiences: vec!["portus".into()], ..Default::default() }] },
             },
             status: None,
         };
@@ -8840,10 +8878,15 @@ mod tests {
         }
     }
 
+    /// Keys fetched for `issuer` named in namespace `default` by discovery.
     fn keys(store: &ConfigStore, issuer: &str, json: Option<&str>) {
+        keys_in(store, &format!("default {issuer} "), issuer, json);
+    }
+
+    fn keys_in(store: &ConfigStore, key_set: &str, issuer: &str, json: Option<&str>) {
         store.issuer_keys.insert(
-            issuer.to_string(),
-            crate::store::IssuerKeysState { jwks_uri: None, jwks_json: json.map(str::to_string), error: None, fetched_at: std::time::Instant::now() },
+            key_set.to_string(),
+            crate::store::IssuerKeysState { issuer: issuer.to_string(), jwks_json: json.map(str::to_string), error: None, fetched_at: std::time::Instant::now(), failures: 0 },
         );
     }
 
@@ -8884,8 +8927,9 @@ mod tests {
         assert_eq!(
             issuers,
             vec![("https://dex.example.com", r#"{"keys":[1]}"#), ("https://down.example.com", "")],
-            "once per issuer, only issuers a route uses, empty when unfetched"
+            "once per key set, only sets a route uses, empty when unfetched"
         );
+        assert_eq!(api.providers[0].key_set, "default https://dex.example.com ", "the provider names its key set");
 
         // Key rotation is a config change.
         let before = config_fingerprint(&config);
@@ -8928,6 +8972,35 @@ mod tests {
         );
     }
 
+    /// R-6: a JWTAuthPolicy in `default` and a RequestFilter in `team-b`
+    /// naming the same issuer with different JWKS URIs verify with separate
+    /// key sets, each shipped with its own keys.
+    #[test]
+    fn test_one_issuer_named_in_two_namespaces_compiles_to_two_key_sets() {
+        use crate::store::{JwtProviderState, ListenerFilterState, RequestFilterState};
+        use portus_types::listener_filter::Kind;
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        insert_prefix_route(&store, &parent, "api", "api.example.com");
+        let nn = |ns: &str, n: &str| NamespacedName { namespace: ns.to_string(), name: n.to_string() };
+        let mut policy = jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]);
+        policy.providers[0].jwks_uri = Some("https://a.example.com/keys".into());
+        store.jwt_auth_policies.insert(nn("default", "api-jwt"), policy);
+        let provider = JwtProviderState { issuer: "https://dex.example.com".into(), audiences: vec!["api".into()], jwks_uri: Some("https://b.example.com/keys".into()), claim_to_headers: vec![] };
+        store.request_filters.insert(nn("team-b", "jwt"), RequestFilterState::Jwt(vec![provider]));
+        store.gateways.get_mut(&nn("default", "test-gw")).unwrap().listeners[0].filters = vec![ListenerFilterState::RequestFilter(nn("team-b", "jwt"))];
+        keys_in(&store, "default https://dex.example.com https://a.example.com/keys", "https://dex.example.com", Some(r#"{"keys":["a"]}"#));
+        keys_in(&store, "team-b https://dex.example.com https://b.example.com/keys", "https://dex.example.com", Some(r#"{"keys":["b"]}"#));
+
+        let config = compile_config(&store);
+        let route_set = &jwt_of(config.routes.iter().find(|r| r.host == "api.example.com").unwrap()).unwrap().providers[0].key_set;
+        let Some(Kind::Jwt(filter)) = config.listeners.iter().find(|l| l.name == "http").unwrap().request_filters[0].kind.as_ref() else { panic!("a jwt filter") };
+        assert_eq!(route_set, "default https://dex.example.com https://a.example.com/keys");
+        assert_eq!(filter.providers[0].key_set, "team-b https://dex.example.com https://b.example.com/keys");
+        let sets: Vec<(&str, &str)> = config.issuer_keys.iter().map(|k| (k.key_set.as_str(), k.jwks_json.as_str())).collect();
+        assert_eq!(sets, vec![("default https://dex.example.com https://a.example.com/keys", r#"{"keys":["a"]}"#), ("team-b https://dex.example.com https://b.example.com/keys", r#"{"keys":["b"]}"#)]);
+    }
+
     #[test]
     fn test_scope_config_keeps_only_the_slice_issuers() {
         let store = empty_store();
@@ -8937,7 +9010,7 @@ mod tests {
         store.jwt_auth_policies.insert(nn("api-jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]));
         keys(&store, "https://dex.example.com", Some(r#"{"keys":[1]}"#));
         let mut config = compile_config(&store);
-        config.issuer_keys.push(IssuerKeys { issuer: "https://elsewhere.example.com".to_string(), jwks_json: "{}".to_string(), ..Default::default() });
+        config.issuer_keys.push(IssuerKeys { issuer: "https://elsewhere.example.com".to_string(), key_set: "default https://elsewhere.example.com ".to_string(), jwks_json: "{}".to_string(), ..Default::default() });
         let mine = scope_config(&config, "default", "test-gw");
         assert_eq!(mine.issuer_keys.iter().map(|k| k.issuer.as_str()).collect::<Vec<_>>(), vec!["https://dex.example.com"]);
         assert!(scope_config(&config, "default", "other-gw").issuer_keys.is_empty());
@@ -8999,15 +9072,12 @@ mod tests {
             rf("tenant"),
             RequestFilterState::Jwt(vec![JwtProviderState {
                 issuer: "https://dex.example.com".into(),
-                audiences: vec![],
+                audiences: vec!["api".into()],
                 jwks_uri: None,
                 claim_to_headers: vec![("tenant".into(), "x-tenant".into())],
             }]),
         );
-        store.issuer_keys.insert(
-            "https://dex.example.com".into(),
-            crate::store::IssuerKeysState { jwks_uri: None, jwks_json: Some("{\"keys\":[]}".into()), error: None, fetched_at: std::time::Instant::now() },
-        );
+        keys(&store, "https://dex.example.com", Some("{\"keys\":[]}"));
         store.endpoints.insert(
             ServiceKey { namespace: "auth".to_string(), name: "authz".to_string(), port: 9000 },
             vec![BackendEndpoint { address: "10.1.0.9".to_string(), port: 9000 }],
@@ -9412,7 +9482,7 @@ mod tests {
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counted = Arc::clone(&calls);
         // Each call compiles a different config; the second one panics.
-        tokio::spawn(run_compilation_loop(Arc::clone(&store), tx, move |_| {
+        tokio::spawn(run_compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced(), move |_| {
             let n = counted.fetch_add(1, Ordering::Relaxed);
             assert_ne!(n, 1, "injected compile panic");
             CompiledConfig { listeners: vec![Listener { port: 1000 + n, ..Default::default() }], ..Default::default() }

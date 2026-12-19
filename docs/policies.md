@@ -15,7 +15,7 @@ Common rules:
   Gateway or to that section); a policy on a listener beats one on the whole Gateway.
 - Two policies of one kind on the same target conflict: the oldest (by
   `creationTimestamp`) applies there and the other reports `Accepted: False`, reason
-  `Conflicted`; that is the only way a BasicAuthPolicy, ApiKeyAuthPolicy, JWTAuthPolicy
+  `Conflicted`; that is the only way a BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy
   or ExtAuthPolicy stops applying to its target. A TrafficPolicy with several targets can win on one and
   lose on another.
 - A route-level policy overrides a Gateway-level one of the same kind for that route.
@@ -39,7 +39,7 @@ printer columns.
 | [IPAllowlistPolicy](#ipallowlistpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | Allow and deny CIDRs, with trusted proxies |
 | [RequestBodySizeLimitPolicy](#requestbodysizelimitpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | 413 above `maxBytes`, streamed bodies included |
 | [BasicAuthPolicy](#basicauthpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | HTTP Basic against bcrypt hashes in a Secret |
-| [ApiKeyAuthPolicy](#apikeyauthpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | A header checked against keys in a Secret |
+| [APIKeyAuthPolicy](#apikeyauthpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | A header checked against keys in a Secret |
 | [JWTAuthPolicy](#jwtauthpolicy) | HTTPRoute, GRPCRoute, Gateway | Bearer JWTs verified against an issuer's published keys; claims to headers |
 | [ExtAuthPolicy](#extauthpolicy) | HTTPRoute, GRPCRoute, Gateway | Ask an authorization service (forward-auth: oauth2-proxy, Authelia, Authentik) |
 | [AIUsagePolicy](ai-gateway.md#aiusagepolicy) | AIRoute | Token or call budgets per key, tenant or route |
@@ -185,7 +185,7 @@ grants in its namespace as they change. A missing or wrong credential gets `401`
 `WWW-Authenticate: Basic realm="…"`. Verification is constant-time and bounded to half
 the CPUs so a flood of bad passwords cannot starve the proxy.
 
-## ApiKeyAuthPolicy
+## APIKeyAuthPolicy
 
 ```yaml
 spec:
@@ -208,7 +208,7 @@ spec:
   jwt:
     providers:
       - issuer: https://dex.example.com      # the tokens' iss claim
-        audiences: [api]                     # any one; omit to accept any audience
+        audiences: [api]                     # required; any one
         # jwksUri: https://dex.example.com/keys   # default: OpenID discovery, then <issuer>/keys
         claimToHeaders:
           - {claim: sub, header: X-User}
@@ -217,7 +217,8 @@ spec:
 
 Requests need `Authorization: Bearer <token>`. The token must be signed by one of the
 issuer's published keys, name that issuer, carry `sub` and an unexpired `exp` (60 s
-leeway), not be before its `nbf`, and carry one of `audiences` when set. A missing token
+leeway), not be before its `nbf`, and carry one of `audiences` (required: a policy
+without them is not accepted, and a token without a matching `aud` is refused). A missing token
 gets `401` with `WWW-Authenticate: Bearer realm="portus"`; a rejected one adds
 `error="invalid_token"`. The token is forwarded to the backend unchanged.
 
@@ -232,14 +233,33 @@ they are, numbers and booleans as text, arrays of those comma-joined; objects ar
 `Authorization`, `Host` and framing headers cannot be targets.
 
 The controller fetches each issuer's keys (JWKS) and ships them to the data planes in the
-config, so data planes never call the issuer. Keys are refreshed every five minutes; a
-rotation reaches the data planes as a config update. While an issuer's keys cannot be
-fetched, every token from it is refused (the route stays closed) and the policy reports
-`ResolvedRefs: False`, reason `JWKSUnavailable`, with the error. A failed refresh keeps
-the keys already fetched. The controller therefore needs network access to each issuer.
+config, so data planes never call the issuer. Keys are held per namespace of the object
+that names the issuer, and per `jwksUri`: a policy in another namespace naming the same
+issuer, with any `jwksUri`, cannot change the keys this namespace's routes trust. A
+Portus IdentityProvider's keys serve only objects in its own namespace; elsewhere its
+issuer is fetched like any other ([identity-provider.md](identity-provider.md#protecting-a-route-with-the-issuers-tokens)).
+Keys are refreshed every five minutes; a rotation reaches the data planes as a config
+update. While an issuer's keys cannot be fetched, every token from it is refused (the
+route stays closed) and the policy reports `ResolvedRefs: False`, reason
+`JWKSUnavailable`, with the failure's class only (`refused`, `answer too large`,
+`timed out`, `HTTP 4xx`/`5xx`, `not a valid answer`, `unreachable`); the URL and the
+error are in the controller's log. A failed fetch is retried after 10 s, doubling to five
+minutes. A failed refresh keeps the keys already fetched. The controller therefore needs
+network access to each issuer.
+
+The issuer and `jwksUri` come from users, so every fetch is limited: https only (plain
+http only to a Service name ending in `.svc` or `.svc.cluster.local`), at most 1 MiB
+read, at most 3 redirects and each to https, never a link-local or cloud metadata address
+(`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`,
+`fd20:ce::254`, and these inside IPv6: `::ffff:0:0/96`, `::/96`, NAT64 `64:ff9b::/96`
+and `64:ff9b:1::/48`), 10 s per fetch. The controller holds at most 256 key sets, at most
+32 for the objects of one namespace. When all 256 are named, a namespace holding fewer
+than its fair share (256 over the namespaces holding sets) takes the least recently
+fetched set of the namespace holding the most; otherwise a set past a cap is not
+fetched, its tokens are refused, and `ResolvedRefs` says which cap.
 
 A route has one authentication policy: when several target it, BasicAuthPolicy wins over
-ApiKeyAuthPolicy, which wins over JWTAuthPolicy, even when the winner does not resolve
+APIKeyAuthPolicy, which wins over JWTAuthPolicy, even when the winner does not resolve
 and refuses everything, and whatever level each targets: a BasicAuthPolicy on a Gateway
 beats a JWTAuthPolicy on a route served there. A policy left out this way reports
 `Accepted: False`, reason `Conflicted`, naming the policy that wins. AIRoutes take OAuth tokens through their

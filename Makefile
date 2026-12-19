@@ -50,7 +50,7 @@ WORKERS     ?= 64
 
 .PHONY: bench-traffic-fortio bench-latency-fortio
 .PHONY: all k3d-up k3d-down build-controller build-dataplane build-ledger build-idp build deploy conformance-image conformance-run conformance-clean \
-       gateway-api-crds clean disk-check disk-report disk-prune \
+       gateway-api-crds clean disk-check disk-report disk-prune values-reference values-reference-check compliance-matrix \
        bench-backend bench-portus bench-agentgateway bench-envoy-gateway bench-nginx bench-wait bench-traffic bench-latency bench-download bench-upload bench-https bench-h2 bench-teardown \
        bench-tools-image bench-attached-routes bench-probe bench-route-change bench-backend-failover bench-route-scale
 
@@ -436,6 +436,20 @@ bench-teardown:
 # ── Clean ──────────────────────────────────────────────────────────────────────
 
 clean: k3d-down
+
+# ── Docs ───────────────────────────────────────────────────────────────────────
+# docs/helm-values.md is generated from the comments in deploy/helm/values.yaml;
+# CI fails when they drift apart. docs/compliance-matrix.md's conformance section
+# is generated from tests/conformance/conformance-report.yaml.
+
+values-reference:
+	python3 tests/docs/values-reference.py
+
+values-reference-check:
+	python3 tests/docs/values-reference.py --check
+
+compliance-matrix:
+	python3 tests/docs/compliance-matrix.py
 
 # ── Conformance (in-cluster) ─────────────────────────────────────────────────
 # The Gateway API suite runs from inside the cluster: Gateway addresses are the

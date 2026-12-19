@@ -349,13 +349,15 @@ impl PathRoute {
     }
 }
 
-/// All path routes for a given host, ordered for matching.
+/// All path routes for a given host, ordered for matching. Built with
+/// [`HostRoutes::new`], which indexes `rules`.
 pub struct HostRoutes {
     /// Exact path → routes for O(1) lookup. Multiple routes may share a path
     /// (differentiated by headers/method/query).
     pub exact_map: HashMap<Arc<str>, Vec<PathRoute>>,
-    /// Prefix rules sorted longest-first for linear scan.
-    pub rules: Vec<PathRoute>,
+    /// Prefix and regex rules in precedence order: the first that matches
+    /// wins. Private so `index` cannot go stale; read with [`Self::rules`].
+    rules: Vec<PathRoute>,
     /// Catch-all when no paths are specified.
     pub catch_all: Option<PathRoute>,
     /// At least one route matches on a request body field
@@ -366,6 +368,154 @@ pub struct HostRoutes {
     /// at `/.well-known/oauth-protected-resource` so MCP clients find the
     /// login.
     pub oauth: Option<crate::ai::jwt::JwtPolicy>,
+    /// `rules` by what can match a path, once the host has many of them.
+    index: Option<RuleIndex>,
+}
+
+/// A host's prefix and regex rules are indexed once it has this many of
+/// them, or `INDEX_MIN_REGEXES` regexes the index can key, and at least one
+/// rule the index can key; otherwise a scan is cheaper. Measured crossover (`benches/route_match.rs`, matching rule
+/// last, 2026-12-19): prefix rules index 13.1 ns at any count, scan 9.8 ns
+/// at 8 and 14.7-16.4 ns at 16; regexes index 40.3 ns, scan 41.2 ns at 4
+/// and 51-57 ns at 8.
+const INDEX_MIN_RULES: usize = 16;
+const INDEX_MIN_REGEXES: usize = 4;
+
+/// Positions in `HostRoutes::rules`, by what can match a request path.
+/// Every list is ascending, so the first rule of each list that matches is
+/// that list's best, and the lowest of those is the rule a scan of `rules`
+/// would find.
+struct RuleIndex {
+    /// Prefix rules by prefix: a path looks up its own prefixes of the
+    /// lengths in `prefix_lens` that end at a segment boundary.
+    prefixes: HashMap<Arc<str>, Vec<usize>>,
+    /// Distinct lengths of the keys of `prefixes`, ascending, so a lookup
+    /// costs at most the rules' lengths, never the path's.
+    prefix_lens: Vec<usize>,
+    /// Anchored regex rules by the literal every match starts with
+    /// ([`regex_literal_prefix`]): a path looks up its first bytes, and runs
+    /// only the regexes found.
+    regex_prefixes: HashMap<Box<str>, Vec<usize>>,
+    /// Distinct lengths of the keys of `regex_prefixes`, ascending.
+    regex_lens: Vec<usize>,
+    /// Rules no index serves (exact, and regexes without a literal start),
+    /// checked one by one.
+    scanned: Vec<usize>,
+}
+
+/// Longest literal start of a regex the index keeps, so a lookup tries at
+/// most this many prefixes of the path.
+const REGEX_PREFIX_MAX: usize = 64;
+
+/// The literal text every match of `pattern` starts the path with: the plain
+/// characters after a leading `^`, short of one a quantifier follows. None
+/// when there is none, or the pattern has an alternation (whose branches the
+/// `^` may not cover).
+fn regex_literal_prefix(pattern: &str) -> Option<&str> {
+    let body = pattern.strip_prefix('^')?;
+    if pattern.contains('|') {
+        return None;
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/-_~%:@!,;=&'".contains(c);
+    let mut end = body.find(|c: char| !plain(c)).unwrap_or(body.len());
+    if body[end..].starts_with(['?', '*', '+', '{']) {
+        end = end.saturating_sub(1);
+    }
+    let literal = &body[..end.min(REGEX_PREFIX_MAX)];
+    (!literal.is_empty()).then_some(literal)
+}
+
+impl RuleIndex {
+    fn new(rules: &[PathRoute]) -> Self {
+        let mut prefixes: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
+        let mut regex_prefixes: HashMap<Box<str>, Vec<usize>> = HashMap::new();
+        let mut scanned = Vec::new();
+        for (pos, rule) in rules.iter().enumerate() {
+            match &rule.match_type {
+                PathMatchType::Prefix => prefixes.entry(Arc::clone(&rule.path)).or_default().push(pos),
+                PathMatchType::RegularExpression(re) => match regex_literal_prefix(re.as_str()) {
+                    Some(literal) => regex_prefixes.entry(Box::from(literal)).or_default().push(pos),
+                    None => scanned.push(pos),
+                },
+                PathMatchType::Exact => scanned.push(pos),
+            }
+        }
+        let lens = |keys: &mut dyn Iterator<Item = usize>| {
+            let mut lens: Vec<usize> = keys.collect();
+            lens.sort_unstable();
+            lens.dedup();
+            lens
+        };
+        let prefix_lens = lens(&mut prefixes.keys().map(|k| k.len()));
+        let regex_lens = lens(&mut regex_prefixes.keys().map(|k| k.len()));
+        Self { prefixes, prefix_lens, regex_prefixes, regex_lens, scanned }
+    }
+
+    /// `path_matches` for the rules a key does not settle: exact rules and
+    /// regexes. Prefix rules are matched by key alone, so never come here.
+    /// Kept apart from `path_matches` so that has one caller, the scan, which
+    /// is then compiled tighter: shared, a scan of 8 prefix rules took
+    /// 16.6 ns instead of 9.8.
+    fn matches_unkeyed(rule: &PathRoute, path: &str) -> bool {
+        match &rule.match_type {
+            PathMatchType::RegularExpression(re) => re.is_match(path),
+            PathMatchType::Exact => path == rule.path.as_ref(),
+            PathMatchType::Prefix => false,
+        }
+    }
+
+    /// Position of the first rule whose path matches `path` and that
+    /// `accept` takes, without allocating.
+    fn first_match(&self, rules: &[PathRoute], path: &str, mut accept: impl FnMut(&PathRoute) -> bool) -> Option<usize> {
+        let mut best = usize::MAX;
+        let mut take = |positions: &[usize], check_path: bool| {
+            if let Some(&p) = positions
+                .iter()
+                .take_while(|&&p| p < best)
+                .find(|&&p| (!check_path || Self::matches_unkeyed(&rules[p], path)) && accept(&rules[p]))
+            {
+                best = p;
+            }
+        };
+        take(&self.scanned, true);
+        let bytes = path.as_bytes();
+        for &len in self.prefix_lens.iter().take_while(|&&len| len <= bytes.len()) {
+            // `path_matches` for a prefix of this length: the path ends
+            // there, a segment starts there, or the prefix ends with '/'.
+            if (len == bytes.len() || bytes[len] == b'/' || (len > 0 && bytes[len - 1] == b'/'))
+                && let Some(found) = self.prefixes.get(&path[..len])
+            {
+                take(found, false);
+            }
+        }
+        for &len in self.regex_lens.iter().take_while(|&&len| len <= bytes.len()) {
+            if path.is_char_boundary(len)
+                && let Some(found) = self.regex_prefixes.get(&path[..len])
+            {
+                take(found, true);
+            }
+        }
+        (best != usize::MAX).then_some(best)
+    }
+}
+
+/// Whether a route's path matches the request path.
+fn path_matches(rule: &PathRoute, request_path: &str) -> bool {
+    match rule.match_type {
+        PathMatchType::Exact => request_path == rule.path.as_ref(),
+        PathMatchType::Prefix => {
+            let prefix = rule.path.as_ref();
+            if request_path.starts_with(prefix) {
+                let plen = prefix.len();
+                request_path.len() == plen
+                    || request_path.as_bytes()[plen] == b'/'
+                    || prefix.ends_with('/')
+            } else {
+                false
+            }
+        }
+        PathMatchType::RegularExpression(ref re) => re.is_match(request_path),
+    }
 }
 
 /// The OAuth policy to advertise for a set of routes: the first route with
@@ -434,6 +584,44 @@ pub fn header_str<'h>(headers: &'h (impl RequestHeaders + ?Sized), name: &str) -
 }
 
 impl HostRoutes {
+    /// A host's routes: `exact_map` buckets and `rules` already in
+    /// precedence order.
+    pub fn new(exact_map: HashMap<Arc<str>, Vec<PathRoute>>, rules: Vec<PathRoute>, catch_all: Option<PathRoute>) -> Self {
+        let all = || exact_map.values().flatten().chain(rules.iter()).chain(catch_all.iter());
+        let needs_body = all().any(route_needs_body);
+        let oauth = oauth_of(all());
+        let keyed_regexes = rules
+            .iter()
+            .filter(|r| matches!(&r.match_type, PathMatchType::RegularExpression(re) if regex_literal_prefix(re.as_str()).is_some()))
+            .count();
+        let prefixes = rules.iter().filter(|r| r.match_type == PathMatchType::Prefix).count();
+        // A host with no rule to key would only pay the index's lookups on top of the scan.
+        let worth_it = prefixes + keyed_regexes > 0 && (rules.len() >= INDEX_MIN_RULES || keyed_regexes >= INDEX_MIN_REGEXES);
+        let index = worth_it.then(|| RuleIndex::new(&rules));
+        Self { exact_map, rules, catch_all, needs_body, oauth, index }
+    }
+
+    /// Prefix and regex rules in precedence order. Read-only, so the index
+    /// built from them cannot go stale:
+    ///
+    /// ```compile_fail
+    /// fn add(host: &mut portus_dataplane_core::router::HostRoutes, rule: portus_dataplane_core::router::PathRoute) {
+    ///     host.rules.push(rule);
+    /// }
+    /// ```
+    pub fn rules(&self) -> &[PathRoute] {
+        &self.rules
+    }
+
+    /// Changes every rule, then rebuilds the host so its index and the
+    /// flags derived from the rules stay true.
+    #[cfg(test)]
+    pub(crate) fn edit_rules(&mut self, edit: impl FnMut(&mut PathRoute)) {
+        let mut rules = std::mem::take(&mut self.rules);
+        rules.iter_mut().for_each(edit);
+        *self = Self::new(std::mem::take(&mut self.exact_map), rules, self.catch_all.take());
+    }
+
     /// Find an existing rate limiter for a path/type/rps combo (for reuse across rebuilds).
     pub fn find_rate_limiter(
         &self,
@@ -512,13 +700,18 @@ impl HostRoutes {
             }
         }
 
-        // Prefix rules (sorted longest-first)
-        for rule in &self.rules {
-            if self.path_matches(rule, request_path)
-                && self.extra_dimensions_match(rule, method, headers, query, body)
-            {
-                return Some(rule);
-            }
+        // Prefix and regex rules, in precedence order
+        let hit = match &self.index {
+            Some(index) => index
+                .first_match(&self.rules, request_path, |rule| self.extra_dimensions_match(rule, method, headers, query, body))
+                .map(|pos| &self.rules[pos]),
+            None => self
+                .rules
+                .iter()
+                .find(|rule| path_matches(rule, request_path) && self.extra_dimensions_match(rule, method, headers, query, body)),
+        };
+        if hit.is_some() {
+            return hit;
         }
         // Check catch-all with extra dimensions too
         if let Some(ref ca) = self.catch_all
@@ -526,25 +719,6 @@ impl HostRoutes {
                 return Some(ca);
             }
         None
-    }
-
-    /// Check if a route's path matches the request path.
-    fn path_matches(&self, rule: &PathRoute, request_path: &str) -> bool {
-        match rule.match_type {
-            PathMatchType::Exact => request_path == rule.path.as_ref(),
-            PathMatchType::Prefix => {
-                let prefix = rule.path.as_ref();
-                if request_path.starts_with(prefix) {
-                    let plen = prefix.len();
-                    request_path.len() == plen
-                        || request_path.as_bytes()[plen] == b'/'
-                        || prefix.ends_with('/')
-                } else {
-                    false
-                }
-            }
-            PathMatchType::RegularExpression(ref re) => re.is_match(request_path),
-        }
     }
 
     /// Check non-path dimensions: method, headers, query params (AND logic).
@@ -1370,13 +1544,7 @@ pub fn build_route_map(
 
         route_map.insert(
             host.to_string(),
-            HostRoutes {
-                exact_map,
-                rules: prefix_rules,
-                catch_all,
-                needs_body: false,
-                oauth: None,
-            },
+            HostRoutes::new(exact_map, prefix_rules, catch_all),
         );
     }
 
@@ -1496,9 +1664,96 @@ mod tests {
                 _ => prefix_rules.push(rule),
             }
         }
-        let needs_body = exact_map.values().flatten().chain(prefix_rules.iter()).chain(catch_all.iter()).any(route_needs_body);
-        let oauth = oauth_of(exact_map.values().flatten().chain(prefix_rules.iter()).chain(catch_all.iter()));
-        HostRoutes { exact_map, rules: prefix_rules, catch_all, needs_body, oauth }
+        HostRoutes::new(exact_map, prefix_rules, catch_all)
+    }
+
+    /// With enough rules to be indexed, every request finds the rule a scan
+    /// of `rules` in order finds: prefixes at and between segment
+    /// boundaries, regexes anchored or not, and method, header and exact
+    /// rules sharing their paths.
+    #[test]
+    fn an_indexed_host_matches_exactly_as_a_scan_does() {
+        let prefixes = ["", "/", "/a", "/a/", "/a/b", "/a/b/", "/ab", "/a/bc", "/x/y/z", "/v1", "/v1/messages", "/v1/messages/", "/caf\u{e9}", "/caf\u{e9}/menu"];
+        let regexes = ["^/a/[0-9]+$", "^/v1/.*", "/b", "^/caf.*", "^/xb?c", "^/(v1|v2)/x", "^/v1\\.0/.*", "^/a|^/zz"];
+        let unanchored: Vec<String> = (0..16).map(|i| format!("/v{i}/.*")).collect();
+        let unanchored: Vec<&str> = unanchored.iter().map(String::as_str).collect();
+        // (prefixes, regexes, with the header, method and exact rules, indexed)
+        let hosts: [(&[&str], &[&str], bool, bool); 3] = [
+            (&prefixes, &regexes, true, true),
+            // 4 to 15 rules: indexed for its four keyed regexes.
+            (&["/a", "/a/b", "/v1"], &["^/a/[0-9]+$", "^/v1/.*", "^/xb?c", "^/caf.*", "/b"], true, true),
+            // Nothing to key: scanned, however many rules.
+            (&[], &unanchored, false, false),
+        ];
+        // PathRoute is not Clone: each host gets its own copy.
+        let build = |prefixes: &[&str], regexes: &[&str], extras: bool| {
+            let mut rules: Vec<PathRoute> = regexes.iter().map(|r| make_path_route(r, PathMatchType::RegularExpression(regex::Regex::new(r).unwrap()))).collect();
+            rules.extend(prefixes.iter().map(|p| make_path_route(p, PathMatchType::Prefix)));
+            if extras {
+                let mut canary = make_path_route("/a", PathMatchType::Prefix);
+                canary.header_matches = vec![HeaderMatchEntry { name: HeaderName::from_static("x-env"), value: "canary".into(), match_type: HeaderMatchType::Exact }];
+                let mut post = make_path_route("/v1", PathMatchType::Prefix);
+                post.method_match = Some(http::Method::POST);
+                rules.insert(0, canary);
+                rules.insert(1, post);
+                rules.push(make_path_route("/exact", PathMatchType::Exact));
+            }
+            // Longest path first, as the config receiver orders them.
+            rules.sort_by_key(|r| std::cmp::Reverse(r.path.len()));
+            for (i, rule) in rules.iter_mut().enumerate() {
+                rule.service_name = Arc::from(format!("r{i}"));
+            }
+            rules
+        };
+        let mut canary_headers = http::HeaderMap::new();
+        canary_headers.insert("x-env", http::HeaderValue::from_static("canary"));
+        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/a/x", "/xc", "/xbc/d", "/v2/x", "/v1.0/a", "/zz", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b", "/v3/x", "/x/v15/y", "/v15"];
+        for (prefixes, regexes, extras, indexed) in hosts {
+            let host = HostRoutes::new(HashMap::new(), build(prefixes, regexes, extras), None);
+            assert_eq!(host.index.is_some(), indexed, "{} rules, {regexes:?}", host.rules.len());
+            let scanned = HostRoutes { index: None, ..HostRoutes::new(HashMap::new(), build(prefixes, regexes, extras), None) };
+            for path in paths {
+                for method in ["GET", "POST"] {
+                    for headers in [&http::HeaderMap::new(), &canary_headers] {
+                        let pick = |h: &HostRoutes| h.match_request(path, method, headers, None).map(|r| r.service_name.clone());
+                        assert_eq!(pick(&host), pick(&scanned), "{method} {path:?} {headers:?} on {regexes:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The index takes over where the bench shows it is cheaper than a scan.
+    #[test]
+    fn a_host_is_indexed_from_sixteen_rules_or_four_keyed_regexes() {
+        let cases: [(usize, &[&str], bool); 5] = [
+            (15, &[], false),
+            (16, &[], true),
+            (0, &["^/a", "^/b", "^/c"], false),
+            (1, &["^/a", "^/b", "^/c", "^/d"], true),
+            (0, &["/a", "/b", "/c", "^(/d)"], false),
+        ];
+        for (prefixes, regexes, indexed) in cases {
+            let mut rules: Vec<PathRoute> = regexes.iter().map(|r| make_path_route(r, PathMatchType::RegularExpression(regex::Regex::new(r).unwrap()))).collect();
+            rules.extend((0..prefixes).map(|i| make_path_route(&format!("/p{i}"), PathMatchType::Prefix)));
+            assert_eq!(HostRoutes::new(HashMap::new(), rules, None).index.is_some(), indexed, "{prefixes} prefixes, regexes {regexes:?}");
+        }
+    }
+
+    /// A long path of slashes is a segment boundary at every byte: the
+    /// lookups are bounded by the rules' lengths, not the path's (once
+    /// 491 ms for 64 KiB, where a scan takes well under a millisecond).
+    #[test]
+    fn a_long_path_of_slashes_costs_an_indexed_host_no_more_than_a_scan() {
+        let build = || (0..32).map(|i| make_path_route(&format!("/p{i:02}"), PathMatchType::Prefix)).collect::<Vec<_>>();
+        let indexed = HostRoutes::new(HashMap::new(), build(), None);
+        assert!(indexed.index.is_some());
+        let path = "/".repeat(64 * 1024);
+        let headers = http::HeaderMap::new();
+        let started = std::time::Instant::now();
+        assert!(indexed.match_request(&path, "GET", &headers, None).is_none());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_millis(20), "64 KiB of slashes took {took:?}");
     }
 
     #[test]

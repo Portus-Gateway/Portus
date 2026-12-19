@@ -16,7 +16,7 @@ use portus_types::CompiledConfig;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-use crate::config_receiver::is_schema_compatible;
+use crate::config_receiver::{schema_skew, SchemaSkew};
 
 /// Largest encoded config kept. 1,000 routes and 100 certificates encode to
 /// about 1 MiB (`a_large_config_fits_the_cache_with_headroom`); a larger
@@ -99,7 +99,7 @@ impl HashingWriter {
 /// tag order, proto3 defaults omitted), one top-level element at a time. A
 /// field added to `CompiledConfig` and not here makes `save` refuse.
 fn encode_streamed(c: &CompiledConfig, out: &mut HashingWriter) -> std::io::Result<()> {
-    use prost::encoding::{message, string, uint64};
+    use prost::encoding::{bytes, message, string, uint64};
     let mut scratch = Vec::new();
     macro_rules! each {
         ($tag:literal, $field:expr, $enc:path) => {
@@ -130,6 +130,10 @@ fn encode_streamed(c: &CompiledConfig, out: &mut HashingWriter) -> std::io::Resu
     each!(12, c.udp_proxy_routes, message::encode);
     each!(13, c.mcp_federations, message::encode);
     each!(14, c.issuer_keys, message::encode);
+    if !c.ledger_grant.is_empty() {
+        bytes::encode(15, &c.ledger_grant, &mut scratch);
+        out.put(&mut scratch)?;
+    }
     Ok(())
 }
 
@@ -173,7 +177,7 @@ pub fn load(path: &Path) -> Option<CompiledConfig> {
             return None;
         }
     };
-    if config.version == 0 || !is_schema_compatible(&config.schema_version) {
+    if config.version == 0 || schema_skew(&config.schema_version) == SchemaSkew::Incompatible {
         log::warn!(
             "ignoring the cached config at {}: version {} schema {:?} cannot be served",
             path.display(),
@@ -258,6 +262,7 @@ mod tests {
             gateway_backend_tls: vec![Default::default()],
             mcp_federations: vec![Default::default()],
             issuer_keys: vec![Default::default()],
+            ledger_grant: b"grant".to_vec(),
         };
         let path = temp_path("every-field");
         save(&path, &c).expect("save");

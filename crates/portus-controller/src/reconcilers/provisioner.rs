@@ -1,10 +1,11 @@
 //! Per-Gateway dataplane provisioning.
 //!
 //! Every accepted Gateway gets its own dataplane `Deployment`, a `Service`
-//! exposing exactly its listener ports, a `PodDisruptionBudget` and, when the
-//! config stream runs over mTLS, a copy of the controller's TLS `Secret` in
-//! the Gateway's namespace (a pod can only mount Secrets from its own
-//! namespace), all owned by the Gateway (garbage-collected with it). The
+//! exposing exactly its listener ports, a `PodDisruptionBudget`, a
+//! `HorizontalPodAutoscaler` when its GatewayParameters ask for one and a
+//! `Secret` in the Gateway's namespace with the CA bundle and the data
+//! plane's own client certificate
+//! (`dataplane_identity`), all owned by the Gateway (garbage-collected with it). The
 //! Service's address is what the Gateway reports in `status.addresses`, so two
 //! Gateways never share an
 //! address and each dataplane only ever runs its own Gateway's config
@@ -17,6 +18,10 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment};
+use k8s_openapi::api::autoscaling::v2::{
+    CrossVersionObjectReference, HorizontalPodAutoscaler, HorizontalPodAutoscalerSpec, MetricSpec, MetricTarget,
+    ResourceMetricSource,
+};
 use k8s_openapi::api::core::v1::{
     Affinity, Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, HTTPGetAction, PodAffinityTerm, PodAntiAffinity,
     PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource,
@@ -30,6 +35,7 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::api::{Api, Patch, PatchParams};
 
 use crate::gateway_types::{Gateway, GatewayAddress};
+use crate::policy_types::GatewayParametersSpec;
 use crate::status::with_write_timeout;
 
 /// Field manager for every object the provisioner writes.
@@ -69,11 +75,15 @@ pub struct DataplaneTemplate {
     pub controller_addr: String,
     /// Namespace the controller runs in: where `grpc_tls_secret` lives.
     pub controller_namespace: String,
-    /// Secret in `controller_namespace` with `ca.crt`, `tls.crt`, `tls.key`
-    /// for the gRPC stream, copied into every Gateway's namespace; None =
-    /// plaintext (`GRPC_TLS_INSECURE=true`, dev only).
-    pub grpc_tls_secret: Option<String>,
+    /// Secret in `controller_namespace` with the CA bundle (`ca.crt`) and the
+    /// signing CA's key (`ca.key`) that data plane certificates are issued
+    /// from.
+    pub grpc_tls_secret: String,
+    /// How long a data plane certificate is valid; renewed with a third left.
+    pub cert_validity: std::time::Duration,
     pub log_level: String,
+    /// `LOG_FORMAT` for the pods: the controller's own, when set.
+    pub log_format: Option<String>,
     /// Emit one access-log line per request (`PORTUS_ACCESS_LOG` on the pods).
     pub access_log: bool,
     /// MiB of request bodies a pod holds at once for scanning
@@ -126,8 +136,9 @@ pub struct TracingTemplate {
 
 impl DataplaneTemplate {
     /// Read the template from `PORTUS_DATAPLANE_*` / `PORTUS_*` environment
-    /// variables. Missing variables fall back to the chart defaults.
-    pub fn from_env() -> Self {
+    /// variables. Missing variables fall back to the chart defaults; a
+    /// missing gRPC TLS Secret name or a bad certificate validity is an error.
+    pub fn from_env() -> Result<Self, String> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let kv_list = |k: &str| -> BTreeMap<String, String> {
             var(k)
@@ -141,7 +152,7 @@ impl DataplaneTemplate {
                 })
                 .unwrap_or_default()
         };
-        Self {
+        Ok(Self {
             image: var("PORTUS_DATAPLANE_IMAGE").unwrap_or_else(|| "portus-gateway-dataplane:latest".into()),
             image_pull_policy: var("PORTUS_DATAPLANE_PULL_POLICY").unwrap_or_else(|| "IfNotPresent".into()),
             replicas: var("PORTUS_DATAPLANE_REPLICAS")
@@ -152,8 +163,11 @@ impl DataplaneTemplate {
             service_annotations: kv_list("PORTUS_DATAPLANE_SERVICE_ANNOTATIONS"),
             controller_addr: var("PORTUS_CONTROLLER_ADDR").unwrap_or_else(|| "portus-controller:50051".into()),
             controller_namespace: var("PORTUS_NAMESPACE").unwrap_or_else(|| "portus".into()),
-            grpc_tls_secret: var("PORTUS_GRPC_TLS_SECRET"),
+            grpc_tls_secret: var("PORTUS_GRPC_TLS_SECRET")
+                .ok_or("PORTUS_GRPC_TLS_SECRET is not set: name the Secret with the gRPC CA (the Helm chart sets it)")?,
+            cert_validity: cert_validity(var("PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS").as_deref())?,
             log_level: var("PORTUS_DATAPLANE_LOG_LEVEL").unwrap_or_else(|| "info".into()),
+            log_format: var("LOG_FORMAT"),
             access_log: var("PORTUS_DATAPLANE_ACCESS_LOG").is_some_and(|v| parse_bool(&v)),
             body_buffer_mib: var("PORTUS_DATAPLANE_BODY_BUFFER_MIB").and_then(|v| v.trim().parse().ok()).filter(|n: &u64| *n > 0),
             threads: var("PORTUS_DATAPLANE_THREADS").and_then(|v| v.trim().parse().ok()).filter(|n: &usize| *n > 0),
@@ -168,47 +182,53 @@ impl DataplaneTemplate {
             memory_request: var("PORTUS_DATAPLANE_MEMORY_REQUEST").unwrap_or_else(|| "256Mi".into()),
             memory_limit: var("PORTUS_DATAPLANE_MEMORY_LIMIT").unwrap_or_else(|| "512Mi".into()),
             drain_delay_seconds: drain_delay_from(var("PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS").as_deref()),
-        }
+        })
     }
 
-    /// Whether the Secret `namespace/name` is the gRPC TLS material every
-    /// Gateway's dataplane runs with; a change to it re-provisions them all.
+    /// Whether the Secret `namespace/name` is the CA every Gateway's data plane
+    /// certificate comes from; a change to it re-provisions them all.
     pub fn is_grpc_tls_source(&self, namespace: &str, name: &str) -> bool {
-        self.grpc_tls_secret.as_deref() == Some(name) && self.controller_namespace == namespace
+        self.grpc_tls_secret == name && self.controller_namespace == namespace
     }
 }
 
-/// The TLS Secret keys the config stream needs, copied verbatim per Gateway.
-const GRPC_TLS_KEYS: [&str; 3] = ["ca.crt", "tls.crt", "tls.key"];
+/// A certificate is renewed with a third of its validity left, and a renewed
+/// one reaches the pod in up to ~70 s (kubelet's Secret sync plus the 10 s
+/// reload). Ten minutes leaves 200 s for that.
+const MIN_CERT_VALIDITY_SECS: u64 = 600;
+const DEFAULT_CERT_VALIDITY_SECS: u64 = 86_400;
+
+/// `PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS`: unset is one day; anything that
+/// is not a whole number of seconds of at least ten minutes is an error.
+fn cert_validity(raw: Option<&str>) -> Result<std::time::Duration, String> {
+    let Some(raw) = raw else { return Ok(std::time::Duration::from_secs(DEFAULT_CERT_VALIDITY_SECS)) };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs >= MIN_CERT_VALIDITY_SECS => Ok(std::time::Duration::from_secs(secs)),
+        _ => Err(format!(
+            "PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS={raw:?}: give a whole number of seconds, at least {MIN_CERT_VALIDITY_SECS} (grpcTls.dataplaneCertValiditySeconds)"
+        )),
+    }
+}
 
 /// Why a Gateway could not be provisioned.
 #[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
     #[error("{0}")]
     Kube(#[from] kube::Error),
-    #[error("gRPC TLS Secret {namespace}/{name} has no `{key}` key")]
-    TlsSecretKeyMissing { namespace: String, name: String, key: &'static str },
+    #[error("{0}")]
+    Identity(#[from] crate::dataplane_identity::IdentityError),
 }
 
-/// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
-/// keys the dataplane mounts, so unrelated data in the source never spreads.
-pub fn desired_tls_secret(gw: &GatewayRef, source: &Secret) -> Result<Secret, ProvisionError> {
-    let data = source.data.as_ref();
-    let mut copied = BTreeMap::new();
-    for key in GRPC_TLS_KEYS {
-        let value = data.and_then(|d| d.get(key)).ok_or_else(|| ProvisionError::TlsSecretKeyMissing {
-            namespace: source.metadata.namespace.clone().unwrap_or_default(),
-            name: source.metadata.name.clone().unwrap_or_default(),
-            key,
-        })?;
-        copied.insert(key.to_string(), value.clone());
-    }
-    Ok(Secret {
+/// The Gateway's own TLS Secret: `data` from
+/// `dataplane_identity::Issuer::secret_data` (CA bundle, the data plane's
+/// client certificate and key), next to the Deployment that mounts it.
+pub fn desired_identity_secret(gw: &GatewayRef, data: BTreeMap<String, k8s_openapi::ByteString>) -> Secret {
+    Secret {
         metadata: metadata(gw, BTreeMap::new()),
         type_: Some("kubernetes.io/tls".into()),
-        data: Some(copied),
+        data: Some(data),
         ..Default::default()
-    })
+    }
 }
 
 /// Transport of a listener port on the Service and the pod.
@@ -243,7 +263,7 @@ pub struct ListenerPort {
 }
 
 /// The Gateway facts the builders need.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GatewayRef {
     pub namespace: String,
     pub name: String,
@@ -253,6 +273,11 @@ pub struct GatewayRef {
     /// `spec.infrastructure.labels` / `annotations` to propagate.
     pub infra_labels: BTreeMap<String, String>,
     pub infra_annotations: BTreeMap<String, String>,
+    /// Effective GatewayParameters (Gateway over GatewayClass); a field left
+    /// out takes the chart's value from the template.
+    pub params: GatewayParametersSpec,
+    /// The static IPAddress in the Gateway's `spec.addresses`, if any.
+    pub load_balancer_ip: Option<String>,
 }
 
 /// Name of the generated objects for a Gateway: `portus-<name>-<uid prefix>`.
@@ -369,8 +394,8 @@ fn port_name(p: ListenerPort) -> String {
 /// The per-Gateway Service: one port per listener port, selecting the
 /// Gateway's dataplane pods.
 pub fn desired_service(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Service {
-    let mut annotations = gw.infra_annotations.clone();
-    annotations.extend(tpl.service_annotations.clone());
+    let (mut annotations, _) = gateway_service_annotations(&gw.infra_annotations, &gw.params);
+    annotations.extend(service_annotations(gw, tpl));
     let ports = service_ports(gw)
         .into_iter()
         .map(|p| ServicePort {
@@ -384,7 +409,6 @@ pub fn desired_service(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Service {
     Service {
         metadata: metadata(gw, annotations),
         spec: Some(ServiceSpec {
-            type_: Some(tpl.service_type.clone()),
             selector: Some(pod_selector(gw)),
             // A Service with no ports is invalid; a Gateway with no accepted
             // listeners still gets an address via a placeholder port so status
@@ -400,10 +424,120 @@ pub fn desired_service(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Service {
             } else {
                 ports
             }),
-            ..Default::default()
+            ..service_exposure(gw, tpl)
         }),
         status: None,
     }
+}
+
+/// The Service settings GatewayParameters may override: type, load balancer
+/// class and IP, external traffic policy.
+fn service_exposure(gw: &GatewayRef, tpl: &DataplaneTemplate) -> ServiceSpec {
+    let p = gw.params.service.clone().unwrap_or_default();
+    ServiceSpec {
+        type_: Some(p.type_.unwrap_or_else(|| tpl.service_type.clone())),
+        load_balancer_class: p.load_balancer_class,
+        external_traffic_policy: p.external_traffic_policy,
+        load_balancer_ip: gw.load_balancer_ip.clone(),
+        ..Default::default()
+    }
+}
+
+/// Annotation prefixes that steer a load balancer or the address a Service
+/// gets (MetalLB, cloud LBs, external-dns, kube-vip, Cilium LB IPAM).
+const EXPOSURE_ANNOTATION_PREFIXES: &[&str] = &[
+    "service.beta.kubernetes.io/",
+    "service.kubernetes.io/",
+    "metallb.universe.tf/",
+    "external-dns.alpha.kubernetes.io/",
+    "cloud.google.com/",
+    "networking.gke.io/",
+    "kube-vip.io/",
+    "lbipam.cilium.io/",
+    "io.cilium/",
+];
+
+/// The Gateway's `infrastructure.annotations` its Service carries, and the
+/// keys held back: exposure keys need the class parameters'
+/// `allowGatewayExposureAnnotations`, since they would let a Gateway owner
+/// pick its load balancer or address.
+pub fn gateway_service_annotations(
+    infra: &BTreeMap<String, String>,
+    params: &GatewayParametersSpec,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    if params.allow_gateway_exposure_annotations == Some(true) {
+        return (infra.clone(), Vec::new());
+    }
+    let (dropped, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = infra
+        .clone()
+        .into_iter()
+        .partition(|(k, _)| EXPOSURE_ANNOTATION_PREFIXES.iter().any(|p| k.starts_with(p)));
+    (kept, dropped.into_keys().collect())
+}
+
+/// GatewayParameters annotations with the chart's laid over them: the
+/// chart's (an internal load balancer scheme, say) cannot be dropped.
+fn service_annotations(gw: &GatewayRef, tpl: &DataplaneTemplate) -> BTreeMap<String, String> {
+    let mut annotations = gw.params.service.as_ref().and_then(|s| s.annotations.clone()).unwrap_or_default();
+    annotations.extend(tpl.service_annotations.clone());
+    annotations
+}
+
+/// Fixed replicas for the Deployment; None when an HPA owns the count (both
+/// writing `replicas` would fight).
+fn deployment_replicas(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Option<i32> {
+    match (&gw.params.autoscaling, gw.params.replicas) {
+        (Some(_), _) => None,
+        (None, replicas) => Some(replicas.unwrap_or(tpl.replicas)),
+    }
+}
+
+/// The fewest pods the Gateway runs with: the HPA's floor or the fixed count.
+fn min_replicas(gw: &GatewayRef, tpl: &DataplaneTemplate) -> i32 {
+    gw.params.autoscaling.as_ref().map_or_else(|| deployment_replicas(gw, tpl).unwrap_or(1), |a| a.min_replicas)
+}
+
+/// GatewayParameters' resources replace the chart's requests and limits.
+fn container_resources(gw: &GatewayRef, tpl: &DataplaneTemplate) -> ResourceRequirements {
+    gw.params.resources.clone().unwrap_or_else(|| ResourceRequirements {
+        requests: Some(BTreeMap::from([
+            ("cpu".to_string(), Quantity(tpl.cpu_request.clone())),
+            ("memory".to_string(), Quantity(tpl.memory_request.clone())),
+        ])),
+        limits: Some(BTreeMap::from([("memory".to_string(), Quantity(tpl.memory_limit.clone()))])),
+        ..Default::default()
+    })
+}
+
+/// The HPA for a Gateway whose parameters ask for autoscaling.
+pub fn desired_hpa(gw: &GatewayRef) -> Option<HorizontalPodAutoscaler> {
+    let a = gw.params.autoscaling.as_ref()?;
+    Some(HorizontalPodAutoscaler {
+        metadata: metadata(gw, BTreeMap::new()),
+        spec: HorizontalPodAutoscalerSpec {
+            scale_target_ref: CrossVersionObjectReference {
+                api_version: Some("apps/v1".into()),
+                kind: "Deployment".into(),
+                name: object_name(&gw.name, &gw.uid),
+            },
+            min_replicas: Some(a.min_replicas),
+            max_replicas: a.max_replicas,
+            metrics: Some(vec![MetricSpec {
+                type_: "Resource".into(),
+                resource: Some(ResourceMetricSource {
+                    name: "cpu".into(),
+                    target: MetricTarget {
+                        type_: "Utilization".into(),
+                        average_utilization: Some(a.target_cpu_utilization_percentage),
+                        ..Default::default()
+                    },
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+        status: None,
+    })
 }
 
 /// Kubernetes-style boolean from the chart (`"true"`, `"1"`, `"yes"`, `"on"`).
@@ -454,6 +588,9 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         env("PORTUS_DRAIN_DELAY_SECONDS", &tpl.drain_delay_seconds.to_string()),
         env("PORTUS_TERMINATION_GRACE_SECONDS", &grace.to_string()),
     ];
+    if let Some(format) = &tpl.log_format {
+        envs.push(env("LOG_FORMAT", format));
+    }
     if let Some(threads) = tpl.threads {
         envs.push(env("DATAPLANE_THREADS", &threads.to_string()));
     }
@@ -479,28 +616,24 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     }
     let mut volumes = Vec::new();
     let mut mounts = Vec::new();
-    if tpl.grpc_tls_secret.is_some() {
-        envs.push(env("GRPC_TLS_CA", "/etc/grpc-tls/ca.crt"));
-        envs.push(env("GRPC_TLS_CERT", "/etc/grpc-tls/tls.crt"));
-        envs.push(env("GRPC_TLS_KEY", "/etc/grpc-tls/tls.key"));
-        // The Gateway-owned copy `apply` writes next to the Deployment.
-        volumes.push(Volume {
-            name: "grpc-tls".into(),
-            secret: Some(SecretVolumeSource {
-                secret_name: Some(object_name(&gw.name, &gw.uid)),
-                ..Default::default()
-            }),
+    envs.push(env("GRPC_TLS_CA", "/etc/grpc-tls/ca.crt"));
+    envs.push(env("GRPC_TLS_CERT", "/etc/grpc-tls/tls.crt"));
+    envs.push(env("GRPC_TLS_KEY", "/etc/grpc-tls/tls.key"));
+    // The Gateway-owned copy `apply` writes next to the Deployment.
+    volumes.push(Volume {
+        name: "grpc-tls".into(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(object_name(&gw.name, &gw.uid)),
             ..Default::default()
-        });
-        mounts.push(VolumeMount {
-            name: "grpc-tls".into(),
-            mount_path: "/etc/grpc-tls".into(),
-            read_only: Some(true),
-            ..Default::default()
-        });
-    } else {
-        envs.push(env("GRPC_TLS_INSECURE", "true"));
-    }
+        }),
+        ..Default::default()
+    });
+    mounts.push(VolumeMount {
+        name: "grpc-tls".into(),
+        mount_path: "/etc/grpc-tls".into(),
+        read_only: Some(true),
+        ..Default::default()
+    });
     // The last applied config, so a container restarted while the controller
     // is unreachable serves it instead of crash-looping. Memory-backed: it
     // carries TLS private keys and must not reach the node's disk.
@@ -557,14 +690,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         // in that namespace. Fast probes also shorten rollouts in production.
         readiness_probe: Some(http_probe("/readyz", 1, 1)),
         liveness_probe: Some(http_probe("/healthz", 10, 10)),
-        resources: Some(ResourceRequirements {
-            requests: Some(BTreeMap::from([
-                ("cpu".to_string(), Quantity(tpl.cpu_request.clone())),
-                ("memory".to_string(), Quantity(tpl.memory_request.clone())),
-            ])),
-            limits: Some(BTreeMap::from([("memory".to_string(), Quantity(tpl.memory_limit.clone()))])),
-            ..Default::default()
-        }),
+        resources: Some(container_resources(gw, tpl)),
         security_context: Some(SecurityContext {
             allow_privilege_escalation: Some(false),
             read_only_root_filesystem: Some(true),
@@ -616,7 +742,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     Deployment {
         metadata: metadata(gw, gw.infra_annotations.clone()),
         spec: DeploymentSpec {
-            replicas: Some(tpl.replicas),
+            replicas: deployment_replicas(gw, tpl),
             selector: LabelSelector {
                 match_labels: Some(selector),
                 ..Default::default()
@@ -648,6 +774,8 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                     }),
                     containers: vec![container],
                     volumes: Some(volumes),
+                    node_selector: gw.params.node_selector.clone(),
+                    tolerations: gw.params.tolerations.clone(),
                     ..Default::default()
                 }),
             },
@@ -662,7 +790,7 @@ pub fn desired_pdb(gw: &GatewayRef, tpl: &DataplaneTemplate) -> PodDisruptionBud
     PodDisruptionBudget {
         metadata: metadata(gw, BTreeMap::new()),
         spec: Some(PodDisruptionBudgetSpec {
-            min_available: Some(IntOrString::Int(if tpl.replicas > 1 { 1 } else { 0 })),
+            min_available: Some(IntOrString::Int(if min_replicas(gw, tpl) > 1 { 1 } else { 0 })),
             selector: Some(LabelSelector {
                 match_labels: Some(pod_selector(gw)),
                 ..Default::default()
@@ -787,29 +915,42 @@ pub fn load_balancer_pending(svc: &Service) -> bool {
 
 /// Server-side-apply the generated objects for a Gateway and return the
 /// Service as the API server now has it (for address reporting). The TLS
-/// Secret copy is written before the Deployment so the pods never start
-/// against a missing volume.
+/// Secret is written before the Deployment so the pods never start against a
+/// missing volume.
 pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTemplate) -> Result<Service, ProvisionError> {
     let pp = PatchParams::apply(FIELD_MANAGER).force();
     let ns = gw.namespace.as_str();
     let name = object_name(&gw.name, &gw.uid);
 
-    if let Some(source_name) = &tpl.grpc_tls_secret {
-        let source: Api<Secret> = Api::namespaced(client.clone(), &tpl.controller_namespace);
-        let source = with_write_timeout("gRPC TLS Secret get", source.get(source_name)).await?;
-        let copy = desired_tls_secret(gw, &source)?;
-        let secrets: Api<Secret> = Api::namespaced(client.clone(), ns);
-        with_write_timeout("gRPC TLS Secret apply", secrets.patch(&name, &pp, &Patch::Apply(copy))).await?;
-    }
+    let source: Api<Secret> = Api::namespaced(client.clone(), &tpl.controller_namespace);
+    let source = with_write_timeout("gRPC TLS Secret get", source.get(&tpl.grpc_tls_secret)).await?;
+    let issuer = crate::dataplane_identity::Issuer::from_source(&source, tpl.cert_validity)?;
+    let secrets: Api<Secret> = Api::namespaced(client.clone(), ns);
+    let existing = with_write_timeout("data plane TLS Secret get", secrets.get_opt(&name)).await?;
+    let data = issuer.secret_data(&gw.namespace, &gw.name, existing.as_ref().and_then(|s| s.data.as_ref()), std::time::SystemTime::now())?;
+    with_write_timeout("data plane TLS Secret apply", secrets.patch(&name, &pp, &Patch::Apply(desired_identity_secret(gw, data)))).await?;
 
     let deployments: Api<Deployment> = Api::namespaced(client.clone(), ns);
+    let live = with_write_timeout("dataplane Deployment get", deployments.get_opt(&name)).await?;
+    let handover = replica_handover(live.as_ref(), gw.params.autoscaling.is_some());
+    if let ReplicaHandover::KeepLive(replicas) = handover {
+        let keep = serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": name, "namespace": ns},
+            "spec": {"replicas": replicas},
+        });
+        let pp = PatchParams::apply(HANDOVER_FIELD_MANAGER).force();
+        with_write_timeout("dataplane replica handover", deployments.patch(&name, &pp, &Patch::Apply(keep))).await?;
+    }
     with_write_timeout(
         "dataplane Deployment apply",
-        deployments.patch(&name, &pp, &Patch::Apply(desired_deployment(gw, tpl))),
+        deployments.patch(&name, &pp, &Patch::Apply(deployment_to_apply(gw, tpl, live.as_ref()))),
     )
     .await?;
     let pdbs: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), ns);
     with_write_timeout("dataplane PDB apply", pdbs.patch(&name, &pp, &Patch::Apply(desired_pdb(gw, tpl)))).await?;
+    apply_hpa(client, gw, &pp, handover == ReplicaHandover::DeleteHpa).await?;
 
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
     Ok(with_write_timeout(
@@ -819,9 +960,75 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     .await?)
 }
 
+/// The Deployment to apply. Created for an autoscaled Gateway, it starts at
+/// the HPA's floor instead of the API default of 1; the next apply hands the
+/// count over to the HPA ([`replica_handover`]).
+fn deployment_to_apply(gw: &GatewayRef, tpl: &DataplaneTemplate, live: Option<&Deployment>) -> Deployment {
+    let mut dep = desired_deployment(gw, tpl);
+    if live.is_none()
+        && let Some(a) = &gw.params.autoscaling
+    {
+        dep.spec.replicas = Some(a.min_replicas);
+    }
+    dep
+}
+
+/// Field manager that holds the live replica count while an HPA takes it
+/// over: dropping `replicas` from the provisioner's apply would otherwise
+/// reset the Deployment to 1 before the HPA acts.
+const HANDOVER_FIELD_MANAGER: &str = "portus-gateway-replica-handover";
+
+/// What switching between fixed replicas and autoscaling needs, read from
+/// who owns the live Deployment's `spec.replicas`.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplicaHandover {
+    None,
+    /// Fixed → autoscaling: pin this count under the handover manager first.
+    KeepLive(i32),
+    /// Autoscaling → fixed: the HPA goes.
+    DeleteHpa,
+}
+
+fn replica_handover(live: Option<&Deployment>, autoscaling: bool) -> ReplicaHandover {
+    let Some(live) = live else { return ReplicaHandover::None };
+    let provisioner_owns_replicas = live.metadata.managed_fields.iter().flatten().any(|f| {
+        f.manager.as_deref() == Some(FIELD_MANAGER)
+            && f.fields_v1.as_ref().is_some_and(|v| v.0.pointer("/f:spec/f:replicas").is_some())
+    });
+    match (autoscaling, provisioner_owns_replicas) {
+        (true, true) => live.spec.replicas.map_or(ReplicaHandover::None, ReplicaHandover::KeepLive),
+        (false, false) => ReplicaHandover::DeleteHpa,
+        _ => ReplicaHandover::None,
+    }
+}
+
+/// Write the Gateway's HPA, or delete it when the Gateway moved off autoscaling.
+async fn apply_hpa(client: &kube::Client, gw: &GatewayRef, pp: &PatchParams, delete: bool) -> Result<(), ProvisionError> {
+    let hpas: Api<HorizontalPodAutoscaler> = Api::namespaced(client.clone(), &gw.namespace);
+    let name = object_name(&gw.name, &gw.uid);
+    match desired_hpa(gw) {
+        Some(hpa) => {
+            with_write_timeout("dataplane HPA apply", hpas.patch(&name, pp, &Patch::Apply(hpa))).await?;
+        }
+        None if delete => match with_write_timeout("dataplane HPA delete", hpas.delete(&name, &Default::default())).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(e)) if e.code == 404 => {}
+            Err(e) => return Err(e.into()),
+        },
+        None => {}
+    }
+    Ok(())
+}
+
 /// `GatewayRef` from a live Gateway object plus the ports the store knows
-/// about (Gateway listeners and attached ListenerSets).
-pub fn gateway_ref(gw: &Gateway, ports: Vec<ListenerPort>) -> Option<GatewayRef> {
+/// about (Gateway listeners and attached ListenerSets), its effective
+/// GatewayParameters and its static address.
+pub fn gateway_ref(
+    gw: &Gateway,
+    ports: Vec<ListenerPort>,
+    params: GatewayParametersSpec,
+    load_balancer_ip: Option<String>,
+) -> Option<GatewayRef> {
     let infra = gw.spec.infrastructure.as_ref();
     Some(GatewayRef {
         namespace: gw.metadata.namespace.clone()?,
@@ -830,14 +1037,16 @@ pub fn gateway_ref(gw: &Gateway, ports: Vec<ListenerPort>) -> Option<GatewayRef>
         ports,
         infra_labels: infra.and_then(|i| i.labels.clone()).unwrap_or_default(),
         infra_annotations: infra.and_then(|i| i.annotations.clone()).unwrap_or_default(),
+        params,
+        load_balancer_ip,
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn tpl() -> DataplaneTemplate {
+    pub(crate) fn tpl() -> DataplaneTemplate {
         DataplaneTemplate {
             image: "portus-gateway/dataplane:test".into(),
             image_pull_policy: "Never".into(),
@@ -846,8 +1055,10 @@ mod tests {
             service_annotations: BTreeMap::from([("lb/type".to_string(), "nlb".to_string())]),
             controller_addr: "portus-controller.portus:50051".into(),
             controller_namespace: "portus".into(),
-            grpc_tls_secret: Some("portus-grpc-tls".into()),
+            grpc_tls_secret: "portus-grpc-tls".into(),
+            cert_validity: std::time::Duration::from_secs(86_400),
             log_level: "info".into(),
+            log_format: None,
             access_log: false,
             body_buffer_mib: None,
             ledger_addr: None,
@@ -877,6 +1088,8 @@ mod tests {
             ports: [443, 80, 443, 8080, 0, 9090].into_iter().map(tcp).collect(),
             infra_labels: BTreeMap::from([("team".to_string(), "edge".to_string())]),
             infra_annotations: BTreeMap::from([("note".to_string(), "x".to_string())]),
+            params: GatewayParametersSpec::default(),
+            load_balancer_ip: None,
         }
     }
 
@@ -1015,7 +1228,6 @@ mod tests {
         assert!(!envs.contains_key("DATAPLANE_THREADS"), "threads are sized by the dataplane unless the chart sets them");
         assert_eq!(envs["PORTUS_ACCESS_LOG"], "false", "access log off by default");
         assert_eq!(envs["GRPC_TLS_CA"], "/etc/grpc-tls/ca.crt");
-        assert!(!envs.contains_key("GRPC_TLS_INSECURE"));
         let volumes = pod.volumes.clone().unwrap();
         assert_eq!(
             volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
@@ -1070,54 +1282,45 @@ mod tests {
     }
 
     #[test]
-    fn deployment_without_tls_secret_opts_into_plaintext_explicitly() {
-        let mut t = tpl();
-        t.grpc_tls_secret = None;
-        let dep = desired_deployment(&gw(), &t);
-        let pod = dep.spec.template.spec.unwrap();
-        let envs: Vec<String> = pod.containers[0].env.clone().unwrap().into_iter().map(|e| e.name).collect();
-        assert!(envs.contains(&"GRPC_TLS_INSECURE".to_string()));
-        assert!(!envs.contains(&"GRPC_TLS_CA".to_string()));
-        let volumes: Vec<String> = pod.volumes.unwrap().into_iter().map(|v| v.name).collect();
-        assert_eq!(volumes, vec!["config-cache"], "no TLS Secret mounted");
-    }
-
-    fn source_secret(data: &[(&str, &str)]) -> Secret {
-        Secret {
-            metadata: ObjectMeta {
-                name: Some("portus-grpc-tls".into()),
-                namespace: Some("portus".into()),
-                ..Default::default()
-            },
-            type_: Some("Opaque".into()),
-            data: Some(
-                data.iter()
-                    .map(|(k, v)| (k.to_string(), k8s_openapi::ByteString(v.as_bytes().to_vec())))
-                    .collect(),
-            ),
-            ..Default::default()
+    fn cert_validity_is_a_day_by_default_and_refuses_bad_or_short_values() {
+        assert_eq!(cert_validity(None), Ok(std::time::Duration::from_secs(86_400)));
+        assert_eq!(cert_validity(Some(" 600 ")), Ok(std::time::Duration::from_secs(600)));
+        for bad in ["599", "120", "1d", "", "-1", "86400s"] {
+            let err = cert_validity(Some(bad)).unwrap_err();
+            assert!(err.contains("PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS") && err.contains("600"), "{bad:?}: {err}");
         }
     }
 
     #[test]
-    fn tls_secret_copy_carries_only_the_stream_material_and_is_owned_by_the_gateway() {
-        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY"), ("unrelated", "x")]);
-        let copy = desired_tls_secret(&gw(), &src).unwrap();
-        assert_eq!(copy.metadata.name.as_deref(), Some("portus-same-namespace-uid123"), "same name as the Deployment it feeds");
-        assert_eq!(copy.metadata.namespace.as_deref(), Some("infra"), "lives where the dataplane pods run");
-        assert_eq!(copy.metadata.owner_references.unwrap()[0].uid, "uid-123");
-        assert_eq!(copy.type_.as_deref(), Some("kubernetes.io/tls"));
-        let data = copy.data.unwrap();
-        assert_eq!(data.len(), 3, "unrelated keys are not spread into other namespaces");
-        assert_eq!(data["tls.key"].0, b"KEY");
-        assert_eq!(copy.metadata.labels.unwrap()[LABEL_COMPONENT], "dataplane");
-    }
+    fn gateway_secret_holds_its_own_certificate_and_no_release_secret_keys() {
+        use crate::dataplane_identity::{Issuer, CA_BUNDLE, CA_KEY, CERT, KEY};
+        use k8s_openapi::ByteString;
+        use portus_types::mtls::testing::TestCa;
+        let ca = TestCa::new("ca");
+        let (server_cert, server_key) = ca.leaf(&["portus-controller"], &[]);
+        let release = Secret {
+            metadata: ObjectMeta { name: Some("portus-grpc-tls".into()), namespace: Some("portus".into()), ..Default::default() },
+            data: Some(BTreeMap::from([
+                (CA_BUNDLE.to_string(), ByteString(ca.pem.clone().into_bytes())),
+                (CA_KEY.to_string(), ByteString(ca.key_pem.clone().into_bytes())),
+                (CERT.to_string(), ByteString(server_cert.clone().into_bytes())),
+                (KEY.to_string(), ByteString(server_key.clone().into_bytes())),
+            ])),
+            ..Default::default()
+        };
+        let issuer = Issuer::from_source(&release, tpl().cert_validity).unwrap();
+        let data = issuer.secret_data(&gw().namespace, &gw().name, None, std::time::SystemTime::now()).unwrap();
+        let secret = desired_identity_secret(&gw(), data);
 
-    #[test]
-    fn tls_secret_copy_refuses_a_source_missing_a_key() {
-        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT")]);
-        let err = desired_tls_secret(&gw(), &src).unwrap_err().to_string();
-        assert_eq!(err, "gRPC TLS Secret portus/portus-grpc-tls has no `tls.key` key");
+        assert_eq!(secret.metadata.name.as_deref(), Some("portus-same-namespace-uid123"), "same name as the Deployment it feeds");
+        assert_eq!(secret.metadata.namespace.as_deref(), Some("infra"), "lives where the dataplane pods run");
+        assert_eq!(secret.metadata.owner_references.unwrap()[0].uid, "uid-123");
+        assert_eq!(secret.metadata.labels.unwrap()[LABEL_COMPONENT], "dataplane");
+        let data = secret.data.unwrap();
+        assert_eq!(data.keys().map(String::as_str).collect::<Vec<_>>(), vec![CA_BUNDLE, CERT, KEY]);
+        assert_ne!(data[KEY].0, server_key.as_bytes(), "the controller's server key stays in the release namespace");
+        assert_ne!(data[CERT].0, server_cert.as_bytes());
+        assert!(!data.values().any(|v| v.0 == ca.key_pem.as_bytes()), "the CA key stays in the release namespace");
     }
 
     #[test]
@@ -1126,9 +1329,6 @@ mod tests {
         assert!(t.is_grpc_tls_source("portus", "portus-grpc-tls"));
         assert!(!t.is_grpc_tls_source("infra", "portus-grpc-tls"), "a same-named Secret elsewhere is not ours");
         assert!(!t.is_grpc_tls_source("portus", "other"));
-        let mut plain = tpl();
-        plain.grpc_tls_secret = None;
-        assert!(!plain.is_grpc_tls_source("portus", "portus-grpc-tls"));
     }
 
     #[test]
@@ -1141,12 +1341,171 @@ mod tests {
         assert_eq!(pdb.spec.unwrap().min_available, Some(IntOrString::Int(0)));
     }
 
+    /// Every GatewayParameters field reaches the object it configures; a
+    /// field left out keeps the chart's value.
     #[test]
-    fn explicit_threads_and_access_log_reach_the_pod_env() {
+    fn gateway_parameters_render_into_the_deployment_service_and_pdb() {
+        use crate::policy_types::GatewayServiceParameters;
+        use k8s_openapi::api::core::v1::Toleration;
+        let resources = ResourceRequirements {
+            requests: Some(BTreeMap::from([("cpu".to_string(), Quantity("2".into()))])),
+            ..Default::default()
+        };
+        let toleration = Toleration { key: Some("dedicated".into()), operator: Some("Exists".into()), ..Default::default() };
+        let mut g = gw();
+        g.params = GatewayParametersSpec {
+            replicas: Some(3),
+            resources: Some(resources.clone()),
+            service: Some(GatewayServiceParameters {
+                type_: Some("ClusterIP".into()),
+                annotations: Some(BTreeMap::from([
+                    ("own".to_string(), "1".to_string()),
+                    ("lb/type".to_string(), "internet-facing".to_string()),
+                ])),
+                load_balancer_class: Some("example.com/lb".into()),
+                external_traffic_policy: Some("Local".into()),
+            }),
+            node_selector: Some(BTreeMap::from([("pool".to_string(), "edge".to_string())])),
+            tolerations: Some(vec![toleration.clone()]),
+            ..Default::default()
+        };
+        g.load_balancer_ip = Some("203.0.113.9".into());
+
+        let dep = desired_deployment(&g, &tpl());
+        assert_eq!(dep.spec.replicas, Some(3));
+        let pod = dep.spec.template.spec.unwrap();
+        assert_eq!(pod.containers[0].resources, Some(resources));
+        assert_eq!(pod.node_selector.unwrap()["pool"], "edge");
+        assert_eq!(pod.tolerations, Some(vec![toleration]));
+
+        let svc = desired_service(&g, &tpl());
+        let spec = svc.spec.unwrap();
+        assert_eq!(spec.type_.as_deref(), Some("ClusterIP"));
+        assert_eq!(spec.load_balancer_class.as_deref(), Some("example.com/lb"));
+        assert_eq!(spec.external_traffic_policy.as_deref(), Some("Local"));
+        assert_eq!(spec.load_balancer_ip.as_deref(), Some("203.0.113.9"));
+        let ann = svc.metadata.annotations.unwrap();
+        assert_eq!(ann.get("own").map(String::as_str), Some("1"));
+        assert_eq!(ann["lb/type"], "nlb", "the chart's annotations win over the parameters'");
+        assert_eq!(ann.get("note").map(String::as_str), Some("x"), "infrastructure annotations still propagate");
+        assert!(desired_hpa(&g).is_none());
+
+        // Nothing set: the chart's values.
+        let plain = gw();
+        let dep = desired_deployment(&plain, &tpl());
+        assert_eq!(dep.spec.replicas, Some(2));
+        let pod = dep.spec.template.spec.unwrap();
+        assert_eq!(pod.containers[0].resources.as_ref().unwrap().limits.as_ref().unwrap()["memory"], Quantity("512Mi".into()));
+        assert_eq!((pod.node_selector, pod.tolerations), (None, None));
+        let spec = desired_service(&plain, &tpl()).spec.unwrap();
+        assert_eq!(spec.type_.as_deref(), Some("LoadBalancer"));
+        assert_eq!((spec.load_balancer_class, spec.external_traffic_policy, spec.load_balancer_ip), (None, None, None));
+    }
+
+    /// With autoscaling the HPA owns the replica count, so the Deployment
+    /// leaves it unset; the PDB follows the HPA's floor and stays valid at 1.
+    #[test]
+    fn autoscaling_hands_replicas_to_an_hpa_and_the_pdb_follows_its_floor() {
+        use crate::policy_types::GatewayAutoscaling;
+        let mut g = gw();
+        g.params.autoscaling = Some(GatewayAutoscaling { min_replicas: 2, max_replicas: 6, target_cpu_utilization_percentage: 75 });
+        assert_eq!(desired_deployment(&g, &tpl()).spec.replicas, None);
+        let hpa = desired_hpa(&g).unwrap();
+        assert_eq!(hpa.metadata.name.as_deref(), Some("portus-same-namespace-uid123"));
+        assert_eq!(hpa.metadata.owner_references.unwrap()[0].uid, "uid-123");
+        let spec = hpa.spec;
+        assert_eq!(spec.scale_target_ref.kind, "Deployment");
+        assert_eq!(spec.scale_target_ref.name, "portus-same-namespace-uid123");
+        assert_eq!((spec.min_replicas, spec.max_replicas), (Some(2), 6));
+        let metrics = spec.metrics.unwrap();
+        assert_eq!(metrics[0].resource.as_ref().unwrap().target.average_utilization, Some(75));
+        assert_eq!(desired_pdb(&g, &tpl()).spec.unwrap().min_available, Some(IntOrString::Int(1)));
+
+        g.params.autoscaling.as_mut().unwrap().min_replicas = 1;
+        assert_eq!(desired_pdb(&g, &tpl()).spec.unwrap().min_available, Some(IntOrString::Int(0)), "a floor of 1 must still drain");
+        let mut one = gw();
+        one.params.replicas = Some(1);
+        assert_eq!(desired_pdb(&one, &tpl()).spec.unwrap().min_available, Some(IntOrString::Int(0)));
+    }
+
+    #[test]
+    fn exposure_annotations_from_the_gateway_need_the_class_to_allow_them() {
+        let infra = BTreeMap::from([
+            ("metallb.universe.tf/loadBalancerIPs".to_string(), "10.0.0.9".to_string()),
+            ("service.beta.kubernetes.io/aws-load-balancer-scheme".to_string(), "internet-facing".to_string()),
+            ("io.cilium/lb-ipam-ips".to_string(), "10.0.0.8".to_string()),
+            ("team".to_string(), "edge".to_string()),
+        ]);
+        let (kept, dropped) = gateway_service_annotations(&infra, &GatewayParametersSpec::default());
+        assert_eq!(kept, BTreeMap::from([("team".to_string(), "edge".to_string())]));
+        assert_eq!(
+            dropped,
+            ["io.cilium/lb-ipam-ips", "metallb.universe.tf/loadBalancerIPs", "service.beta.kubernetes.io/aws-load-balancer-scheme"]
+        );
+        let allow = GatewayParametersSpec { allow_gateway_exposure_annotations: Some(true), ..Default::default() };
+        assert_eq!(gateway_service_annotations(&infra, &allow), (infra.clone(), Vec::new()));
+
+        let mut g = gw();
+        g.infra_annotations = infra;
+        let ann = desired_service(&g, &tpl()).metadata.annotations.unwrap();
+        assert!(!ann.contains_key("metallb.universe.tf/loadBalancerIPs"), "{ann:?}");
+        assert_eq!(ann["team"], "edge");
+        let pod_ann = desired_deployment(&g, &tpl()).spec.template.metadata.unwrap().annotations.unwrap_or_default();
+        assert_eq!(pod_ann.get("team").map(String::as_str), Some("edge"), "other objects keep every key");
+    }
+
+    #[test]
+    fn an_autoscaled_gateway_starts_at_the_hpa_floor() {
+        use crate::policy_types::GatewayAutoscaling;
+        let mut g = gw();
+        g.params.autoscaling = Some(GatewayAutoscaling { min_replicas: 3, max_replicas: 6, target_cpu_utilization_percentage: 75 });
+        assert_eq!(deployment_to_apply(&g, &tpl(), None).spec.replicas, Some(3), "first apply");
+        let live = Deployment::default();
+        assert_eq!(deployment_to_apply(&g, &tpl(), Some(&live)).spec.replicas, None, "later applies leave it to the HPA");
+        assert_eq!(deployment_to_apply(&gw(), &tpl(), None).spec.replicas, Some(2), "fixed replicas unchanged");
+    }
+
+    /// Who owns the live Deployment's replicas decides the switch: pin the
+    /// live count before the HPA takes over, delete the HPA only when
+    /// leaving autoscaling.
+    #[test]
+    fn switching_to_and_from_autoscaling_hands_the_replica_count_over() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{FieldsV1, ManagedFieldsEntry};
+        let live = |manager: &str, replicas: i32| Deployment {
+            metadata: ObjectMeta {
+                managed_fields: Some(vec![ManagedFieldsEntry {
+                    manager: Some(manager.into()),
+                    operation: Some("Apply".into()),
+                    fields_v1: Some(FieldsV1(serde_json::json!({"f:spec": {"f:replicas": {}, "f:template": {}}}))),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            spec: DeploymentSpec { replicas: Some(replicas), ..Default::default() },
+            ..Default::default()
+        };
+        let fixed = live(FIELD_MANAGER, 5);
+        let scaled = live("kube-controller-manager", 4);
+        let cases = [
+            (None, true, ReplicaHandover::None),
+            (None, false, ReplicaHandover::None),
+            (Some(&fixed), true, ReplicaHandover::KeepLive(5)),
+            (Some(&fixed), false, ReplicaHandover::None),
+            (Some(&scaled), true, ReplicaHandover::None),
+            (Some(&scaled), false, ReplicaHandover::DeleteHpa),
+        ];
+        for (live, autoscaling, want) in cases {
+            assert_eq!(replica_handover(live, autoscaling), want, "{:?} autoscaling={autoscaling}", live.map(|d| d.spec.replicas));
+        }
+    }
+
+    #[test]
+    fn explicit_threads_access_log_and_log_format_reach_the_pod_env() {
         let mut t = tpl();
         t.threads = Some(8);
         t.access_log = true;
         t.body_buffer_mib = Some(64);
+        t.log_format = Some("json".into());
         let dep = desired_deployment(&gw(), &t);
         let envs: BTreeMap<String, String> = dep.spec.template.spec.unwrap().containers[0]
             .env
@@ -1158,6 +1517,7 @@ mod tests {
         assert_eq!(envs["DATAPLANE_THREADS"], "8");
         assert_eq!(envs["PORTUS_ACCESS_LOG"], "true");
         assert_eq!(envs["PORTUS_BODY_BUFFER_MIB"], "64");
+        assert_eq!(envs["LOG_FORMAT"], "json");
     }
 
     fn pod_env(dep: Deployment) -> BTreeMap<String, String> {

@@ -10,10 +10,9 @@ keywords = ["oidc", "gateway-api", "oauth"]
 categories = ["network-programming", "authentication"]
 
 [dependencies]
-portus-types = { path = "../portus-types", features = ["jwks", "idp"] }
+portus-types = { path = "../portus-types", features = ["https-client", "idp", "logging"] }
 tokio = { workspace = true, features = ["fs"] }
 log = { workspace = true }
-env_logger = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
@@ -31,7 +30,7 @@ base64 = "0.22"
 rand = "0.10"
 subtle = "2"
 serde_urlencoded = "0.7"
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { workspace = true }
 x509-parser = { workspace = true }
 # Store methods are async (Postgres) and the store is a `dyn Store`; native async trait fns are not dyn-compatible.
 async-trait = { workspace = true }

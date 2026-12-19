@@ -683,7 +683,21 @@ spec:
           - {claim: sub, header: X-User}
 ```
 
-The keys come from the IdentityProvider, not from a fetch of `/keys`.
+In the IdentityProvider's own namespace the keys come from the
+IdentityProvider, not from a fetch of `/keys`. In any other namespace (as
+here) the controller fetches them from the issuer like any other issuer's
+(OpenID discovery, or `jwksUri`), into a key set of that namespace's own, so
+the controller must reach the issuer's URL. An IdentityProvider never changes
+the keys another namespace's routes trust. AIRoutes that name the
+IdentityProvider with `auth.jwt.identityProviderRef` get its keys directly,
+wherever they live: IdentityProviders live in the release namespace to be
+referenced, so the ref needs no ReferenceGrant. The route's owner opts in by
+naming it, and tokens still need the route's audience.
+
+Two IdentityProviders naming one issuer: the oldest serves it; the other is
+`Accepted: False` with reason `Conflicted`, and its `idp-<name>` HTTPRoute is
+deleted. When the one serving the issuer is deleted or names another issuer,
+the other is re-run at once and takes the issuer over.
 
 ## Security
 

@@ -57,6 +57,7 @@ rules:
       - jwtauthpolicies
       - extauthpolicies
       - requestfilters
+      - gatewayparameters
       - ipallowlistpolicies
       - requestbodysizelimitpolicies
       - healthcheckpolicies
@@ -109,9 +110,15 @@ rules:
     resources:
       - poddisruptionbudgets
     verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  # Per-Gateway HPAs (GatewayParameters autoscaling)
+  - apiGroups: ["autoscaling"]
+    resources:
+      - horizontalpodautoscalers
+    # Server-side apply (create on first apply) and delete on leaving autoscaling.
+    verbs: ["create", "patch", "delete"]
   # Secrets: read for Gateway TLS certificates and auth policies (the kube-rs
   # informer cache needs cluster-wide list+watch); write for the per-Gateway
-  # copies of the gRPC TLS Secret the provisioner owns.
+  # dataplane certificate Secrets the provisioner issues and renews.
   - apiGroups: [""]
     resources:
       - secrets
@@ -158,7 +165,8 @@ subjects:
     name: {{ include "portus-gateway.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
-# Role for leader election Lease (namespaced to controller's namespace)
+# Role for leader election: the Lease, and the leader label on the
+# controller's own pod (namespaced to the controller's namespace; patch only)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -171,6 +179,9 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

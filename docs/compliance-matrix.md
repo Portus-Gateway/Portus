@@ -1,16 +1,34 @@
 # Portus Compliance and Feature Matrix
 
-**Living document.** Last verified against conformance suite: 2026-12-09 (Gateway API v1.7.0 experimental channel; 141/141 tests, 0 failures, 0 skips, in-cluster run, one dataplane per Gateway).
-
-This document captures what Portus supports today, what we plan to build, and what we've decided not to build. If something is marked "Supported" here, it means we have both an implementation and passing conformance tests (where applicable). If it's marked "Planned," there's a realistic path to implementation but no code yet.
+What Portus supports, what is planned and what is not. "Supported" means implemented and, where the Gateway API suite has a test, passing it.
 
 ---
 
 ## 1. Gateway API Conformance
 
-Portus passes **141 of 141** Gateway API v1.7.0 conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips**, including mTLS (GatewayFrontendClientCertificateValidation, ...InsecureFallback, GatewayBackendClientCertificate), ListenerSet, GatewayHTTPListenerIsolation, HTTPRouteHTTPSListenerDetectMisdirectedRequests, BackendTLSPolicy, BackendTLSPolicySANValidation, TCPRoute, UDPRoute and HTTPRouteMultipleGateways (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
+<!-- generated:conformance begin -->
 
-### Core HTTP Features (37/37 core, 47/47 extended)
+Portus v0.9.0 against Gateway API v1.7.0, experimental channel, run in-cluster on 2026-12-19: **227 passed, 0 failed, 0 skipped** profile results (a test in several profiles counts once in each). Report: [`tests/conformance/conformance-report.yaml`](../tests/conformance/conformance-report.yaml).
+
+| Profile | Core | Extended |
+|---|---|---|
+| HTTP | 40/40 | 61/61 |
+| GRPC | 17/17 | 11/11 |
+| TLS | 21/21 | 16/16 |
+| TCP | 20/20 | 10/10 |
+| UDP | 21/21 | 10/10 |
+
+Extended features claimed: `BackendTLSPolicy`, `BackendTLSPolicySANValidation`, `GatewayAddressEmpty`, `GatewayBackendClientCertificate`, `GatewayFrontendClientCertificateValidation`, `GatewayFrontendClientCertificateValidationInsecureFallback`, `GatewayHTTPListenerIsolation`, `GatewayHTTPSListenerDetectMisdirectedRequests`, `GatewayInfrastructure`, `GatewayPort8080`, `HTTPRoute303RedirectStatusCode`, `HTTPRoute307RedirectStatusCode`, `HTTPRoute308RedirectStatusCode`, `HTTPRouteBackendProtocolH2C`, `HTTPRouteBackendProtocolWebSocket`, `HTTPRouteBackendRequestHeaderModification`, `HTTPRouteBackendTimeout`, `HTTPRouteCORS`, `HTTPRouteDestinationPortMatching`, `HTTPRouteHostRewrite`, `HTTPRouteMethodMatching`, `HTTPRouteNamedRouteRule`, `HTTPRouteParentRefPort`, `HTTPRoutePathRedirect`, `HTTPRoutePathRewrite`, `HTTPRoutePortRedirect`, `HTTPRouteQueryParamMatching`, `HTTPRouteRequestMirror`, `HTTPRouteRequestMultipleMirrors`, `HTTPRouteRequestPercentageMirror`, `HTTPRouteRequestTimeout`, `HTTPRouteResponseHeaderModification`, `HTTPRouteRetryCodes`, `HTTPRouteRetryConnectionError`, `HTTPRouteSchemeRedirect`, `ListenerSet`, `TCPRoute`, `TLSRouteModeMixed`, `TLSRouteModeTerminate`, `UDPRoute`.
+
+Not claimed: `ClusterTrustBundle`, `GatewayAddressRoutability`, `GatewayAddressRoutabilityCluster`, `GatewayListenerFilters`, `GatewayRouteHostnameIntersectionPrecedence`, `GatewayStaticAddresses`, `HTTPRouteBackendURLRewrite`.
+
+Provisional tests passed: `BackendTLSPolicyPreserveForeignStatus`, `GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`, `HTTPRouteRetryWithBackendTimeout`, `HTTPRouteRetryWithRequestTimeout`.
+
+<!-- generated:conformance end -->
+
+Each Gateway gets its own dataplane and address, and the suite runs in-cluster against that deployment (`make conformance-run`).
+
+### HTTP Features
 
 These are the request routing and traffic management features defined in the Gateway API HTTPRoute spec. Every core feature is required for conformance; extended features are opt-in declarations.
 
@@ -18,7 +36,7 @@ These are the request routing and traffic management features defined in the Gat
 |---------|--------|-------|
 | Path matching (Exact) | Supported | Core. Case-sensitive exact string match. |
 | Path matching (PathPrefix) | Supported | Core. Longest-prefix-wins with proper `/` boundary handling. |
-| Path matching (RegularExpression) | Supported | Regex compiled once at config time, not per-request. |
+| Path matching (RegularExpression) | Supported | Regex compiled once at config time, not per-request. Regexes starting `^` plus a literal are indexed on hosts with many rules; others are tried in order, so anchor them. |
 | Header matching (Exact) | Supported | Core. Case-insensitive header name, exact value. |
 | Header matching (RegularExpression) | Supported | Extended. Compiled regex, same as path regex. |
 | Method matching | Supported | Extended (`HTTPRouteMethodMatching`). Matches HTTP method (GET, POST, etc.). |
@@ -44,7 +62,7 @@ These are the request routing and traffic management features defined in the Gat
 | Backend protocol H2C | Supported | Extended (`HTTPRouteBackendProtocolH2C`). Forces HTTP/2 cleartext to backend via `appProtocol: kubernetes.io/h2c`. |
 | Backend protocol WebSocket | Supported | Extended (`HTTPRouteBackendProtocolWebSocket`). Native WebSocket upgrade via `appProtocol: kubernetes.io/ws`. |
 | CORS | Supported | Extended (`HTTPRouteCORS`). Preflight and simple request handling. Configurable origins, methods, headers, credentials, max-age. |
-| Retry (`rules[].retry`) | Supported | Extended (`HTTPRouteRetryCodes`, `HTTPRouteRetryConnectionError`). Upstream responses with a listed status, and refused or failed connections, are retried up to `attempts` more times (default 1, `0` disables) before the last response is passed through. `timeouts.request` bounds the whole sequence and `timeouts.backendRequest` each attempt. `backoff` is accepted but not applied (`HTTPRouteRetryBackoff` not claimed). Takes precedence over a `RetryPolicy` on the same route. |
+| Retry (`rules[].retry`) | Supported | Extended (`HTTPRouteRetryCodes`, `HTTPRouteRetryConnectionError`). Upstream responses with a listed status, and refused or failed connections, are retried up to `attempts` more times (default 1, `0` disables) before the last response is passed through. `timeouts.request` bounds the whole sequence and `timeouts.backendRequest` each attempt. `backoff` is accepted but not applied (`HTTPRouteRetryBackoff` not claimed). Takes precedence over a `TrafficPolicy` `retry` on the same route. |
 | Named route rules | Supported | Extended (`HTTPRouteNamedRouteRule`). |
 | Destination port matching | Supported | Extended (`HTTPRouteDestinationPortMatching`). Routes keyed by `host:listener_port` for port-specific routing. |
 | ParentRef port binding | Supported | Extended (`HTTPRouteParentRefPort`). Routes bound to specific listener ports via parentRef. |
@@ -71,7 +89,8 @@ These are the request routing and traffic management features defined in the Gat
 | Secret (TLS certificates) | Supported | Reconciler watches Secrets, feeds cert PEM to dataplane. |
 | EndpointSlice resolution | Supported | Watches EndpointSlices for backend IP resolution. |
 | Gateway address assignment (`GatewayAddressEmpty`) | Supported | Extended. A `spec.addresses` entry with type `IPAddress`/`Hostname` and no value is assigned by the per-Gateway Service. Unsupported types → `Accepted=False/UnsupportedAddress`. |
-| Gateway static addresses | Not supported | A fixed `spec.addresses` value → `Accepted=False/AddressNotUsable`. Would need `loadBalancerIP`/cloud annotation plumbing on the per-Gateway Service. |
+| Gateway static addresses | Supported, not claimed | Extended (`GatewayStaticAddresses`). A fixed `IPAddress` becomes the Service's `loadBalancerIP` when the GatewayClass's GatewayParameters set `allowStaticAddresses: true`; otherwise `Programmed=False/AddressNotUsable`. `Programmed` follows what the load balancer assigns (`AddressNotAssigned`, `AddressNotUsable`). The feature is not declared yet: its conformance test needs a LoadBalancer implementation with known usable addresses. |
+| GatewayParameters (`infrastructure.parametersRef`, GatewayClass `parametersRef`) | Supported | Implementation-specific. `portus-gateway.dev/v1alpha1` sizes and exposes each Gateway; an unresolved ref → `Accepted=False/InvalidParameters` on the Gateway, and on the GatewayClass for its own ref. See [deployment.md](deployment.md#sizing-and-exposing-each-gateway). |
 | Gateway infrastructure propagation | Supported | Extended. `spec.infrastructure.labels/annotations` land on the generated Deployment, Service, PDB and pods, which also carry `gateway.networking.k8s.io/gateway-name`. |
 | ListenerSet | Supported | Extended (`ListenerSet`). Listeners contributed by ListenerSet resources, with allowedListeners namespace policy, sibling precedence and ReferenceGrant for cross-namespace cert refs. |
 | Listener filters (GEP-5224) | Supported, not claimed | Experimental (v1.7). `ExternalAuth` over HTTP and `ExtensionRef` to a Portus `RequestFilter` on HTTP/HTTPS listeners; gRPC, `forwardBody` and ListenerSet listeners rejected with `UnsupportedValue`. The v1.7.0 suite has no tests for it. See [listener-filters.md](listener-filters.md). |
@@ -80,7 +99,7 @@ These are the request routing and traffic management features defined in the Gat
 | Frontend client cert validation | Supported | Extended (`GatewayFrontendClientCertificateValidation`, `...InsecureFallback`). `spec.tls.frontend.default` / `perPort` CA ConfigMaps; per-port rustls client verifier, strict or insecure-fallback mode. |
 | Backend client certificate | Supported | Extended (`GatewayBackendClientCertificate`). `spec.tls.backend.clientCertificateRef` (TLS Secret) is presented on every TLS connection the Gateway's routes make. |
 
-### GRPC Features (13/13 core)
+### GRPC Features
 
 | Feature | Status | Notes |
 |---------|--------|-------|
@@ -91,7 +110,7 @@ These are the request routing and traffic management features defined in the Gat
 | GRPCRoute named rules | Supported | Provisional (`GRPCRouteNamedRule`), passing. |
 | GRPCRoute backend protocol | Supported | Forces HTTP/2 for gRPC backends automatically. |
 
-### TLS Features (18/18 core, 4/4 extended)
+### TLS Features
 
 | Feature | Status | Notes |
 |---------|--------|-------|
@@ -141,7 +160,7 @@ Policies are CRDs that attach to Gateways, routes and Services (GEP-713: `status
 | IPAllowlistPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Allow/deny CIDRs, trusted proxies for `X-Forwarded-For` |
 | RequestBodySizeLimitPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | 413 on `Content-Length` and on streamed bodies |
 | BasicAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | bcrypt hashes in a Secret, cost ≥ 10 |
-| ApiKeyAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Header against Secret values |
+| APIKeyAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Header against Secret values |
 | JWTAuthPolicy | HTTPRoute, GRPCRoute, Gateway | Bearer JWTs against issuers' JWKS, audiences, claims to headers |
 | ExtAuthPolicy | HTTPRoute, GRPCRoute, Gateway | Forward-auth call to an authorization Service; denials passed through |
 | AIUsagePolicy | AIRoute | Token or call budgets per key, tenant or route (0.2.4) |
@@ -216,14 +235,10 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | Load balancing (keyed / consistent) | Supported for MCP | Rendezvous hashing on `Mcp-Session-Id` for `AIProvider type: mcp`; a general LoadBalancerPolicy is planned. |
 | Prometheus metrics | Supported | Exposed on port 9090, reserved on every dataplane (a listener on it is `PortUnavailable`). |
 | Health/readiness probes | Supported | Dedicated health port 8081, reserved on every dataplane (a listener on it is `PortUnavailable`). |
-| PodDisruptionBudget | Supported | Helm chart creates PDB with configurable minAvailable. |
+| PodDisruptionBudget | Supported | The controller gives every Gateway one; it keeps one pod available when the Gateway has two or more. |
 
 ---
 
 ## 4. Performance
 
-See the benchmarks in `benchmarks/` and the Performance section of the README: on one 10-CPU k3d node,
-119k QPS peak and p99 0.62 ms at 30k QPS against agentgateway's 76k / 1.90 ms, controller under route
-churn 50–64 m CPU, single-endpoint outage 0.03 % errors with no policy. Numbers are only comparable with
-runs on the same machine.
-
+See the Performance section of the [README](../README.md#performance) and the runs in [`benchmarks/`](../benchmarks/).

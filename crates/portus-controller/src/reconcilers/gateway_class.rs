@@ -36,10 +36,15 @@ const SUPPORTED_FEATURES: &[&str] = &[
     "TCPRoute",
 ];
 
+/// `parameters_error` is why the class's `parametersRef` cannot be used: the
+/// class is then `Accepted: False`, reason `InvalidParameters`. Its store
+/// state stays accepted so its Gateways report the same reason themselves
+/// and keep their dataplanes.
 fn evaluate_gateway_class(
     _name: &str,
     controller_name: &str,
     generation: i64,
+    parameters_error: Option<&str>,
 ) -> Option<(GatewayClassState, Vec<Condition>)> {
     if controller_name != CONTROLLER_NAME {
         return None;
@@ -48,16 +53,14 @@ fn evaluate_gateway_class(
     let state = GatewayClassState {
         accepted: true,
         generation,
+        parameters: None,
     };
 
     let conditions = vec![
-        status::build_condition(
-            "Accepted",
-            true,
-            "Accepted",
-            "GatewayClass accepted by portus-gateway",
-            generation,
-        ),
+        match parameters_error {
+            None => status::build_condition("Accepted", true, "Accepted", "GatewayClass accepted by portus-gateway", generation),
+            Some(why) => status::build_condition("Accepted", false, "InvalidParameters", why, generation),
+        },
         status::build_condition(
             "SupportedVersion",
             true,
@@ -99,14 +102,23 @@ pub async fn reconcile_gateway_class(
 
     let generation = gc.metadata.generation.unwrap_or(0);
     let controller_name = &gc.spec.controller_name;
+    let parameters = super::gateway_parameters::class_reference(gc.spec.parameters_ref.as_ref());
+    if parameters.is_some()
+        && controller_name == CONTROLLER_NAME
+        && let Some(wait) = super::gateway_parameters::wait_for_sync(&ctx.store)
+    {
+        return Ok(wait);
+    }
+    let parameters_error = super::gateway_parameters::class_parameters_error(&ctx.store, &parameters);
 
-    match evaluate_gateway_class(name, controller_name, generation) {
+    match evaluate_gateway_class(name, controller_name, generation, parameters_error.as_deref()) {
         None => {
             // Not our GatewayClass -- remove from store if present
             forget(&ctx.store, name);
             Ok(Action::await_change())
         }
-        Some((state, desired_conditions)) => {
+        Some((mut state, desired_conditions)) => {
+            state.parameters = parameters;
             // Accept this GatewayClass; its Gateways re-run on the event.
             if ctx.store.insert_and_notify(&ctx.store.gateway_classes, name.to_string(), state) {
                 ctx.store.publish(Event::GatewayClass(name.to_string()));
@@ -161,7 +173,7 @@ mod tests {
 
     #[test]
     fn test_matching_controller_returns_accepted_state() {
-        let result = evaluate_gateway_class("my-class", CONTROLLER_NAME, 1);
+        let result = evaluate_gateway_class("my-class", CONTROLLER_NAME, 1, None);
         assert!(result.is_some());
         let (state, conditions) = result.unwrap();
         assert!(state.accepted);
@@ -170,15 +182,25 @@ mod tests {
     }
 
     #[test]
+    fn a_class_whose_parameters_do_not_resolve_is_not_accepted() {
+        let (state, conditions) =
+            evaluate_gateway_class("c", CONTROLLER_NAME, 2, Some("GatewayParameters portus/x not found")).unwrap();
+        let accepted = conditions.iter().find(|c| c.type_ == "Accepted").unwrap();
+        assert_eq!((accepted.status.as_str(), accepted.reason.as_str()), ("False", "InvalidParameters"));
+        assert_eq!(accepted.message, "GatewayParameters portus/x not found");
+        assert!(state.accepted, "its Gateways keep their dataplanes and report the reason themselves");
+    }
+
+    #[test]
     fn test_non_matching_controller_returns_none() {
-        let result = evaluate_gateway_class("other-class", "other.io/controller", 1);
+        let result = evaluate_gateway_class("other-class", "other.io/controller", 1, None);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_matching_controller_inserts_into_store() {
         let store = Arc::new(ConfigStore::new());
-        let result = evaluate_gateway_class("my-class", CONTROLLER_NAME, 5);
+        let result = evaluate_gateway_class("my-class", CONTROLLER_NAME, 5, None);
         let (state, _) = result.unwrap();
 
         store.gateway_classes.insert("my-class".to_string(), state);
@@ -195,11 +217,12 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                parameters: None,
             },
         );
         assert!(store.gateway_classes.get("changing").is_some());
 
-        let result = evaluate_gateway_class("changing", "other.io/ctrl", 2);
+        let result = evaluate_gateway_class("changing", "other.io/ctrl", 2, None);
         assert!(result.is_none());
 
         // Reconciler should remove on None
@@ -209,14 +232,14 @@ mod tests {
 
     #[test]
     fn test_generation_propagated_to_store_state() {
-        let result = evaluate_gateway_class("gen-class", CONTROLLER_NAME, 42);
+        let result = evaluate_gateway_class("gen-class", CONTROLLER_NAME, 42, None);
         let (state, _) = result.unwrap();
         assert_eq!(state.generation, 42);
     }
 
     #[test]
     fn test_accepted_condition_fields() {
-        let result = evaluate_gateway_class("c", CONTROLLER_NAME, 3);
+        let result = evaluate_gateway_class("c", CONTROLLER_NAME, 3, None);
         let (_, conditions) = result.unwrap();
 
         let accepted = conditions.iter().find(|c| c.type_ == "Accepted").unwrap();
@@ -228,7 +251,7 @@ mod tests {
 
     #[test]
     fn test_supported_version_condition_fields() {
-        let result = evaluate_gateway_class("c", CONTROLLER_NAME, 5);
+        let result = evaluate_gateway_class("c", CONTROLLER_NAME, 5, None);
         let (_, conditions) = result.unwrap();
 
         let sv = conditions
@@ -247,7 +270,7 @@ mod tests {
         // by checking against the known value
         assert_eq!(CONTROLLER_NAME, "github.com/Portus-Gateway/Portus");
 
-        let result = evaluate_gateway_class("c", "github.com/Portus-Gateway/Portus", 1);
+        let result = evaluate_gateway_class("c", "github.com/Portus-Gateway/Portus", 1, None);
         assert!(result.is_some());
     }
 }

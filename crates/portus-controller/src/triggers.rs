@@ -225,7 +225,7 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
             }
             Event::Namespace(name) => ns == *name,
             Event::IdentityProvider(idp) => route.identity_providers().contains(idp),
-            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) | Event::AIProviderCredential(_) | Event::Secret(_) => false,
+            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) | Event::GatewayParameters(_) | Event::AIProviderCredential(_) | Event::Secret(_) => false,
         }
     };
     routes.iter().filter(|r| affected(r)).map(|r| ObjectRef::from_obj(r.as_ref())).collect()
@@ -349,15 +349,20 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
         Event::Secret(key) => {
-            // The gRPC TLS material is copied into every Gateway's namespace,
-            // so rotating it re-provisions them all.
-            let tls_source = crate::reconcilers::gateway::dataplane_template().is_grpc_tls_source(&key.namespace, &key.name);
+            // Every Gateway's dataplane certificate is issued from the gRPC
+            // TLS Secret's CA, so a change to it re-provisions them all.
+            let tls_source = crate::reconcilers::gateway::is_grpc_tls_source(&key.namespace, &key.name);
             gateways
                 .iter()
                 .filter(|gw| tls_source || gateway_references_client_cert_secret(gw, &key.namespace, &key.name))
                 .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                 .collect()
         }
+        Event::GatewayParameters(key) => gateways
+            .iter()
+            .filter(|gw| crate::reconcilers::gateway_parameters::gateway_uses(store, gw, key))
+            .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+            .collect(),
         Event::Gateway(_) | Event::Policy { .. } | Event::IdentityProvider(_) | Event::AIProviderCredential(_) => Vec::new(),
     }
 }
@@ -406,7 +411,7 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
                 parents.iter().any(|(k, p)| *k == ParentKind::ListenerSet && *p == me)
             }
             Event::Namespace(_) => true,
-            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } | Event::RequestFilter(_) | Event::IdentityProvider(_) | Event::AIProviderCredential(_) | Event::Secret(_) => false,
+            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } | Event::RequestFilter(_) | Event::IdentityProvider(_) | Event::GatewayParameters(_) | Event::AIProviderCredential(_) | Event::Secret(_) => false,
         }
     };
     sets.iter().filter(|ls| affected(ls)).map(|ls| ObjectRef::from_obj(ls.as_ref())).collect()
