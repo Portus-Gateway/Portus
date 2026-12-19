@@ -28,7 +28,8 @@ pub struct Metrics {
     /// token_exchange (acting for a user), id_jag.
     pub agent_tokens: IntCounterVec,
     /// Back-channel logout deliveries by result: ok, failed (refused, or no
-    /// answer after the last retry), dropped (the queue was full).
+    /// answer after the last retry), dropped (the queue, or the receiver's
+    /// share of it, was full).
     pub backchannel_logouts: IntCounterVec,
 }
 

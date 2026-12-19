@@ -23,6 +23,9 @@ const CONCURRENT: usize = 16;
 /// Deliveries in flight at once to one receiver (scheme, host, port), so a
 /// receiver that never answers holds 2 of the 16 slots, not all of them.
 const PER_ORIGIN: usize = 2;
+/// Deliveries waiting or in flight to one receiver; one more is dropped, so
+/// a receiver that never answers can't fill the queue for the others.
+const PER_ORIGIN_QUEUED: usize = 64;
 /// Bound on one POST, connecting included.
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// The wait before each retry; one retry per entry.
@@ -55,9 +58,16 @@ struct Inner {
     http: reqwest::Client,
     queued: Arc<Semaphore>,
     slots: Arc<Semaphore>,
-    /// One limit per receiver origin. Entries nobody holds or waits on are
+    /// The limits of each receiver origin. Entries with nothing queued are
     /// dropped, so it never has more entries than deliveries queued.
-    origins: Mutex<HashMap<String, Arc<Semaphore>>>,
+    origins: Mutex<HashMap<String, Origin>>,
+}
+
+/// One receiver's limits: [`PER_ORIGIN_QUEUED`] and [`PER_ORIGIN`].
+#[derive(Clone)]
+struct Origin {
+    queued: Arc<Semaphore>,
+    sending: Arc<Semaphore>,
 }
 
 impl Sender {
@@ -69,31 +79,41 @@ impl Sender {
 
     /// Queue `d` without waiting: when the queue is full it is dropped.
     pub fn send(&self, d: Delivery) {
-        let Ok(queued) = self.inner.queued.clone().try_acquire_owned() else {
+        let drop_it = |why: &str| {
             METRICS.backchannel_logouts.with_label_values(&["dropped"]).inc();
-            log::warn!("back-channel logout to client {} at {} dropped: the queue is full", d.client_id, d.origin());
-            return;
+            log::warn!("back-channel logout to client {} at {} dropped: {why}", d.client_id, d.origin());
+        };
+        // The receiver's own cap first, so one that never answers can't take
+        // the shared queue.
+        let origin = self.inner.origin(&d.origin());
+        let Ok(origin_queued) = origin.queued.try_acquire_owned() else {
+            return drop_it("this receiver's own queue is full");
+        };
+        let Ok(queued) = self.inner.queued.clone().try_acquire_owned() else {
+            return drop_it("the queue is full");
         };
         let inner = self.inner.clone();
         tokio::spawn(async move {
             // The receiver's own limit first, so a delivery waiting on a slow
             // receiver holds no shared slot.
-            let origin = inner.origin_limit(&d.origin());
-            let (Ok(_origin), Ok(_slot)) = (origin.acquire_owned().await, inner.slots.clone().acquire_owned().await) else {
+            let (Ok(_sending), Ok(_slot)) = (origin.sending.acquire_owned().await, inner.slots.clone().acquire_owned().await) else {
                 log::error!("back-channel logout to client {}: delivery limits closed", d.client_id);
                 return;
             };
             deliver(&inner.http, &d).await;
-            drop(queued);
+            drop((queued, origin_queued));
         });
     }
 }
 
 impl Inner {
-    fn origin_limit(&self, origin: &str) -> Arc<Semaphore> {
+    fn origin(&self, origin: &str) -> Origin {
         let mut map = self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.retain(|_, l| Arc::strong_count(l) > 1);
-        map.entry(origin.to_string()).or_insert_with(|| Arc::new(Semaphore::new(PER_ORIGIN))).clone()
+        // A queued delivery holds a permit, and so a reference, of `queued`.
+        map.retain(|_, o| Arc::strong_count(&o.queued) > 1);
+        map.entry(origin.to_string())
+            .or_insert_with(|| Origin { queued: Arc::new(Semaphore::new(PER_ORIGIN_QUEUED)), sending: Arc::new(Semaphore::new(PER_ORIGIN)) })
+            .clone()
     }
 }
 
@@ -258,6 +278,26 @@ mod tests {
         s.send(delivery(&slow, "hang"));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(s.inner.origins.lock().unwrap().len(), 1, "the healthy receiver's idle limit is dropped at the next lookup");
+    }
+
+    /// 200 tokens for a receiver that never answers, with only 100 places
+    /// left in the shared queue: it takes 64 of them, and the healthy
+    /// receiver's token still goes out.
+    #[tokio::test]
+    async fn a_receiver_that_never_answers_cannot_fill_the_queue() {
+        let ((slow, slow_hits), (fast, fast_hits)) = (receiver().await, receiver().await);
+        let s = Sender::new(http_client(None).unwrap());
+        let _others = s.inner.queued.clone().try_acquire_many_owned((QUEUE - 100) as u32).unwrap();
+        for _ in 0..200 {
+            s.send(delivery(&slow, "hang"));
+        }
+        s.send(delivery(&fast, "200"));
+        let start = Instant::now();
+        while hits(&fast_hits, "200") == 0 && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(hits(&fast_hits, "200"), 1, "the healthy receiver's token arrives within 5 s");
+        assert_eq!(hits(&slow_hits, "hang"), PER_ORIGIN);
     }
 
     #[tokio::test]

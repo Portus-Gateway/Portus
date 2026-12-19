@@ -182,6 +182,11 @@ works as is), which portus-idp then trusts too. Without it, deliveries to a
 receiver with a private-CA certificate fail, and show only in portus-idp's
 log and `portus_idp_backchannel_logout_total{result="failed"}`.
 
+An `https` host isn't checked by the address it resolves to, so a name that
+resolves inside the cluster or to a private network is accepted, and
+portus-idp POSTs to it from its own pod. Grant `create` and `update` on
+OIDCClient only to people you trust to choose where portus-idp sends a POST.
+
 `Accepted=False` reasons: `Invalid`, `IdentityProviderNotFound`, `NotAllowed`
 (the IdentityProvider's `allowedClients` does not include this namespace),
 `SecretConflict` (the Secret exists and another object owns it).
@@ -300,16 +305,20 @@ to tell is kept in the store, so with several replicas the one handling the
 logout tells the applications whose logins went through the others. A code
 issued before the logout and exchanged after it is refused (`invalid_grant`),
 so no application holds tokens from a session it was not told has ended.
-Sessions started before back-channel logout existed carry no `sid`: their
-applications are not told until the user next logs in.
+A session started before back-channel logout existed works on as before.
+An application that got its tokens from it before the upgrade is not on its
+list, so a logout doesn't reach that application; one that signs in after
+the upgrade is told.
 
 Delivery never holds up the logout. Tokens go on a queue of 1024 and out from
 portus-idp, 16 at a time and at most 2 at a time to one receiver (scheme,
-host and port), so one that never answers can't hold up the rest. Each POST
+host and port), with at most 64 queued for one receiver, so one that never
+answers can't hold up or crowd out the rest. Each POST
 is bounded at 5 s; redirects are not followed; logs name the receiver's
 origin, never its full URI.
 No answer, a timeout or a 5xx is retried 3 times (after 0.5, 1 and 2 s); any
-other non-2xx answer is final. A full queue drops the token. A token still
+other non-2xx answer is final. A full queue, or a receiver's full share of
+it, drops the token. A token still
 queued when the pod stops is lost, as Back-Channel Logout allows: the
 application's own session then ends when it expires. Each outcome is counted
 in `portus_idp_backchannel_logout_total`.
@@ -771,7 +780,7 @@ configuration, and only while its store answers) and `/metrics` on port 8081:
 | `portus_idp_refreshes_total{result}` | Refreshes: `ok`, `reused` (a rotated-away token came back: worth an alert), `upstream_refused`, `upstream_unavailable`, `denied` (groups) |
 | `portus_idp_revocations_total{kind}` | Tokens revoked at `/revoke`: `access_token`, `refresh_token` |
 | `portus_idp_logouts_total{result}` | Logouts: `ok`, `redirected`, `refused` |
-| `portus_idp_backchannel_logout_total{result}` | Logout tokens sent to applications: `ok`, `failed` (refused, or no answer after the retries), `dropped` (the queue was full) |
+| `portus_idp_backchannel_logout_total{result}` | Logout tokens sent to applications: `ok`, `failed` (refused, or no answer after the retries), `dropped` (the queue, or the receiver's 64 places in it, was full) |
 | `portus_idp_consents_total{decision}` | Consent page answers: `allowed`, `denied` |
 | `portus_idp_agent_tokens_total{grant}` | Tokens without a browser: `client_credentials`, `token_exchange`, `id_jag` |
 
