@@ -21,7 +21,7 @@ use super::usage::{UsageRecord, UsageRing};
 
 /// Builds the gRPC endpoint for the ledger's address (TLS per the pod's
 /// settings); a parameter so tests can reach a plain-text address.
-type EndpointFor = fn(&str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type EndpointFor = fn(&str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Verified OAuth tokens remembered per pod.
 const TOKEN_CACHE_CAPACITY: usize = 65_536;

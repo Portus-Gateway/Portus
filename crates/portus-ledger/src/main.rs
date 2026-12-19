@@ -16,7 +16,14 @@
 //! - `LEDGER_OPEN_READS=true`: serve `/export.jsonl` and `/v1/summary`
 //!   without the token (usage rows name keys, tenants and subjects; only for
 //!   a ledger nothing but operators can reach).
-//! - `LEDGER_DB_PATH` (default `/data/ledger.db`).
+//! - `LEDGER_DB_PATH` (default `/data/ledger.db`): one replica's SQLite file.
+//! - `LEDGER_POSTGRES_URL` (`postgres://user@host:5432/database`) and
+//!   `LEDGER_POSTGRES_PASSWORD`: keep everything in Postgres instead, which
+//!   two or more replicas share; `LEDGER_DB_PATH` is then unused. With it,
+//!   either `LEDGER_POSTGRES_CA_FILE` (PEM: TLS required, the server's
+//!   certificate verified against it) or `LEDGER_POSTGRES_PLAINTEXT=true`.
+//! - `LEDGER_RETENTION` (default `90d`): usage rows older than this many
+//!   days are deleted, once at start and then daily.
 //! - `GRPC_TLS_CERT`, `GRPC_TLS_KEY`: serve TLS; with `GRPC_TLS_CA` require
 //!   client certificates (the data planes present the config-stream cert).
 
@@ -30,6 +37,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -40,15 +48,15 @@ use portus_types::proto::portus::ledger::v1::budget_server::{Budget, BudgetServe
 use portus_types::proto::portus::ledger::v1::key_distribution_server::{KeyDistribution, KeyDistributionServer};
 use portus_types::proto::portus::ledger::v1::ledger_ingest_server::{LedgerIngest, LedgerIngestServer};
 use portus_types::proto::portus::ledger::v1::{
-    DeclareAck, KeySnapshot, KeyWatchRequest, PolicyDeclaration, ReportAck, SyncRequest, SyncResponse, UsageBatch,
+    DeclareAck, KeySnapshot, KeyWatchRequest, PolicyDeclaration, ReportAck, SpendTotal, SyncBatch, SyncBatchResponse, UsageBatch,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Status};
 
 use keys::{KeyPatch, KeyRow, NewKey};
-use store::{GroupBy, Store};
+use store::{GroupBy, Store, StoreError};
 
 #[derive(Default)]
 struct Stats {
@@ -64,106 +72,12 @@ struct Stats {
     dataplane_dropped: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
-type Done<T> = oneshot::Sender<rusqlite::Result<T>>;
-
-/// Every storage operation queues to the one SQLite thread.
-enum Op {
-    Write { node: String, records: Vec<portus_types::proto::portus::ledger::v1::UsageRecord>, done: Done<usize> },
-    Export { since: u64, after_id: Option<i64>, limit: usize, done: Done<Vec<store::Row>> },
-    Summary { since: u64, by: GroupBy, done: Done<Vec<store::Summary>> },
-    Series { since: u64, bucket_micros: u64, by: GroupBy, done: Done<Vec<store::Summary>> },
-    Count(Done<u64>),
-    IssueKey { new: NewKey, done: Done<(KeyRow, String)> },
-    Declare { policies: Vec<budget::Declared>, now_micros: u64, done: Done<usize> },
-    DueEvents { now_micros: u64, limit: usize, done: Done<Vec<events::Pending>> },
-    EventDelivered { id: i64, done: Done<()> },
-    EventFailed { id: i64, attempts: u32, now_micros: u64, done: Done<bool> },
-    EventsPending(Done<u64>),
-    Limits { now_micros: u64, done: Done<Vec<budget::PolicyLimits>> },
-    UpdateKey { id: u64, patch: KeyPatch, done: Done<Option<KeyRow>> },
-    RevokeKey { id: u64, done: Done<bool> },
-    /// Revoke keys whose expiry has passed; how many.
-    ExpireKeys { now_secs: u64, done: Done<usize> },
-    ListKeys(Done<Vec<KeyRow>>),
-    /// Advance the persisted version and build the snapshot at it.
-    NextKeySnapshot(Done<KeySnapshot>),
-    SyncSpend { req: SyncRequest, now_micros: u64, done: Done<Option<budget::Synced>> },
-    PruneSpend { now_micros: u64, done: Done<usize> },
-}
-
-fn storage_thread(mut store: Store, mut ops: mpsc::Receiver<Op>) {
-    while let Some(op) = ops.blocking_recv() {
-        match op {
-            Op::Write { node, records, done } => {
-                let _ = done.send(store.insert_batch(&node, &records));
-            }
-            Op::Export { since, after_id, limit, done } => {
-                let _ = done.send(store.export(since, after_id, limit));
-            }
-            Op::Summary { since, by, done } => {
-                let _ = done.send(store.summary(since, by));
-            }
-            Op::Series { since, bucket_micros, by, done } => {
-                let _ = done.send(store.series(since, bucket_micros, by));
-            }
-            Op::Count(done) => {
-                let _ = done.send(store.count());
-            }
-            Op::IssueKey { new, done } => {
-                let _ = done.send(store.issue_key(&new));
-            }
-            Op::Declare { policies, now_micros, done } => {
-                let _ = done.send(store.declare(&policies, now_micros));
-            }
-            Op::DueEvents { now_micros, limit, done } => {
-                let _ = done.send(store.due_events(now_micros, limit));
-            }
-            Op::EventDelivered { id, done } => {
-                let _ = done.send(store.event_delivered(id));
-            }
-            Op::EventFailed { id, attempts, now_micros, done } => {
-                let _ = done.send(store.event_failed(id, attempts, now_micros));
-            }
-            Op::EventsPending(done) => {
-                let _ = done.send(store.events_pending());
-            }
-            Op::Limits { now_micros, done } => {
-                let _ = done.send(store.limits(now_micros));
-            }
-            Op::UpdateKey { id, patch, done } => {
-                let _ = done.send(store.update_key(id, &patch));
-            }
-            Op::RevokeKey { id, done } => {
-                let _ = done.send(store.revoke_key(id));
-            }
-            Op::ExpireKeys { now_secs, done } => {
-                let _ = done.send(store.expire_keys(now_secs));
-            }
-            Op::ListKeys(done) => {
-                let _ = done.send(store.list_keys());
-            }
-            Op::NextKeySnapshot(done) => {
-                let _ = done.send(store.bump_key_version().and_then(|v| store.key_snapshot(v)));
-            }
-            Op::SyncSpend { req, now_micros, done } => {
-                // Data planes before 0.2.9 send no shape; the spend still counts.
-                let shape = (req.limit > 0).then(|| budget::Shape { limit: req.limit, unit: req.unit.clone(), per: req.per.clone(), fail_open: req.fail_open, subject_limit: req.subject_limit });
-                let _ = done.send(store.sync_spend(&req.policy, &req.subject, &req.window, req.spent_delta, now_micros, shape.as_ref()));
-            }
-            Op::PruneSpend { now_micros, done } => {
-                let _ = done.send(store.prune_spend(now_micros));
-            }
-        }
-    }
-}
-
 /// Shared by the gRPC services and the HTTP API.
 struct Shared {
-    ops: mpsc::Sender<Op>,
+    store: Arc<dyn Store>,
     stats: Stats,
     /// Latest key snapshot; every data plane holds the receiver.
     keys: watch::Sender<Arc<KeySnapshot>>,
-    key_version: AtomicU64,
     admin_token: Option<String>,
     /// Serve the usage reads without the admin token.
     open_reads: bool,
@@ -171,25 +85,45 @@ struct Shared {
     jwks: std::sync::Mutex<Vec<portus_types::proto::portus::ledger::v1::JwksEntry>>,
 }
 
+/// How often a replica checks the stored key version, so a change made on
+/// another replica reaches the data planes this one serves.
+const KEY_REFRESH: Duration = Duration::from_secs(1);
+/// Subjects one budget sync call may carry.
+const MAX_SYNC_SUBJECTS: usize = 4096;
+
 impl Shared {
-    async fn run<T: Send + 'static>(&self, make: impl FnOnce(Done<T>) -> Op) -> Result<T, String> {
-        let (tx, rx) = oneshot::channel();
-        self.ops.send(make(tx)).await.map_err(|_| "storage thread is gone".to_string())?;
-        match rx.await {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err("storage thread dropped the request".to_string()),
-        }
+    fn issuers(&self) -> Vec<portus_types::proto::portus::ledger::v1::JwksEntry> {
+        self.jwks.lock().map(|j| j.clone()).unwrap_or_default()
     }
 
     /// Rebuild and publish the key snapshot after a change. The version is
-    /// persisted by the store, so a restarted ledger never republishes a
-    /// number a data plane has already seen.
-    async fn publish_keys(&self) -> Result<(), String> {
-        let mut snapshot = self.run(Op::NextKeySnapshot).await?;
-        snapshot.issuers = self.jwks.lock().map(|j| j.clone()).unwrap_or_default();
-        self.key_version.store(snapshot.version, Ordering::Relaxed);
+    /// stored, so neither a restarted ledger nor another replica ever
+    /// republishes a number a data plane has already seen with other keys.
+    async fn publish_keys(&self) -> Result<(), StoreError> {
+        let mut snapshot = self.store.next_key_snapshot().await?;
+        snapshot.issuers = self.issuers();
         log::info!("key snapshot v{}: {} live keys, {} OAuth issuers", snapshot.version, snapshot.keys.len(), snapshot.issuers.len());
+        // Two changes racing here: the later version wins whichever lands last.
+        self.keys.send_if_modified(|current| {
+            let newer = snapshot.version > current.version;
+            if newer {
+                *current = Arc::new(snapshot);
+            }
+            newer
+        });
+        Ok(())
+    }
+
+    /// Publish the stored snapshot when its version is not the one this
+    /// replica holds: a change made on another replica, or a restore.
+    async fn refresh_keys(&self) -> Result<(), StoreError> {
+        let version = self.store.key_version().await?;
+        if version == self.keys.borrow().version {
+            return Ok(());
+        }
+        let mut snapshot = self.store.key_snapshot(version).await?;
+        snapshot.issuers = self.issuers();
+        log::info!("key snapshot v{} from the store: {} live keys", snapshot.version, snapshot.keys.len());
         // send_replace, not send: `send` leaves the value untouched when no
         // data plane is connected, and the next one to connect would get a
         // stale snapshot.
@@ -199,6 +133,14 @@ impl Shared {
 }
 
 // ---- gRPC ----
+
+fn status(what: &str, e: &StoreError) -> Status {
+    log::error!("{what} failed: {e}");
+    match e {
+        StoreError::Unavailable(_) => Status::unavailable(format!("{what} failed: the ledger store is unavailable")),
+        _ => Status::internal(format!("{what} failed")),
+    }
+}
 
 struct Ingest(Arc<Shared>);
 
@@ -210,7 +152,7 @@ impl LedgerIngest for Ingest {
         if let Ok(mut m) = self.0.stats.dataplane_dropped.lock() {
             m.insert(batch.node.clone(), batch.dropped_total);
         }
-        match self.0.run(|done| Op::Write { node: batch.node, records: batch.records, done }).await {
+        match self.0.store.insert_batch(batch.node, batch.records).await {
             Ok(written) => {
                 self.0.stats.batches.fetch_add(1, Ordering::Relaxed);
                 self.0.stats.records.fetch_add(written as u64, Ordering::Relaxed);
@@ -218,8 +160,7 @@ impl LedgerIngest for Ingest {
             }
             Err(e) => {
                 self.0.stats.write_errors.fetch_add(1, Ordering::Relaxed);
-                log::error!("storing a batch of {n} records failed: {e}");
-                Err(Status::internal("write failed"))
+                Err(status(&format!("storing a batch of {n} records"), &e))
             }
         }
     }
@@ -229,25 +170,29 @@ struct Spend(Arc<Shared>);
 
 #[tonic::async_trait]
 impl Budget for Spend {
-    async fn sync(&self, request: Request<SyncRequest>) -> Result<tonic::Response<SyncResponse>, Status> {
-        let req = request.into_inner();
-        if req.policy.is_empty() || req.subject.is_empty() {
-            return Err(Status::invalid_argument("policy and subject are required"));
+    async fn sync_all(&self, request: Request<SyncBatch>) -> Result<tonic::Response<SyncBatchResponse>, Status> {
+        let batch = request.into_inner();
+        if batch.subjects.len() > MAX_SYNC_SUBJECTS {
+            return Err(Status::invalid_argument(format!("{} subjects in one sync; at most {MAX_SYNC_SUBJECTS}", batch.subjects.len())));
         }
-        let now = now_micros();
-        let delta = req.spent_delta;
-        match self.0.run(|done| Op::SyncSpend { req, now_micros: now, done }).await {
-            Ok(Some(s)) => {
-                self.0.stats.syncs.fetch_add(1, Ordering::Relaxed);
-                self.0.stats.synced_tokens.fetch_add(delta, Ordering::Relaxed);
-                Ok(tonic::Response::new(SyncResponse { spent_total: s.spent_total, window_end_unix_micros: s.window_end_unix_micros }))
-            }
-            Ok(None) => Err(Status::invalid_argument("unknown budget window")),
-            Err(e) => {
-                log::error!("budget sync failed: {e}");
-                Err(Status::internal("sync failed"))
+        // Entries without a policy or subject keep window 0 and are not stored.
+        let mut totals = vec![SpendTotal::default(); batch.subjects.len()];
+        let (mut index, mut syncs) = (Vec::new(), Vec::new());
+        for (i, s) in batch.subjects.into_iter().enumerate().filter(|(_, s)| !s.policy.is_empty() && !s.subject.is_empty()) {
+            let shape = (s.limit > 0).then_some(budget::Shape { limit: s.limit, unit: s.unit, per: s.per, fail_open: s.fail_open, subject_limit: s.subject_limit });
+            index.push(i);
+            syncs.push(budget::SpendSync { policy: s.policy, subject: s.subject, window: s.window, delta: s.spent_delta, shape });
+        }
+        let delta: u64 = syncs.iter().map(|s| s.delta).sum();
+        let results = self.0.store.sync_spend(syncs, now_micros()).await.map_err(|e| status(&format!("budget sync from {}", batch.node), &e))?;
+        for (i, synced) in index.into_iter().zip(results) {
+            if let Some(s) = synced {
+                totals[i] = SpendTotal { spent_total: s.spent_total, window_end_unix_micros: s.window_end_unix_micros };
             }
         }
+        self.0.stats.syncs.fetch_add(1, Ordering::Relaxed);
+        self.0.stats.synced_tokens.fetch_add(delta, Ordering::Relaxed);
+        Ok(tonic::Response::new(SyncBatchResponse { totals }))
     }
 
     async fn declare(&self, request: Request<PolicyDeclaration>) -> Result<tonic::Response<DeclareAck>, Status> {
@@ -262,12 +207,9 @@ impl Budget for Spend {
                 shape: budget::Shape { limit: p.limit, unit: p.unit, per: p.per, fail_open: p.fail_open, subject_limit: 0 },
             })
             .collect();
-        match self.0.run(|done| Op::Declare { policies, now_micros: now_micros(), done }).await {
+        match self.0.store.declare(policies, now_micros()).await {
             Ok(n) => Ok(tonic::Response::new(DeclareAck { accepted: n as u64 })),
-            Err(e) => {
-                log::error!("policy declaration from {} failed: {e}", req.node);
-                Err(Status::internal("declare failed"))
-            }
+            Err(e) => Err(status(&format!("policy declaration from {}", req.node), &e)),
         }
     }
 }
@@ -285,6 +227,10 @@ impl KeyDistribution for Keys {
     async fn watch_keys(&self, request: Request<KeyWatchRequest>) -> Result<tonic::Response<Self::WatchKeysStream>, Status> {
         let node = request.into_inner().node;
         log::info!("data plane {node} watching API keys");
+        // A data plane takes the first snapshot of a stream as the truth, so
+        // it must be the store's latest, not one this replica has not
+        // refreshed yet.
+        self.0.refresh_keys().await.map_err(|e| status("reading the key snapshot", &e))?;
         // WatchStream yields the current value first, then every change.
         let stream = tokio_stream::wrappers::WatchStream::new(self.0.keys.subscribe()).map(|s| Ok(s.as_ref().clone()));
         Ok(tonic::Response::new(Box::pin(stream)))
@@ -326,19 +272,39 @@ fn admin_ok(shared: &Shared, headers: &HeaderMap) -> Result<(), Box<Response>> {
     if same { Ok(()) } else { Err(Box::new((StatusCode::UNAUTHORIZED, "invalid admin token").into_response())) }
 }
 
-fn storage_error(e: String) -> Response {
+fn storage_error(e: StoreError) -> Response {
     log::error!("storage: {e}");
-    (StatusCode::INTERNAL_SERVER_ERROR, "storage error").into_response()
+    match e {
+        StoreError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "the ledger store is unavailable; retry").into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "storage error").into_response(),
+    }
 }
 
 async fn health() -> &'static str {
     "ok"
 }
 
+/// Ready only while the store answers: a replica that cannot reach it takes
+/// no data plane streams.
+async fn ready(State(shared): State<Arc<Shared>>) -> Response {
+    match shared.store.ping().await {
+        Ok(()) => "ok".into_response(),
+        Err(e) => {
+            log::warn!("not ready: {e}");
+            (StatusCode::SERVICE_UNAVAILABLE, "the ledger store cannot be reached").into_response()
+        }
+    }
+}
+
 async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
-    let stored = shared.run(Op::Count).await.unwrap_or(0);
+    // A failed count shows as 0 here; the failure is logged.
+    let stored = shared.store.count().await.inspect_err(|e| log::warn!("metrics: counting rows: {e}")).unwrap_or(0);
+    let pending = shared.store.events_pending().await.inspect_err(|e| log::warn!("metrics: counting events: {e}")).unwrap_or(0);
     let dropped: u64 = shared.stats.dataplane_dropped.lock().map(|m| m.values().sum()).unwrap_or(0);
-    let live_keys = shared.keys.borrow().keys.len();
+    let (live_keys, key_version) = {
+        let snap = shared.keys.borrow();
+        (snap.keys.len(), snap.version)
+    };
     let body = format!(
         "# TYPE ledger_batches_total counter\nledger_batches_total {}\n\
          # TYPE ledger_records_total counter\nledger_records_total {}\n\
@@ -359,10 +325,10 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
         stored,
         dropped,
         live_keys,
-        shared.key_version.load(Ordering::Relaxed),
+        key_version,
         shared.stats.syncs.load(Ordering::Relaxed),
         shared.stats.synced_tokens.load(Ordering::Relaxed),
-        shared.run(Op::EventsPending).await.unwrap_or(0),
+        pending,
         shared.stats.events_delivered.load(Ordering::Relaxed),
         shared.stats.events_failed.load(Ordering::Relaxed),
         shared.stats.events_dropped.load(Ordering::Relaxed),
@@ -382,7 +348,7 @@ async fn export(State(shared): State<Arc<Shared>>, headers: HeaderMap, Query(p):
     }
     let limit = p.limit.unwrap_or(10_000).clamp(1, 100_000);
     let after_id = p.after_id.map(|a| a.max(0));
-    match shared.run(|done| Op::Export { since: p.since_us, after_id, limit, done }).await {
+    match shared.store.export(p.since_us, after_id, limit).await {
         Ok(rows) => {
             // The cursor for the next page: the last row's id, or the one
             // asked for when there were no newer rows.
@@ -414,7 +380,7 @@ async fn summary(State(shared): State<Arc<Shared>>, headers: HeaderMap, Query(p)
         return (StatusCode::BAD_REQUEST, "by must be key, subject, model, tool, tenant or route").into_response();
     };
     let since = now_micros().saturating_sub(p.hours.unwrap_or(24).clamp(1, 24 * 366) * 3_600_000_000);
-    match shared.run(|done| Op::Summary { since, by, done }).await {
+    match shared.store.summary(since, by).await {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => storage_error(e),
     }
@@ -432,7 +398,7 @@ async fn series(State(shared): State<Arc<Shared>>, headers: HeaderMap, Query(p):
     let hours = p.hours.unwrap_or(24).clamp(1, 24 * 366);
     let bucket_secs = p.bucket_secs.unwrap_or(3600).clamp(60, 7 * 86_400);
     let since = now_micros().saturating_sub(hours * 3_600_000_000);
-    match shared.run(|done| Op::Series { since, bucket_micros: bucket_secs * 1_000_000, by, done }).await {
+    match shared.store.series(since, bucket_secs * 1_000_000, by).await {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => storage_error(e),
     }
@@ -446,11 +412,11 @@ async fn limits(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respon
         return *r;
     }
     let now = now_micros();
-    let policies = match shared.run(|done| Op::Limits { now_micros: now, done }).await {
+    let policies = match shared.store.limits(now).await {
         Ok(p) => p,
         Err(e) => return storage_error(e),
     };
-    let keys = match shared.run(Op::ListKeys).await {
+    let keys = match shared.store.list_keys().await {
         Ok(k) => k,
         Err(e) => return storage_error(e),
     };
@@ -504,15 +470,14 @@ async fn issue_key(State(shared): State<Arc<Shared>>, headers: HeaderMap, Json(m
     if let Err(e) = keys::validate_labels(&new.labels) {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
-    let issued = shared.run(|done| Op::IssueKey { new, done }).await;
-    match issued {
+    match shared.store.issue_key(new).await {
         Ok((row, key)) => {
             if let Err(e) = shared.publish_keys().await {
                 return storage_error(e);
             }
             (StatusCode::CREATED, Json(IssuedKey { row, key })).into_response()
         }
-        Err(e) if e.contains("UNIQUE") => (StatusCode::CONFLICT, "a key with this value already exists").into_response(),
+        Err(StoreError::Conflict(_)) => (StatusCode::CONFLICT, "a key with this value already exists").into_response(),
         Err(e) => storage_error(e),
     }
 }
@@ -521,7 +486,7 @@ async fn list_keys(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Res
     if let Err(r) = admin_ok(&shared, &headers) {
         return *r;
     }
-    match shared.run(Op::ListKeys).await {
+    match shared.store.list_keys().await {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => storage_error(e),
     }
@@ -540,7 +505,7 @@ async fn update_key(State(shared): State<Arc<Shared>>, headers: HeaderMap, Path(
     if let Some(Err(e)) = patch.labels.as_ref().map(keys::validate_labels) {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
-    match shared.run(|done| Op::UpdateKey { id, patch, done }).await {
+    match shared.store.update_key(id, patch).await {
         Ok(Some(row)) => match shared.publish_keys().await {
             Ok(()) => Json(row).into_response(),
             Err(e) => storage_error(e),
@@ -554,7 +519,7 @@ async fn revoke_key(State(shared): State<Arc<Shared>>, headers: HeaderMap, Path(
     if let Err(r) = admin_ok(&shared, &headers) {
         return *r;
     }
-    match shared.run(|done| Op::RevokeKey { id, done }).await {
+    match shared.store.revoke_key(id).await {
         Ok(true) => match shared.publish_keys().await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(e) => storage_error(e),
@@ -567,7 +532,7 @@ async fn revoke_key(State(shared): State<Arc<Shared>>, headers: HeaderMap, Path(
 fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/healthz", get(health))
-        .route("/readyz", get(health))
+        .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
         .route("/export.jsonl", get(export))
         .route("/v1/summary", get(summary))
@@ -588,10 +553,10 @@ async fn deliver_events(shared: Arc<Shared>, url: String, secret: Option<String>
             return;
         }
     };
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tick.tick().await;
-        let due = match shared.run(|done| Op::DueEvents { now_micros: now_micros(), limit: 100, done }).await {
+        let due = match shared.store.due_events(now_micros(), 100).await {
             Ok(d) => d,
             Err(e) => {
                 log::warn!("reading the event outbox: {e}");
@@ -616,13 +581,13 @@ async fn deliver_events(shared: Arc<Shared>, url: String, secret: Option<String>
             match outcome {
                 Ok(()) => {
                     shared.stats.events_delivered.fetch_add(1, Ordering::Relaxed);
-                    if let Err(e) = shared.run(|done| Op::EventDelivered { id, done }).await {
+                    if let Err(e) = shared.store.event_delivered(id).await {
                         log::warn!("event {id} delivered but not cleared: {e}; it will be sent again");
                     }
                 }
                 Err(why) => {
                     shared.stats.events_failed.fetch_add(1, Ordering::Relaxed);
-                    match shared.run(|done| Op::EventFailed { id, attempts, now_micros: now_micros(), done }).await {
+                    match shared.store.event_failed(id, attempts, now_micros()).await {
                         Ok(true) => {
                             shared.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
                             log::error!("event {id} dropped after {} attempts to {url}: {why}", events::MAX_ATTEMPTS);
@@ -630,7 +595,8 @@ async fn deliver_events(shared: Arc<Shared>, url: String, secret: Option<String>
                         Ok(false) => log::warn!("event {id} to {url} failed (attempt {}): {why}", attempts + 1),
                         Err(e) => log::warn!("event {id}: {e}"),
                     }
-                    // The receiver is down: stop this round, keep the order.
+                    // The receiver is down: stop this round. The rest of the
+                    // claimed events go out when their claim runs out.
                     break;
                 }
             }
@@ -655,13 +621,44 @@ fn server_tls() -> Option<tonic::transport::ServerTlsConfig> {
     Some(tls)
 }
 
+/// SQLite at `LEDGER_DB_PATH`, or Postgres when `LEDGER_POSTGRES_URL` is set.
+async fn open_store(events: Option<events::EventConfig>) -> Result<Arc<dyn Store>, Box<dyn std::error::Error>> {
+    if let Some(url) = std::env::var("LEDGER_POSTGRES_URL").ok().filter(|v| !v.is_empty()) {
+        let password = std::env::var("LEDGER_POSTGRES_PASSWORD").ok().filter(|v| !v.is_empty()).ok_or("LEDGER_POSTGRES_PASSWORD is empty: set aiGateway.ledger.storage.postgres.passwordSecret")?;
+        let transport = match (std::env::var("LEDGER_POSTGRES_CA_FILE").ok().filter(|v| !v.is_empty()), env_or("LEDGER_POSTGRES_PLAINTEXT", "false").as_str()) {
+            (Some(path), _) => store::postgres::Transport::Tls { ca_pem: std::fs::read(&path).map_err(|e| format!("reading the Postgres CA file {path}: {e}"))? },
+            (None, "true") => store::postgres::Transport::Plaintext,
+            (None, _) => return Err("LEDGER_POSTGRES_URL is set without LEDGER_POSTGRES_CA_FILE: set aiGateway.ledger.storage.postgres.tls.caSecret, or aiGateway.ledger.storage.postgres.tls.plaintext: true for a test database".into()),
+        };
+        let pg = store::postgres::Postgres::connect(&url, &password, transport, events).await?;
+        log::info!("ledger store in Postgres");
+        return Ok(Arc::new(pg));
+    }
+    let db_path = PathBuf::from(env_or("LEDGER_DB_PATH", "/data/ledger.db"));
+    if let Some(dir) = db_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let sqlite = store::Sqlite::open(&db_path, events)?;
+    log::info!("ledger store at {}", db_path.display());
+    Ok(Arc::new(sqlite))
+}
+
+/// Days from `LEDGER_RETENTION`: `<n>d`, n at least 1.
+fn retention_days(value: &str) -> Result<u64, String> {
+    value
+        .trim()
+        .strip_suffix('d')
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| format!("LEDGER_RETENTION {value:?} is not a number of days like 90d (aiGateway.ledger.retention)"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     // tonic and reqwest both use rustls; one process-wide provider, chosen here.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let db_path = PathBuf::from(env_or("LEDGER_DB_PATH", "/data/ledger.db"));
     let grpc_addr: std::net::SocketAddr = env_or("LEDGER_GRPC_ADDR", "0.0.0.0:9444").parse()?;
     let http_addr = env_or("LEDGER_HTTP_ADDR", "0.0.0.0:8083");
     let admin_token = std::env::var("LEDGER_ADMIN_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
@@ -670,29 +667,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log::warn!("LEDGER_OPEN_READS is set: /export.jsonl and /v1/summary answer without the admin token");
     }
 
-    if let Some(dir) = db_path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    let retention_days = retention_days(&env_or("LEDGER_RETENTION", "90d"))?;
     // Budget and refusal events for a webhook, when one is configured.
     let webhook_url = std::env::var("LEDGER_WEBHOOK_URL").ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
     let webhook_secret = std::env::var("LEDGER_WEBHOOK_SECRET").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let mut store = Store::open(&db_path)?;
+    let mut event_config = None;
     if let Some(url) = &webhook_url {
         let config = events::EventConfig::parse(
             &env_or("LEDGER_WEBHOOK_THRESHOLDS", "80,100"),
             &env_or("LEDGER_WEBHOOK_REFUSALS", "model_not_allowed,tool_not_allowed,budget_exhausted"),
         )?;
         log::info!("budget events to {url}: thresholds {:?}%, refusals {:?}{}", config.thresholds, config.refusals, if webhook_secret.is_some() { ", signed" } else { ", UNSIGNED (set LEDGER_WEBHOOK_SECRET)" });
-        store = store.with_events(config);
+        event_config = Some(config);
     }
-    let initial = store.key_snapshot(store.key_version()?)?;
-    log::info!("ledger store at {} ({} live API keys, key snapshot v{})", db_path.display(), initial.keys.len(), initial.version);
+    let store = open_store(event_config).await?;
+    let initial = store.key_snapshot(store.key_version().await?).await?;
+    log::info!("{} live API keys, key snapshot v{}; usage kept {retention_days} days", initial.keys.len(), initial.version);
 
-    let (ops_tx, ops_rx) = mpsc::channel::<Op>(1024);
-    std::thread::Builder::new().name("ledger-storage".into()).spawn(move || storage_thread(store, ops_rx))?;
     let (keys_tx, _keys_rx) = watch::channel(Arc::new(initial));
-    let initial_version = keys_tx.borrow().version;
-    let shared = Arc::new(Shared { ops: ops_tx, stats: Stats::default(), keys: keys_tx, key_version: AtomicU64::new(initial_version), admin_token, open_reads, jwks: std::sync::Mutex::new(Vec::new()) });
+    let shared = Arc::new(Shared { store, stats: Stats::default(), keys: keys_tx, admin_token, open_reads, jwks: std::sync::Mutex::new(Vec::new()) });
     if shared.admin_token.is_none() {
         log::warn!("LEDGER_ADMIN_TOKEN is not set; the key admin API is disabled");
     }
@@ -731,7 +724,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            match expirer.run(|done| Op::ExpireKeys { now_secs: now_micros() / 1_000_000, done }).await {
+            match expirer.store.expire_keys(now_micros() / 1_000_000).await {
                 Ok(n) if n > 0 => {
                     log::info!("{n} API key(s) expired");
                     if let Err(e) = expirer.publish_keys().await {
@@ -749,20 +742,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Closed budget windows are dead weight; sweep them hourly.
     let sweeper = Arc::clone(&shared);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
         loop {
             tick.tick().await;
-            if let Ok(n) = sweeper.run(|done| Op::PruneSpend { now_micros: now_micros(), done }).await
-                && n > 0
-            {
-                log::info!("pruned {n} closed budget windows");
+            match sweeper.store.prune_spend(now_micros()).await {
+                Ok(n) if n > 0 => log::info!("pruned {n} closed budget windows"),
+                Ok(_) => {}
+                Err(e) => log::warn!("pruning closed budget windows: {e}"),
+            }
+        }
+    });
+    // Usage past the retention goes daily, and once at start.
+    let pruner = Arc::clone(&shared);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(86_400));
+        loop {
+            tick.tick().await;
+            let cutoff = now_micros().saturating_sub(retention_days * 86_400_000_000);
+            match pruner.store.prune_usage(cutoff).await {
+                Ok(n) => log::info!("deleted {n} usage rows older than {retention_days} days"),
+                Err(e) => log::warn!("deleting usage rows older than {retention_days} days: {e}"),
+            }
+        }
+    });
+    // Key changes made on another replica (or restored) reach this one's data planes.
+    let refresher = Arc::clone(&shared);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(KEY_REFRESH);
+        loop {
+            tick.tick().await;
+            if let Err(e) = refresher.refresh_keys().await {
+                log::warn!("refreshing the key snapshot: {e}");
             }
         }
     });
 
     let mut builder = tonic::transport::Server::builder()
-        .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
-        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)));
+        .http2_keepalive_interval(Some(Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(60)));
     match server_tls() {
         Some(tls) => {
             builder = builder.tls_config(tls)?;
@@ -785,19 +802,17 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use portus_types::proto::portus::ledger::v1::SpendSync;
     use tower::ServiceExt;
 
     async fn app() -> (Router, Arc<Shared>) {
-        let store = Store::in_memory().unwrap();
-        let initial = store.key_snapshot(store.key_version().unwrap()).unwrap();
-        let (ops_tx, ops_rx) = mpsc::channel::<Op>(64);
-        std::thread::spawn(move || storage_thread(store, ops_rx));
+        let store: Arc<dyn Store> = Arc::new(store::Sqlite::temp(None).unwrap());
+        let initial = store.key_snapshot(store.key_version().await.unwrap()).await.unwrap();
         let (keys_tx, _rx) = watch::channel(Arc::new(initial));
         let shared = Arc::new(Shared {
-            ops: ops_tx,
+            store,
             stats: Stats::default(),
             keys: keys_tx,
-            key_version: AtomicU64::new(1),
             admin_token: Some("secret-admin".into()),
             open_reads: false,
             jwks: std::sync::Mutex::new(Vec::new()),
@@ -810,7 +825,7 @@ mod tests {
         let (app, shared) = app().await;
         let rows: Vec<portus_types::proto::portus::ledger::v1::UsageRecord> =
             (0..3).map(|i| portus_types::proto::portus::ledger::v1::UsageRecord { ts_unix_micros: 5, dialect: "anthropic".into(), request_id: i, ..Default::default() }).collect();
-        shared.run(|done| Op::Write { node: "pod".into(), records: rows, done }).await.unwrap();
+        shared.store.insert_batch("pod".into(), rows).await.unwrap();
         let page = |after: i64| {
             let app = app.clone();
             async move {
@@ -839,10 +854,10 @@ mod tests {
         assert_eq!(call(&app, "GET", "/metrics", None, None).await.0, StatusCode::OK, "metrics stay open");
         assert_eq!(call(&app, "GET", "/healthz", None, None).await.0, StatusCode::OK);
         // No admin token configured: the reads are closed, not open.
-        let closed = Arc::new(Shared { ops: shared.ops.clone(), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, key_version: AtomicU64::new(1), admin_token: None, open_reads: false, jwks: std::sync::Mutex::new(Vec::new()) });
+        let closed = Arc::new(Shared { store: Arc::clone(&shared.store), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, admin_token: None, open_reads: false, jwks: std::sync::Mutex::new(Vec::new()) });
         assert_eq!(call(&router(closed), "GET", "/v1/summary", None, None).await.0, StatusCode::FORBIDDEN);
         // The explicit opt-out serves them to anyone.
-        let open = Arc::new(Shared { ops: shared.ops.clone(), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, key_version: AtomicU64::new(1), admin_token: None, open_reads: true, jwks: std::sync::Mutex::new(Vec::new()) });
+        let open = Arc::new(Shared { store: Arc::clone(&shared.store), stats: Stats::default(), keys: watch::channel(Arc::new(KeySnapshot::default())).0, admin_token: None, open_reads: true, jwks: std::sync::Mutex::new(Vec::new()) });
         assert_eq!(call(&router(open), "GET", "/export.jsonl", None, None).await.0, StatusCode::OK);
     }
 
@@ -945,8 +960,9 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         // A data plane syncs the big key's spend under a daily policy.
         let spend = Spend(Arc::clone(&shared));
-        let req = SyncRequest { node: "pod".into(), policy: "llm/daily".into(), subject: id.to_string(), window: "DAILY".into(), spent_delta: 1_500, limit: 1_000_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: true, subject_limit: 200_000_000 };
-        assert_eq!(spend.sync(Request::new(req)).await.unwrap().into_inner().spent_total, 1_500);
+        let req = SpendSync { policy: "llm/daily".into(), subject: id.to_string(), window: "DAILY".into(), spent_delta: 1_500, limit: 1_000_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: true, subject_limit: 200_000_000 };
+        let totals = spend.sync_all(Request::new(SyncBatch { node: "pod".into(), subjects: vec![SpendSync { policy: String::new(), ..req.clone() }, req] })).await.unwrap().into_inner().totals;
+        assert_eq!((totals[0].window_end_unix_micros, totals[1].spent_total), (0, 1_500), "a subject without a policy is not counted; the next is");
         let (status, body) = call(&app, "GET", "/v1/limits", Some("Bearer secret-admin"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();

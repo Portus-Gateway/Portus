@@ -98,6 +98,9 @@ metadata:
   labels:
     {{- include "portus-gateway.labels" . | nindent 4 }}
     app.kubernetes.io/component: idp
+  annotations:
+    # Sessions and refresh tokens survive `helm uninstall`; delete the PVC to drop them.
+    helm.sh/resource-policy: keep
 spec:
   accessModes: [ReadWriteOnce]
   {{- with .Values.idp.storage.storageClassName }}

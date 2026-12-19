@@ -158,23 +158,36 @@ pub fn sync_alerting(
         params![policy, subject, end as i64],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let (total, limit, alerted) = (total.max(0) as u64, stored_limit.max(0) as u64, alerted.max(0) as u32);
-    let mut crossed = Vec::new();
-    if limit > 0 && !thresholds.is_empty() {
-        let pct = total.saturating_mul(100) / limit;
-        crossed = thresholds
-            .iter()
-            .filter(|t| **t > alerted && pct >= u64::from(**t))
-            .map(|t| Crossing { threshold_pct: *t, spent: total, limit })
-            .collect();
-        if let Some(top) = crossed.last() {
-            conn.execute(
-                "UPDATE spend SET alerted = ?4 WHERE policy = ?1 AND subject = ?2 AND window_end_unix_micros = ?3",
-                params![policy, subject, end as i64, top.threshold_pct],
-            )?;
-        }
+    let (total, limit) = (total.max(0) as u64, stored_limit.max(0) as u64);
+    let crossed = crossings(total, limit, alerted.max(0) as u32, thresholds);
+    if let Some(top) = crossed.last() {
+        conn.execute(
+            "UPDATE spend SET alerted = ?4 WHERE policy = ?1 AND subject = ?2 AND window_end_unix_micros = ?3",
+            params![policy, subject, end as i64, top.threshold_pct],
+        )?;
     }
     Ok(Some(Synced { spent_total: total, window_end_unix_micros: end, crossed }))
+}
+
+/// The `thresholds` (percent of `limit`, ascending) that `total` has reached
+/// and that are above the highest one already reported (`alerted`).
+pub fn crossings(total: u64, limit: u64, alerted: u32, thresholds: &[u32]) -> Vec<Crossing> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let pct = total.saturating_mul(100) / limit;
+    thresholds.iter().filter(|t| **t > alerted && pct >= u64::from(**t)).map(|t| Crossing { threshold_pct: *t, spent: total, limit }).collect()
+}
+
+/// One subject's spend since its data plane's last sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendSync {
+    pub policy: String,
+    pub subject: String,
+    pub window: String,
+    pub delta: u64,
+    /// The policy as the data plane applies it.
+    pub shape: Option<Shape>,
 }
 
 /// Drop windows that ended before `now_micros`.

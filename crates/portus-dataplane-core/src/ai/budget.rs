@@ -5,11 +5,13 @@
 //! request reserves an estimate (the body's `max_tokens` plus a quarter of
 //! its bytes) with one atomic add, is refused when the estimate does not
 //! fit, and settles to the provider's real count when the response ends.
-//! A background task ships each subject's unsynced spend to the ledger
-//! about once a second, sooner when it grows, and takes back the global
-//! total. Overrun is therefore bounded by one sync interval of spend across
-//! pods, plus the gap between an estimate and reality; nothing is granted,
-//! so nothing is lost at the window end.
+//! A background task ships every subject's unsynced spend to the ledger in
+//! one call about once a second (a cold or fast-spending subject sooner),
+//! and takes back the global totals. Overrun is therefore bounded by one
+//! sync interval of spend across pods, plus the gap between an estimate and
+//! reality; nothing is granted, so nothing is lost at the window end.
+//! Counters of windows that have closed and hold nothing unsynced are
+//! dropped.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use tokio::sync::{mpsc, Notify};
 use super::usage::{Dialect, Tokens};
 use crate::plan::Reply;
 use portus_types::proto::portus::ledger::v1::budget_client::BudgetClient;
-use portus_types::proto::portus::ledger::v1::SyncRequest;
+use portus_types::proto::portus::ledger::v1::{SpendSync, SyncBatch};
 
 /// Fixed, UTC-aligned budget windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +202,12 @@ impl BudgetPolicy {
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 /// Unsynced spend above budget / this share triggers a sync at once.
 const URGENT_SYNC_SHARE: u64 = 100;
+/// Subjects per sync call (the ledger's limit); a pod holding more sends
+/// several calls a tick.
+pub const MAX_SYNC_SUBJECTS: usize = 4096;
+/// Sync requests queued for the sync task. Each is one subject, or every
+/// subject due on a tick.
+const ASK_QUEUE: usize = 4096;
 
 /// One subject's view of its window on this pod.
 pub struct Counter {
@@ -389,22 +397,26 @@ pub(crate) struct SyncAsk {
 /// Every counter on this pod and the channel to the sync task.
 pub struct Budgets {
     counters: DashMap<(Arc<str>, Arc<str>), Arc<Counter>>,
-    asks: mpsc::Sender<SyncAsk>,
+    asks: mpsc::Sender<Vec<SyncAsk>>,
 }
 
 impl Budgets {
     /// Start the sync task against the ledger at `addr`.
     pub fn start(addr: String, node: String) -> Arc<Self> {
-        let (asks, rx) = mpsc::channel(4096);
+        Self::start_with(addr, node, crate::config_receiver::grpc_client_endpoint)
+    }
+
+    fn start_with(addr: String, node: String, endpoint_for: super::ledger::EndpointFor) -> Arc<Self> {
+        let (asks, rx) = mpsc::channel(ASK_QUEUE);
         let budgets = Arc::new(Self { counters: DashMap::new(), asks });
-        tokio::spawn(sync_loop(addr, node, rx));
+        tokio::spawn(sync_loop(addr, node, rx, endpoint_for));
         tokio::spawn(tick_loop(Arc::clone(&budgets)));
         budgets
     }
 
     /// A `Budgets` whose asks are handed back for the test to answer.
     #[cfg(test)]
-    pub(crate) fn detached() -> (Arc<Self>, mpsc::Receiver<SyncAsk>) {
+    pub(crate) fn detached() -> (Arc<Self>, mpsc::Receiver<Vec<SyncAsk>>) {
         let (asks, rx) = mpsc::channel(64);
         (Arc::new(Self { counters: DashMap::new(), asks }), rx)
     }
@@ -464,26 +476,47 @@ impl Budgets {
     }
 
     fn ask(&self, policy_id: &Arc<str>, subject: &Arc<str>, counter: &Arc<Counter>) {
-        if counter.syncing.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let ask = SyncAsk { policy_id: Arc::clone(policy_id), subject: Arc::clone(subject), counter: Arc::clone(counter) };
-        if self.asks.try_send(ask).is_err() {
-            counter.syncing.store(false, Ordering::Relaxed);
+        if let Some(ask) = Self::claim(policy_id, subject, counter) {
+            self.send(vec![ask]);
         }
     }
 
-    /// Queue a sync for every counter with unsynced spend, in-flight
-    /// reservations or a window that ended.
+    /// A sync request for `counter`, unless one is in flight already.
+    fn claim(policy_id: &Arc<str>, subject: &Arc<str>, counter: &Arc<Counter>) -> Option<SyncAsk> {
+        (!counter.syncing.swap(true, Ordering::Relaxed)).then(|| SyncAsk { policy_id: Arc::clone(policy_id), subject: Arc::clone(subject), counter: Arc::clone(counter) })
+    }
+
+    fn send(&self, asks: Vec<SyncAsk>) {
+        if let Err(e) = self.asks.try_send(asks) {
+            // The queue is full: these go with a later tick.
+            for ask in e.into_inner() {
+                ask.counter.syncing.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Queue one sync of every counter with unsynced spend, in-flight
+    /// reservations or a window that ended, and drop the counters of closed
+    /// windows that hold nothing to sync.
     fn sync_all(&self, now_micros: u64) {
+        self.counters.retain(|_, c| {
+            let end = c.window_end.load(Ordering::Relaxed);
+            let closed = end != 0 && end <= now_micros;
+            let idle = c.unsynced_spent.load(Ordering::Relaxed) == 0 && c.reserved.load(Ordering::Relaxed) == 0 && !c.syncing.load(Ordering::Relaxed);
+            !(closed && idle)
+        });
+        let mut due = Vec::new();
         for entry in self.counters.iter() {
             let counter = entry.value();
             let end = counter.window_end.load(Ordering::Relaxed);
             let stale = end != 0 && end <= now_micros;
             if stale || counter.unsynced_spent.load(Ordering::Relaxed) > 0 || counter.reserved.load(Ordering::Relaxed) > 0 {
                 let (policy_id, subject) = entry.key();
-                self.ask(policy_id, subject, counter);
+                due.extend(Self::claim(policy_id, subject, counter));
             }
+        }
+        if !due.is_empty() {
+            self.send(due);
         }
     }
 }
@@ -534,11 +567,27 @@ async fn tick_loop(budgets: Arc<Budgets>) {
     }
 }
 
-async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<SyncAsk>) {
+/// Send every queued sync request in as few calls as the subject limit
+/// allows: what a tick queued, plus any cold or urgent subjects with it.
+async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<Vec<SyncAsk>>, endpoint_for: super::ledger::EndpointFor) {
     let mut client: Option<BudgetClient<tonic::transport::Channel>> = None;
-    while let Some(ask) = asks.recv().await {
+    let mut pending: Vec<SyncAsk> = Vec::new();
+    loop {
+        if pending.is_empty() {
+            match asks.recv().await {
+                Some(first) => pending = first,
+                None => return,
+            }
+        }
+        while pending.len() < MAX_SYNC_SUBJECTS {
+            match asks.try_recv() {
+                Ok(more) => pending.extend(more),
+                Err(_) => break,
+            }
+        }
+        let batch: Vec<SyncAsk> = pending.drain(..pending.len().min(MAX_SYNC_SUBJECTS)).collect();
         if client.is_none() {
-            match crate::config_receiver::grpc_client_endpoint(&addr) {
+            match endpoint_for(&addr) {
                 Ok(endpoint) => match endpoint.connect().await {
                     Ok(channel) => client = Some(BudgetClient::new(channel)),
                     Err(e) => log::warn!("ledger at {addr} unreachable for budget sync: {e}"),
@@ -547,32 +596,47 @@ async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<SyncAsk>
             }
         }
         let Some(c) = client.as_mut() else {
-            ask.counter.sync_failed(0);
+            for ask in &batch {
+                ask.counter.sync_failed(0);
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };
-        let delta = ask.counter.unsynced_spent.swap(0, Ordering::Relaxed);
-        let request = SyncRequest {
-            node: node.clone(),
-            policy: ask.policy_id.to_string(),
-            subject: ask.subject.to_string(),
-            window: ask.counter.window().as_str().to_string(),
-            spent_delta: delta,
-            limit: ask.counter.route_limit.load(Ordering::Relaxed),
-            unit: ask.counter.unit.as_str().to_string(),
-            per: ask.counter.per.as_str().to_string(),
-            fail_open: ask.counter.fail_open,
-            subject_limit: ask.counter.budget.load(Ordering::Relaxed),
-        };
-        match c.sync(request).await {
+        let deltas: Vec<u64> = batch.iter().map(|ask| ask.counter.unsynced_spent.swap(0, Ordering::Relaxed)).collect();
+        let subjects = batch
+            .iter()
+            .zip(&deltas)
+            .map(|(ask, delta)| SpendSync {
+                policy: ask.policy_id.to_string(),
+                subject: ask.subject.to_string(),
+                window: ask.counter.window().as_str().to_string(),
+                spent_delta: *delta,
+                limit: ask.counter.route_limit.load(Ordering::Relaxed),
+                unit: ask.counter.unit.as_str().to_string(),
+                per: ask.counter.per.as_str().to_string(),
+                fail_open: ask.counter.fail_open,
+                subject_limit: ask.counter.budget.load(Ordering::Relaxed),
+            })
+            .collect();
+        match c.sync_all(SyncBatch { node: node.clone(), subjects }).await {
             Ok(resp) => {
-                let s = resp.into_inner();
-                ask.counter.apply_sync(s.spent_total, s.window_end_unix_micros, delta);
+                let totals = resp.into_inner().totals;
+                for (i, (ask, delta)) in batch.iter().zip(deltas).enumerate() {
+                    match totals.get(i).filter(|t| t.window_end_unix_micros > 0) {
+                        Some(t) => ask.counter.apply_sync(t.spent_total, t.window_end_unix_micros, delta),
+                        None => {
+                            log::warn!("the ledger did not take the budget sync for {}/{}", ask.policy_id, ask.subject);
+                            ask.counter.sync_failed(delta);
+                        }
+                    }
+                }
             }
             Err(e) => {
-                log::warn!("budget sync for {}/{} failed: {e}", ask.policy_id, ask.subject);
+                log::warn!("budget sync of {} subjects failed: {e}", batch.len());
                 client = None;
-                ask.counter.sync_failed(delta);
+                for (ask, delta) in batch.iter().zip(deltas) {
+                    ask.counter.sync_failed(delta);
+                }
             }
         }
     }
@@ -754,7 +818,7 @@ mod tests {
         let subject: Arc<str> = Arc::from("key-1");
         assert_eq!(budgets.check(&p, &subject, 100, NOW), Verdict::Unknown);
         assert_eq!(budgets.check(&p, &subject, 100, NOW), Verdict::Unknown, "still cold");
-        let ask = asks.try_recv().unwrap();
+        let ask = asks.try_recv().unwrap().remove(0);
         assert!(asks.try_recv().is_err(), "one sync in flight at a time");
         // The ledger says 9 000 already spent globally this window.
         ask.counter.apply_sync(9_000, Window::Hourly.end_of(NOW), 0);
@@ -784,7 +848,7 @@ mod tests {
         let p = policy(1_000_000);
         let subject: Arc<str> = Arc::from("key-2");
         budgets.check(&p, &subject, 10, NOW);
-        asks.try_recv().unwrap().counter.apply_sync(0, Window::Hourly.end_of(NOW), 0);
+        asks.try_recv().unwrap().remove(0).counter.apply_sync(0, Window::Hourly.end_of(NOW), 0);
         let Verdict::Allow(r) = budgets.check(&p, &subject, 10, NOW) else { panic!() };
         r.settle(Some(&tokens(5_000)));
         let counter = budgets.counter(&p, &subject);
@@ -792,7 +856,7 @@ mod tests {
 
         // The tick finds unsynced spend and queues a sync.
         budgets.sync_all(NOW);
-        let ask = asks.try_recv().unwrap();
+        let ask = asks.try_recv().unwrap().remove(0);
         let delta = ask.counter.unsynced_spent.swap(0, Ordering::Relaxed);
         assert_eq!(delta, 5_000);
         // Meanwhile another pod spent 20 000; the ledger's total includes our delta.
@@ -804,7 +868,7 @@ mod tests {
         let Verdict::Allow(r) = budgets.check(&p, &subject, 10, NOW) else { panic!() };
         r.settle(Some(&tokens(100)));
         budgets.sync_all(NOW);
-        let ask = asks.try_recv().unwrap();
+        let ask = asks.try_recv().unwrap().remove(0);
         let delta = ask.counter.unsynced_spent.swap(0, Ordering::Relaxed);
         ask.counter.sync_failed(delta);
         assert_eq!(counter.unsynced_spent.load(Ordering::Relaxed), 100);
@@ -817,7 +881,7 @@ mod tests {
         let p = policy(10_000);
         let subject: Arc<str> = Arc::from("key-3");
         budgets.check(&p, &subject, 10, NOW);
-        asks.try_recv().unwrap().counter.apply_sync(0, Window::Hourly.end_of(NOW), 0);
+        asks.try_recv().unwrap().remove(0).counter.apply_sync(0, Window::Hourly.end_of(NOW), 0);
         let Verdict::Allow(r) = budgets.check(&p, &subject, 10, NOW) else { panic!() };
         r.settle(Some(&tokens(500))); // 5 % of the budget unsynced: over the 1 % urgency line
         let Verdict::Allow(_r) = budgets.check(&p, &subject, 10, NOW) else { panic!() };
@@ -836,7 +900,7 @@ mod tests {
         let p = policy(10_000);
         let subject: Arc<str> = Arc::from("key-4");
         assert_eq!(budgets.check(&p, &subject, 10, NOW), Verdict::Unknown);
-        let ask = asks.try_recv().unwrap();
+        let ask = asks.try_recv().unwrap().remove(0);
         let counter = budgets.counter(&p, &subject);
         let waiter = Arc::clone(&counter);
         let waited = tokio::spawn(async move {
@@ -848,6 +912,88 @@ mod tests {
         ask.counter.apply_sync(0, Window::Hourly.end_of(NOW), 0);
         assert!(waited.await.unwrap() < Duration::from_secs(1), "woken by the sync, not the timeout");
         assert!(matches!(budgets.check(&p, &subject, 10, NOW), Verdict::Allow(_)));
+    }
+
+    /// A ledger that answers each subject with its own delta as the total,
+    /// and records how many subjects every call carried.
+    #[derive(Clone, Default)]
+    struct FakeLedger {
+        calls: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    #[tonic::async_trait]
+    impl portus_types::proto::portus::ledger::v1::budget_server::Budget for FakeLedger {
+        async fn sync_all(&self, request: tonic::Request<SyncBatch>) -> Result<tonic::Response<portus_types::proto::portus::ledger::v1::SyncBatchResponse>, tonic::Status> {
+            use portus_types::proto::portus::ledger::v1::{SpendTotal, SyncBatchResponse};
+            let batch = request.into_inner();
+            self.calls.lock().unwrap().push(batch.subjects.len());
+            let end = Window::Hourly.end_of(now_micros());
+            let totals = batch.subjects.iter().map(|s| SpendTotal { spent_total: s.spent_delta, window_end_unix_micros: end }).collect();
+            Ok(tonic::Response::new(SyncBatchResponse { totals }))
+        }
+
+        async fn declare(
+            &self,
+            _: tonic::Request<portus_types::proto::portus::ledger::v1::PolicyDeclaration>,
+        ) -> Result<tonic::Response<portus_types::proto::portus::ledger::v1::DeclareAck>, tonic::Status> {
+            Ok(tonic::Response::new(Default::default()))
+        }
+    }
+
+    fn plain_text(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?)
+    }
+
+    #[tokio::test]
+    async fn every_subject_due_on_a_tick_is_synced_in_one_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let ledger = FakeLedger::default();
+        let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(ledger.clone());
+        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+        let budgets = Budgets::start_with(addr, "pod".into(), plain_text);
+        let p = policy(1_000_000);
+        let now = now_micros();
+        let subjects: Vec<Arc<str>> = (0..50).map(|i| Arc::from(format!("key-{i}"))).collect();
+        // No await until every subject has spent: on this one-thread runtime
+        // the tick cannot run halfway through.
+        for s in &subjects {
+            budgets.counter(&p, s).apply_sync(0, Window::Hourly.end_of(now), 0);
+            let Verdict::Allow(r) = budgets.check(&p, s, 10, now) else { panic!("{s} has budget") };
+            r.settle(Some(&tokens(7)));
+        }
+        tokio::time::sleep(SYNC_INTERVAL * 2 + Duration::from_millis(500)).await;
+        assert_eq!(*ledger.calls.lock().unwrap(), vec![50], "one call carrying all 50 subjects, and none once nothing is left to sync");
+        assert!(subjects.iter().all(|s| budgets.counter(&p, s).remaining() == 1_000_000 - 7), "every total was applied");
+    }
+
+    #[test]
+    fn counters_of_closed_windows_are_dropped_once_they_hold_nothing_to_sync() {
+        let (budgets, mut asks) = Budgets::detached();
+        let p = policy(1_000);
+        let (end, later) = (Window::Hourly.end_of(NOW), Window::Hourly.end_of(NOW) + 1);
+        // (subject, window end its figures are for, unsynced, reserved, kept after the tick)
+        let cases: [(&str, u64, u64, u64, bool); 5] = [
+            ("closed-idle", end, 0, 0, false),
+            ("closed-unsynced", end, 5, 0, true),
+            ("closed-reserved", end, 0, 5, true),
+            ("open", Window::Hourly.end_of(later), 0, 0, true),
+            ("never-synced", 0, 0, 0, true),
+        ];
+        for (subject, window_end, unsynced, reserved, _) in cases {
+            let c = budgets.counter(&p, &Arc::from(subject));
+            if window_end > 0 {
+                c.apply_sync(10, window_end, 0);
+            }
+            c.unsynced_spent.store(unsynced, Ordering::Relaxed);
+            c.reserved.store(reserved, Ordering::Relaxed);
+        }
+        budgets.sync_all(later);
+        for (subject, _, _, _, kept) in cases {
+            assert_eq!(budgets.counters.contains_key(&(Arc::clone(&p.id), Arc::from(subject))), kept, "{subject}");
+        }
+        assert_eq!(asks.try_recv().unwrap().len(), 2, "the two closed counters with something to sync go in one request");
+        assert!(asks.try_recv().is_err());
     }
 
     #[test]

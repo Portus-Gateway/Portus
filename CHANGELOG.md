@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- portus-ledger can run as two or more replicas sharing Postgres: `aiGateway.ledger.replicas` and `aiGateway.ledger.storage.postgres` (`url` without a password, `passwordSecret`, and `tls.caSecret` or `tls.plaintext: true`). Keys, budget counters and usage are shared; a budget counter is one Postgres row every replica adds to, so the overrun bound is the same as with one replica (one sync interval of spend across data planes), and threshold events fire once per subject and window. A key change on one replica reaches data planes on the others within about two seconds. The chart refuses more than one replica without Postgres, and with two or more adds a PodDisruptionBudget and a preferred anti-affinity. One replica on SQLite stays the default.
+- Usage rows older than `aiGateway.ledger.retention` (default `90d`) are deleted at start and daily.
+- The ledger's `/readyz` fails while its database cannot be reached.
+
+### Changed
+- The ledger and portus-idp PVCs carry `helm.sh/resource-policy: keep`: `helm uninstall` no longer deletes keys, usage, sessions or refresh tokens, and a reinstall under the same release name picks them up. Delete the PVC to drop the data. Backup and restore: [`docs/deployment.md`](docs/deployment.md#the-ledgers-data).
+- A data plane syncs every budget subject it holds in one call per second, not one call per subject, and drops counters for windows that have closed.
+- Usage summaries, series and exports no longer hold up budget syncs or usage writes: on SQLite they read through a separate read-only connection.
+- The ledger container runs with a read-only root filesystem, no privilege escalation and no capabilities, as portus-idp does.
+
+### Migration
+- Budget sync is a new RPC: 0.9 data planes get `UNIMPLEMENTED` from the new ledger and treat it as the ledger being unreachable (`onLedgerUnavailable`) until they are upgraded too. `helm upgrade` replaces both; the gap is the data plane rollout.
+- Moving from SQLite to Postgres copies nothing: see [`docs/deployment.md`](docs/deployment.md#the-ledgers-data).
+
 ## [0.9.0] - 2026-12-19
 
 ### Security

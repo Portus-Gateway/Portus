@@ -3247,8 +3247,11 @@ dependencies = [
 name = "portus-ledger"
 version = "0.9.0"
 dependencies = [
+ "async-trait",
  "axum",
+ "deadpool-postgres",
  "env_logger",
+ "futures",
  "log",
  "portus-types",
  "rand",
@@ -3260,6 +3263,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tokio",
+ "tokio-postgres-rustls",
  "tokio-stream",
  "tonic",
  "tower",

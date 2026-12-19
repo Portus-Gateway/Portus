@@ -168,6 +168,60 @@ The stream between controller and dataplanes carries the compiled routing config
 | `serviceAccount.create` / `.name` / `.annotations` | `true` / `""` / `{}` | Controller ServiceAccount |
 | `nameOverride` / `fullnameOverride` | `""` | Resource naming |
 
+### The ledger's data
+
+With `aiGateway.enabled`, portus-ledger holds API keys, budget counters and usage rows.
+Usage rows older than `aiGateway.ledger.retention` (default `90d`) are deleted at start
+and daily after that.
+
+**SQLite (default).** One replica on a PVC (`<release>-portus-gateway-ledger`). The PVC,
+like portus-idp's, carries `helm.sh/resource-policy: keep`: `helm uninstall` leaves it,
+and a reinstall under the same release name uses it again. Delete it by hand to drop the
+data. Nothing to do on upgrade.
+
+Back up and restore (the image has no shell, so copy the files through a helper pod).
+Copy the write-ahead log with the database: a stopped ledger can leave recent writes in
+`ledger.db-wal`, and the database file alone misses them.
+
+```bash
+NS=portus; PVC=portus-portus-gateway-ledger   # <release>-portus-gateway-ledger
+helper() {
+  kubectl run ledger-backup -n $NS --image=alpine:3.21 --restart=Never \
+    --overrides='{"spec":{"securityContext":{"runAsUser":1000,"fsGroup":1000},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"'$PVC'"}}],"containers":[{"name":"c","image":"alpine:3.21","command":["sleep","600"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}]}}'
+  kubectl wait -n $NS pod/ledger-backup --for=condition=Ready
+}
+# Back up: stop writes, copy the database and its log, start again.
+kubectl scale deploy -n $NS $PVC --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+helper
+kubectl exec -n $NS ledger-backup -- sh -c 'cd /data && tar -cf - ledger.db*' > ledger-backup.tar
+kubectl delete pod -n $NS ledger-backup
+kubectl scale deploy -n $NS $PVC --replicas=1
+# Restore: the same with the files going the other way.
+kubectl scale deploy -n $NS $PVC --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+helper
+kubectl exec -i -n $NS ledger-backup -- sh -c 'cd /data && rm -f ledger.db* && tar -xf - && rm -f ledger.db-shm' < ledger-backup.tar
+kubectl delete pod -n $NS ledger-backup
+kubectl scale deploy -n $NS $PVC --replicas=1
+```
+
+**Postgres (two or more replicas).** Set `aiGateway.ledger.storage.postgres.url`
+(`postgres://USER@HOST:5432/DATABASE`, no password), `.passwordSecret` (a Secret in the
+release namespace) and either `.tls.caSecret` (the CA that signed the server's
+certificate) or `.tls.plaintext: true` (test databases only), then
+`aiGateway.ledger.replicas: 2`. The ledger creates its tables on start; the replicas
+share keys, budget counters and usage, a PodDisruptionBudget keeps one up and they prefer
+different nodes. The chart refuses more than one replica without Postgres. Back up with
+your database's tools (`pg_dump -Fc`, `pg_restore --clean`, or your operator's backups);
+the ledger's tables are in the user's default schema (`public` unless you changed it), so
+give the ledger a database of its own.
+
+Moving from SQLite to Postgres is not automatic: keys can be issued again, or imported
+with `POST /v1/keys` and `"key"` if you kept the plaintexts. Budget counters restart with
+the next window and usage history stays in the SQLite file (export it first with
+`/export.jsonl`).
+
 ## Building Images
 
 Both images build from `rust:1.98-alpine` with musl into a `FROM scratch` final stage: no shell, no libc, just the binary, running as UID 1000. `deploy/docker/Dockerfile.controller` and `Dockerfile.dataplane` are the release builds; the `.dev` variants build the debug profile for fast iteration. BuildKit cache mounts keep the cargo registry and target directory between builds.

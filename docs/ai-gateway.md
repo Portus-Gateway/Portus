@@ -236,6 +236,16 @@ interval. A pod whose view of a subject is older than that asks the ledger befor
 true total. A fallback's overflow can run over by what one request's estimate missed. Every budgeted response carries `x-portus-tokens-remaining` or
 `x-portus-calls-remaining`.
 
+Each tick a data plane sends every subject it holds in one call to the ledger, and
+drops the counters of windows that have closed once they hold nothing unsynced. With
+`aiGateway.ledger.replicas` above 1 the counters live in Postgres and every replica adds
+to the same row, so the overrun bound is the one above whichever replica a data plane
+reaches; a threshold event fires once per subject and window across replicas. Every
+replica re-reads the key snapshot's version from the database each second, so a key
+issued or revoked on one replica reaches data planes connected to another within about
+two seconds. See [The ledger's data](deployment.md#the-ledgers-data) for Postgres, backup
+and retention.
+
 ## Keys
 
 The ledger issues and imports keys; only SHA-256 hashes are stored and pushed to the
