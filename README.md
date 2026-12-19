@@ -36,64 +36,94 @@ is an adapter: everything Portus decides lives in a stack-independent core, serv
 
 ## Quick Start
 
-Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
+From a fresh cluster (kind, k3d or any other, Kubernetes 1.32+) to an HTTP 200, with `kubectl` and Helm
+3.8+. This installs the Gateway API CRDs, Portus, an echo backend and a Gateway with a route to it:
 
+<!-- quickstart:install -->
 ```bash
-# Gateway API CRDs (experimental channel: GRPCRoute, TLSRoute, TCPRoute, UDPRoute, ListenerSet)
+# 1. Gateway API CRDs, experimental channel (GRPCRoute, TLSRoute, TCPRoute, UDPRoute, ListenerSet)
 kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
-# Portus: controller, GatewayClass `portus-gateway`, policy CRDs, mTLS material for the config stream
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.9.0 \
-  --namespace portus --create-namespace
-```
+# 2. Portus: the controller, the GatewayClass `portus-gateway`, Portus's CRDs and the config stream's mTLS material
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.0 \
+  --namespace portus --create-namespace --wait
 
-Images are published to `ghcr.io/portus-gateway/controller`, `ghcr.io/portus-gateway/dataplane` and
-`ghcr.io/portus-gateway/ledger` for `linux/amd64` and `linux/arm64`; the chart pins the tag matching
-its version.
-
-A Gateway and an HTTPRoute:
-
-```yaml
+# 3. An echo backend, a Gateway listening on 8080 and a route from one to the other
+kubectl apply -f - <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: echo, namespace: default}
+spec:
+  selector: {matchLabels: {app: echo}}
+  template:
+    metadata: {labels: {app: echo}}
+    spec:
+      containers:
+      - name: echo
+        image: traefik/whoami:v1.12.0
+        args: [--port, "8080"]
+        ports: [{containerPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: echo, namespace: default}
+spec:
+  selector: {app: echo}
+  ports: [{port: 8080}]
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
-metadata:
-  name: my-gateway
-  namespace: portus
+metadata: {name: quickstart, namespace: default}
 spec:
   gatewayClassName: portus-gateway
-  listeners:
-  - name: http
-    protocol: HTTP
-    port: 80
+  listeners: [{name: http, protocol: HTTP, port: 8080}]
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
-metadata:
-  name: my-route
-  namespace: portus
+metadata: {name: echo, namespace: default}
 spec:
-  parentRefs:
-  - name: my-gateway
-  hostnames:
-  - "app.example.com"
-  rules:
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /
-    backendRefs:
-    - name: my-service
-      port: 8080
+  parentRefs: [{name: quickstart}]
+  rules: [{backendRefs: [{name: echo, port: 8080}]}]
+EOF
+kubectl rollout status deployment/echo --timeout=3m
+kubectl wait gateway/quickstart --for=condition=Programmed --timeout=3m
 ```
 
-Each Gateway gets its own dataplane Deployment and Service; the Service's address appears in
-`status.addresses`:
+The controller gives the Gateway its own dataplane Deployment and a LoadBalancer Service. While the
+load balancer is pending the Gateway reports the Service's ClusterIP in `status.addresses`, then the load
+balancer's address. With a load balancer (a cloud, k3d on Linux, kind with
+[cloud-provider-kind](https://github.com/kubernetes-sigs/cloud-provider-kind), MetalLB), this waits for
+that address and asks it:
 
+<!-- quickstart:load-balancer -->
 ```bash
-ADDR=$(kubectl get gateway my-gateway -n portus -o jsonpath='{.status.addresses[0].value}')
-curl -H "Host: app.example.com" http://$ADDR/
+CLUSTER_IP=$(kubectl get service -l gateway.networking.k8s.io/gateway-name=quickstart -o jsonpath='{.items[0].spec.clusterIP}')
+for attempt in $(seq 60); do
+  ADDR=$(kubectl get gateway quickstart -o jsonpath='{.status.addresses[0].value}')
+  if [ -n "$ADDR" ] && [ "$ADDR" != "$CLUSTER_IP" ] && curl -sS -i --max-time 5 --fail-with-body http://$ADDR:8080/; then break; fi
+  sleep 3
+done
 ```
+
+k3d's load balancer addresses are on a Docker network that only a Linux host reaches directly: with k3d
+on macOS or Windows, use the port-forward path below. Without a load balancer the Service never gets an
+external address and the Gateway keeps reporting its ClusterIP, so forward a local port instead:
+
+<!-- quickstart:port-forward -->
+```bash
+kubectl port-forward service/$(kubectl get service -l gateway.networking.k8s.io/gateway-name=quickstart \
+  -o jsonpath='{.items[0].metadata.name}') 8080:8080 >/dev/null &
+curl -sS -i --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8080/
+```
+
+Either answers `HTTP/1.1 200 OK` with the echo backend's description of the request. Remove it all with
+`kubectl delete gateway/quickstart httproute/echo service/echo deployment/echo` and `helm uninstall portus -n portus`
+(Portus's CRDs stay; see [`docs/deployment.md`](docs/deployment.md)).
+
+Images are published to `ghcr.io/portus-gateway/controller`, `dataplane`, `ledger` and `idp` for `linux/amd64`
+and `linux/arm64`, signed with cosign and carrying an SBOM; the chart pins the tag matching its version.
+Install output names the next steps; every chart value is in [`docs/helm-values.md`](docs/helm-values.md).
 
 ## Gateway API
 
@@ -133,12 +163,14 @@ them locally. Status reports each policy per Gateway it takes effect on.
 | `HealthCheckPolicy` | Active HTTP health checks on the endpoints |
 | `IPAllowlistPolicy` | Allow and deny CIDRs, with trusted proxies for `X-Forwarded-For` |
 | `RequestBodySizeLimitPolicy` | 413 above `maxBytes`, streamed bodies included |
-| `BasicAuthPolicy`, `ApiKeyAuthPolicy` | HTTP Basic against bcrypt hashes; a header against keys in a Secret |
+| `BasicAuthPolicy`, `APIKeyAuthPolicy` | HTTP Basic against bcrypt hashes; a header against keys in a Secret |
 | `JWTAuthPolicy` | Bearer JWTs verified against an issuer's keys (fetched by the controller); claims to request headers |
 | `ExtAuthPolicy` | Ask an authorization service first (forward-auth: oauth2-proxy, Authelia, Authentik) |
 | `AIUsagePolicy` | Token or call budgets on an AIRoute |
 
-Fields, examples and semantics: [`docs/policies.md`](docs/policies.md). Gateway listener filters (v1.7
+Fields, examples and semantics: [`docs/policies.md`](docs/policies.md). Which authentication to use
+where (route policies, listener filters, AI keys, OAuth, the identity provider):
+[`docs/auth.md`](docs/auth.md). Gateway listener filters (v1.7
 experimental: `ExternalAuth` and a `RequestFilter` that sets a header or verifies a JWT,
 before route matching): [`docs/listener-filters.md`](docs/listener-filters.md).
 
@@ -185,7 +217,11 @@ spec:
 - **Keys.** The ledger issues `portus_sk_…` keys or imports external ones and stores only hashes;
   the data plane checks a key with one hash and one lookup against a pushed snapshot. Keys carry
   `allowed_models` and `allowed_tools`, can expire, and are edited in place (`PATCH`) without a
-  new key or a restart.
+  new key or a restart. Keys are not Kubernetes objects: they are issued and changed through the
+  ledger's REST API (`/v1/keys`, behind an admin token), so key material stays out of etcd and
+  GitOps repositories.
+- **Every route says how it authenticates.** An AIRoute carries `auth` (`apiKeys`, `jwt`, or
+  `none: {}` to serve it open); one without it is not served.
 - **Who is behind a call.** A hub holding one key for many users names the user in
   `x-portus-on-behalf-of` (`auth.onBehalfOf`, believed from listed keys only); the ledger records
   the user, budgets can be per subject, and the header never reaches the provider.
@@ -338,92 +374,93 @@ dropped Pingora.
 ## Architecture
 
 ```
-                    ┌──────────────────────────────────┐
-                    │         Kubernetes API            │
-                    │  Gateway  HTTPRoute  GRPCRoute    │
-                    │  TLSRoute TCPRoute UDPRoute       │
-                    │  AIProvider AIRoute AIUsagePolicy │
-                    └──────────┬───────────────────────┘
-                               │ watch
-                    ┌──────────▼───────────────────────┐        ┌──────────────────┐
-                    │       portus-controller           │        │  portus-ledger   │
-                    │  Reconcilers → ConfigStore        │        │  keys · budgets  │
-                    │       → compile_config()          │        │  usage           │
-                    │       → CompiledConfig (proto)    │        └───────┬──────────┘
-                    └──────────┬───────────────────────┘                │ snapshots, syncs,
-                               │ gRPC stream (mTLS)                     │ usage batches (mTLS)
-              ┌────────────────┼────────────────┐                       │
-              ▼                ▼                 ▼                       │
-     ┌────────────┐   ┌────────────┐   ┌────────────┐                    │
-     │  dataplane  │   │  dataplane  │   │  dataplane  │ ◀─────────────────┘
-     │   (rama)    │   │   (rama)    │   │   (rama)    │
-     └────────────┘   └────────────┘   └────────────┘
+                 ┌───────────────────────────────────────────┐
+                 │               Kubernetes API              │
+                 │ Gateway · HTTPRoute · GRPCRoute · TLSRoute │
+                 │ TCPRoute · UDPRoute · policies · AIRoute   │
+                 │ GatewayParameters · IdentityProvider       │
+                 └─────────────────────┬─────────────────────┘
+                                       │ watch (leader only)
+                 ┌─────────────────────▼─────────────────────┐      ┌──────────────────┐
+                 │ portus-controller (2 replicas, 1 leader)  │      │  portus-ledger   │
+                 │ reconcilers → ConfigStore → compile_config│      │ keys · budgets · │
+                 │ → CompiledConfig (proto), one slice per   │      │ usage            │
+                 │ Gateway; signs each dataplane's cert      │      └────────┬─────────┘
+                 └─────────────────────┬─────────────────────┘               │ key snapshots, budget
+                                       │ gRPC stream, mTLS:                   │ syncs, usage (mTLS,
+                                       │ each dataplane gets only its Gateway │ checked per Gateway)
+              ┌────────────────────────┼────────────────────────┐            │
+              ▼                        ▼                        ▼            │
+     ┌─────────────────┐      ┌─────────────────┐      ┌─────────────────┐   │
+     │ Gateway A       │      │ Gateway B       │      │ Gateway C       │ ◀─┘
+     │ dataplane pods  │      │ dataplane pods  │      │ dataplane pods  │
+     │ (Rama)          │      │ (Rama)          │      │ (Rama)          │
+     └─────────────────┘      └─────────────────┘      └─────────────────┘
 ```
 
 The **controller** watches Gateway API and Portus CRDs via the kube-rs runtime and provisions a
-dataplane Deployment, Service and PodDisruptionBudget per Gateway. Each resource type has a
+dataplane Deployment, Service and PodDisruptionBudget per Gateway (sized by `dataplane.*` or a
+`GatewayParameters`). Two replicas run by default; the one holding the Lease labels its own pod, the
+controller Service selects that label, and the other stands by, Ready. Each resource type has a
 dedicated reconciler that updates a shared `ConfigStore`; reconcilers publish store events to each
 other instead of polling. On any change the store is compiled into a `CompiledConfig` protobuf
 message; each dataplane receives only its own Gateway's slice over gRPC and acknowledges the
 content fingerprint it applied, which drives the Gateway's `Programmed` condition.
+
+**Transport identity.** The chart generates a CA. The controller signs each Gateway's dataplanes a
+client certificate naming that Gateway (`spiffe://portus/ns/<namespace>/gateway/<name>`), renews it
+before expiry, and serves a dataplane only the Gateway its certificate names; the ledger takes usage
+and budgets from a Gateway only for its own namespace and the namespaces of AIRoutes attached to it.
 
 The **dataplane** builds route maps keyed by `listener_port:hostname`, binds every listener port
 and serves traffic on Rama. Failing endpoints are ejected from load
 balancing passively (a connect failure or five consecutive 5xx) and readmitted after a growing
 back-off. Route matching follows Gateway API precedence: exact paths before prefix paths, longest
 prefix first, header, method and query matches as tiebreakers. Config updates swap atomically via
-`ArcSwap`. On SIGTERM a pod reports not ready, keeps accepting for 5 s while the Service drops it,
-then closes its listeners and lets requests and TCP connections in flight finish before it exits.
+`ArcSwap`. A dataplane stays Ready while the controller is away and keeps its last config in a
+memory-backed cache, so a container restart then is not an outage. On SIGTERM a pod reports not
+ready, keeps accepting for 5 s while the Service drops it, then closes its listeners and lets
+requests and TCP connections in flight finish before it exits.
 
 The **ledger** (opt-in with the AI gateway) issues keys, keeps budgets as a shared counter the data
 planes sync every second and stores usage in SQLite. It pushes
 snapshots down and receives usage batches up; it is never on the request path.
 
-The **proto schema** (`proto/portus/v1/`) is the contract between the three: listeners, routes,
-backends, filters, TLS material, AI backends and budgets on the config stream; key snapshots,
-budget syncs and usage records on the ledger stream.
+**portus-idp** (opt-in, `idp.enabled`) is the OpenID provider behind each `IdentityProvider`.
+
+The **proto schema** (`proto/portus/v1/`) is the contract between them: listeners, routes,
+backends, filters, TLS material, JWT keys, AI backends and budgets on the config stream; key
+snapshots, budget syncs and usage records on the ledger stream.
 
 ## Configuration
 
 ### Helm Values
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.9.0 \
-  --namespace portus --create-namespace \
-  --set dataplane.replicasPerGateway=3
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.0 \
+  --namespace portus --create-namespace -f my-values.yaml
 ```
 
-| Key | Default | Description |
-|-----|---------|-------------|
-| `controller.image.repository` / `.tag` | `ghcr.io/portus-gateway/controller` / chart `appVersion` | Controller image |
-| `controller.replicas` | `2` | Leader election via a Lease; extra replicas stand by |
-| `controller.grpcPort` | `50051` | Config stream gRPC port |
-| `controller.logLevel` | `info` | `RUST_LOG` |
-| `controller.gatewayClassName` | `portus-gateway` | GatewayClass this controller accepts |
-| `controller.controllerName` | `github.com/Portus-Gateway/Portus` | `controllerName` on the GatewayClass |
-| `controller.resources` | 100m / 256Mi requests, 512Mi limit | No CPU limit |
-| `dataplane.image.repository` / `.tag` | `ghcr.io/portus-gateway/dataplane` / chart `appVersion` | Dataplane image (the controller provisions the Deployments) |
-| `dataplane.replicasPerGateway` | `2` | Pods per Gateway |
-| `dataplane.resources` | 250m / 256Mi requests, 512Mi limit | No CPU limit |
-| `dataplane.threads` | `""` | Proxy worker threads per pod; empty sizes from the cgroup CPU limit, else the node's CPU count |
-| `dataplane.accessLog` | `false` | One log line per request (`portus_dataplane::access`) |
-| `dataplane.service.type` | `LoadBalancer` | Per-Gateway Service type; use `ClusterIP` on k3d |
-| `dataplane.logLevel` | `info` | `RUST_LOG` |
-| `grpcTls.enabled` | `true` | mTLS on the config stream. The chart generates a CA and controller certificate on first install and keeps them across upgrades; the controller copies the Secret into each Gateway's namespace |
-| `grpcTls.secretName` | `""` | Bring your own Secret (`ca.crt`, `tls.crt`, `tls.key`) instead of the generated one |
-| `aiGateway.enabled` | `false` | Deploy the ledger and enable AI routes (Rama stack). Upgrade with your values in a file (`-f`), not a reuse flag; installs first created before 0.2.6 delete the generated grpc-tls Secret once |
-| `aiGateway.ledger.storage.size` | `1Gi` | PersistentVolumeClaim for the ledger's SQLite file |
-| `aiGateway.ledger.adminTokenSecretName` | `""` | Bring your own admin token Secret (key `token`) for the key API and the usage reads |
-| `aiGateway.ledger.openReads` | `false` | Serve `/export.jsonl`, `/v1/summary`, `/v1/series` and `/v1/limits` without the token |
-| `aiGateway.ledger.webhook.url` | `""` | POST budget-threshold and refusal events here (at least once, HMAC-signed with `webhook.secretName`) |
-| `idp.enabled` | `false` | Deploy portus-idp, the OpenID provider for `IdentityProvider` objects ([`docs/identity-provider.md`](docs/identity-provider.md)) |
-| `idp.storage.size` | `1Gi` | PersistentVolumeClaim for portus-idp's sessions, codes and issued tokens |
+Every value, its default and what it does: [`docs/helm-values.md`](docs/helm-values.md), generated from
+the chart's `values.yaml`.
 
-Full reference: [`docs/deployment.md`](docs/deployment.md). Policies: [`docs/policies.md`](docs/policies.md).
-AI gateway and MCP: [`docs/ai-gateway.md`](docs/ai-gateway.md). What is supported, planned and not
-planned: [`docs/compliance-matrix.md`](docs/compliance-matrix.md). Without Kubernetes (a YAML file,
-hot reload, ACME certificates): [`docs/standalone.md`](docs/standalone.md). What an upgrade may
-change in the `portus-gateway.dev` kinds: [`docs/api-policy.md`](docs/api-policy.md).
+Operations (upgrades, mTLS and CA rotation, sizing, monitoring, troubleshooting):
+[`docs/deployment.md`](docs/deployment.md). Authentication: [`docs/auth.md`](docs/auth.md). Policies:
+[`docs/policies.md`](docs/policies.md). AI gateway and MCP: [`docs/ai-gateway.md`](docs/ai-gateway.md).
+What is supported, planned and not planned: [`docs/compliance-matrix.md`](docs/compliance-matrix.md).
+Without Kubernetes (a YAML file, hot reload, ACME certificates): [`docs/standalone.md`](docs/standalone.md).
+What an upgrade may change in the `portus-gateway.dev` kinds: [`docs/api-policy.md`](docs/api-policy.md).
+
+### Not yet
+
+- gRPC `ext_authz`: ExtAuthPolicy and the listener `ExternalAuth` filter speak HTTP forward-auth only.
+- Listener filters on gRPC listeners and ListenerSet listeners, and `forwardBody`.
+- A load-balancing policy: round robin everywhere, except MCP sessions pinned by key.
+- Retry backoff: `rules[].retry.backoff` is accepted and not applied.
+- Conformance claims for `GatewayStaticAddresses` (implemented; the suite needs a known load balancer
+  address pool) and listener filters (the suite has no tests yet).
+- Collector headers for tracing from the chart (standalone mode reads them from the environment).
+- Service mesh (GAMMA): not planned. Portus is a north-south gateway.
 
 ## Building from Source
 
@@ -432,7 +469,7 @@ Requires Rust 1.98+ and protoc.
 ```bash
 cargo build --workspace --release
 cargo test --workspace -- --test-threads=1 -q
-make build      # controller, dataplane and ledger images
+make build      # controller, dataplane, ledger and idp images
 ```
 
 Local cluster with [mise](https://mise.jdx.dev/) managing k3d, helm, kubectl, go and protoc:
@@ -443,7 +480,17 @@ make build      # images
 make deploy     # Gateway API CRDs, image import, helm install (ClusterIP Services, one pod per Gateway)
 ```
 
-The workspace contains five crates:
+`tests/docs/quickstart.sh` runs the Quick Start above exactly as written, on the cluster in your
+current kubeconfig, and fails unless it ends in a 200. To run it on images you built, give it their
+tag: `PORTUS_DEV_TAG=<tag> tests/docs/quickstart.sh load-balancer` (or `port-forward`) installs the
+chart from `deploy/helm` with `portus-gateway/controller:<tag>` and `portus-gateway/dataplane:<tag>`
+in place of the published chart; import the images into the cluster first.
+`tests/docs/troubleshooting.sh` then runs every command in the troubleshooting section of
+`docs/deployment.md` against that install. `make values-reference` regenerates
+`docs/helm-values.md` after a change to `deploy/helm/values.yaml` (CI fails while they differ), and
+`make compliance-matrix` the conformance section of `docs/compliance-matrix.md` after a conformance run.
+
+The workspace contains six crates:
 
 | Crate | Path | Description |
 |-------|------|-------------|
@@ -451,9 +498,11 @@ The workspace contains five crates:
 | `portus-dataplane-core` | `crates/portus-dataplane-core` | Network-stack-independent data plane: config receiver, route matching, policies, endpoint pools, TLS material, SNI mux, L4/UDP proxies, AI and MCP logic, metrics |
 | `portus-dataplane` | `crates/portus-dataplane` | The data plane binary: the core served on Rama |
 | `portus-ledger` | `crates/portus-ledger` | The AI gateway's companion: keys, budgets, usage store |
-| `portus-types` | `crates/portus-types` | Protobuf-generated types shared by all three |
+| `portus-idp` | `crates/portus-idp` | The OpenID provider behind `IdentityProvider`, `OIDCClient` and `Agent` |
+| `portus-types` | `crates/portus-types` | Protobuf-generated types and code shared by the others: mTLS, JWKS fetching limits, logging, panic handling |
 
-Release builds use `opt-level = 3`, fat LTO, single codegen unit, and `panic = abort`.
+Release builds use `opt-level = 3`, fat LTO and a single codegen unit, and unwind on panic: a panic while
+compiling keeps the last config, and one while serving a request answers 500 and the data plane keeps serving.
 
 ### Running Conformance Tests
 

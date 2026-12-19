@@ -22,6 +22,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # docs/helm-values.md is generated from deploy/helm/values.yaml's comments.
+      - name: Helm values reference is current
+        run: make values-reference-check
       # The toolchain the images build with (deploy/docker: rust:1.98-alpine).
       - name: Rust toolchain
         run: |

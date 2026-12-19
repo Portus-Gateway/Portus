@@ -21,20 +21,25 @@ kubectl apply --server-side --force-conflicts \
 
 ### Helm chart
 
-The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/portus-gateway/controller`, `ghcr.io/portus-gateway/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
+The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/portus-gateway/controller`, `dataplane`, `ledger` and `idp`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.9.0 \
-  --namespace portus --create-namespace
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.0 \
+  --namespace portus --create-namespace --wait
 ```
+
+The install prints next steps (`templates/NOTES.txt`). The README's Quick Start goes from here to a 200 with an echo backend.
 
 The chart creates:
 
-- the controller **Deployment** (leader-elected singleton, `strategy: Recreate`) and its ClusterIP **Service** for the gRPC config stream;
+- the controller **Deployment** (`controller.replicas`, two by default: one leader serves, the others stand by; `strategy: Recreate`), its **PodDisruptionBudget** when there are two or more, and its ClusterIP **Service** (the gRPC config stream and `metrics`), which selects only the leader;
 - the **GatewayClass** `controller.gatewayClassName` (default `portus-gateway`);
-- the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease;
+- the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease and its leader label;
 - the mTLS **Secret** for the config stream (see below);
-- Portus's own **CRDs** (`portus-gateway.dev`): the policies (TrafficPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, ExtAuthPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy), the AI gateway's AIProvider, AIRoute and AIUsagePolicy, RequestFilter, and the identity provider's IdentityProvider, OIDCClient and Agent. They are chart templates, so `helm upgrade` upgrades them, and they carry `helm.sh/resource-policy: keep`, so `helm uninstall` leaves them (deleting a CRD deletes every object of its kind). `crds.install: false` leaves them to you. See [Upgrading](#upgrading).
+- a post-upgrade **Job** (`migrate-storage`) that rewrites stored Portus objects at `v1beta1` (see [`api-policy.md`](api-policy.md));
+- with `aiGateway.enabled`, the **ledger** (Deployment, Service, PersistentVolumeClaim, admin token Secret); with `idp.enabled`, **portus-idp**;
+- with `monitoring.*.enabled`, ServiceMonitors, a PodMonitor and a PrometheusRule (see [Prometheus Operator](#prometheus-operator));
+- Portus's own **CRDs** (`portus-gateway.dev`): the policies (TrafficPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, ExtAuthPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy), GatewayParameters, the AI gateway's AIProvider, AIRoute and AIUsagePolicy, RequestFilter, and the identity provider's IdentityProvider, OIDCClient and Agent. They are chart templates, so `helm upgrade` upgrades them, and they carry `helm.sh/resource-policy: keep`, so `helm uninstall` leaves them (deleting a CRD deletes every object of its kind). `crds.install: false` leaves them to you. See [Upgrading](#upgrading).
 
 Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Generated objects are named `portus-<gateway>-<uid prefix>`, labelled `gateway.portus.dev/name` / `gateway.portus.dev/namespace` and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. A Gateway's dataplane pods carry `gateway.portus.dev/name: <gateway name>` and `gateway.portus.dev/namespace: <gateway namespace>`. These two labels are stable, so a Service or NetworkPolicy of your own can select a Gateway's pods by them (`deploy/examples/idp-sso/gateway.yaml` does). A name longer than 63 characters keeps its first 54 characters plus `-` and 8 hex characters of its SHA-256. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
@@ -209,51 +214,22 @@ spec:
 
 ### Helm values reference
 
-| Value | Default | Description |
-|-------|---------|-------------|
-| `controller.image.repository` | `ghcr.io/portus-gateway/controller` | Controller image |
-| `controller.image.tag` | `""` (the chart's `appVersion`) | Image tag |
-| `controller.image.pullPolicy` | `IfNotPresent` | Image pull policy |
-| `controller.replicas` | `2` | Only the leader reconciles and carries the `portus-gateway.dev/controller-leader` label the controller Service selects; the others stand by, Ready, and take over within the 15 s Lease. Two or more get a preferred anti-affinity on `kubernetes.io/hostname` and a PodDisruptionBudget (`minAvailable: 1`). `strategy: Recreate` |
-| `controller.resources` | 100m / 256Mi requests, 512Mi memory limit | No CPU limit |
-| `controller.grpcPort` | `50051` | Port the controller exposes for the config stream |
-| `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `portus_controller=debug`) |
-| `controller.gatewayClassName` | `portus-gateway` | GatewayClass the chart creates and the controller accepts |
-| `controller.controllerName` | `github.com/Portus-Gateway/Portus` | `controllerName` on the GatewayClass |
-| `controller.securityContext` / `.containerSecurityContext` | non-root UID 1000, read-only root, no capabilities | Pod and container security contexts |
-| `dataplane.image.repository` | `ghcr.io/portus-gateway/dataplane` | Dataplane image the controller provisions |
-| `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
-| `dataplane.image.pullPolicy` | `IfNotPresent` | Image pull policy |
-| `dataplane.replicasPerGateway` | `2` | Pods per Gateway; the PDB keeps one available. A GatewayParameters overrides this, `dataplane.resources` and `dataplane.service.type` per Gateway, and adds to `dataplane.service.annotations` ([Sizing](#sizing-and-exposing-each-gateway)) |
-| `dataplane.drainDelaySeconds` | `5` | Seconds a pod keeps accepting after SIGTERM while reporting unready, so load balancers stop sending to it first. Raise it for load balancers slow to deregister a target. The pod's `terminationGracePeriodSeconds` is this plus 30. A value that is not a whole number from 0 to 300 fails the install |
-| `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit. The config cache (a memory-backed emptyDir of up to 20 MiB) counts against the memory limit |
-| `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
-| `dataplane.logLevel` | `info` | `RUST_LOG` |
-| `dataplane.accessLog` | `false` | One line per request on the `portus_dataplane::access` target (`PORTUS_ACCESS_LOG`) |
-| `dataplane.tracing.endpoint` | `""` | OTLP/gRPC collector for request spans (`http://` or `https://`); empty turns tracing off. See [Tracing](#tracing) |
-| `dataplane.tracing.sampler` / `.samplerArg` | `""` / `""` | `OTEL_TRACES_SAMPLER` and its ratio; empty is `parentbased_always_on` |
-| `dataplane.controllerUrl` | `""` | `host:port` the dataplanes dial; empty means the controller Service (`<release>-portus-gateway-controller.<namespace>:<grpcPort>`) |
-| `dataplane.service.type` | `LoadBalancer` | Type of every per-Gateway Service; `ClusterIP` on k3d and for in-cluster clients |
-| `dataplane.service.annotations` | `{}` | Annotations on every per-Gateway Service |
-| `grpcTls.secretName` | `""` | Your own Secret (`ca.crt`, `ca.key`, `tls.crt`, `tls.key`); empty generates one |
-| `crds.install` | `true` | Install and upgrade Portus's CRDs with the chart (kept on uninstall); `false` leaves them to you |
-| `serviceAccount.create` / `.name` / `.annotations` | `true` / `""` / `{}` | Controller ServiceAccount |
-| `nameOverride` / `fullnameOverride` | `""` | Resource naming |
+Every value, its default and what it does: [`helm-values.md`](helm-values.md), generated from the comments in `deploy/helm/values.yaml` (`make values-reference`; CI fails while the two differ).
 
 ## Building Images
 
-Both images build from `rust:1.98-alpine` with musl into a `FROM scratch` final stage: no shell, no libc, just the binary, running as UID 1000. `deploy/docker/Dockerfile.controller` and `Dockerfile.dataplane` are the release builds; the `.dev` variants build the debug profile for fast iteration. BuildKit cache mounts keep the cargo registry and target directory between builds.
+Each image builds from `rust:1.98-alpine` with musl. `deploy/docker/Dockerfile.{controller,dataplane,ledger,idp}` are the release builds (a `FROM scratch` final stage: no shell, no libc, the binary running as UID 1000); the `.dev` variants build the debug profile on Alpine for fast iteration. BuildKit cache mounts keep the cargo registry and target directory between builds, one target cache per checkout, so every build needs `--build-arg WORKTREE="$PWD"`.
 
 ```bash
-make build                # both release images, tagged portus-gateway/{controller,dataplane}:dev
-docker buildx build --platform linux/amd64 -t my-registry/portus-controller:x -f deploy/docker/Dockerfile.controller .
+make build                # all four release images, tagged portus-gateway/{controller,dataplane,ledger,idp}:dev
+docker buildx build --platform linux/amd64 --build-arg WORKTREE="$PWD" -t my-registry/portus-controller:x -f deploy/docker/Dockerfile.controller .
 ```
 
-Cross-architecture builds go through QEMU and are slow (the release workflow avoids this by building each architecture on a native runner). To run your own images, override `controller.image.*` and `dataplane.image.*`.
+Cross-architecture builds go through QEMU and are slow (the release workflow avoids this by building each architecture on a native runner). To run your own images, override `controller.image.*`, `dataplane.image.*`, `aiGateway.ledger.image.*` and `idp.image.*`.
 
 ### Releasing
 
-Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: native `linux/amd64` and `linux/arm64` image builds pushed by digest and joined into one manifest list (`X.Y.Z` and `latest`), the chart pushed to `oci://ghcr.io/portus-gateway/charts/portus-gateway`, and a GitHub release with the install commands. The workflow refuses a tag whose version differs from the chart's `version` and `appVersion` in `deploy/helm/Chart.yaml`.
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: the CI tests and clippy first, then native `linux/amd64` and `linux/arm64` image builds pushed by digest and joined into one manifest list (`X.Y.Z` and `latest`), signed with cosign and carrying an SBOM and provenance, the chart pushed to `oci://ghcr.io/portus-gateway/charts/portus-gateway`, and a GitHub release with the install commands. The workflow refuses a tag whose version differs from the chart's `version` and `appVersion` in `deploy/helm/Chart.yaml`.
 
 ## k3d Local Development
 
@@ -297,8 +273,8 @@ If you want unique tags to force image pulls (useful when debugging caching issu
 
 ```bash
 TAG="dev-$(date +%s)"
-docker build -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller .
-docker build -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane .
+docker build --build-arg WORKTREE="$PWD" -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller .
+docker build --build-arg WORKTREE="$PWD" -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane .
 k3d image import portus-gateway/controller:$TAG portus-gateway/dataplane:$TAG -c portus-local
 helm upgrade --install portus deploy/helm --namespace portus \
   --set controller.image.repository=portus-gateway/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
@@ -464,79 +440,119 @@ Standalone and hand-run pods read the same standard variables: `OTEL_EXPORTER_OT
 
 ## Troubleshooting
 
-### Compilation Loop Stalled
-
-**Symptom**: `config_last_update_timestamp` stops advancing. Routes created or modified in Kubernetes don't take effect.
-
-**What to check**: Look at the controller logs for `PANIC` or `BUG` messages. The compilation loop runs on a dedicated thread with its own tokio runtime. If it panics, the controller logs `BUG: compilation_loop exited -- no more configs will be sent to data planes`. The controller process stays alive (reconcilers still run), but no new compiled config is produced.
+Every command below runs as is against a default install (release `portus` in namespace `portus`) with the README's Quick Start Gateway; `tests/docs/troubleshooting.sh` runs them all. Set these to your own release namespace and Gateway first:
 
 ```bash
-kubectl logs -n portus deploy/portus-controller | grep -E 'PANIC|BUG|compilation_loop'
+NS=portus          # the chart's namespace
+GW_NS=default      # your Gateway's namespace
+GW=quickstart      # your Gateway's name
 ```
 
-If you see the BUG message, the controller needs a restart. File a bug with the preceding panic backtrace.
+The commands read the chart's default JSON logs (`logFormat: json`) with `jq`; lines that are not JSON are skipped.
 
-### gRPC Stream Disconnects
+### Start here: the Gateway's conditions
 
-**Symptom**: `grpc_stream_connected` flapping between 0 and 1, or stuck at 0. Dataplane logs show stream errors.
-
-**What to check**: The dataplane reconnects automatically with backoff, so brief disconnects during controller restarts are normal. Persistent disconnects usually mean the controller Service is unreachable or the controller pod is crash-looping.
+Most problems show on the Gateway, its listeners or a route before anywhere else:
 
 ```bash
-kubectl logs -n portus -l app.kubernetes.io/component=dataplane --tail=50 | grep -i stream
-kubectl get pods -n portus -l app.kubernetes.io/component=controller
+kubectl get gateway -n $GW_NS $GW -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+kubectl get gateway -n $GW_NS $GW -o jsonpath='{range .status.listeners[*]}{.name}: {range .conditions[*]}{.type}={.status} {.reason} {end}{"\n"}{end}'
+kubectl get httproutes -n $GW_NS -o jsonpath='{range .items[*]}{.metadata.name}: {range .status.parents[*].conditions[*]}{.type}={.status} {.reason} {end}{"\n"}{end}'
 ```
 
-The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adaptive flow control. If you're seeing disconnects across a service mesh or network policy boundary, make sure the controller's gRPC port (`controller.grpcPort`, default 50051) is allowed over TCP between dataplane and controller pods.
+| Condition | Meaning |
+|---|---|
+| Gateway `Accepted: False`, `InvalidParameters` | Its or its class's `parametersRef` does not resolve; the message says why ([Sizing](#sizing-and-exposing-each-gateway)). It keeps serving with its last settings. |
+| Gateway `Programmed: False` | Its dataplanes are not running its current config yet, or a write of its Deployment, Service, PodDisruptionBudget or HPA failed (`Invalid`, with the API server's message), or its static address is not usable (`AddressNotUsable`, `AddressNotAssigned`). |
+| Listener `Accepted: False`, `PortUnavailable` | The port is 8081 or 9090, which every dataplane keeps for health and metrics ([Reserved ports](#reserved-ports)). |
+| Route `Accepted: False`, `NotAllowedByListeners` or `NoMatchingListenerHostname` | The route's namespace, kind or hostnames are not what a listener allows. |
+| Route `ResolvedRefs: False`, `RefNotPermitted` or `BackendNotFound` | A cross-namespace backend without a ReferenceGrant, or a Service that does not exist. |
 
-### TLS Certificate Not Loading
+### Which controller replica leads
 
-**Symptom**: HTTPS requests fail with TLS errors. The dataplane starts with a self-signed bootstrap cert instead of the real one.
-
-**What to check**: Look for `tls_updated` in the dataplane's applied config logs. When the controller pushes a config that includes TLS certificate data, the dataplane logs whether it applied the cert successfully.
+The controller runs `controller.replicas` pods (two by default). Only the leader reconciles and serves the config stream; it carries `portus-gateway.dev/controller-leader=true`, which the controller Service selects:
 
 ```bash
-kubectl logs -n portus -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls
+kubectl get pods -n $NS -l app.kubernetes.io/component=controller -L portus-gateway.dev/controller-leader
+kubectl get endpointslices -n $NS -l app.kubernetes.io/component=controller
 ```
 
-Common causes:
-- The TLS Secret referenced by the Gateway listener doesn't exist or is in a different namespace without a ReferenceGrant.
-- The Secret data is malformed (not valid PEM, or the cert and key don't match).
-- The controller doesn't have permission to read Secrets (check the ClusterRole).
+No pod marked `true` for longer than the 15 s Lease means no leader: read both pods' logs (below). The endpoint slice should list the leader's address only.
 
-### Routes Not Compiling
+### Compile loop and controller errors
 
-**Symptom**: HTTPRoutes or GRPCRoutes exist in Kubernetes but traffic returns 404 or doesn't route as expected.
+**Symptom**: route, endpoint or certificate changes do not reach the dataplanes; `config_last_update_timestamp` stops advancing.
 
-**What to check**: The controller logs the compiled config summary each time it recompiles. Look for the route count:
+The leader logs one line per compile (`compiled config v<N>: <routes> routes, ...`). A panic while compiling is caught: the controller logs `PANIC in compile_config`, counts it in `portus_controller_compile_panics_total` and keeps the last good config, so the next change retries. `/healthz` fails, and the kubelet restarts the pod, when a compile cycle has run for 60 s.
 
 ```bash
-kubectl logs -n portus deploy/portus-controller | grep -i 'compiled'
+kubectl logs -n $NS -l app.kubernetes.io/component=controller,portus-gateway.dev/controller-leader=true --tail=500 \
+  | jq -Rr 'fromjson? | select(.level == "ERROR" or .level == "WARN" or (.message | test("compiled config|PANIC"))) | "\(.timestamp) \(.level) \(.message)"'
+kubectl get --raw "/api/v1/namespaces/$NS/services/portus-portus-gateway-controller:metrics/proxy/metrics" \
+  | awk '/^portus_(controller_compile_panics_total|dataplanes_behind|cert_expiry_timestamp_seconds)/'
 ```
 
-If the route count is 0 or lower than expected:
-- Check that the route's `parentRefs` reference a Gateway with the correct `gatewayClassName` (`portus-gateway` by default).
-- Check that the Gateway's listeners match the route's hostnames and ports.
-- Check the route's status conditions for `Accepted` and `ResolvedRefs`.
-- If using cross-namespace references, ensure a ReferenceGrant exists in the target namespace.
+The Service name is `<release>-portus-gateway-controller`. A non-zero `portus_dataplanes_behind` for minutes means dataplanes are not running their Gateway's current config: they are still catching up, or they refused it (below). A warning naming a kind every 30 s means that kind has not listed; after 5 minutes the leader fails `/healthz` (see [Controller probes and metrics](#controller-probes-and-metrics)).
 
-Deletions are evicted from the ConfigStore as the watch reports them; a pruning task (every 120 seconds) is the safety net. If you see routes disappearing, check whether the underlying Kubernetes resources actually exist:
+### Dataplane not getting its config
+
+**Symptom**: `grpc_stream_connected` is 0 or flapping; dataplane logs show `config stream error` or `refused this data plane`.
+
+A dataplane keeps serving its last config, Ready, while its stream is down, so this shows in metrics and logs, not in traffic. It reconnects on its own (backoff capped at 2 s).
 
 ```bash
-kubectl get httproutes -A
-kubectl get gateways -A
+kubectl get pods -n $GW_NS -l gateway.portus.dev/name=$GW -o wide
+kubectl logs -n $GW_NS -l gateway.portus.dev/name=$GW --tail=500 \
+  | jq -Rr 'fromjson? | select(.message | test("config stream|refused|validation|applying config")) | "\(.timestamp) \(.level) \(.message)"'
+POD=$(kubectl get pods -n $GW_NS -l gateway.portus.dev/name=$GW -o jsonpath='{.items[0].metadata.name}')
+kubectl get --raw "/api/v1/namespaces/$GW_NS/pods/$POD:9090/proxy/metrics" \
+  | awk '/^(grpc_stream_connected|config_last_update_timestamp|proxy_watcher_errors_total|portus_cert_expiry_timestamp_seconds)/'
 ```
 
-### Dataplane Exits on Startup
+- `refused this data plane` (`PermissionDenied` or `Unauthenticated`): the certificate does not name this Gateway or is not from the chart CA. The controller re-issues it into the Gateway's namespace; with your own `grpcTls.secretName`, check it has `ca.key` ([mTLS](#mtls-on-the-config-stream)).
+- `proxy_watcher_errors_total{watcher="config_validation"}` growing: the dataplane refused a config (failed validation, or another schema major) and kept the last good one; the controller logs `refused config fingerprint`.
+- Persistent `config stream error`: the controller Service has no endpoint (no leader, above), or a NetworkPolicy blocks the controller's gRPC port (`controller.grpcPort`, default 50051) between the Gateway's namespace and `$NS`. Many dataplanes behind one SNAT address can hit `grpcTls.maxHandshakesPerAddress`.
 
-**Symptom**: Dataplane pod is in CrashLoopBackOff. Logs show `timed out waiting for first config after 60s`.
+### Dataplane exits on startup
 
-**Cause**: The dataplane waits 60 seconds for the first config from the controller on startup. If the controller is not reachable, the dataplane exits.
+**Symptom**: a dataplane pod in CrashLoopBackOff whose log ends in `timed out waiting for first config after 60s`.
 
-**What to check**:
-- Is the controller pod running? `kubectl get pods -n portus`
-- Can the dataplane resolve the controller Service? The default address is `<release>-portus-gateway-controller.<namespace>:<controller.grpcPort>` (port 50051 unless set).
-- Is there a NetworkPolicy blocking the controller's gRPC port (`controller.grpcPort`, default 50051) between the components?
+A new pod has no cached config and waits 60 s for the controller. Check the leader and its Service endpoint (above), and that the dataplane's client certificate Secret exists in the Gateway's namespace:
+
+```bash
+kubectl get deployments,secrets -n $GW_NS -l gateway.portus.dev/name=$GW
+```
+
+The dataplane dials `dataplane.controllerUrl`, or `<release>-portus-gateway-controller.<namespace>:<controller.grpcPort>` when that is empty.
+
+### A route answers 401 or 500 to every request
+
+An auth policy that does not resolve keeps its route closed rather than open: a BasicAuthPolicy or APIKeyAuthPolicy whose Secret is missing or not granted answers 401, an invalid JWTAuthPolicy 401, an ExtAuthPolicy that is invalid or whose Service is not granted 500. List the ones not in effect:
+
+```bash
+kubectl get basicauthpolicies,apikeyauthpolicies,jwtauthpolicies,extauthpolicies -A -o json \
+  | jq -r '.items[] | . as $p | .status.ancestors[]?.conditions[]? | select(.status == "False") | "\($p.kind) \($p.metadata.namespace)/\($p.metadata.name): \(.type) \(.reason) \(.message)"'
+```
+
+A JWT route also refuses every token while its issuer's keys cannot be fetched (`ResolvedRefs: False`, `JWKSUnavailable`); the controller's log has the URL and the error. An AIRoute without `auth` is not served at all (`Accepted: False`, `AuthRequired`).
+
+### TLS certificate not loading
+
+**Symptom**: HTTPS requests fail with TLS errors, or get a self-signed certificate.
+
+The listener's `ResolvedRefs` (above) says whether its certificate Secret resolved: missing, malformed (not PEM, or the key does not match), or in another namespace without a ReferenceGrant. The dataplane's `proxy_tls_cert_expiry_seconds` is the served certificate's expiry:
+
+```bash
+kubectl get --raw "/api/v1/namespaces/$GW_NS/pods/$POD:9090/proxy/metrics" | awk '/^proxy_tls_cert_expiry_seconds/'
+```
+
+### Routes missing from the compiled config
+
+If a route is `Accepted` but its traffic gets 404, check the Gateway and route objects exist and the route's hostnames and `parentRefs` (with `sectionName` or `port`) match a listener. Deletions are evicted from the controller's store as the watch reports them; a prune every 120 s is the safety net.
+
+```bash
+kubectl get gateways,httproutes,grpcroutes -A
+```
 
 ## Running Conformance Tests
 
