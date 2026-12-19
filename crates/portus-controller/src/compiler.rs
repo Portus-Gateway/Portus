@@ -2369,39 +2369,58 @@ fn compile_http_rule(
 
 /// Compute an order-independent fingerprint for a CompiledConfig.
 /// Uses wrapping-add of per-element proto-encoded hashes so DashMap iteration
-/// order doesn't matter. This replaces the clone+sort+compare pattern —
-/// zero clones, O(n) hashing during compilation.
+/// order doesn't matter. Each hash is seeded by its field's proto number, so the
+/// same element in two fields of one type (a TCP and a UDP route) differs.
+/// The destructuring lists every field: one added to the proto without being
+/// fingerprinted here fails to compile, and a missed field is a config change
+/// the data planes never receive.
 pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
     use prost::Message;
     use std::hash::{Hash, Hasher};
     use std::collections::hash_map::DefaultHasher;
 
-    fn hash_bytes(bytes: &[u8]) -> u64 {
+    fn hash_bytes(field: u32, bytes: &[u8]) -> u64 {
         let mut h = DefaultHasher::new();
+        field.hash(&mut h);
         bytes.hash(&mut h);
         h.finish()
     }
 
-    fn hash_msg<M: Message>(msg: &M) -> u64 {
-        hash_bytes(&msg.encode_to_vec())
+    fn sum<M: Message>(field: u32, items: &[M]) -> u64 {
+        items.iter().fold(0u64, |fp, m| fp.wrapping_add(hash_bytes(field, &m.encode_to_vec())))
     }
 
+    let CompiledConfig {
+        schema_version,
+        version: _,
+        fingerprint: _,
+        routes,
+        backends,
+        listeners,
+        tls_passthrough_routes,
+        tcp_proxy_routes,
+        udp_proxy_routes,
+        tls_passthrough_listener_hostnames,
+        gateway_backend_tls,
+        mcp_federations,
+        issuer_keys,
+    } = config;
     // Order-independent: wrapping add of individual hashes.
-    // Same set of elements in any order → same fingerprint.
-    let mut fp: u64 = 0;
-    for r in &config.routes { fp = fp.wrapping_add(hash_msg(r)); }
-    for b in &config.backends { fp = fp.wrapping_add(hash_msg(b)); }
-    for l in &config.listeners { fp = fp.wrapping_add(hash_msg(l)); }
-    for t in &config.tls_passthrough_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for t in &config.tcp_proxy_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for t in &config.udp_proxy_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for h in &config.tls_passthrough_listener_hostnames {
-        fp = fp.wrapping_add(hash_bytes(h.as_bytes()));
-    }
-    for g in &config.gateway_backend_tls { fp = fp.wrapping_add(hash_msg(g)); }
-    for f in &config.mcp_federations { fp = fp.wrapping_add(hash_msg(f)); }
-    for k in &config.issuer_keys { fp = fp.wrapping_add(hash_msg(k)); }
-    fp
+    [
+        hash_bytes(1, schema_version.as_bytes()),
+        sum(3, routes),
+        sum(4, backends),
+        sum(5, listeners),
+        sum(7, tls_passthrough_routes),
+        sum(8, tcp_proxy_routes),
+        sum(12, udp_proxy_routes),
+        tls_passthrough_listener_hostnames.iter().fold(0u64, |fp, h| fp.wrapping_add(hash_bytes(9, h.as_bytes()))),
+        sum(11, gateway_backend_tls),
+        sum(13, mcp_federations),
+        sum(14, issuer_keys),
+    ]
+    .into_iter()
+    .fold(0u64, u64::wrapping_add)
 }
 
 /// Quiet period: after a write the loop waits this long for more writes before
@@ -9179,5 +9198,38 @@ mod tests {
         store.notify_change();
         tokio::time::timeout(wait, rx.changed()).await.expect("the loop compiles again after a panic").expect("loop alive");
         assert_eq!(rx.borrow().listeners[0].port, 1002);
+    }
+
+    /// R-24: every `CompiledConfig` field moves the fingerprint, and the same
+    /// element in two fields of one type (TCP vs UDP routes) does not collide.
+    /// A field added to the proto without fingerprinting fails to compile in
+    /// `config_fingerprint`'s exhaustive destructuring.
+    #[test]
+    fn test_fingerprint_covers_every_field_seeded_by_field() {
+        let l4 = L4ProxyRoute { listener_port: 53, backend_service: "ns/svc".into(), ..Default::default() };
+        let base = CompiledConfig::default();
+        let variants: Vec<(&str, CompiledConfig)> = vec![
+            ("schema_version", CompiledConfig { schema_version: "1.0.0".into(), ..Default::default() }),
+            ("routes", CompiledConfig { routes: vec![RouteConfig::default()], ..Default::default() }),
+            ("backends", CompiledConfig { backends: vec![BackendGroup::default()], ..Default::default() }),
+            ("listeners", CompiledConfig { listeners: vec![Listener::default()], ..Default::default() }),
+            ("tls_passthrough_routes", CompiledConfig { tls_passthrough_routes: vec![TlsPassthroughRoute::default()], ..Default::default() }),
+            ("tcp_proxy_routes", CompiledConfig { tcp_proxy_routes: vec![l4.clone()], ..Default::default() }),
+            ("udp_proxy_routes", CompiledConfig { udp_proxy_routes: vec![l4], ..Default::default() }),
+            ("tls_passthrough_listener_hostnames", CompiledConfig { tls_passthrough_listener_hostnames: vec![String::new()], ..Default::default() }),
+            ("gateway_backend_tls", CompiledConfig { gateway_backend_tls: vec![GatewayBackendTls::default()], ..Default::default() }),
+            ("mcp_federations", CompiledConfig { mcp_federations: vec![McpFederation::default()], ..Default::default() }),
+            ("issuer_keys", CompiledConfig { issuer_keys: vec![IssuerKeys::default()], ..Default::default() }),
+        ];
+        let mut seen = std::collections::HashMap::new();
+        seen.insert(config_fingerprint(&base), "empty");
+        for (field, config) in &variants {
+            let fp = config_fingerprint(config);
+            if let Some(other) = seen.insert(fp, field) {
+                panic!("{field} fingerprints the same as {other}");
+            }
+        }
+        let informational = CompiledConfig { version: 9, fingerprint: 9, ..Default::default() };
+        assert_eq!(config_fingerprint(&informational), config_fingerprint(&base), "version and fingerprint are not content");
     }
 }

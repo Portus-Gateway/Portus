@@ -26,7 +26,7 @@ use crate::types::{BackendProtocol, PathMatchType};
 use crate::l4_proxy::{L4Config, L4ConfigSlot};
 
 /// A single TLS certificate entry with its associated listener hostname.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsCertEntry {
     /// Listener hostname (e.g., "*.example.com"). Empty = default/catch-all cert.
     pub hostname: String,
@@ -79,7 +79,7 @@ impl ClientValidationMode {
 /// TLS certificate data from the controller's compiled config.
 /// Contains all HTTPS listener certs for SNI-based selection, plus the
 /// per-port client certificate validation policy.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TlsCertData {
     pub entries: Vec<TlsCertEntry>,
     pub client_validation: Vec<PortClientValidation>,
@@ -1644,17 +1644,17 @@ pub fn apply_config(mut config: portus_types::CompiledConfig, state: &ProxyState
             }
     }
     let client_validation = client_validation_from_listeners(&config.listeners);
-    let tls_updated = !tls_entries.is_empty();
+    let tls = TlsCertData { entries: tls_entries, client_validation };
+    // An unchanged certificate set keeps the slot, so the resolver and the
+    // per-port TLS configs are not rebuilt on every config push.
+    let tls_updated = !tls.entries.is_empty() && state.tls_cert.load().as_ref().as_ref() != Some(&tls);
     if tls_updated {
         info!(
             "storing {} TLS certificate(s) for SNI selection, client validation on {} port(s)",
-            tls_entries.len(),
-            client_validation.len()
+            tls.entries.len(),
+            tls.client_validation.len()
         );
-        state.tls_cert.store(Arc::new(Some(TlsCertData {
-            entries: tls_entries,
-            client_validation,
-        })));
+        state.tls_cert.store(Arc::new(Some(tls)));
         state.tls_cert_notify.notify_one();
     }
 
@@ -5455,6 +5455,44 @@ mod tests {
         assert_eq!(tls_data.entries[0].hostname, "example.com");
         assert_eq!(tls_data.entries[0].cert_pem, "CERT_DATA");
         assert_eq!(tls_data.entries[0].key_pem, "KEY_DATA");
+    }
+
+    /// R-23: a config whose certificate set (and client validation) is what
+    /// the data plane already holds leaves the TLS slot alone and does not wake
+    /// the resolver rebuild; a changed certificate does both.
+    #[test]
+    fn test_apply_config_skips_tls_rebuild_when_cert_set_unchanged() {
+        use std::future::Future;
+        let state = empty_proxy_state();
+        let config = |version: u64, cert: &str| CompiledConfig {
+            schema_version: "1.0.0".to_string(),
+            version,
+            listeners: vec![portus_types::Listener {
+                name: "https".to_string(),
+                port: 443,
+                protocol: "HTTPS".to_string(),
+                hostname: "example.com".to_string(),
+                tls_cert_ref: Some(portus_types::TlsCertRef { cert_pem: cert.to_string(), key_pem: "KEY".to_string() }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let woken = |state: &ProxyState| {
+            let mut notified = std::pin::pin!(state.tls_cert_notify.notified());
+            notified.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready()
+        };
+
+        apply_config(config(1, "CERT_A"), &state);
+        assert!(woken(&state), "first certificate set wakes the rebuild");
+        let first = state.tls_cert.load_full();
+
+        apply_config(config(2, "CERT_A"), &state);
+        assert!(Arc::ptr_eq(&first, &state.tls_cert.load_full()), "unchanged set: slot not replaced");
+        assert!(!woken(&state), "unchanged set: no rebuild");
+
+        apply_config(config(3, "CERT_B"), &state);
+        assert!(!Arc::ptr_eq(&first, &state.tls_cert.load_full()), "rotated certificate replaces the slot");
+        assert!(woken(&state), "rotated certificate wakes the rebuild");
     }
 
     #[test]
