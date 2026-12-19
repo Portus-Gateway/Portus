@@ -130,11 +130,15 @@ mod tests {
         let shutdown = Shutdown::new(async move { let _ = signal.await; });
         let exec = Executor::graceful(shutdown.guard());
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        exec.spawn_task(handoff_loop(rx, slow_ok(exec.clone(), Duration::from_millis(700)), exec.clone()));
+        // The server's own executor holds no guard, so only handoff_loop's
+        // spawn can keep the drain waiting; the request closes the
+        // connection, so the connection ends with the response.
+        let server = slow_ok(Executor::default(), Duration::from_millis(700));
+        exec.spawn_task(handoff_loop(rx, server, exec.clone()));
 
         let mut client = connected(&tx).await;
         drop(tx);
-        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
+        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").await.expect("write");
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(exec);
         fire.send(()).expect("signal");
