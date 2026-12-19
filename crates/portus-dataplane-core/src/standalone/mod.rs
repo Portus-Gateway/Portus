@@ -1733,20 +1733,30 @@ mod pipeline_tests {
     /// the YAML itself changed.
     #[test]
     fn renewed_cert_in_another_directory_is_reloaded() {
+        // Laid out and renewed as certbot does: `live/cert.pem` is a symlink
+        // into `archive/`, repointed at a new archive file by renaming a new
+        // link over it. The archive file it pointed at is untouched, so the
+        // file's own watch sees nothing; only the directory's watch can.
         let dir = temp_dir("certwatch");
         let conf_dir = dir.join("conf");
-        let cert_dir = dir.join("certs");
-        std::fs::create_dir_all(&conf_dir).unwrap();
-        std::fs::create_dir_all(&cert_dir).unwrap();
-        let (cert1, key1) = crate::tls::generate_self_signed_cert().unwrap();
-        std::fs::write(cert_dir.join("cert.pem"), &cert1).unwrap();
-        std::fs::write(cert_dir.join("key.pem"), &key1).unwrap();
+        let cert_dir = dir.join("live");
+        let archive = dir.join("archive");
+        for d in [&conf_dir, &cert_dir, &archive] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (cert1, key) = crate::tls::generate_self_signed_cert().unwrap();
+        let (cert2, _) = crate::tls::generate_self_signed_cert().unwrap();
+        std::fs::write(archive.join("cert1.pem"), &cert1).unwrap();
+        std::fs::write(archive.join("cert2.pem"), &cert2).unwrap();
+        std::fs::write(cert_dir.join("key.pem"), &key).unwrap();
+        let live = cert_dir.join("cert.pem");
+        std::os::unix::fs::symlink(archive.join("cert1.pem"), &live).unwrap();
         let path = conf_dir.join("portus.yaml");
         std::fs::write(
             &path,
             format!(
                 "listeners:\n  - port: 443\n    protocol: HTTPS\n    tls:\n      cert_file: {}\n      key_file: {}\n    routes:\n      - backends:\n          - address: \"127.0.0.1:9\"\n",
-                cert_dir.join("cert.pem").display(),
+                live.display(),
                 cert_dir.join("key.pem").display()
             ),
         )
@@ -1754,15 +1764,19 @@ mod pipeline_tests {
         let state = proxy_state();
         reload::start_with_lookup(path.to_str().unwrap(), state.clone(), system_lookup).unwrap();
 
-        let (cert2, key2) = crate::tls::generate_self_signed_cert().unwrap();
-        std::fs::write(cert_dir.join("key.pem"), &key2).unwrap();
         let served = |pem: &str| {
             state.tls_cert.load().as_ref().as_ref().is_some_and(|d| d.entries.iter().any(|e| e.cert_pem == pem))
         };
-        assert!(
-            write_until_seen(&cert_dir.join("cert.pem"), &cert2, || served(&cert2)),
-            "renewed certificate was not picked up"
-        );
+        assert!(served(&cert1), "the first certificate is served from the start");
+        // Re-pointed until seen, at most 10 times, as write_until_seen: the
+        // watches are added after the reloader starts.
+        let renewed = (0..10).any(|i| {
+            let link = cert_dir.join(format!("cert.pem.{i}"));
+            std::os::unix::fs::symlink(archive.join("cert2.pem"), &link).unwrap();
+            std::fs::rename(&link, &live).unwrap();
+            eventually(Duration::from_secs(1), || served(&cert2))
+        });
+        assert!(renewed, "renewed certificate was not picked up");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
