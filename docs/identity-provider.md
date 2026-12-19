@@ -1,5 +1,8 @@
 # OpenID Connect provider
 
+New to this? [Quickstart: two apps behind one login](idp-quickstart.md) walks
+through every object on this page on a local cluster.
+
 Portus can be the OpenID provider your applications log in with. An
 `IdentityProvider` is an issuer URL served by your Gateway; each login is handed
 to one upstream OpenID provider (Okta, Entra ID, Google, Keycloak, ...), and the

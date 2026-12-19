@@ -1,0 +1,109 @@
+# whoami, which knows nothing about logins, at https://whoami.sso.localhost
+# behind oauth2-proxy. oauth2-proxy is the OIDCClient: it logs the user in
+# and passes who they are to whoami in X-Forwarded-* headers.
+apiVersion: portus-gateway.dev/v1alpha1
+kind: OIDCClient
+metadata:
+  name: whoami
+  namespace: sso
+spec:
+  identityProviderRef: {name: login, namespace: portus}
+  type: Confidential
+  redirectURIs:
+    - https://whoami.sso.localhost/oauth2/callback
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami
+  namespace: sso
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: whoami}
+  template:
+    metadata:
+      labels: {app: whoami}
+    spec:
+      containers:
+        - name: whoami
+          image: traefik/whoami:v1.12.0
+          ports: [{containerPort: 80}]
+          readinessProbe:
+            tcpSocket: {port: 80}
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami
+  namespace: sso
+spec:
+  selector: {app: whoami}
+  ports: [{port: 80}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oauth2-proxy
+  namespace: sso
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: oauth2-proxy}
+  template:
+    metadata:
+      labels: {app: oauth2-proxy}
+    spec:
+      containers:
+        - name: oauth2-proxy
+          image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
+          args:
+            - --provider=oidc
+            - --provider-ca-file=/etc/sso-ca/ca.crt   # the certificate the issuer's Gateway serves
+            - --redirect-url=https://whoami.sso.localhost/oauth2/callback
+            - --upstream=http://whoami:80
+            - --http-address=0.0.0.0:4180
+            - --email-domain=*
+            - --scope=openid email profile groups
+            - --code-challenge-method=S256
+            - --skip-provider-button
+          env:
+            - name: OAUTH2_PROXY_OIDC_ISSUER_URL
+              valueFrom: {secretKeyRef: {name: whoami-oidc, key: issuer}}
+            - name: OAUTH2_PROXY_CLIENT_ID
+              valueFrom: {secretKeyRef: {name: whoami-oidc, key: client_id}}
+            - name: OAUTH2_PROXY_CLIENT_SECRET
+              valueFrom: {secretKeyRef: {name: whoami-oidc, key: client_secret}}
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom: {secretKeyRef: {name: oauth2-proxy, key: cookie-secret}}
+          volumeMounts: [{name: sso-ca, mountPath: /etc/sso-ca, readOnly: true}]
+          ports: [{containerPort: 4180}]
+          readinessProbe:
+            httpGet: {path: /ready, port: 4180}
+            periodSeconds: 2
+      volumes:
+        - name: sso-ca
+          configMap: {name: sso-ca}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oauth2-proxy
+  namespace: sso
+spec:
+  selector: {app: oauth2-proxy}
+  ports: [{port: 4180}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: whoami
+  namespace: sso
+spec:
+  parentRefs:
+    - {name: sso, sectionName: https}
+  hostnames: [whoami.sso.localhost]
+  rules:
+    - backendRefs:
+        - {name: oauth2-proxy, port: 4180}

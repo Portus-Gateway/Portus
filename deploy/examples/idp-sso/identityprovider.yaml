@@ -1,0 +1,29 @@
+# The issuer https://login.sso.localhost, handing each login to one upstream.
+# As shipped it uses the mock upstream. For your own upstream, change
+# upstream.oidc.issuer and clientID (docs/idp-quickstart.md, step 4).
+apiVersion: portus-gateway.dev/v1alpha1
+kind: IdentityProvider
+metadata:
+  name: login
+  namespace: portus   # IdentityProviders live in Portus's namespace
+spec:
+  parentRefs:
+    - {name: sso, namespace: sso, sectionName: https}
+  issuer: https://login.sso.localhost
+  upstream:
+    oidc:
+      issuer: http://mock.sso.localhost/default   # yours: e.g. https://example.okta.com
+      clientID: portus                            # yours: the client id it gave you
+      clientSecretRef:
+        name: upstream-client
+        key: client-secret
+      scopes: [openid, email, profile, offline_access]
+  claims:
+    groups:
+      from: groups   # the upstream claim that lists the user's groups
+  allowedClients:
+    namespaces:
+      from: Selector
+      selector:
+        matchLabels:
+          sso.localhost/clients: "true"
