@@ -1,11 +1,9 @@
 /// End-to-end pipeline conformance tests.
 ///
 /// These tests exercise the FULL pipeline that requests traverse:
-///   ConfigStore → compile_config → [simulated dataplane matching]
-///
-/// The inline matching helper replicates exactly what the dataplane does:
-///   build_route_map_from_proto → HostRoutes::match_request
-/// so bugs at ANY stage are caught.
+///   ConfigStore → compile_config → build_listener_buckets_from_proto →
+///   listener selection → HostRoutes::match_request
+/// using the dataplane's own code for every step after compilation.
 ///
 /// Each test populates the ConfigStore with the same state the reconciler
 /// would produce from Gateway API conformance test YAML, compiles it, then
@@ -17,10 +15,10 @@ mod tests {
     use portus_types::*;
 
     // -----------------------------------------------------------------------
-    // Inline dataplane-equivalent matching helpers
+    // Matching with the dataplane's router
     // -----------------------------------------------------------------------
 
-    /// A matched route result from the simulated dataplane.
+    /// The compiled route the dataplane picked for a request.
     #[derive(Debug)]
     struct MatchedRoute<'a> {
         route: &'a RouteConfig,
@@ -36,10 +34,7 @@ mod tests {
         }
     }
 
-    /// Simulate what the dataplane does: group compiled routes by host (or host:port),
-    /// sort by path specificity, then match against the request.
-    ///
-    /// This mirrors `build_route_map_from_proto` + `HostRoutes::match_request`.
+    /// Match a request on the one listener port `config` has routes on.
     fn match_request<'a>(
         config: &'a CompiledConfig,
         host: &str,
@@ -50,14 +45,30 @@ mod tests {
         match_request_on_port(config, host, path, method, headers, 0)
     }
 
-    /// Like `match_request` but with a specific listener port.
-    ///
-    /// Enforces GatewayHTTPListenerIsolation: when multiple listeners on the
-    /// same port have overlapping hostnames (e.g. "", "*.example.com",
-    /// "*.foo.example.com", "abc.foo.example.com"), a request is first bound
-    /// to the single most-specific listener matching its Host header, and only
-    /// routes attached to THAT listener are eligible. No fallback across
-    /// listener boundaries.
+    /// The dataplane's routing snapshot for `config`, each route tagged with
+    /// its index through `listener_name`, which the router carries but never
+    /// matches on, so a match leads back to the compiled route.
+    fn dataplane_snapshot(config: &CompiledConfig) -> portus_dataplane_core::router::ProxySnapshot {
+        let tagged: Vec<RouteConfig> = config
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| RouteConfig { listener_name: i.to_string(), ..r.clone() })
+            .collect();
+        let (listeners_by_port, any_port_listeners) = portus_dataplane_core::config_receiver::build_listener_buckets_from_proto(
+            &tagged,
+            &Default::default(),
+            &[],
+            &Default::default(),
+            &Default::default(),
+        );
+        portus_dataplane_core::router::ProxySnapshot { listeners_by_port, any_port_listeners, ..Default::default() }
+    }
+
+    /// Match a request arriving on `listener_port` (0: the one port `config`
+    /// has routes on) the way the dataplane does: build its listener buckets,
+    /// pick the most specific listener claiming the host, then the host's
+    /// routes (exact, wildcard, catch-all), then `HostRoutes::match_request`.
     fn match_request_on_port<'a>(
         config: &'a CompiledConfig,
         host: &str,
@@ -66,204 +77,45 @@ mod tests {
         headers: &[(&str, &str)],
         listener_port: u16,
     ) -> Option<MatchedRoute<'a>> {
-        // Only consider routes whose listener_port matches the request port
-        // (treating listener_port=0 as any-port for backward compatibility).
-        let port_scoped: Vec<&RouteConfig> = config
-            .routes
-            .iter()
-            .filter(|r| {
-                listener_port == 0
-                    || r.listener_port == 0
-                    || r.listener_port == listener_port as u32
-            })
-            .collect();
+        use portus_dataplane_core::router::{lookup_domain_wildcard_bucket, select_listener_bucket};
 
-        if port_scoped.is_empty() {
-            return None;
-        }
-
-        // Distinct listener hostnames present in the config for this port.
-        let mut listener_hostnames: Vec<&str> = port_scoped
-            .iter()
-            .map(|r| r.listener_hostname.as_str())
-            .collect();
-        listener_hostnames.sort();
-        listener_hostnames.dedup();
-
-        // Resolve the single most-specific listener for the request host.
-        let chosen = select_most_specific_listener(host, &listener_hostnames);
-        let chosen_lh = chosen?;
-
-        // Scope candidates to the chosen listener.
-        let listener_routes: Vec<&RouteConfig> = port_scoped
-            .into_iter()
-            .filter(|r| r.listener_hostname == chosen_lh)
-            .collect();
-
-        // Within the listener, build a host-keyed map and run the existing
-        // fallback chain (exact host → domain wildcard → catch-all). This
-        // handles route-level hostname narrowing from intersection.
-        let mut by_host: std::collections::HashMap<String, Vec<&RouteConfig>> =
-            std::collections::HashMap::new();
-        for route in listener_routes {
-            by_host.entry(route.host.clone()).or_default().push(route);
-        }
-
-        let candidates: Vec<&RouteConfig> = if let Some(routes) = by_host.get(host) {
-            routes.clone()
-        } else {
-            let mut found: Option<Vec<&RouteConfig>> = None;
-            let mut search = host;
-            while let Some(dot) = search.find('.') {
-                let suffix = &search[dot..]; // ".b.bar.com"
-                let wildcard_key = format!("*.{}", &suffix[1..]);
-                if let Some(routes) = by_host.get(&wildcard_key) {
-                    found = Some(routes.clone());
-                    break;
+        let port = match listener_port {
+            0 => {
+                let mut ports: Vec<u32> = config.routes.iter().map(|r| r.listener_port).collect();
+                ports.sort_unstable();
+                ports.dedup();
+                match ports.as_slice() {
+                    [] => return None,
+                    [one] => *one as u16,
+                    many => panic!("routes on ports {many:?}: use match_request_on_port"),
                 }
-                search = &search[dot + 1..];
             }
-            found
-                .or_else(|| by_host.get("*").cloned())
-                .unwrap_or_default()
+            p => p,
         };
-        if candidates.is_empty() {
-            return None;
+        let snap = dataplane_snapshot(config);
+        // The dataplane lowercases the host before it picks a listener.
+        let host = &host.to_ascii_lowercase();
+        let bucket = snap
+            .listeners_by_port
+            .get(&port)
+            .and_then(|bs| select_listener_bucket(host, bs))
+            .or_else(|| select_listener_bucket(host, &snap.any_port_listeners))?;
+        let host_routes = bucket
+            .exact
+            .get(host)
+            .or_else(|| lookup_domain_wildcard_bucket(host, &bucket.domain_wildcards))
+            .or(bucket.catch_all.as_ref())?;
+        let mut header_map = http::HeaderMap::new();
+        for (name, value) in headers {
+            header_map.append(
+                http::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                http::HeaderValue::from_str(value).expect("header value"),
+            );
         }
-
-        // Sort candidates by specificity (mirrors the dataplane's sorting):
-        // 1. Exact paths before Prefix paths
-        // 2. Longer paths first (more specific)
-        // 3. More header matches first (more specific)
-        let mut sorted: Vec<&RouteConfig> = candidates;
-        sorted.sort_by(|a, b| {
-            let a_path = a.paths.first();
-            let b_path = b.paths.first();
-            let a_type = a_path.map(|p| p.match_type.as_str()).unwrap_or("");
-            let b_type = b_path.map(|p| p.match_type.as_str()).unwrap_or("");
-            let a_len = a_path.map(|p| p.path.len()).unwrap_or(0);
-            let b_len = b_path.map(|p| p.path.len()).unwrap_or(0);
-
-            // Exact before Prefix
-            let type_ord = match (a_type, b_type) {
-                ("Exact", "Exact") => std::cmp::Ordering::Equal,
-                ("Exact", _) => std::cmp::Ordering::Less,
-                (_, "Exact") => std::cmp::Ordering::Greater,
-                _ => std::cmp::Ordering::Equal,
-            };
-            if type_ord != std::cmp::Ordering::Equal {
-                return type_ord;
-            }
-            // Longer paths first (more specific)
-            let path_ord = b_len.cmp(&a_len);
-            if path_ord != std::cmp::Ordering::Equal {
-                return path_ord;
-            }
-            // More header matches first (more specific, per Gateway API spec)
-            b.header_matches.len().cmp(&a.header_matches.len())
-        });
-
-        for route in &sorted {
-            if route_matches(route, path, method, headers) {
-                return Some(MatchedRoute { route });
-            }
-        }
-
-        // Check catch-all routes (routes with no paths = match any path)
-        // These are already in sorted and would have been checked above with empty paths.
-        None
-    }
-
-    /// Listener isolation: pick the single most-specific listener hostname
-    /// that claims the given request host. Returns None if no listener matches.
-    ///
-    /// Specificity ordering:
-    ///   - Exact listener hostname: highest
-    ///   - Wildcard listener hostname (`*.suffix`): middle, ranked by suffix length (longer = more specific)
-    ///   - Empty listener hostname `""`: lowest (catch-all, matches any host)
-    fn select_most_specific_listener(host: &str, listener_hostnames: &[&str]) -> Option<String> {
-        let host_lc = host.to_ascii_lowercase();
-        let mut best: Option<(u32, String)> = None;
-
-        for lh in listener_hostnames {
-            let lh_lc = lh.to_ascii_lowercase();
-            let score = if lh_lc.is_empty() {
-                // Catch-all listener: matches any host, lowest priority.
-                Some(1u32)
-            } else if let Some(suffix) = lh_lc.strip_prefix("*.") {
-                // Wildcard listener: matches "<anything>.<suffix>".
-                // Requires host has at least one more label before the suffix.
-                let dot_suffix = format!(".{}", suffix);
-                if host_lc.ends_with(&dot_suffix) && host_lc.len() > dot_suffix.len() {
-                    // Priority: 1000 + suffix length (longer = more specific)
-                    Some(1000 + suffix.len() as u32)
-                } else {
-                    None
-                }
-            } else if host_lc == lh_lc {
-                // Exact match: highest priority.
-                Some(10_000)
-            } else {
-                None
-            };
-
-            if let Some(s) = score
-                && best.as_ref().is_none_or(|(b, _)| s > *b) {
-                    best = Some((s, lh.to_string()));
-                }
-        }
-
-        best.map(|(_, lh)| lh)
-    }
-
-    /// Check if a single RouteConfig matches the given request.
-    /// Mirrors HostRoutes::match_request logic.
-    fn route_matches(
-        route: &RouteConfig,
-        request_path: &str,
-        method: &str,
-        headers: &[(&str, &str)],
-    ) -> bool {
-        // Path matching
-        if route.paths.is_empty() {
-            // No path rules = catch-all (matches any path), but only if
-            // extra dimensions (headers, method) also match
-        } else {
-            let path_matched = route.paths.iter().any(|pr| match pr.match_type.as_str() {
-                "Exact" => request_path == pr.path,
-                "Prefix"
-                    if request_path.starts_with(&pr.path) => {
-                        let plen = pr.path.len();
-                        request_path.len() == plen
-                            || request_path.as_bytes().get(plen) == Some(&b'/')
-                            || pr.path.ends_with('/')
-                    }
-                _ => false,
-            });
-            if !path_matched {
-                return false;
-            }
-        }
-
-        // Method matching (AND with path)
-        if !route.method_match.is_empty() && route.method_match != method {
-            return false;
-        }
-
-        // Header matching (AND: all header_matches must pass)
-        for hm in &route.header_matches {
-            let header_matched = headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case(&hm.name) && match hm.match_type.as_str() {
-                    "Exact" | "" => *value == hm.value,
-                    _ => false,
-                }
-            });
-            if !header_matched {
-                return false;
-            }
-        }
-
-        true
+        let (path, query) = path.split_once('?').map_or((path, None), |(p, q)| (p, Some(q)));
+        let matched = host_routes.match_request(path, method, &header_map, query)?;
+        let index: usize = matched.listener_name.parse().expect("tagged route");
+        Some(MatchedRoute { route: &config.routes[index] })
     }
 
     // -----------------------------------------------------------------------
@@ -5285,42 +5137,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // TEST: listener isolation specificity helper
-    // -----------------------------------------------------------------------
-    #[test]
-    fn test_select_most_specific_listener() {
-        let listeners: &[&str] = &["", "*.example.com", "*.foo.example.com", "abc.foo.example.com"];
-
-        assert_eq!(
-            select_most_specific_listener("bar.com", listeners).as_deref(),
-            Some(""),
-            "bar.com → empty-hostname (catch-all)"
-        );
-        assert_eq!(
-            select_most_specific_listener("bar.example.com", listeners).as_deref(),
-            Some("*.example.com"),
-            "bar.example.com → *.example.com"
-        );
-        assert_eq!(
-            select_most_specific_listener("bar.foo.example.com", listeners).as_deref(),
-            Some("*.foo.example.com"),
-            "bar.foo.example.com → *.foo.example.com (longer suffix wins)"
-        );
-        assert_eq!(
-            select_most_specific_listener("abc.foo.example.com", listeners).as_deref(),
-            Some("abc.foo.example.com"),
-            "abc.foo.example.com → exact (beats wildcards)"
-        );
-        // Apex name must not match *.example.com (wildcards require a label before the suffix).
-        let without_catchall: &[&str] = &["*.example.com"];
-        assert_eq!(
-            select_most_specific_listener("example.com", without_catchall),
-            None,
-            "apex name must not match wildcard listener"
-        );
-    }
-
-    // -----------------------------------------------------------------------
     // TEST: ListenerSetHTTPRouting
     // -----------------------------------------------------------------------
     // Mirrors listenerset-http-routing.yaml/go. A Gateway with allowedListeners
@@ -5837,11 +5653,9 @@ mod tests {
         NotFound404,
     }
 
-    /// Simulate the dataplane's HTTPS pipeline for a single request:
-    ///   1. Determine the most-specific listener hostname matching the SNI.
-    ///   2. Determine the most-specific listener hostname matching the Host.
-    ///   3. If they differ → 421.
-    ///   4. Otherwise run the normal per-listener route match; on no match → 404.
+    /// The dataplane's HTTPS pipeline for one request: 421 when the SNI and
+    /// the Host pick different listeners (`detect_misdirected_request`), else
+    /// the route match, 404 when nothing matches.
     fn simulate_https_request(
         config: &CompiledConfig,
         sni: Option<&str>,
@@ -5849,30 +5663,11 @@ mod tests {
         path: &str,
         port: u16,
     ) -> HttpsResult {
-        let port_scoped: Vec<&RouteConfig> = config
-            .routes
-            .iter()
-            .filter(|r| r.listener_port == 0 || r.listener_port == port as u32)
-            .collect();
-        let mut listener_hostnames: Vec<&str> = port_scoped
-            .iter()
-            .map(|r| r.listener_hostname.as_str())
-            .collect();
-        listener_hostnames.sort();
-        listener_hostnames.dedup();
-
-        let host_listener = select_most_specific_listener(host, &listener_hostnames);
-        if let Some(sni) = sni {
-            let sni_listener = select_most_specific_listener(sni, &listener_hostnames);
-            if let (Some(sl), Some(hl)) = (sni_listener.as_deref(), host_listener.as_deref()) {
-                if sl != hl {
-                    return HttpsResult::Misdirected421;
-                }
-            } else if sni_listener.is_some() && host_listener.is_none() {
-                return HttpsResult::Misdirected421;
-            }
+        let snap = dataplane_snapshot(config);
+        let port_buckets = snap.listeners_by_port.get(&port).map(Vec::as_slice).unwrap_or(&[]);
+        if portus_dataplane_core::router::detect_misdirected_request(sni, host, port_buckets) {
+            return HttpsResult::Misdirected421;
         }
-
         match match_request_on_port(config, host, path, "GET", &[], port) {
             Some(m) => HttpsResult::Matched(m.service_name().to_string()),
             None => HttpsResult::NotFound404,
@@ -6399,5 +6194,25 @@ fn insert_http_route_multi_parent(
         assert_eq!((cc.gateway_namespace.as_str(), cc.gateway_name.as_str()), (ns, gw));
         assert_eq!(cc.cert_pem, "CLIENT-CERT");
         assert_eq!(cc.key_pem, "CLIENT-KEY");
+    }
+
+    /// R-65: of two routes with identical matches the older one serves,
+    /// whichever the store yields first. Each round is a fresh store, so a
+    /// fresh hash seed and iteration order.
+    #[test]
+    fn identical_matches_the_older_route_serves() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+        for _ in 0..16 {
+            let store = empty_store();
+            let parent = setup_gateway_no_hostname(&store, "default", "gw");
+            for (name, created) in [("newer", 2_000), ("older", 1_000)] {
+                insert_simple_http_route(&store, "default", name, parent.clone(), &["same.example.com"], "/", name, 80);
+                store.http_routes.get_mut(&NamespacedName { namespace: "default".into(), name: name.into() }).unwrap().creation_timestamp =
+                    Some(Time(k8s_openapi::jiff::Timestamp::from_second(created).unwrap()));
+            }
+            let config = compile_config(&store);
+            let m = match_request(&config, "same.example.com", "/", "GET", &[]).expect("route");
+            assert_eq!(m.service_name(), "default/older");
+        }
     }
 }
