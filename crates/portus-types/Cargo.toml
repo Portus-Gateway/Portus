@@ -10,6 +10,8 @@ keywords = ["protobuf", "gateway-api", "types"]
 categories = ["network-programming"]
 
 [dependencies]
+# panic::catch_future logs a panic it cannot return (a future dropped unfinished).
+log = { workspace = true }
 prost = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }

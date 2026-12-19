@@ -157,6 +157,8 @@ mod tests {
         Poll,
         /// `size_hint` panics.
         Hint,
+        /// `is_end_stream` panics.
+        End,
         /// Dropping the body panics (after it was sent whole).
         Drop,
     }
@@ -191,6 +193,11 @@ mod tests {
             std::task::Poll::Ready(None)
         }
 
+        fn is_end_stream(&self) -> bool {
+            assert!(self.fault != Fault::End, "injected end panic");
+            false
+        }
+
         fn size_hint(&self) -> rama::http::body::SizeHint {
             assert!(self.fault != Fault::Hint, "injected hint panic");
             self.len.map_or_else(Default::default, rama::http::body::SizeHint::with_exact)
@@ -204,7 +211,7 @@ mod tests {
     }
 
     /// `/handler-panic` panics in the handler; `/body-panic` (chunked),
-    /// `/length-panic` (Content-Length 100), `/hint-panic` and `/drop-panic`
+    /// `/length-panic` (Content-Length 100), `/hint-panic`, `/end-panic` and `/drop-panic`
     /// answer a [`Faulty`] body; anything else answers `ok`.
     fn panicky() -> impl Service<Request, Output = Response, Error = std::convert::Infallible> + Clone {
         rama::service::service_fn(|req: Request| async move {
@@ -213,6 +220,7 @@ mod tests {
                 Some("/body-panic") => Faulty::body(Fault::Poll, None),
                 Some("/length-panic") => Faulty::body(Fault::Poll, Some(100)),
                 Some("/hint-panic") => Faulty::body(Fault::Hint, None),
+                Some("/end-panic") => Faulty::body(Fault::End, None),
                 Some("/drop-panic") => Faulty::body(Fault::Drop, Some(7)),
                 _ => rama::http::Body::from("ok"),
             }))
@@ -253,6 +261,49 @@ mod tests {
         addr
     }
 
+    /// A ProxyService with one route, `app.test/` → `backend`, as the config
+    /// receiver applies it.
+    fn routed_proxy(exec: Executor, backend: std::net::SocketAddr) -> crate::rama::proxy::ProxyService {
+        use portus_dataplane_core::config_receiver::{apply_config, ProxyState};
+        use portus_types::{BackendEndpoint, BackendGroup, CompiledConfig, PathRule, RouteConfig};
+        let state = ProxyState {
+            snapshot: Default::default(),
+            lbs: Default::default(),
+            l4_config: Default::default(),
+            tls_cert: Default::default(),
+            tls_cert_notify: Default::default(),
+            health_check_min_interval: Default::default(),
+        };
+        let port = u32::from(backend.port());
+        apply_config(
+            CompiledConfig {
+                routes: vec![RouteConfig {
+                    host: "app.test".into(),
+                    paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                    service_name: "app".into(),
+                    port,
+                    ..Default::default()
+                }],
+                backends: vec![BackendGroup {
+                    service_name: "app".into(),
+                    port,
+                    endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port }],
+                    health_check: None,
+                    backend_tls: None,
+                }],
+                ..Default::default()
+            },
+            &state,
+        );
+        crate::rama::proxy::ProxyService::new(
+            std::sync::Arc::clone(&state.snapshot),
+            std::sync::Arc::new(portus_dataplane_core::metrics::ProxyMetrics::new()),
+            std::sync::Arc::new(portus_dataplane_core::outlier::Outliers::new(Default::default())),
+            crate::rama::client::Upstream::new(exec),
+            None,
+        )
+    }
+
     /// The child side: the panic hook installed as in `main`, the server
     /// built as `run` builds it; any failed assertion aborts the child.
     fn panic_child() {
@@ -281,8 +332,10 @@ mod tests {
             assert!(chunked.starts_with("HTTP/1.1 200") && chunked.ends_with("partial\r\n"), "chunked body without its last chunk: {chunked:?}");
             let length = h1_until_closed(&tx, "/length-panic").await;
             assert!(length.contains("content-length: 100") && length.ends_with("\r\n\r\npartial"), "7 of 100 bytes: {length:?}");
-            let hint = h1_until_closed(&tx, "/hint-panic").await;
-            assert!(hint.starts_with("HTTP/1.1 200") && !hint.ends_with("0\r\n\r\n"), "the body must not look complete: {hint:?}");
+            for path in ["/hint-panic", "/end-panic"] {
+                let cut = h1_until_closed(&tx, path).await;
+                assert!(cut.starts_with("HTTP/1.1 200") && !cut.ends_with("0\r\n\r\n"), "{path}: the body must not look complete: {cut:?}");
+            }
             let mut client = connected(&tx).await;
             client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
             assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"));
@@ -298,7 +351,7 @@ mod tests {
             let get = |path: &str| Request::builder().uri(format!("http://x{path}")).body(rama::http::Body::empty()).expect("request");
             let answer = h2.send_request(get("/handler-panic")).await.expect("h2 answer");
             assert_eq!(answer.status(), 500);
-            for path in ["/body-panic", "/length-panic", "/hint-panic"] {
+            for path in ["/body-panic", "/length-panic", "/hint-panic", "/end-panic"] {
                 // The reset can arrive with the headers or after them.
                 let reset = match h2.send_request(get(path)).await {
                     Err(e) => e.to_string(),
@@ -312,18 +365,25 @@ mod tests {
             assert_eq!(answer.into_body().collect().await.expect("body").to_bytes(), "ok");
 
             // Upstream: a request body that panics while the connection task
-            // sends it fails that exchange (the proxy answers 502); the next
-            // exchange goes through.
+            // sends it fails that exchange; the next one goes through. Through
+            // a ProxyService route (HTTP/1.1 backend) the client sees 502.
             let backend = reading_backend(exec.clone()).await;
+            let proxy = routed_proxy(exec.clone(), backend);
+            let post = |body| {
+                let mut req = Request::builder().method("POST").uri("/").header("host", "app.test").header("content-length", "100").body(body).expect("request");
+                req.headers_mut().remove("transfer-encoding");
+                req
+            };
+            let answer = proxy.serve(post(Faulty::body(Fault::Poll, Some(100)))).await.expect("infallible");
+            assert_eq!(answer.status(), 502, "a request body panic is a failed exchange");
+            let answer = proxy.serve(post(rama::http::Body::from("x".repeat(100)))).await.expect("infallible");
+            assert_eq!(answer.into_body().collect().await.expect("body").to_bytes(), "ok", "the next request through the route");
             let upstream = crate::rama::client::Upstream::new(exec.clone());
-            for h2 in [false, true] {
-                let target = crate::rama::client::UpstreamTarget { addr: backend, tls: false, tls_key: 0, h2 };
-                let post = Request::builder().method("POST").uri(format!("http://{backend}/")).body(Faulty::body(Fault::Poll, Some(100))).expect("request");
-                let failed = upstream.send(post, target).await.expect_err("a request body panic fails the exchange");
-                assert!(matches!(crate::rama::proxy::classify(&failed), crate::rama::proxy::AttemptError::Exchange(_)), "h2={h2}: {failed}");
-                let answer = upstream.send(get("/"), target).await.expect("the next exchange");
-                assert_eq!(answer.into_body().collect().await.expect("body").to_bytes(), "ok", "h2={h2}");
-            }
+            let h2c = crate::rama::client::UpstreamTarget { addr: backend, tls: false, tls_key: 0, h2: true };
+            let failing = Request::builder().method("POST").uri(format!("http://{backend}/")).body(Faulty::body(Fault::Poll, Some(100))).expect("request");
+            upstream.send(failing, h2c).await.expect_err("h2c: a request body panic fails the exchange");
+            let answer = upstream.send(get("/"), h2c).await.expect("h2c: the next exchange");
+            assert_eq!(answer.into_body().collect().await.expect("body").to_bytes(), "ok");
         });
     }
 
@@ -340,7 +400,7 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{:?}\n{stderr}", out.status);
         // Each injected panic went through the hook (reported) and was caught.
-        for injected in ["injected handler panic", "injected body panic", "injected hint panic", "injected drop panic"] {
+        for injected in ["injected handler panic", "injected body panic", "injected hint panic", "injected end panic", "injected drop panic"] {
             assert!(stderr.matches(injected).count() >= 2, "{injected} once per protocol:\n{stderr}");
         }
     }

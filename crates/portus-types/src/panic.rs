@@ -63,8 +63,9 @@ pub async fn catch_future<F: Future>(fut: F) -> std::thread::Result<F::Output> {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(out)) => Poll::Ready(slot.drop_future().map(|()| out)),
             Err(payload) => {
-                // The unwound future is dropped now; a second panic there is reported by the hook.
-                let _ = slot.drop_future();
+                if let Err(again) = slot.drop_future() {
+                    log::error!("dropping a future that panicked panicked again ({})", message(&*again));
+                }
                 Poll::Ready(Err(payload))
             }
         }
@@ -83,8 +84,9 @@ impl<F> DropCaught<'_, F> {
 
 impl<F> Drop for DropCaught<'_, F> {
     fn drop(&mut self) {
-        // Nowhere to return it: the hook has already reported the panic.
-        let _ = self.drop_future();
+        if let Err(e) = self.drop_future() {
+            log::error!("dropping an unfinished future panicked ({})", message(&*e));
+        }
     }
 }
 

@@ -51,7 +51,7 @@ where
             .and_then(|p| self.tls.port_configs.config_for_port(p))
             .unwrap_or_else(|| self.tls.server_config.clone());
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(config)));
-        TlsAcceptorService::new(tls_config, RecordClientCert(self.inner.clone()), true).serve(stream).await
+        TlsAcceptorService::new(tls_config, RecordClientCert::new(self.inner.clone()), true).serve(stream).await
     }
 }
 
@@ -69,27 +69,49 @@ pub struct ClientCert {
 impl rama::extensions::Extension for ClientCert {}
 impl rama::extensions::TlsExtension for ClientCert {}
 
+/// Records the peer chain as a [`ClientCert`]; a panic doing so fails that
+/// handshake only (the data plane catches it, see [`portus_types::panic`]).
 #[derive(Clone)]
-struct RecordClientCert<S>(S);
+struct RecordClientCert<S> {
+    inner: S,
+    record: fn(&[CertificateDer<'_>]) -> ClientCert,
+}
+
+impl<S> RecordClientCert<S> {
+    fn new(inner: S) -> Self {
+        Self { inner, record: client_cert }
+    }
+}
+
+fn client_cert(chain: &[CertificateDer<'_>]) -> ClientCert {
+    use portus_dataplane_core::jwt::{cert_thumbprint, client_cert_header};
+    ClientCert {
+        thumbprint: Arc::from(cert_thumbprint(chain[0].as_ref())),
+        header: Arc::from(client_cert_header(chain.iter().map(|c| c.as_ref()))),
+    }
+}
 
 impl<S> Service<TlsStream<TcpStream>> for RecordClientCert<S>
 where
-    S: Service<TlsStream<TcpStream>>,
+    S: Service<TlsStream<TcpStream>, Error: Into<BoxError>>,
 {
     type Output = S::Output;
-    type Error = S::Error;
+    type Error = BoxError;
 
     async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
         let raw: RustlsTlsStream<TcpStream> = stream.into();
         let (io, connection) = raw.get_ref();
         if let Some(chain) = connection.peer_certificates().filter(|chain| !chain.is_empty()) {
-            use portus_dataplane_core::jwt::{cert_thumbprint, client_cert_header};
-            io.extensions().insert(ClientCert {
-                thumbprint: Arc::from(cert_thumbprint(chain[0].as_ref())),
-                header: Arc::from(client_cert_header(chain.iter().map(|c| c.as_ref()))),
-            });
+            match portus_types::panic::catch(|| (self.record)(chain)) {
+                Ok(cert) => io.extensions().insert(cert),
+                Err(e) => {
+                    let why = portus_types::panic::message(&*e);
+                    log::error!("rama: recording the client certificate panicked ({why}); the connection is closed");
+                    return Err(format!("recording the client certificate panicked: {why}").into());
+                }
+            };
         }
-        self.0.serve(TlsStream::new(raw)).await
+        self.inner.serve(TlsStream::new(raw)).await.map_err(Into::into)
     }
 }
 
@@ -278,6 +300,19 @@ mod tests {
     /// One handshake through Rama's acceptor and [`RecordClientCert`]: the
     /// client certificate the connection's extensions carry afterwards.
     async fn recorded_cert(client_cert: Option<&Leaf>, pki: &Pki) -> Option<ClientCert> {
+        let (seen, served) = handshake(client_cert, pki, super::client_cert).await;
+        served.expect("the acceptor serves the connection");
+        seen.expect("the connection reached the inner service")
+    }
+
+    /// The handshake behind [`recorded_cert`], with `record` building the
+    /// certificate: what the inner service saw (None: never reached) and how
+    /// the acceptor ended.
+    async fn handshake(
+        client_cert: Option<&Leaf>,
+        pki: &Pki,
+        record: fn(&[CertificateDer<'_>]) -> ClientCert,
+    ) -> (Option<Option<ClientCert>>, Result<(), BoxError>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca, (server_cert, server_key), _) = pki;
         let mut roots = RootCertStore::empty();
@@ -298,7 +333,7 @@ mod tests {
         });
         let acceptor = TlsAcceptorService::new(
             TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(Arc::new(server)))),
-            RecordClientCert(inner),
+            RecordClientCert { inner, record },
             true,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -318,9 +353,18 @@ mod tests {
         // TLS 1.3: the server checks the client's certificate after the
         // client's side completes; writing drives it there.
         let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, b"x").await;
-        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
-        serving.await.unwrap().unwrap();
-        seen
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap();
+        (seen, serving.await.expect("the acceptor task did not panic"))
+    }
+
+    #[tokio::test]
+    async fn a_panic_recording_the_client_certificate_fails_that_handshake_only() {
+        let pki = pki();
+        let client = pki.2.clone();
+        let (seen, served) = handshake(Some(&client), &pki, |_| panic!("injected record panic")).await;
+        assert!(seen.is_none(), "the request path never sees the connection");
+        assert!(served.expect_err("the handshake fails").to_string().contains("injected record panic"));
+        assert!(recorded_cert(Some(&client), &pki).await.is_some(), "the next handshake is recorded");
     }
 
     #[tokio::test]

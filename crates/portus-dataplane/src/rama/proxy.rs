@@ -1022,7 +1022,7 @@ fn access_log(peer_ip: Option<IpAddr>, method: &str, path: &str, host: &str, sta
 /// Connection-phase failures (dial, TLS) are distinguished from failures of
 /// an established exchange so retries and outlier ejection only fire when
 /// the backend never answered.
-pub(super) fn classify(err: &BoxError) -> AttemptError {
+fn classify(err: &BoxError) -> AttemptError {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
     while let Some(e) = cur {
         if let Some(ce) = e.downcast_ref::<ConnectionError>() {
