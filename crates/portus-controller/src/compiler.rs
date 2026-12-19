@@ -8569,6 +8569,53 @@ mod tests {
         );
     }
 
+    /// A route has one authentication policy (Basic, then API key, then
+    /// JWT). One left out because another kind on the same target takes
+    /// precedence says so, even when the winner refuses everything.
+    #[test]
+    fn test_a_shadowed_auth_policy_says_which_policy_wins() {
+        use crate::policy_types::*;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
+        let target = PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None };
+        let meta = |name: &str| ObjectMeta { name: Some(name.into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() };
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        insert_prefix_route(&store, &parent, "api", "api.example.com");
+        let api_key = APIKeyAuthPolicy {
+            metadata: meta("keys"),
+            spec: APIKeyAuthPolicySpec { target_ref: target.clone(), api_key: ApiKeySpec { secret_ref: SecretRef { name: "keys".into(), namespace: None }, header_name: None } },
+            status: None,
+        };
+        let jwt = JWTAuthPolicy {
+            metadata: meta("jwt"),
+            spec: JWTAuthPolicySpec { target_ref: target.clone(), jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "https://dex.example.com".into(), ..Default::default() }] } },
+            status: None,
+        };
+        let accepted = |c: Vec<Condition>| {
+            let a = c.into_iter().find(|c| c.type_ == "Accepted").unwrap();
+            (a.status, a.reason, a.message)
+        };
+        let (status, _, _) = accepted(crate::reconcilers::jwt_auth_policy::reconcile_inner(&jwt, &store).unwrap());
+        assert_eq!(status, "True", "alone on its target");
+
+        crate::reconcilers::api_key_auth_policy::reconcile_inner(&api_key, &store).unwrap();
+        let (status, reason, message) = accepted(crate::reconcilers::jwt_auth_policy::reconcile_inner(&jwt, &store).unwrap());
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "Conflicted"));
+        assert!(message.contains("APIKeyAuthPolicy default/keys"), "{message}");
+
+        // An unresolved BasicAuthPolicy (no Secret) still wins: the route stays closed.
+        let basic = BasicAuthPolicy {
+            metadata: meta("basic"),
+            spec: BasicAuthPolicySpec { target_ref: target.clone(), basic_auth: BasicAuthSpec { secret_ref: SecretRef { name: "missing".into(), namespace: None }, realm: None } },
+            status: None,
+        };
+        crate::reconcilers::basic_auth_policy::reconcile_inner(&basic, &store).unwrap();
+        let (status, reason, message) = accepted(crate::reconcilers::api_key_auth_policy::reconcile_inner(&api_key, &store).unwrap());
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "Conflicted"));
+        assert!(message.contains("BasicAuthPolicy default/basic"), "{message}");
+        assert!(matches!(compile_config(&store).routes[0].auth.as_ref().and_then(|a| a.auth_type.as_ref()), Some(auth_config::AuthType::BasicAuth(b)) if b.credentials.is_empty()));
+    }
+
     /// An empty value in an API key Secret is never a key; the policy's
     /// status names the skipped entry by its data key, never its value.
     #[test]

@@ -14,7 +14,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::policy_common::{find_winner_key, is_header_name, is_http_url, resolve_conflicts, RESERVED_HEADERS};
+use super::policy_common::{find_winner_key, is_header_name, is_http_url, resolve_conflicts, shadowed_by, shadowed_condition, RESERVED_HEADERS};
 use super::{ReconcileContext, ReconcileError};
 use crate::policy_types::{JWTAuthPolicy, JWTAuthPolicySpec};
 use crate::status;
@@ -198,6 +198,9 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
             .map(|k| format!("Older JWTAuthPolicy {k} takes precedence"))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         return Ok(vec![status::build_condition("Accepted", false, "Conflicted", &winner, generation)]);
+    }
+    if let Some(winner) = shadowed_by(store, "JWTAuthPolicy", &target) {
+        return Ok(vec![shadowed_condition(&winner, generation)]);
     }
     match validated {
         Ok(providers) => Ok(vec![

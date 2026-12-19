@@ -478,7 +478,8 @@ policy_refs!(
 
 /// Policies whose status depends on the changed object: every policy when a
 /// data plane acks (`Programmed` per Gateway), the siblings of a policy of the
-/// same kind on the same target (oldest wins; the others report `Conflicted`),
+/// same kind on the same target (oldest wins; the others report `Conflicted`)
+/// and lower-precedence authentication kinds there (shadowed, `Conflicted`),
 /// those whose target changed (its ancestors, `TargetNotFound`), and those
 /// whose Secret changed or that reference into a namespace whose
 /// ReferenceGrants changed (`ResolvedRefs`). The publishing policy itself is
@@ -487,7 +488,10 @@ pub fn policies_for<K: PolicyRefs>(event: &Event, policies: &[Arc<K>]) -> Vec<Ob
     let affected = |p: &K| -> bool {
         match event {
             Event::Programmed(_) => true,
-            Event::Policy { kind, key, target } => *kind == K::KIND && key_of(p) != *key && p.target() == *target,
+            Event::Policy { kind, key, target } => {
+                p.target() == *target
+                    && ((*kind == K::KIND && key_of(p) != *key) || crate::reconcilers::policy_common::outranks(kind, K::KIND))
+            }
             Event::Secret(key) => p.referenced().is_some_and(|(kind, r)| kind == "Secret" && r == *key),
             Event::ReferenceGrant { namespace } => p.referenced().is_some_and(|(_, r)| r.namespace == *namespace),
             _ => touches_target(event, &p.target()),
@@ -968,6 +972,19 @@ mod tests {
         assert_eq!(names(policies_for(&Event::ReferenceGrant { namespace: "auth".into() }, &ext)), vec!["apps/ext"]);
         assert!(policies_for(&Event::Secret(nn("auth", "oauth2-proxy")), &ext).is_empty(), "it references a Service, not a Secret");
         assert!(policies_for(&Event::Secret(nn("apps", "creds")), &[body_limit("apps", "b", "route")]).is_empty());
+
+        // A route takes one authentication policy (Basic, then API key, then
+        // JWT): a change to a higher kind on the target re-runs the lower ones.
+        let target = policies[0].target();
+        let basic_changed = Event::Policy { kind: "BasicAuthPolicy", key: nn("apps", "x"), target: target.clone() };
+        let jwt = Arc::new(crate::policy_types::JWTAuthPolicy {
+            metadata: meta("apps", "jwt"),
+            spec: crate::policy_types::JWTAuthPolicySpec { target_ref: route_ref("route"), ..Default::default() },
+            status: None,
+        });
+        assert_eq!(names(policies_for(&basic_changed, std::slice::from_ref(&jwt))), vec!["apps/jwt"]);
+        let jwt_changed = Event::Policy { kind: "JWTAuthPolicy", key: nn("apps", "y"), target };
+        assert!(policies_for(&jwt_changed, &policies).is_empty(), "a lower kind never shadows a higher one");
     }
 
     #[test]

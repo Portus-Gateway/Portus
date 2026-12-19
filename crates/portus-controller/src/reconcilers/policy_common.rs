@@ -163,6 +163,41 @@ pub fn secret_condition(store: &ConfigStore, kind: &str, policy_namespace: &str,
     }
 }
 
+/// Route authentication kinds, highest precedence first: a route takes the
+/// first that applies to it (the compiler's order).
+pub const AUTH_PRECEDENCE: [&str; 3] = ["BasicAuthPolicy", "APIKeyAuthPolicy", "JWTAuthPolicy"];
+
+/// Whether policies of kind `a` take precedence over kind `b` on a route.
+pub fn outranks(a: &str, b: &str) -> bool {
+    let rank = |k: &str| AUTH_PRECEDENCE.iter().position(|p| *p == k);
+    matches!((rank(a), rank(b)), (Some(a), Some(b)) if a < b)
+}
+
+/// The attached policy of a higher-precedence authentication kind on the
+/// same `target` as a `kind` policy, as "Kind namespace/name".
+pub fn shadowed_by(store: &ConfigStore, kind: &str, target: &PolicyTargetKey) -> Option<String> {
+    fn attached<S: PolicyState>(map: &DashMap<NamespacedName, S>, target: &PolicyTargetKey) -> Option<NamespacedName> {
+        map.iter().find(|e| e.value().accepted() && e.value().target() == target).map(|e| e.key().clone())
+    }
+    let higher = [
+        ("BasicAuthPolicy", attached(&store.basic_auth_policies, target)),
+        ("APIKeyAuthPolicy", attached(&store.api_key_auth_policies, target)),
+    ];
+    higher.into_iter().filter(|(k, _)| outranks(k, kind)).find_map(|(k, key)| key.map(|key| format!("{k} {key}")))
+}
+
+/// `Accepted=False, Conflicted` for a policy another authentication kind
+/// shadows on its target (see [`shadowed_by`]).
+pub fn shadowed_condition(winner: &str, generation: i64) -> Condition {
+    crate::status::build_condition(
+        "Accepted",
+        false,
+        "Conflicted",
+        &format!("{winner} on the same target takes precedence (a route takes one of BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, in that order); this policy is not applied there"),
+        generation,
+    )
+}
+
 /// Request headers an auth policy may not set on the backend request: the
 /// client's credentials, routing and framing headers.
 pub const RESERVED_HEADERS: &[&str] = &[

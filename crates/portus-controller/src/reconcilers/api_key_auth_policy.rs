@@ -6,7 +6,7 @@
 //! every request (401) and `ResolvedRefs` says why. The compiler re-checks
 //! the Secret and the grant on every compile.
 
-use super::policy_common::{auth_secret, find_winner_key, resolve_conflicts, secret_condition};
+use super::policy_common::{auth_secret, find_winner_key, resolve_conflicts, secret_condition, shadowed_by, shadowed_condition};
 use super::{ReconcileContext, ReconcileError};
 use crate::policy_types::APIKeyAuthPolicy;
 use crate::status;
@@ -80,7 +80,9 @@ pub fn reconcile_inner(
     store.api_key_auth_policies.insert(my_key.clone(), state);
     resolve_conflicts(&my_key, &target, &store.api_key_auth_policies);
     let accepted = store.api_key_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
-    let accepted_condition = if accepted {
+    let accepted_condition = if let Some(winner) = shadowed_by(store, "APIKeyAuthPolicy", &target).filter(|_| accepted) {
+        shadowed_condition(&winner, generation)
+    } else if accepted {
         status::build_condition("Accepted", true, "Accepted", "Policy accepted", generation)
     } else {
         let winner = find_winner_key(&target, &my_key, &store.api_key_auth_policies)

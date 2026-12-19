@@ -10,8 +10,9 @@ Common rules:
 - TrafficPolicy names its targets in `targetRefs`, a list; the other kinds name one in
   `targetRef`. A target is `{group, kind, name, sectionName}` in the policy's own
   namespace. The kinds each policy accepts are listed below. A policy on a `Gateway`
-  applies to every route attached to it, and `sectionName` narrows it to one listener; a
-  policy on a listener beats one on the whole Gateway.
+  applies to every route attached to it, including through its ListenerSets, and
+  `sectionName` narrows it to the routes served on that listener (attached to the whole
+  Gateway or to that section); a policy on a listener beats one on the whole Gateway.
 - Two policies of one kind on the same target conflict: the oldest (by
   `creationTimestamp`) applies there and the other reports `Accepted: False`, reason
   `Conflicted`; that is the only way a BasicAuthPolicy, ApiKeyAuthPolicy, JWTAuthPolicy
@@ -194,8 +195,9 @@ spec:
     headerName: X-API-Key            # default
 ```
 
-Every value in the Secret's data is a valid key (the data keys are labels). A missing or
-unknown key gets `401`. This is the plain header check for ordinary routes; AI routes
+Every non-empty value in the Secret's data is a valid key (the data keys are labels). An
+empty value is never a key: the policy's `ResolvedRefs` message names its label as
+skipped. A missing or unknown key gets `401`. This is the plain header check for ordinary routes; AI routes
 use the ledger-issued keys described in [ai-gateway.md](ai-gateway.md#keys).
 
 ## JWTAuthPolicy
@@ -237,7 +239,9 @@ fetched, every token from it is refused (the route stays closed) and the policy 
 the keys already fetched. The controller therefore needs network access to each issuer.
 
 A route has one authentication policy: when several target it, BasicAuthPolicy wins over
-ApiKeyAuthPolicy, which wins over JWTAuthPolicy. AIRoutes take OAuth tokens through their
+ApiKeyAuthPolicy, which wins over JWTAuthPolicy, even when the winner does not resolve
+and refuses everything. A policy left out this way on its own target reports
+`Accepted: False`, reason `Conflicted`, naming the policy that wins. AIRoutes take OAuth tokens through their
 own `auth.jwt` ([ai-gateway.md](ai-gateway.md)).
 
 ## ExtAuthPolicy
