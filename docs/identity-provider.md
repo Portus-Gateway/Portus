@@ -170,10 +170,17 @@ rotate it.
 
 Redirect URIs (and post-logout redirect URIs) are matched exactly. `https` with a host; `http` only on
 `127.0.0.1`, `[::1]` or `localhost`; public clients may also use a reverse-DNS
-custom scheme (`com.example.app:/callback`). `backchannelLogoutURI` is an
-absolute `https` URI without a fragment; `http` only to a Service in the
+custom scheme (`com.example.app:/callback`).
+
+`backchannelLogoutURI` is an absolute `https` URI without a fragment, with a
+host name, not an IP address. `http` is allowed only to a Service in the
 cluster (a host ending `.svc` or `.svc.cluster.local`), whose traffic stays
-inside it.
+inside it. An `https` receiver needs a certificate from a publicly trusted
+CA, unless you set the chart's `idp.backchannelLogout.caSecret`: a Secret in
+the release namespace holding `ca.crt` (a cert-manager CA issuer's Secret
+works as is), which portus-idp then trusts too. Without it, deliveries to a
+receiver with a private-CA certificate fail, and show only in portus-idp's
+log and `portus_idp_backchannel_logout_total{result="failed"}`.
 
 `Accepted=False` reasons: `Invalid`, `IdentityProviderNotFound`, `NotAllowed`
 (the IdentityProvider's `allowedClients` does not include this namespace),
@@ -277,9 +284,12 @@ it shows a page. A hint that does not verify, or a return address without a
 hint, gets an error page and no logout. Refresh-token families survive logout
 (that is what `offline_access` asks for); revoke them at `/revoke`.
 
-A logout at `/logout` also reaches every application that got tokens in that
-browser session and set `backchannelLogoutURI` (OpenID Connect Back-Channel
-Logout 1.0). portus-idp POSTs each one a `logout_token` (form-encoded), a JWT
+A logout at portus-idp's `/logout` also reaches every application that got
+tokens in that browser session and set `backchannelLogoutURI` (OpenID Connect
+Back-Channel Logout 1.0). Only that does: a session that expires, a token
+revoked at `/revoke`, or a session ended at the upstream sends nothing. The
+application must implement Back-Channel Logout 1.0 to act on the token; one
+that doesn't keeps its own session until it expires. portus-idp POSTs each one a `logout_token` (form-encoded), a JWT
 signed with the issuer's current key, `typ: logout+jwt`, carrying `iss`,
 `aud` (the client id), `iat`, `exp` (2 minutes), `jti`, `sub`, `sid` and
 `events: {"http://schemas.openid.net/event/backchannel-logout": {}}`, and
@@ -287,10 +297,17 @@ no `nonce`. `sid` is the session's id as the ID tokens from that session
 carry it, so the application ends that session only. It is derived one way
 from the browser's session cookie and does not reveal it. Which applications
 to tell is kept in the store, so with several replicas the one handling the
-logout tells the applications whose logins went through the others.
+logout tells the applications whose logins went through the others. A code
+issued before the logout and exchanged after it is refused (`invalid_grant`),
+so no application holds tokens from a session it was not told has ended.
+Sessions started before back-channel logout existed carry no `sid`: their
+applications are not told until the user next logs in.
 
 Delivery never holds up the logout. Tokens go on a queue of 1024 and out from
-portus-idp, 16 at a time, each POST bounded at 5 s, redirects not followed.
+portus-idp, 16 at a time and at most 2 at a time to one receiver (scheme,
+host and port), so one that never answers can't hold up the rest. Each POST
+is bounded at 5 s; redirects are not followed; logs name the receiver's
+origin, never its full URI.
 No answer, a timeout or a 5xx is retried 3 times (after 0.5, 1 and 2 s); any
 other non-2xx answer is final. A full queue drops the token. A token still
 queued when the pod stops is lost, as Back-Channel Logout allows: the

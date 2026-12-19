@@ -52,6 +52,8 @@ until curl -skf https://localhost.emobix.co.uk:8443/api/runner/available >/dev/n
 # Logout tokens for suite-bcl go to an in-cluster relay (http to a .svc host is
 # allowed) that forwards them to the suite's nginx: the suite's certificate is
 # self-signed, and portus-idp trusts only public roots.
+# A Pod's hostAliases cannot change: a re-run (the suite's address may differ) replaces it.
+kubectl delete pod -n oidc-test oidf-backchannel --ignore-not-found >/dev/null
 SUITE_IP=$(docker inspect oidf-nginx-1 -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}")
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1

@@ -233,7 +233,10 @@ pub struct OIDCClientSpec {
     /// Where portus-idp POSTs a logout token when a user who signed in to
     /// this client logs out (OpenID Connect Back-Channel Logout 1.0): an
     /// absolute `https://` URI without a fragment, or `http://` only to a
-    /// Service inside the cluster (`*.svc` or `*.svc.cluster.local`).
+    /// Service inside the cluster (`*.svc` or `*.svc.cluster.local`); a host
+    /// name, never an IP address. An `https` receiver needs a publicly
+    /// trusted certificate unless the chart's `idp.backchannelLogout.caSecret`
+    /// names its CA.
     #[serde(rename = "backchannelLogoutURI", default, skip_serializing_if = "Option::is_none")]
     pub backchannel_logout_uri: Option<String>,
     /// Hand a logged-in user to an Agent: exchange a user token issued to

@@ -1,7 +1,8 @@
-"""Writes the conformance suite's test configuration: the issuer, the three
+"""Writes the conformance suite's test configuration: the issuer, three
 static clients (credentials from the Secrets the controller wrote) and the
-browser steps. An argument names another OIDCClient to be the main client
-(suite-bcl, for the Back-Channel Logout plan). Logins go straight through: the mock upstream signs in
+browser steps. The main client is `suite`, or the OIDCClient named by the
+argument (suite-bcl, for the Back-Channel Logout plan); the others are
+suite2 and suite-post. Logins go straight through: the mock upstream signs in
 without a page, so the browser only waits for the suite's callback."""
 import base64
 import json

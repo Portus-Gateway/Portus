@@ -13,7 +13,7 @@ use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, R
 use sha2::{Digest, Sha256};
 
 use super::{e, Code, StoreError, CodeUse, ConsentPending, FamilyLock, Grant, Pending, RefreshGrant, RefreshRecord, RefreshState, Session, Store, R};
-use crate::oidc::sha256_hex;
+use crate::oidc::{public_sid, sha256_hex};
 
 /// Connections per replica for statements. Each is held for one statement
 /// (or one short transaction) only, so a request never waits on one while
@@ -50,6 +50,8 @@ CREATE INDEX IF NOT EXISTS refresh_family ON refresh (family);
 CREATE TABLE IF NOT EXISTS consent_pending (id_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (provider, sub, client_id));
 CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires BIGINT NOT NULL);
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS sid TEXT;
+CREATE INDEX IF NOT EXISTS sessions_sid ON sessions (sid);
 CREATE TABLE IF NOT EXISTS session_clients (sid TEXT NOT NULL, client_id TEXT NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (sid, client_id));
 COMMIT;
 ";
@@ -237,8 +239,8 @@ impl Store for Postgres {
     async fn put_session(&self, id: &str, s: &Session) -> R<()> {
         let c = self.conn().await?;
         c.execute(
-            "INSERT INTO sessions VALUES ($1, $2, $3) ON CONFLICT (id_hash) DO UPDATE SET body = EXCLUDED.body, expires = EXCLUDED.expires",
-            &[&sha256_hex(id), &json(s)?, &(s.expires as i64)],
+            "INSERT INTO sessions (id_hash, body, expires, sid) VALUES ($1, $2, $3, $4) ON CONFLICT (id_hash) DO UPDATE SET body = EXCLUDED.body, expires = EXCLUDED.expires",
+            &[&sha256_hex(id), &json(s)?, &(s.expires as i64), &public_sid(id)],
         )
         .await
         .map(drop)
@@ -256,14 +258,19 @@ impl Store for Postgres {
         c.execute("DELETE FROM sessions WHERE id_hash = $1", &[&sha256_hex(id)]).await.map(drop).map_err(pe)
     }
 
-    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64) -> R<()> {
+    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64, now: u64) -> R<bool> {
         let c = self.conn().await?;
+        // The session row is locked (shared) so a logout deleting it either
+        // finishes first (and nothing is recorded) or waits for this insert
+        // (and then takes it).
         c.execute(
-            "INSERT INTO session_clients VALUES ($1, $2, $3) ON CONFLICT (sid, client_id) DO UPDATE SET expires = GREATEST(session_clients.expires, EXCLUDED.expires)",
-            &[&sid, &client_id, &(expires as i64)],
+            "WITH live AS (SELECT 1 FROM sessions WHERE sid = $1 AND expires > $4 FOR SHARE)
+             INSERT INTO session_clients SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM live)
+             ON CONFLICT (sid, client_id) DO UPDATE SET expires = GREATEST(session_clients.expires, EXCLUDED.expires)",
+            &[&sid, &client_id, &(expires as i64), &(now as i64)],
         )
         .await
-        .map(drop)
+        .map(|n| n == 1)
         .map_err(pe)
     }
 

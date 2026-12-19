@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::oidc::sha256_hex;
+use crate::oidc::{public_sid, sha256_hex};
 
 /// A login handed to the upstream, waiting for its callback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,8 +183,10 @@ pub trait Store: Send + Sync {
     async fn session(&self, id: &str, provider: &str, now: u64) -> R<Option<Session>>;
     async fn delete_session(&self, id: &str) -> R<()>;
     /// Remember that `client_id` got tokens in the session whose public id
-    /// is `sid`, until `expires`.
-    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64) -> R<()>;
+    /// is `sid`, until `expires`. False, and nothing recorded, when that
+    /// session has ended: a logout racing this either finds the record or
+    /// makes this false.
+    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64, now: u64) -> R<bool>;
     /// The clients that got tokens in session `sid`, once: they are
     /// forgotten as they are read, so a logout notifies each client once
     /// whichever replica handles it.
@@ -276,13 +278,19 @@ impl Sqlite {
         )
         .map_err(e)?;
         // Columns added after the first release of these tables.
-        for alter in ["ALTER TABLE codes ADD COLUMN family TEXT", "ALTER TABLE grants ADD COLUMN family TEXT", "ALTER TABLE codes ADD COLUMN replayed INTEGER NOT NULL DEFAULT 0"] {
+        for alter in [
+            "ALTER TABLE codes ADD COLUMN family TEXT",
+            "ALTER TABLE grants ADD COLUMN family TEXT",
+            "ALTER TABLE codes ADD COLUMN replayed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sessions ADD COLUMN sid TEXT",
+        ] {
             if let Err(err) = db.execute(alter, [])
                 && !err.to_string().contains("duplicate column")
             {
                 return Err(e(err));
             }
         }
+        db.execute("CREATE INDEX IF NOT EXISTS sessions_sid ON sessions (sid)", []).map_err(e)?;
         Ok(Self { db: Mutex::new(db), refreshing: Mutex::new(HashMap::new()) })
     }
 
@@ -308,7 +316,10 @@ impl Store for Sqlite {
 
     async fn put_session(&self, id: &str, s: &Session) -> R<()> {
         let body = serde_json::to_string(s).map_err(e)?;
-        self.with(|db| db.execute("INSERT OR REPLACE INTO sessions VALUES (?1, ?2, ?3)", params![sha256_hex(id), body, s.expires as i64]).map(drop))
+        self.with(|db| {
+            db.execute("INSERT OR REPLACE INTO sessions (id_hash, body, expires, sid) VALUES (?1, ?2, ?3, ?4)", params![sha256_hex(id), body, s.expires as i64, public_sid(id)])
+                .map(drop)
+        })
     }
 
     async fn session(&self, id: &str, provider: &str, now: u64) -> R<Option<Session>> {
@@ -364,13 +375,14 @@ impl Store for Sqlite {
         self.with(|db| db.execute("DELETE FROM sessions WHERE id_hash = ?1", params![sha256_hex(id)]).map(drop))
     }
 
-    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64) -> R<()> {
+    async fn add_session_client(&self, sid: &str, client_id: &str, expires: u64, now: u64) -> R<bool> {
         self.with(|db| {
             db.execute(
-                "INSERT INTO session_clients VALUES (?1, ?2, ?3) ON CONFLICT (sid, client_id) DO UPDATE SET expires = MAX(expires, excluded.expires)",
-                params![sid, client_id, expires as i64],
+                "INSERT INTO session_clients SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sessions WHERE sid = ?1 AND expires > ?4)
+                 ON CONFLICT (sid, client_id) DO UPDATE SET expires = MAX(expires, excluded.expires)",
+                params![sid, client_id, expires as i64, now as i64],
             )
-            .map(drop)
+            .map(|n| n == 1)
         })
     }
 
@@ -641,17 +653,25 @@ mod tests {
     );
 
     async fn a_session_s_clients_are_taken_once_and_lapse(s: &dyn Store) {
-        s.add_session_client("sid1", "a", 100).await.unwrap();
-        s.add_session_client("sid1", "b", 100).await.unwrap();
-        s.add_session_client("sid1", "a", 50).await.unwrap();
-        s.add_session_client("sid2", "a", 100).await.unwrap();
-        let mut got = s.take_session_clients("sid1").await.unwrap();
+        for id in ["id1", "id2"] {
+            s.put_session(id, &s_clone()).await.unwrap();
+        }
+        let (sid1, sid2) = (public_sid("id1"), public_sid("id2"));
+        assert!(s.add_session_client(&sid1, "a", 100, 10).await.unwrap());
+        assert!(s.add_session_client(&sid1, "b", 100, 10).await.unwrap());
+        assert!(s.add_session_client(&sid1, "a", 50, 10).await.unwrap());
+        assert!(s.add_session_client(&sid2, "a", 100, 10).await.unwrap());
+        assert!(!s.add_session_client(&sid2, "a", 100, 100).await.unwrap(), "the session has expired");
+        s.delete_session("id1").await.unwrap();
+        assert!(!s.add_session_client(&sid1, "c", 100, 10).await.unwrap(), "the session has ended");
+        assert!(!s.add_session_client("unknown", "a", 100, 10).await.unwrap());
+        let mut got = s.take_session_clients(&sid1).await.unwrap();
         got.sort();
         assert_eq!(got, ["a", "b"], "each client once");
-        assert!(s.take_session_clients("sid1").await.unwrap().is_empty(), "taken");
+        assert!(s.take_session_clients(&sid1).await.unwrap().is_empty(), "taken");
         assert_eq!(s.purge(99, 0).await.unwrap(), 0, "a later login's shorter expiry does not shorten it");
-        assert_eq!(s.purge(100, 0).await.unwrap(), 1, "lapsed with the session");
-        assert!(s.take_session_clients("sid2").await.unwrap().is_empty());
+        assert_eq!(s.purge(100, 0).await.unwrap(), 2, "lapsed with the session (and the session id2)");
+        assert!(s.take_session_clients(&sid2).await.unwrap().is_empty());
     }
 
     async fn the_store_answers_a_ping(s: &dyn Store) {

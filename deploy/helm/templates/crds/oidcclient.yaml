@@ -73,7 +73,7 @@ spec:
                     maxLength: 2048
                 backchannelLogoutURI:
                   type: string
-                  description: Where portus-idp POSTs a logout token when a user who signed in to this client logs out (OpenID Connect Back-Channel Logout 1.0). An absolute https URI without a fragment, or http only to a Service in the cluster (*.svc or *.svc.cluster.local).
+                  description: Where portus-idp POSTs a logout token when a user who signed in to this client logs out (OpenID Connect Back-Channel Logout 1.0). An absolute https URI without a fragment, or http only to a Service in the cluster (*.svc or *.svc.cluster.local); a host name, not an IP address. An https receiver needs a publicly trusted certificate unless the chart's idp.backchannelLogout.caSecret names its CA.
                   maxLength: 2048
                 tokenExchange:
                   type: object

@@ -79,11 +79,16 @@ pub fn valid_redirect_uri(uri: &str, public: bool) -> Result<(), String> {
 }
 
 /// Where a logout token may be POSTed: an absolute https URI, or http to a
-/// Service inside the cluster (its traffic stays there). Never a fragment.
+/// Service inside the cluster (its traffic stays there). Never a fragment,
+/// and never an IP address: portus-idp must not be pointed at internal
+/// endpoints (cloud metadata, node addresses) by whoever writes an OIDCClient.
 fn valid_backchannel_logout_uri(uri: &str) -> Result<(), String> {
     let u = reqwest::Url::parse(uri).map_err(|e| format!("{uri:?} is not an absolute URI ({e})"))?;
     // The URL parser repairs `https:///x` into host `x`: refuse it instead.
     let host = if uri.split_once("://").is_some_and(|(_, rest)| !rest.starts_with('/')) { u.host_str().unwrap_or_default() } else { "" };
+    if host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok() {
+        return Err(format!("{uri:?} names an IP address; use a host name"));
+    }
     if u.fragment().is_some() {
         return Err(format!("{uri:?} has a fragment"));
     }
@@ -387,7 +392,7 @@ mod tests {
         for ok in ["https://notes.example.com/bcl?x=1", "http://notes.notes.svc/bcl", "http://notes.notes.svc.cluster.local:8080/bcl"] {
             assert_eq!(with(ok).unwrap().as_deref(), Some(ok));
         }
-        for bad in ["http://notes.example.com/bcl", "http://10.0.0.1/bcl", "http://svc/bcl", "http://notes.svc.example.com/bcl", "https://notes.example.com/bcl#f", "/bcl", "ftp://notes.notes.svc/bcl", "https:///bcl"] {
+        for bad in ["http://notes.example.com/bcl", "http://10.0.0.1/bcl", "http://svc/bcl", "http://notes.svc.example.com/bcl", "https://notes.example.com/bcl#f", "/bcl", "ftp://notes.notes.svc/bcl", "https:///bcl", "https://10.0.0.1/bcl", "https://169.254.169.254/latest", "https://[::1]/bcl", "https://[fd00::1]:8443/bcl"] {
             assert!(with(bad).unwrap_err().starts_with("backchannelLogoutURI:"), "{bad}");
         }
     }

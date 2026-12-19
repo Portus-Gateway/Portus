@@ -189,6 +189,14 @@ idp:
           name: ""
           key: ca.crt
         plaintext: false
+  # Back-channel logout: portus-idp POSTs logout tokens to each OIDCClient's
+  # backchannelLogoutURI. An https receiver needs a certificate from a
+  # publicly trusted CA, or from the CA in caSecret: a Secret in the release
+  # namespace holding `ca.crt` (as cert-manager writes it), trusted in
+  # addition to the public roots. http is allowed only to an in-cluster
+  # Service (*.svc, *.svc.cluster.local).
+  backchannelLogout:
+    caSecret: ""
   resources:
     requests:
       cpu: 50m

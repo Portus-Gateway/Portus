@@ -874,12 +874,14 @@ async fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
     if has_scope(&grant.scope, "offline_access") && family.is_none() {
         log::warn!("{}: no refresh token for client {}: the upstream gave none to revalidate with (ask it for offline_access)", p.cfg.key, client_id);
     }
-    // Recorded before any token exists, so a logout always reaches a client
-    // holding tokens from this session.
-    if let Some(sid) = &grant.sid
-        && let Err(e) = app.store.add_session_client(sid, client_id, now + p.cfg.session_ttl_secs).await
-    {
-        return server_error(p, &e);
+    // Recorded before any token exists, and only while the session lives,
+    // so a logout always reaches a client holding tokens from this session.
+    if let Some(sid) = &grant.sid {
+        match app.store.add_session_client(sid, client_id, now + p.cfg.session_ttl_secs, now).await {
+            Ok(true) => {}
+            Ok(false) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", &format!("the browser session {sid} this code was issued in has ended; sign in again")),
+            Err(e) => return server_error(p, &e),
+        }
     }
     let m = Mint {
         client_id,
@@ -1127,15 +1129,23 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
     };
     let mut upstream_hint = None;
     if let Some(sid) = cookie(headers, &session_cookie_name(p)) {
-        let session = app.store.session(sid, &p.cfg.key, now()).await;
-        if let Ok(Some(s)) = &session {
+        let session = match app.store.session(sid, &p.cfg.key, now()).await {
+            Ok(s) => s,
+            Err(e) => {
+                // Who to tell cannot be known; the cookie is still cleared.
+                METRICS.backchannel_logouts.with_label_values(&["failed"]).inc();
+                log::error!("{}: logout: the session could not be read, so no back-channel logout is sent: {e}", p.cfg.key);
+                None
+            }
+        };
+        if let Some(s) = &session {
             log::info!("{}: logout sub={}", p.cfg.key, s.sub);
             upstream_hint = s.upstream_logout.as_deref().and_then(|h| p.open(h));
         }
         if let Err(e) = app.store.delete_session(sid).await {
             log::error!("{}: {e}", p.cfg.key);
         }
-        if let Ok(Some(s)) = &session {
+        if let Some(s) = &session {
             crate::backchannel::notify(app, p, &s.sub, &public_sid(sid)).await;
         }
     }
@@ -2150,7 +2160,7 @@ mod tests {
     }
 
     fn backchannel() -> crate::backchannel::Sender {
-        crate::backchannel::Sender::start(crate::backchannel::http_client().unwrap())
+        crate::backchannel::Sender::new(crate::backchannel::http_client(None).unwrap())
     }
 
     /// An application's back-channel logout endpoint: the path and the
@@ -2209,6 +2219,7 @@ mod tests {
         while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        assert!(!received.lock().unwrap().is_empty(), "delivered within 5 s");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let received = received.lock().unwrap().clone();
         assert_eq!(received.len(), 1, "one token, to the client with a URI: {received:?}");
@@ -2223,6 +2234,50 @@ mod tests {
 
         let (_, headers, _) = h.get(&authorize_path("&prompt=none"), &session).await;
         assert_eq!(query_of(&location(&headers))["error"], "login_required");
+    }
+
+    fn session_id(cookies: &str) -> &str {
+        cookies.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap()
+    }
+
+    /// A code issued before the logout and exchanged after it would give the
+    /// client tokens for a session nobody will tell it has ended.
+    #[tokio::test]
+    async fn a_code_from_a_session_that_has_ended_is_refused() {
+        let h = Harness::new(|_| {}).await;
+        let (back, session) = login(&h, &authorize_path(""), alice()).await;
+        let (status, _, _) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, err) = exchange(&h, &query_of(&back)["code"], "").await;
+        let sid = public_sid(session_id(&session));
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{err}");
+        assert!(err["error_description"].as_str().unwrap().contains(&sid), "{err}");
+        assert!(h.app.store.take_session_clients(&sid).await.unwrap().is_empty(), "no client recorded on the ended session");
+    }
+
+    /// D-12: the login goes through one replica, the logout through another
+    /// (one SQLite file shared, as Postgres is), and the client is told.
+    #[tokio::test]
+    async fn a_logout_on_another_replica_reaches_the_clients_of_the_session() {
+        let (receiver, received) = logout_receiver().await;
+        let db = std::env::temp_dir().join(format!("portus-idp-d12-{}.db", random_token()));
+        let a = Harness::with_store(Box::new(crate::store::Sqlite::open(&db).unwrap()), |p| p.clients[0].backchannel_logout_uri = Some(format!("{receiver}/bcl"))).await;
+        let b = a.replica(Box::new(crate::store::Sqlite::open(&db).unwrap()));
+        let (back, session) = login(&a, &authorize_path(""), alice()).await;
+        let (status, _) = exchange(&a, &query_of(&back)["code"], "").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = b.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let got = received.lock().unwrap().clone();
+        let _ = std::fs::remove_file(&db);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let p = a.app.runtime.load().providers[0].clone();
+        let claims = jwt::verify(&p, &got[0].1, "logout+jwt").unwrap();
+        assert_eq!(claims["sid"], json!(public_sid(session_id(&session))));
     }
 
     // ---- Clients known by their metadata documents ----
