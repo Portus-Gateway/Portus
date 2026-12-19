@@ -273,8 +273,8 @@ pub struct AgentSpec {
     /// Audiences (resources) its tokens may be for. `agent:<ns>/<name>`
     /// lets it hand a delegated token on to that agent.
     pub audiences: Vec<String>,
-    /// MCP tools it may call, exact or `prefix.*`; a ceiling on what its
-    /// tokens' scopes grant. Empty: no narrowing.
+    /// MCP tools it may call, exact or `prefix.*`, or `["*"]` for any; a
+    /// ceiling on what its tokens' scopes grant. Empty or absent: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

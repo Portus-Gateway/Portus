@@ -440,6 +440,7 @@ The controller listens for the config stream on `[::]:$PORTUS_GRPC_PORT` (defaul
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
+| `PORTUS_BODY_BUFFER_MIB` | `256` | MiB of request bodies held at once for AI body scanning; past it 503 with `Retry-After`. The provisioner sets it from `dataplane.bodyBufferMiB`. |
 | `PORTUS_DRAIN_DELAY_SECONDS` | `5` | How long the data plane keeps accepting new connections after SIGTERM while reporting unready, so the Service and load balancers drop it before it stops accepting. The provisioner sets it from `dataplane.drainDelaySeconds`. |
 | `PORTUS_DRAIN_SECONDS` | `25` | Standalone mode. How long it then waits for requests and TCP sessions already in flight. |
 | `PORTUS_TERMINATION_GRACE_SECONDS` | `35` | The pod's `terminationGracePeriodSeconds`; the provisioner sets both to the delay plus 30. The data plane refuses to start unless delay + drain is less than this, or if any of the three is not a whole number of seconds. |

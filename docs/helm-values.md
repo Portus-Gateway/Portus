@@ -60,6 +60,7 @@ The controller provisions a dedicated dataplane Deployment, Service and PodDisru
 | `dataplane.resources` | `{requests: {cpu: 250m, memory: 256Mi}, limits: {memory: 512Mi}}` | Resources of each dataplane pod. No CPU limit by default. The config cache (a memory-backed emptyDir of up to 20 MiB) counts against the memory limit. |
 | `dataplane.logLevel` | `info` | RUST_LOG of the dataplanes. |
 | `dataplane.accessLog` | `false` | Per-request access log (one line per request on stderr). Off by default: at 100k+ requests/s it costs measurable CPU and floods the log pipeline. |
+| `dataplane.bodyBufferMiB` | `256` | MiB of request bodies a dataplane pod holds at once while it reads them for AI routing and tool checks (up to 8 MiB each, before authentication). Past it a request gets 503 with Retry-After; keep it well under the memory limit. A body must be read within 10 s or it gets 408. |
 | `dataplane.threads` | `""` | Proxy worker threads per dataplane pod. Empty: sized from the pod's cgroup CPU limit if one is set, else the node's CPU count (the pods have no CPU limit by default, so they can use spare cores under load). |
 | `dataplane.tracing` |  | OpenTelemetry tracing: one span per forwarded request, exported over OTLP/gRPC. Off while endpoint is empty. The span continues the client's W3C traceparent and the backend receives one naming it as parent. |
 | `dataplane.tracing.endpoint` | `""` | OTLP/gRPC collector, http:// or https:// (e.g. http://otel-collector.observability:4317). Empty: no tracing. |

@@ -216,7 +216,7 @@ spec:
   put `model` after the prompt, so this matters.
 - **Keys.** The ledger issues `portus_sk_…` keys or imports external ones and stores only hashes;
   the data plane checks a key with one hash and one lookup against a pushed snapshot. Keys carry
-  `allowed_models` and `allowed_tools`, can expire, and are edited in place (`PATCH`) without a
+  `allowed_models` and `allowed_tools` (empty: no tools; `["*"]`: any), can expire, and are edited in place (`PATCH`) without a
   new key or a restart. Keys are not Kubernetes objects: they are issued and changed through the
   ledger's REST API (`/v1/keys`, behind an admin token), so key material stays out of etcd and
   GitOps repositories.
@@ -278,7 +278,7 @@ spec:
   carries the gateway's tag for that endpoint in front of the server's id; nothing is shared between
   gateway pods and the server never sees the tag. A provider that names a cluster Service follows
   its pod endpoints, not the ClusterIP.
-- **Per-key tool allow lists** (`allowed_tools`, exact or `prefix.*`) and **call budgets**
+- **Per-key tool allow lists** (`allowed_tools`, exact, `prefix.*` or `*`; empty allows none) and **call budgets**
   (`budget.calls`), with refusals as JSON-RPC errors on 200 so clients keep their session.
 - **OAuth.** With `auth.jwt`, bearer tokens from an issuer such as dex are accepted in place of a
   Portus key: the controller fetches the issuer's JWKS, the data plane verifies tokens locally and caches

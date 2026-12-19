@@ -86,6 +86,9 @@ pub struct DataplaneTemplate {
     pub log_format: Option<String>,
     /// Emit one access-log line per request (`PORTUS_ACCESS_LOG` on the pods).
     pub access_log: bool,
+    /// MiB of request bodies a pod holds at once for scanning
+    /// (`PORTUS_BODY_BUFFER_MIB`); None leaves the dataplane's default.
+    pub body_buffer_mib: Option<u64>,
     /// Proxy worker threads per pod (`DATAPLANE_THREADS`). None lets the
     /// dataplane size itself from its cgroup CPU limit or the node's CPU count.
     pub threads: Option<usize>,
@@ -166,6 +169,7 @@ impl DataplaneTemplate {
             log_level: var("PORTUS_DATAPLANE_LOG_LEVEL").unwrap_or_else(|| "info".into()),
             log_format: var("LOG_FORMAT"),
             access_log: var("PORTUS_DATAPLANE_ACCESS_LOG").is_some_and(|v| parse_bool(&v)),
+            body_buffer_mib: var("PORTUS_DATAPLANE_BODY_BUFFER_MIB").and_then(|v| v.trim().parse().ok()).filter(|n: &u64| *n > 0),
             threads: var("PORTUS_DATAPLANE_THREADS").and_then(|v| v.trim().parse().ok()).filter(|n: &usize| *n > 0),
             ledger_addr: var("PORTUS_DATAPLANE_LEDGER_ADDR"),
             tracing: var("PORTUS_DATAPLANE_OTLP_ENDPOINT").map(|endpoint| TracingTemplate {
@@ -589,6 +593,9 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     }
     if let Some(threads) = tpl.threads {
         envs.push(env("DATAPLANE_THREADS", &threads.to_string()));
+    }
+    if let Some(mib) = tpl.body_buffer_mib {
+        envs.push(env("PORTUS_BODY_BUFFER_MIB", &mib.to_string()));
     }
     if let Some(ledger) = &tpl.ledger_addr {
         envs.push(env("PORTUS_LEDGER_ADDR", ledger));
@@ -1053,6 +1060,7 @@ pub(crate) mod tests {
             log_level: "info".into(),
             log_format: None,
             access_log: false,
+            body_buffer_mib: None,
             ledger_addr: None,
             tracing: None,
             threads: None,
@@ -1496,6 +1504,7 @@ pub(crate) mod tests {
         let mut t = tpl();
         t.threads = Some(8);
         t.access_log = true;
+        t.body_buffer_mib = Some(64);
         t.log_format = Some("json".into());
         let dep = desired_deployment(&gw(), &t);
         let envs: BTreeMap<String, String> = dep.spec.template.spec.unwrap().containers[0]
@@ -1507,6 +1516,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(envs["DATAPLANE_THREADS"], "8");
         assert_eq!(envs["PORTUS_ACCESS_LOG"], "true");
+        assert_eq!(envs["PORTUS_BODY_BUFFER_MIB"], "64");
         assert_eq!(envs["LOG_FORMAT"], "json");
     }
 

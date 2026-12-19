@@ -2550,6 +2550,7 @@ mod tests {
         let (status, v) = as_workload(&h, "sa-shared", &format!("grant_type=client_credentials&client_id={}", form_encode("agent:apps/shared-b"))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(claims_of(&v["access_token"])["sub"], "agent:apps/shared-b");
+        assert_eq!(claims_of(&v["access_token"])["agent_tools"], json!([]), "no spec.tools: no tools, said explicitly");
         assert_eq!(as_workload(&h, "sa-helper", &format!("grant_type=client_credentials&client_id={}", form_encode("agent:apps/shared-a"))).await.0, StatusCode::UNAUTHORIZED, "not one this workload may be");
         let (status, v) = as_workload(&h, "sa-helper", "grant_type=authorization_code&code=x").await;
         assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("unauthorized_client")));
@@ -2950,7 +2951,9 @@ mod tests {
         let (status, v) = exchange_as(&h, "sa-helper", &staff, "").await;
         assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{v}");
         let ok = user_token(&h, "agent:apps/helper", "openid github.read", &["agents-ok"]).await;
-        assert_eq!(exchange_as(&h, "sa-helper", &ok, "").await.0, StatusCode::OK);
+        let (status, v) = exchange_as(&h, "sa-helper", &ok, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(claims_of(&v["access_token"])["agent_tools"], json!([]), "no spec.tools: the delegated token may call no tool");
         let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), &format!("token={ok}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(exchange_as(&h, "sa-helper", &ok, "").await.0, StatusCode::BAD_REQUEST, "a revoked user token cannot be exchanged");

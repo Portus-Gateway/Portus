@@ -75,7 +75,7 @@ pub struct Agent {
     /// Audiences (resources) its tokens may be for. Another agent's id here
     /// lets it hand a delegated token on to that agent.
     pub audiences: Vec<String>,
-    /// MCP tools it may call (exact or `prefix.*`); empty: no narrowing.
+    /// MCP tools it may call (exact or `prefix.*`, `*` for any); empty: none.
     #[serde(default)]
     pub tools: Vec<String>,
     /// Present when it may act for users.

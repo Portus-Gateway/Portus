@@ -167,7 +167,7 @@ message KeyEntry {
   string name = 4;
   // Empty: any model.
   repeated string allowed_models = 5;
-  // MCP: tools a tools/call may name, exact or "prefix.*". Empty: any.
+  // MCP: tools a tools/call may name, exact or "prefix.*"; "*": any. Empty: none.
   repeated string allowed_tools = 6;
   // Unix seconds after which the key stops working; 0: never. The ledger
   // leaves expired keys out of the snapshot; this lets a data plane refuse
