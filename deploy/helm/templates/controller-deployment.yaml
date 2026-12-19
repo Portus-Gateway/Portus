@@ -50,6 +50,11 @@ spec:
               value: {{ .Values.controller.gatewayClassName }}
             - name: CONTROLLER_NAME
               value: {{ .Values.controller.controllerName }}
+            # The leader labels its own pod; the controller Service selects the label.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             # Per-Gateway dataplane provisioning template (see dataplane in values.yaml)
             - name: PORTUS_NAMESPACE
               valueFrom:

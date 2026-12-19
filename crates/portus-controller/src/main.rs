@@ -86,15 +86,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = Arc::new(ConfigStore::new());
     let health = Arc::new(health::Health::default());
-    // Probes answer from now on: a standby blocked on the Lease below stays
-    // live and unready.
+    // Probes answer from now on: a standby blocked on the Lease below is
+    // live and ready.
     tokio::spawn(health::serve(Arc::clone(&health), Arc::clone(&store)));
+
+    // The controller Service selects the leader's pod by label. A restarted
+    // container keeps its pod's labels, so drop ours before waiting.
+    let pod_name = std::env::var("POD_NAME")
+        .map_err(|_| "POD_NAME is not set: the controller labels its own pod (set it from the downward API, metadata.name)")?;
+    let pod_namespace = std::env::var("PORTUS_NAMESPACE")
+        .map_err(|_| "PORTUS_NAMESPACE is not set: the controller labels its own pod (set it from the downward API, metadata.namespace)")?;
+    leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, false).await?;
 
     // --- Leader election: block until this instance holds the lease ---
     let leader_config = leader_election::LeaderElectionConfig::from_env()?;
     leader_election::acquire_lease(client.clone(), &leader_config).await?;
     health.set_leader();
-    let mut leader_lost_rx = leader_election::spawn_renewal_task(client.clone(), &leader_config);
+    if let Err(e) = leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, true).await {
+        log::error!("could not label pod {pod_namespace}/{pod_name} as leader, so no data plane can reach it: {e}; releasing the lease");
+        leader_election::release_lease(client.clone(), &leader_config).await;
+        return Err(e.into());
+    }
+    let leader_lost_rx = leader_election::spawn_renewal_task(client.clone(), &leader_config);
 
     let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
         schema_version: portus_types::SCHEMA_VERSION.to_string(),
@@ -576,23 +589,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = sigterm.recv() => {
             log::info!("received SIGTERM, exiting");
         }
-        _ = async {
-            // Wait until the leader_lost_rx flips to false
-            loop {
-                leader_lost_rx.changed().await.ok();
-                if !*leader_lost_rx.borrow() {
-                    break;
-                }
-            }
-        } => {
+        _ = leader_election::lost(leader_lost_rx) => {
             still_leader = false;
             log::error!("leadership lost, shutting down to allow new leader to take over");
         }
     }
-    if still_leader {
-        // Hand the lease over now rather than making the successor wait for expiry.
-        leader_election::release_lease(client.clone(), &leader_config).await;
+    if !still_leader {
+        return Err("leadership lost".into());
     }
+    // Hand the lease over now rather than making the successor wait for expiry.
+    leader_election::release_lease(client.clone(), &leader_config).await;
     Ok(())
 }
 

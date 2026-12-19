@@ -1,9 +1,10 @@
 //! The controller's probes and metrics endpoint on :8082, served from before
 //! leader election so a standby answers its probes too.
 //!
-//! - `/readyz`: 200 once this replica leads, every watched kind has listed and
-//!   the first compile has run; 503 before (and on a standby, which keeps the
-//!   controller Service, and so the data planes, on the leader).
+//! - `/readyz`: on the leader, 200 once every watched kind has listed and the
+//!   first compile has run, 503 before; a standby (which watches nothing) is
+//!   200. Data planes reach only the leader through its pod label
+//!   ([`crate::leader_election::LEADER_LABEL`]), not through readiness.
 //! - `/healthz`: 503 when a compile cycle has been running for
 //!   [`STALL_LIMIT`]; 200 otherwise (a standby has no cycles).
 //! - `/metrics`: Prometheus text.
@@ -69,7 +70,7 @@ impl Health {
     }
 
     pub fn ready(&self) -> bool {
-        self.leader.load(Ordering::Acquire) && *self.synced.borrow() && self.compiled.load(Ordering::Acquire)
+        !self.leader.load(Ordering::Acquire) || (*self.synced.borrow() && self.compiled.load(Ordering::Acquire))
     }
 
     pub fn live(&self) -> bool {
@@ -167,16 +168,12 @@ mod tests {
     }
 
     #[test]
-    fn readyz_is_503_until_leader_synced_and_compiled() {
+    fn readyz_is_200_on_a_standby_and_on_the_leader_once_synced_and_compiled() {
         let store = ConfigStore::new();
         let health = Health::default();
-        // A standby that somehow saw its caches list and compile is still unready.
-        health.mark_synced(&store);
-        health.set_compiled();
-        assert_eq!(code(&health, "/readyz"), 503, "standby");
+        assert_eq!(code(&health, "/readyz"), 200, "standby");
         assert_eq!(code(&health, "/healthz"), 200, "a standby is alive");
 
-        let health = Health::default();
         health.set_leader();
         assert_eq!(code(&health, "/readyz"), 503, "leader, caches not listed");
         health.mark_synced(&store);

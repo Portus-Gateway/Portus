@@ -158,7 +158,8 @@ subjects:
     name: {{ include "portus-gateway.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
-# Role for leader election Lease (namespaced to controller's namespace)
+# Role for leader election: the Lease, and the leader label on the
+# controller's own pod (namespaced to the controller's namespace; patch only)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -171,6 +172,9 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

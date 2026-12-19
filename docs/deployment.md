@@ -142,7 +142,7 @@ The stream between controller and dataplanes carries the compiled routing config
 | `controller.image.repository` | `ghcr.io/portus-gateway/controller` | Controller image |
 | `controller.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `controller.image.pullPolicy` | `IfNotPresent` | Image pull policy |
-| `controller.replicas` | `2` | Only the leader reconciles and is Ready; the others stand by, unready, and take over within the 15 s Lease. Two or more get a preferred anti-affinity on `kubernetes.io/hostname` and a PodDisruptionBudget (`minAvailable: 1`). `strategy: Recreate` |
+| `controller.replicas` | `2` | Only the leader reconciles and carries the `portus-gateway.dev/controller-leader` label the controller Service selects; the others stand by, Ready, and take over within the 15 s Lease. Two or more get a preferred anti-affinity on `kubernetes.io/hostname` and a PodDisruptionBudget (`minAvailable: 1`). `strategy: Recreate` |
 | `controller.resources` | 100m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `controller.grpcPort` | `50051` | Port the controller exposes for the config stream |
 | `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `portus_controller=debug`) |
@@ -321,7 +321,8 @@ With the AI gateway on, also alert on `proxy_ledger_connected{stream="keys"} == 
 
 The controller serves `/healthz`, `/readyz` and `/metrics` on port 8082 from the moment it starts, before leader election, and its Service exposes the port as `metrics`.
 
-- **`/readyz`** is 200 only on the leader, once every watched kind has listed and the first config has been compiled. A standby stays unready, so the controller Service sends the data planes only to the leader. The chart runs two replicas by default, so a new or rescheduled dataplane still gets its config when the leader's node is lost.
+- **`/readyz`** is 200 on a standby (it watches nothing) and on the leader once every watched kind has listed and the first config has been compiled, so `helm install --wait` and the controller PodDisruptionBudget work with two replicas.
+- **Leader label.** Every replica removes `portus-gateway.dev/controller-leader` from its own pod at start; the replica that wins the Lease sets it to `true`. The controller Service selects the label, so data planes and scrapes reach only the leader. A replica that has not renewed the Lease for 10 s (5 s before it expires) or finds it held by another exits, which drops its gRPC streams; the data planes reconnect to the new leader. The controller's Role may `patch` pods in its own namespace for this. The chart runs two replicas by default, so a new or rescheduled dataplane still gets its config when the leader's node is lost.
 - **`/healthz`** is 503 when a compile cycle has run for 60 s (a stalled compile loop); the kubelet then restarts the pod.
 - **`/metrics`** has per-kind reconcile counters and durations, minted-credential state and `portus_dataplanes_behind`: the data planes not running their Gateway's current config, because they are still catching up or because they refused it (`refused config` in the data plane's log, `refused config fingerprint` in the controller's).
 

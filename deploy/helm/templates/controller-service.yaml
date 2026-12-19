@@ -16,6 +16,9 @@ spec:
       port: 8082
       targetPort: health
       protocol: TCP
+  # Only the leader carries this label (it sets it on winning the Lease), so
+  # data planes and scrapes reach the leader alone.
   selector:
     {{- include "portus-gateway.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: controller
+    portus-gateway.dev/controller-leader: "true"
