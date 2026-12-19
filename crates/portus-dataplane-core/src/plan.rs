@@ -932,10 +932,9 @@ mod tests {
     }
 
     fn snapshot_with(routes: Vec<PathRoute>) -> ProxySnapshot {
-        let needs_body = routes.iter().any(crate::router::route_needs_body);
         let mut exact_map = HashMap::new();
         exact_map.insert(Arc::from("/v1/messages"), routes);
-        let host_routes = HostRoutes { exact_map, rules: Vec::new(), catch_all: None, needs_body, oauth: None };
+        let host_routes = HostRoutes::new(exact_map, Vec::new(), None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([("llm.example.com".to_string(), host_routes)]),
@@ -1153,7 +1152,7 @@ mod tests {
     fn catch_all_snapshot(host: &str, service: &str) -> ProxySnapshot {
         let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
         route.service_name = Arc::from(service);
-        let host_routes = HostRoutes { exact_map: HashMap::new(), rules: vec![route], catch_all: None, needs_body: false, oauth: None };
+        let host_routes = HostRoutes::new(HashMap::new(), vec![route], None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([(host.to_string(), host_routes)]),
@@ -1376,13 +1375,7 @@ mod tests {
         };
         let mut fallback = crate::router::test_support::path_route("/", PathMatchType::Prefix);
         fallback.service_name = Arc::from("svc-default");
-        let host_routes = HostRoutes {
-            exact_map: HashMap::new(),
-            rules: vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback],
-            catch_all: None,
-            needs_body: false,
-            oauth: None,
-        };
+        let host_routes = HostRoutes::new(HashMap::new(), vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback], None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([("acme.example.com".to_string(), host_routes)]),

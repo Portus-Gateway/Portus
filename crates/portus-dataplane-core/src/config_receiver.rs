@@ -673,20 +673,7 @@ pub fn build_listener_buckets_from_proto(
             exact_map.entry(Arc::clone(&rule.path)).or_default().push(rule);
         }
 
-        let needs_body = exact_map
-            .values()
-            .flatten()
-            .chain(prefix_rules.iter())
-            .chain(catch_all.iter())
-            .any(crate::router::route_needs_body);
-        let oauth = crate::router::oauth_of(exact_map.values().flatten().chain(prefix_rules.iter()).chain(catch_all.iter()));
-        let host_routes = HostRoutes {
-            exact_map,
-            rules: prefix_rules,
-            catch_all,
-            needs_body,
-            oauth,
-        };
+        let host_routes = HostRoutes::new(exact_map, prefix_rules, catch_all);
 
         // Place this HostRoutes into the right bucket slot based on the
         // route's host (not the listener's hostname).
@@ -1224,7 +1211,7 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
     struct ListenerBuild {
         routes: HashMap<String, (String, u16)>,
         tls_mode: TlsMode,
-        cert: Option<Arc<rustls::sign::CertifiedKey>>,
+        cert: Option<Arc<rustls::ServerConfig>>,
         listener_port: u16,
     }
     let mut listeners_map: HashMap<String, ListenerBuild> =
@@ -1249,7 +1236,7 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
             && !tls_route.key_pem.is_empty()
         {
             match load_certified_key_from_pem(&tls_route.cert_pem, &tls_route.key_pem) {
-                Ok(ck) => Some(Arc::new(ck)),
+                Ok(ck) => Some(crate::l4_proxy::terminate_config(Arc::new(ck))),
                 Err(e) => {
                     warn!("failed to load TLS cert for terminate route: {}", e);
                     None

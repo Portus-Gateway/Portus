@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,10 @@ struct Idle {
 struct Pool {
     shards: DashMap<UpstreamTarget, VecDeque<Idle>>,
     idle_total: AtomicUsize,
+    /// The idle connections the last sweep saw, newest first, so a return
+    /// to a full pool pops the oldest without visiting every shard. At most
+    /// `MAX_IDLE_TOTAL` entries; ones taken since are skipped.
+    oldest: Mutex<Vec<(Instant, UpstreamTarget)>>,
     /// `proxy_upstream_pool_events_total{event}`: every decision the pool
     /// takes, so connection churn is visible on :9090 instead of in `ss`.
     events: IntCounterVec,
@@ -158,6 +162,7 @@ impl Pool {
         Self {
             shards: DashMap::new(),
             idle_total: AtomicUsize::new(0),
+            oldest: Mutex::new(Vec::new()),
             reuse: events.with_label_values(&["reuse"]),
             returned: events.with_label_values(&["returned"]),
             h2_reuse: events.with_label_values(&["h2_reuse"]),
@@ -190,18 +195,24 @@ impl Pool {
         None
     }
 
-    /// Drop idle connections older than `max_age` from every shard and
-    /// forget empty shards. `take` only evicts from the shard it is asked
-    /// for, so without this a target that stopped receiving traffic would
-    /// keep its expired connections counted against the pod's budget.
-    fn evict_idle_older_than(&self, max_age: Duration) -> usize {
+    /// Drop idle connections older than `max_age` from every shard, forget
+    /// empty shards, and list what is left oldest last for `evict_oldest`.
+    /// `take` only evicts from the shard it is asked for, so without this a
+    /// target that stopped receiving traffic would keep its expired
+    /// connections counted against the pod's budget.
+    fn sweep(&self, max_age: Duration) -> usize {
         let mut evicted = 0;
-        self.shards.retain(|_, shard| {
+        let mut left = Vec::new();
+        self.shards.retain(|target, shard| {
             let before = shard.len();
             shard.retain(|idle| idle.since.elapsed() < max_age);
             evicted += before - shard.len();
+            left.extend(shard.iter().map(|idle| (idle.since, *target)));
             !shard.is_empty()
         });
+        left.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        left.truncate(MAX_IDLE_TOTAL);
+        *self.oldest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = left;
         if evicted > 0 {
             self.idle_total.fetch_sub(evicted, Ordering::Relaxed);
             self.events.with_label_values(&["idle_expired"]).inc_by(evicted as u64);
@@ -210,32 +221,30 @@ impl Pool {
     }
 
     /// Drop the idle connection that has waited longest, whichever target
-    /// it belongs to. Runs only when the pod's budget is full, so a
-    /// connection that just finished a request displaces a stale one.
+    /// it belongs to, from the list the last sweep made. Runs only when the
+    /// pod's budget is full, so a connection that just finished a request
+    /// displaces a stale one.
     fn evict_oldest(&self) -> bool {
-        let oldest = self
-            .shards
-            .iter()
-            .filter_map(|shard| shard.front().map(|idle| (idle.since, *shard.key())))
-            .min_by_key(|(since, _)| *since)
-            .map(|(_, key)| key);
-        let Some(key) = oldest else { return false };
-        let Some(mut shard) = self.shards.get_mut(&key) else { return false };
-        if shard.pop_front().is_none() {
-            return false;
+        let mut oldest = self.oldest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some((since, target)) = oldest.pop() {
+            let Some(mut shard) = self.shards.get_mut(&target) else { continue };
+            // A shard holds the newest of its returns, oldest first: one
+            // still there is at the front, or was taken already.
+            if shard.front().is_none_or(|idle| idle.since > since) {
+                continue;
+            }
+            shard.pop_front();
+            self.idle_total.fetch_sub(1, Ordering::Relaxed);
+            self.event("evicted_oldest");
+            return true;
         }
-        self.idle_total.fetch_sub(1, Ordering::Relaxed);
-        self.event("evicted_oldest");
-        true
+        false
     }
 
     /// Return a connection; when the pod's budget is full the oldest idle
     /// connection makes room, and a full target drops it.
     fn put(&self, target: UpstreamTarget, conn: Arc<Conn>) {
-        if self.idle_total.load(Ordering::Relaxed) >= MAX_IDLE_TOTAL
-            && self.evict_idle_older_than(IDLE_TIMEOUT) == 0
-            && !self.evict_oldest()
-        {
+        if self.idle_total.load(Ordering::Relaxed) >= MAX_IDLE_TOTAL && !self.evict_oldest() {
             self.event("return_dropped_pod_full");
             return;
         }
@@ -344,7 +353,7 @@ impl Upstream {
             let mut tick = tokio::time::interval(SWEEP_INTERVAL);
             loop {
                 tick.tick().await;
-                sweeper.evict_idle_older_than(IDLE_TIMEOUT);
+                sweeper.sweep(IDLE_TIMEOUT);
             }
         });
         Self { dialer, exec, pool, h2: DashMap::new(), h2_next: AtomicUsize::new(0) }
@@ -592,45 +601,75 @@ mod tests {
     async fn expired_idle_connections_of_a_quiet_target_free_the_pod_budget() {
         let pool = Pool::new();
         let quiet = target(8080, 0, false);
-        let busy = target(8081, 0, false);
         for _ in 0..3 {
             pool.put(quiet, conn().await);
         }
-        assert_eq!(pool.evict_idle_older_than(IDLE_TIMEOUT), 0, "fresh connections stay");
-        assert_eq!(pool.evict_idle_older_than(Duration::ZERO), 3, "expired ones go, whoever asks");
+        assert_eq!(pool.sweep(IDLE_TIMEOUT), 0, "fresh connections stay");
+        assert_eq!(pool.sweep(Duration::ZERO), 3, "expired ones go, whoever asks");
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), 0);
         assert!(!pool.shards.contains_key(&quiet), "empty shards are forgotten");
-        // A pod-full return evicts expired idle connections before giving up.
-        let quiet_targets: Vec<_> = (0..MAX_IDLE_TOTAL / MAX_IDLE_PER_TARGET).map(|i| target(9000 + i as u16, 0, false)).collect();
-        for t in &quiet_targets {
-            for _ in 0..MAX_IDLE_PER_TARGET {
-                pool.put(*t, conn().await);
-            }
-        }
-        assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL, "pod budget is full");
-        pool.shards.iter_mut().for_each(|mut shard| shard.iter_mut().for_each(|i| i.since -= IDLE_TIMEOUT * 2));
-        pool.put(busy, conn().await);
-        assert_eq!(pool.shards.get(&busy).unwrap().len(), 1, "the live connection is kept");
-        assert_eq!(pool.idle_total.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
-    async fn a_full_pod_budget_evicts_the_oldest_idle_connection_not_the_returning_one() {
+    /// Fill the pod budget across `n` targets, oldest first, and sweep.
+    async fn full_pool(n: usize) -> (Pool, Vec<UpstreamTarget>) {
         let pool = Pool::new();
-        let targets: Vec<_> = (0..MAX_IDLE_TOTAL / MAX_IDLE_PER_TARGET).map(|i| target(9000 + i as u16, 0, false)).collect();
+        let targets: Vec<_> = (0..n).map(|i| target(9000 + i as u16, 0, false)).collect();
         for t in &targets {
-            for _ in 0..MAX_IDLE_PER_TARGET {
+            for _ in 0..MAX_IDLE_TOTAL / n {
                 pool.put(*t, conn().await);
             }
         }
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL);
+        (pool, targets)
+    }
+
+    #[tokio::test]
+    async fn a_full_pod_budget_evicts_the_oldest_idle_connection_not_the_returning_one() {
+        let (pool, targets) = full_pool(MAX_IDLE_TOTAL / MAX_IDLE_PER_TARGET).await;
         // Make one specific connection the oldest without expiring anything.
         pool.shards.get_mut(&targets[1]).unwrap().front_mut().unwrap().since -= Duration::from_secs(1);
+        pool.sweep(IDLE_TIMEOUT);
         let newcomer = target(8081, 0, false);
         pool.put(newcomer, conn().await);
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL, "budget holds");
         assert_eq!(pool.shards.get(&newcomer).unwrap().len(), 1, "the returning connection is kept");
         assert_eq!(pool.shards.get(&targets[1]).unwrap().len(), MAX_IDLE_PER_TARGET - 1, "the oldest one left");
+        // One taken since the sweep is skipped, not counted twice.
+        assert!(pool.take(&targets[0]).is_some());
+        pool.put(newcomer, conn().await);
+        pool.put(newcomer, conn().await);
+        assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL);
+        assert_eq!(pool.shards.get(&targets[1]).unwrap().len(), MAX_IDLE_PER_TARGET - 1);
+        assert_eq!(pool.shards.get(&targets[0]).unwrap().len(), MAX_IDLE_PER_TARGET - 2, "the oldest left were target 0's");
+    }
+
+    /// A return to a full pool touches the returning target's shard and the
+    /// oldest connection's, never the rest: one held elsewhere does not
+    /// stall it.
+    #[tokio::test]
+    async fn a_return_to_a_full_pool_does_not_sweep_every_shard() {
+        let (pool, targets) = full_pool(64).await;
+        pool.sweep(IDLE_TIMEOUT);
+        let pool = Arc::new(pool);
+        let (oldest, returning) = (targets[0], target(8081, 0, false));
+        // A target whose shard neither of those two shares, held by a writer.
+        let held = targets[1..]
+            .iter()
+            .find_map(|t| {
+                let guard = pool.shards.get_mut(t)?;
+                let apart = !pool.shards.try_get_mut(&oldest).is_locked() && pool.shards.try_entry(returning).is_some();
+                apart.then_some(guard)
+            })
+            .expect("some target shares no shard with the two");
+        let returned = tokio::task::spawn_blocking({
+            let (pool, conn) = (Arc::clone(&pool), conn().await);
+            move || pool.put(returning, conn)
+        });
+        let finished = tokio::time::timeout(Duration::from_secs(2), returned).await;
+        drop(held);
+        assert!(finished.is_ok(), "the return waited on a shard it has no business with");
+        assert_eq!(pool.shards.get(&returning).unwrap().len(), 1);
+        assert_eq!(pool.shards.get(&oldest).unwrap().len(), MAX_IDLE_TOTAL / 64 - 1, "the oldest connection made room");
     }
 
     #[tokio::test]

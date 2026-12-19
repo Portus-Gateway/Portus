@@ -19,6 +19,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Every Dockerfile in `deploy/docker` needs `--build-arg WORKTREE="$PWD"` (`make build` passes it): each checkout gets its own cargo target cache, so a build from one worktree can no longer ship another worktree's binary.
 - An ExtAuthPolicy whose `extAuth.path`, or a listener `ExternalAuth` filter whose `http.path`, is not a valid URI path is refused when applied (`Accepted: False`, reason `Invalid` or `InvalidListenerFilter`) instead of failing every request.
 - A BackendTLSPolicy with `subjectAltNames` whose CA certificates cannot be used refuses every connection to the backend; before, the connection was verified against the CA and SNI only, without the subjectAltNames check.
+- MCP federation calls its members at the same time (`initialize`, `tools/list`, notifications, `DELETE`), each within the route's timeout or 30 s when it sets none: one slow member delays only its own answer, and a member that does not answer in time fails `initialize` or is left out of `tools/list`. Failed notifications and session ends are logged.
+- A host with 16 or more prefix and regex path rules matches through an index (prefixes by segment boundary, regexes as one set) instead of trying each rule in turn; precedence is unchanged.
+- TLSRoute Terminate builds its TLS server config once per certificate when the config is applied, not per connection.
+- The AI token cache, when full, drops expired tokens (or an eighth of its capacity) instead of emptying, and counts its size without locking every shard.
+- Returning a connection to a full upstream pool evicts the oldest idle connection from a list the 5 s sweep keeps, instead of sweeping every target; expired connections are dropped by the sweep.
+- portus-idp's SQLite store runs its statements on tokio's blocking pool, off the async threads. Both stores index `grants(family)` and every `expires` column; the indexes are created on start.
 
 ### Fixed
 - An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.

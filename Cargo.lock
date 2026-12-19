@@ -3174,6 +3174,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "bytes",
+ "criterion",
  "crossbeam-queue",
  "dashmap",
  "hashbrown 0.17.2",

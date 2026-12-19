@@ -4,6 +4,7 @@
 //! A verified token is cached by its hash for its remaining lifetime, so the
 //! hot path is the same hash lookup a Portus key costs.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -260,12 +261,14 @@ fn cache_key(token: &str, policy: &JwtPolicy, keys: Option<[u8; 32]>) -> [u8; 32
 /// Verified tokens by token, route policy and issuer keys, until they expire.
 pub struct TokenCache {
     entries: DashMap<[u8; 32], Verified>,
+    /// Entries held, kept beside the map: `DashMap::len` locks every shard.
+    count: AtomicUsize,
     cap: usize,
 }
 
 impl TokenCache {
     pub fn new(cap: usize) -> Self {
-        Self { entries: DashMap::new(), cap }
+        Self { entries: DashMap::new(), count: AtomicUsize::new(0), cap }
     }
 
     /// The subject for `token` presented on a connection that showed
@@ -280,24 +283,43 @@ impl TokenCache {
                 return usable.then(|| hit.info.clone());
             }
             drop(hit);
-            self.entries.remove(&hash);
+            if self.entries.remove(&hash).is_some() {
+                self.count.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         let verified = verify_chain(token, policy, jwks, now_unix_secs)?;
         let info = verified.binding.holds(client_cert).then(|| verified.info.clone());
-        if self.entries.len() >= self.cap {
-            // Simple and rare: forget everything rather than track recency.
-            self.entries.clear();
+        if self.len() >= self.cap {
+            self.make_room(now_unix_secs);
         }
-        self.entries.insert(hash, verified);
+        if self.entries.insert(hash, verified).is_none() {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
         info
     }
 
+    /// Drop expired entries and, if that frees nothing, an eighth of the cap,
+    /// so a full cache keeps most of what it holds.
+    fn make_room(&self, now_unix_secs: u64) {
+        let mut dropped = 0;
+        self.entries.retain(|_, v| {
+            let keep = v.exp > now_unix_secs;
+            dropped += usize::from(!keep);
+            keep
+        });
+        if dropped == 0 {
+            let victims: Vec<[u8; 32]> = self.entries.iter().take((self.cap / 8).max(1)).map(|e| *e.key()).collect();
+            dropped = victims.into_iter().filter(|k| self.entries.remove(k).is_some()).count();
+        }
+        self.count.fetch_sub(dropped, Ordering::Relaxed);
+    }
+
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 }
 
@@ -544,5 +566,30 @@ mod tests {
             cache.get_or_verify(&t, None, &policy(None), &set, now());
         }
         assert!(cache.len() <= 2);
+    }
+
+    #[test]
+    fn a_full_cache_keeps_most_entries_and_counts_without_locking_every_shard() {
+        let (key, jwks) = issuer_keys("k1");
+        let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
+        let cache = TokenCache::new(16);
+        let mint = |i: usize| token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":format!("u{i}"),"exp":now()+600}));
+        let tokens: Vec<String> = (0..17).map(mint).collect();
+        for t in &tokens {
+            assert!(cache.get_or_verify(t, None, &policy(None), &set, now()).is_some());
+        }
+        assert!((15..=16).contains(&cache.len()), "one eighth went to make room, not everything: {}", cache.len());
+        assert_eq!(cache.len(), cache.entries.len(), "the count matches the map");
+
+        // A writer holding one shard does not block a size read.
+        let held = *cache.entries.iter().next().unwrap().key();
+        let _shard = cache.entries.get_mut(&held).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| tx.send(cache.len()).unwrap());
+            let read = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(_shard);
+            assert!(read.is_ok(), "len() waited on a held shard");
+        });
     }
 }
