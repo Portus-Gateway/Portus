@@ -1,9 +1,28 @@
 {{- if .Values.aiGateway.enabled }}
 {{- /*
-The AI gateway ledger: one replica (it is the single writer of its SQLite
-file and, later, the budget authority), Recreate so two never share the
-volume, the config-stream mTLS material for its gRPC ingest.
+The AI gateway ledger, with the config-stream mTLS material for its gRPC
+ingest. Without Postgres: one replica, the single writer of its SQLite file,
+Recreate so two never share the volume, which outlives the release. With
+Postgres: aiGateway.ledger.replicas share it, and a PodDisruptionBudget keeps
+one up.
 */ -}}
+{{- /* Defaults here too: `helm upgrade --reuse-values` from a release without these values passes none. */ -}}
+{{- $ledger := .Values.aiGateway.ledger }}
+{{- $replicas := ternary (int $ledger.replicas) 1 (hasKey $ledger "replicas") }}
+{{- $pg := $ledger.storage.postgres | default dict }}
+{{- $pgPassword := $pg.passwordSecret | default dict }}
+{{- $pgTLS := $pg.tls | default dict }}
+{{- $pgCA := $pgTLS.caSecret | default dict }}
+{{- if and (gt $replicas 1) (not $pg.url) }}
+{{- fail (printf "aiGateway.ledger.replicas is %d, but SQLite has one writer: set aiGateway.ledger.storage.postgres.url and aiGateway.ledger.storage.postgres.passwordSecret to share state in Postgres, or set aiGateway.ledger.replicas to 1" $replicas) }}
+{{- end }}
+{{- if and $pg.url (not $pgPassword.name) }}
+{{- fail "aiGateway.ledger.storage.postgres.url is set without aiGateway.ledger.storage.postgres.passwordSecret.name: name the Secret holding the database password" }}
+{{- end }}
+{{- if and $pg.url (eq (not $pgCA.name) (not $pgTLS.plaintext)) }}
+{{- fail "aiGateway.ledger.storage.postgres needs exactly one of tls.caSecret.name (the CA that signed the server's certificate) and tls.plaintext: true (test databases only)" }}
+{{- end }}
+{{- if not $pg.url }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -11,6 +30,9 @@ metadata:
   labels:
     {{- include "portus-gateway.labels" . | nindent 4 }}
     app.kubernetes.io/component: ledger
+  annotations:
+    # Keys, budgets and usage survive `helm uninstall`; delete the PVC to drop them.
+    helm.sh/resource-policy: keep
 spec:
   accessModes: [ReadWriteOnce]
   {{- with .Values.aiGateway.ledger.storage.storageClassName }}
@@ -20,6 +42,7 @@ spec:
     requests:
       storage: {{ .Values.aiGateway.ledger.storage.size }}
 ---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -50,9 +73,11 @@ metadata:
     {{- include "portus-gateway.labels" . | nindent 4 }}
     app.kubernetes.io/component: ledger
 spec:
-  replicas: 1
+  replicas: {{ $replicas }}
+  {{- if not $pg.url }}
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "portus-gateway.selectorLabels" . | nindent 6 }}
@@ -72,6 +97,11 @@ spec:
         - name: ledger
           image: {{ include "portus-gateway.ledgerImage" . | quote }}
           imagePullPolicy: {{ .Values.aiGateway.ledger.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
           ports:
             - name: grpc
               containerPort: {{ .Values.aiGateway.ledger.grpcPort }}
@@ -88,8 +118,27 @@ spec:
               value: "0.0.0.0:{{ .Values.aiGateway.ledger.grpcPort }}"
             - name: LEDGER_HTTP_ADDR
               value: "0.0.0.0:{{ .Values.aiGateway.ledger.httpPort }}"
+            - name: LEDGER_RETENTION
+              value: {{ $ledger.retention | default "90d" | quote }}
+            {{- if $pg.url }}
+            - name: LEDGER_POSTGRES_URL
+              value: {{ $pg.url | quote }}
+            - name: LEDGER_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $pgPassword.name }}
+                  key: {{ $pgPassword.key | default "password" }}
+            {{- if $pgCA.name }}
+            - name: LEDGER_POSTGRES_CA_FILE
+              value: /etc/portus-ledger/postgres-ca/ca.crt
+            {{- else }}
+            - name: LEDGER_POSTGRES_PLAINTEXT
+              value: "true"
+            {{- end }}
+            {{- else }}
             - name: LEDGER_DB_PATH
               value: /data/ledger.db
+            {{- end }}
             {{- if .Values.aiGateway.ledger.openReads }}
             - name: LEDGER_OPEN_READS
               value: "true"
@@ -133,7 +182,11 @@ spec:
               path: /readyz
               port: http
             initialDelaySeconds: 2
-            periodSeconds: 10
+            # A replica cut off from its store leaves the Service within
+            # about 4 s, so data planes reconnecting do not land on it again
+            # (the revoke bound in docs/deployment.md).
+            periodSeconds: 2
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /healthz
@@ -143,15 +196,36 @@ spec:
           resources:
             {{- toYaml .Values.aiGateway.ledger.resources | nindent 12 }}
           volumeMounts:
+            # SQLite's temporary files (large sorts) with a read-only root.
+            - name: tmp
+              mountPath: /tmp
+            {{- if not $pg.url }}
             - name: data
               mountPath: /data
+            {{- else if $pgCA.name }}
+            - name: postgres-ca
+              mountPath: /etc/portus-ledger/postgres-ca
+              readOnly: true
+            {{- end }}
             - name: grpc-tls
               mountPath: /etc/grpc-tls
               readOnly: true
       volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        {{- if not $pg.url }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "portus-gateway.ledgerServiceName" . }}
+        {{- else if $pgCA.name }}
+        - name: postgres-ca
+          secret:
+            secretName: {{ $pgCA.name }}
+            items:
+              - key: {{ $pgCA.key | default "ca.crt" }}
+                path: ca.crt
+        {{- end }}
         - name: grpc-tls
           secret:
             secretName: {{ include "portus-gateway.grpcTlsSecretName" . }}
@@ -159,4 +233,34 @@ spec:
               - {key: ca.crt, path: ca.crt}
               - {key: tls.crt, path: tls.crt}
               - {key: tls.key, path: tls.key}
+      {{- if gt $replicas 1 }}
+      # Replicas on different nodes where the cluster has them, so losing a
+      # node does not take every replica; preferred, so one node still fits all.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "portus-gateway.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: ledger
+      {{- end }}
+{{- if gt $replicas 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "portus-gateway.ledgerServiceName" . }}
+  labels:
+    {{- include "portus-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ledger
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "portus-gateway.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: ledger
+{{- end }}
 {{- end }}

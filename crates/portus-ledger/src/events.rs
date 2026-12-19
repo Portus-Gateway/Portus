@@ -79,20 +79,30 @@ pub struct Pending {
     pub attempts: u32,
 }
 
-/// Events due now, oldest first.
+/// How long a claimed event is held by the replica that claimed it before
+/// another may claim it again (its delivery is bounded at 10 s).
+pub const CLAIM_LEASE_MICROS: u64 = 30_000_000;
+
+/// Claim up to `limit` events due now, oldest first: each is held for
+/// [`CLAIM_LEASE_MICROS`], so replicas sharing the outbox do not deliver
+/// the same event at once.
 pub fn due(conn: &Connection, now_micros: u64, limit: usize) -> rusqlite::Result<Vec<Pending>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, body, attempts FROM outbox WHERE next_attempt_unix_micros <= ?1 ORDER BY id LIMIT ?2",
+        "UPDATE outbox SET next_attempt_unix_micros = ?3
+         WHERE id IN (SELECT id FROM outbox WHERE next_attempt_unix_micros <= ?1 ORDER BY id LIMIT ?2)
+         RETURNING id, body, attempts",
     )?;
-    let rows = stmt.query_map(params![now_micros as i64, limit as i64], |r| {
+    let rows = stmt.query_map(params![now_micros as i64, limit as i64, (now_micros + CLAIM_LEASE_MICROS) as i64], |r| {
         let id: i64 = r.get(0)?;
         let body: String = r.get(1)?;
         Ok(Pending { id, body: with_id(&body, id), attempts: r.get::<_, i64>(2)? as u32 })
     })?;
-    rows.collect()
+    let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    out.sort_by_key(|p| p.id);
+    Ok(out)
 }
 
-fn with_id(body: &str, id: i64) -> String {
+pub(crate) fn with_id(body: &str, id: i64) -> String {
     match serde_json::from_str::<Value>(body) {
         Ok(Value::Object(mut m)) => {
             m.insert("id".to_string(), json!(id));

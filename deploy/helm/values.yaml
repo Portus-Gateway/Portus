@@ -224,11 +224,35 @@ aiGateway:
       # tool_not_allowed, budget_exhausted, upstream_credential_unavailable.
       # [none] for no refusal events.
       refusals: [model_not_allowed, tool_not_allowed, budget_exhausted]
-    # Persistent volume for the SQLite ledger. Empty storageClassName uses
-    # the cluster default.
+    # Usage rows older than this many days are deleted daily ("<n>d").
+    retention: 90d
+    # Ledger replicas. More than 1 needs storage.postgres: SQLite has one
+    # writer. With 2 or more, a PodDisruptionBudget keeps one of them up and
+    # they prefer different nodes.
+    replicas: 1
+    # Keys, budgets and usage: SQLite on a volume unless postgres.url is set.
     storage:
+      # Size of the SQLite volume, kept when the release is uninstalled
+      # (helm.sh/resource-policy: keep). Unused with postgres.url.
       size: 1Gi
+      # StorageClass of the SQLite volume; empty uses the cluster default.
       storageClassName: ""
+      postgres:
+        # postgres://USER@HOST:5432/DATABASE, without the password. The
+        # ledger creates its tables on start.
+        url: ""
+        # The Secret (in the release namespace) holding USER's password.
+        passwordSecret:
+          name: ""
+          key: password
+        # TLS is required: set caSecret to the CA that signed the server's
+        # certificate (verified with its host name). plaintext: true is only
+        # for a test database on a network you trust.
+        tls:
+          caSecret:
+            name: ""
+            key: ca.crt
+          plaintext: false
     # Resources of the ledger pod.
     resources:
       requests:

@@ -346,8 +346,8 @@ pub struct AIUsagePolicySpec {
     #[serde(rename = "targetRef")]
     pub target_ref: PolicyTargetRef,
     pub budget: AIBudgetSpec,
-    /// `Open` (default) lets requests through while no allowance is held and
-    /// the ledger cannot be reached; `Closed` refuses them.
+    /// `Closed` (default) refuses requests while no allowance is held and the
+    /// ledger cannot be reached; `Open` lets them through.
     #[serde(rename = "onLedgerUnavailable", default, skip_serializing_if = "Option::is_none")]
     pub on_ledger_unavailable: Option<String>,
     /// What a spent token budget does instead of refusing.

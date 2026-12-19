@@ -3228,6 +3228,7 @@ dependencies = [
  "kube",
  "log",
  "portus-dataplane-core",
+ "portus-pg",
  "portus-types",
  "prometheus",
  "rand",
@@ -3241,7 +3242,6 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tokio",
- "tokio-postgres-rustls",
  "tower",
  "x509-parser",
 ]
@@ -3250,8 +3250,12 @@ dependencies = [
 name = "portus-ledger"
 version = "0.9.0"
 dependencies = [
+ "async-trait",
  "axum",
+ "deadpool-postgres",
+ "futures",
  "log",
+ "portus-pg",
  "portus-types",
  "rand",
  "reqwest",
@@ -3265,6 +3269,15 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower",
+]
+
+[[package]]
+name = "portus-pg"
+version = "0.9.0"
+dependencies = [
+ "deadpool-postgres",
+ "rustls",
+ "tokio-postgres-rustls",
 ]
 
 [[package]]

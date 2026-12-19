@@ -212,7 +212,7 @@ route; the oldest wins a conflict).
 | `budget.window` | `Hourly`, `Daily`, `Monthly` | Fixed windows in UTC |
 | `budget.per` | `Key` (default), `Subject`, `Tenant`, `Route` | Whose counter the request spends from. `Subject`: the user behind the call, the `auth.onBehalfOf` name under its key, else the key or OAuth subject itself |
 
-| `onLedgerUnavailable` | `Open` (default), `Closed` | Before the first sync of a window with the ledger unreachable |
+| `onLedgerUnavailable` | `Closed` (default), `Open` | Before the first sync of a window with the ledger unreachable |
 | `onExhausted.fallbackModel` | model name | Token budgets only: a spent budget sends the request to this model (same provider) instead of a 429 |
 | `onExhausted.overflowTokens` | integer ≥ 1, default a tenth of `budget.tokens` | What the fallback may spend per subject and window; when it is spent too, requests are refused |
 
@@ -238,6 +238,16 @@ interval. A pod whose view of a subject is older than that asks the ledger befor
 (one in-cluster round trip, at most 250 ms), so slow traffic spread across pods sees the
 true total. A fallback's overflow can run over by what one request's estimate missed. Every budgeted response carries `x-portus-tokens-remaining` or
 `x-portus-calls-remaining`.
+
+Each tick a data plane sends every subject it holds in one call to the ledger, and
+drops the counters of windows that have closed once they hold nothing unsynced. With
+`aiGateway.ledger.replicas` above 1 the counters live in Postgres and every replica adds
+to the same row, so the overrun bound is the one above whichever replica a data plane
+reaches; a threshold event fires once per subject and window across replicas. Every
+replica re-reads the key snapshot's version from the database each second, so a key
+issued or revoked on one replica reaches data planes connected to another within about
+two seconds. See [The ledger's data](deployment.md#the-ledgers-data) for Postgres, backup
+and retention.
 
 ## Keys
 

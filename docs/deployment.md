@@ -216,6 +216,122 @@ spec:
 
 Every value, its default and what it does: [`helm-values.md`](helm-values.md), generated from the comments in `deploy/helm/values.yaml` (`make values-reference`; CI fails while the two differ).
 
+### The ledger's data
+
+With `aiGateway.enabled`, portus-ledger holds API keys, budget counters and usage rows.
+Usage rows older than `aiGateway.ledger.retention` (default `90d`) are deleted at start
+and daily after that.
+
+**SQLite (default).** One replica on a PVC (`<release>-portus-gateway-ledger`). The PVC,
+like portus-idp's, carries `helm.sh/resource-policy: keep`: `helm uninstall` leaves it,
+and a reinstall under the same release name uses it again. Delete it by hand to drop the
+data. Nothing to do on upgrade.
+
+Back up and restore (the image has no shell, so copy the files through a helper pod).
+Copy the write-ahead log with the database: a stopped ledger can leave recent writes in
+`ledger.db-wal`, and the database file alone misses them.
+
+```bash
+NS=portus; PVC=portus-portus-gateway-ledger   # <release>-portus-gateway-ledger
+helper() {
+  kubectl run ledger-backup -n $NS --image=alpine:3.21 --restart=Never \
+    --overrides='{"spec":{"securityContext":{"runAsUser":1000,"fsGroup":1000},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"'$PVC'"}}],"containers":[{"name":"c","image":"alpine:3.21","command":["sleep","600"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}]}}'
+  kubectl wait -n $NS pod/ledger-backup --for=condition=Ready
+}
+# Back up: stop writes, copy the database and its log, start again.
+kubectl scale deploy -n $NS $PVC --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+helper
+kubectl exec -n $NS ledger-backup -- sh -c 'cd /data && tar -cf - ledger.db*' > ledger-backup.tar
+kubectl delete pod -n $NS ledger-backup
+kubectl scale deploy -n $NS $PVC --replicas=1
+# Restore: the same with the files going the other way.
+kubectl scale deploy -n $NS $PVC --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+helper
+kubectl exec -i -n $NS ledger-backup -- sh -c 'cd /data && rm -f ledger.db* && tar -xf - && rm -f ledger.db-shm' < ledger-backup.tar
+kubectl delete pod -n $NS ledger-backup
+kubectl scale deploy -n $NS $PVC --replicas=1
+```
+
+**Postgres (two or more replicas).** Set `aiGateway.ledger.storage.postgres.url`
+(`postgres://USER@HOST:5432/DATABASE`, no password), `.passwordSecret` (a Secret in the
+release namespace) and either `.tls.caSecret` (the CA that signed the server's
+certificate) or `.tls.plaintext: true` (test databases only), then
+`aiGateway.ledger.replicas: 2`. The ledger creates its tables on start; the replicas
+share keys, budget counters and usage, a PodDisruptionBudget keeps one up and they prefer
+different nodes. The chart refuses more than one replica without Postgres. Back up with
+your database's tools (`pg_dump -Fc`, `pg_restore --clean`, or your operator's backups);
+the ledger's tables are in the user's default schema (`public` unless you changed it), so
+give the ledger a database of its own.
+
+Requirements for more than one replica:
+- **Synchronous replication if Postgres fails over.** The ledger trusts what Postgres
+  acknowledged. A failover to an asynchronous standby loses the writes it had not received:
+  a revoke there makes a revoked key live again, and budget spend and usage rows go missing.
+  The ledger logs an error and counts `ledger_key_version_regressions_total` when the stored
+  key version goes backwards, and keeps serving the newer snapshot it holds until a key
+  changes; revoke the affected keys again after such a failover.
+- **Synchronised clocks (NTP) on every node.** Budget windows end at the replica's clock, so
+  replicas that disagree split spend near a window boundary between two windows, and the key
+  version is taken from the clock.
+
+A replica that cannot reach Postgres for three key refreshes (3 s) ends its key streams and
+refuses new ones, so data planes move to a replica that sees revokes made elsewhere; it fails
+`/readyz` meanwhile (probed every 2 s, out of the Service after two failures). A revoke made
+through another replica then reaches every data plane within about 13 s: 3 s for the cut
+replica to give up on the store, up to 4 s for it to leave the Service (a data plane that
+reconnects to it before then is refused and tries again), a reconnect within 5 s and the
+next refresh. Measured on k3d: 3.1 and 3.3 s (9.2 s with a 10 s readiness probe).
+
+Restore with the ledger scaled to 0, then scale it back:
+
+```bash
+kubectl scale deploy -n $NS portus-portus-gateway-ledger --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+pg_restore --clean --if-exists -d "$DATABASE" ledger.dump    # your database's own tooling
+kubectl scale deploy -n $NS portus-portus-gateway-ledger --replicas=2
+```
+
+A ledger left running through a restore keeps writing over the restored rows, and it
+publishes only key versions newer than the one it holds, so its data planes would keep the
+pre-restore keys until the restored version caught up. Started after the restore, the
+replicas read the restored keys, and each data plane takes the first snapshot of its new
+stream whatever its version; the next key change moves the version past the clock.
+
+**From SQLite to Postgres.** `portus-ledger migrate` copies a SQLite ledger into an
+empty Postgres database in one transaction: API keys (by hash, so issued keys keep
+working), budget policies and counters, usage rows and undelivered webhook events. It
+refuses a database that already holds ledger data, and a failure leaves Postgres as it
+was. It opens the SQLite file read-only; a file from an older ledger is refused with the
+step it needs (start this version's ledger on it once, which brings it up to date). Stop the ledger, run it once in a pod that mounts the SQLite PVC and has the
+Postgres settings, then upgrade the release to Postgres:
+
+```bash
+NS=portus; LEDGER=portus-portus-gateway-ledger; IMAGE=$(kubectl get deploy -n $NS $LEDGER -o jsonpath='{.spec.template.spec.containers[0].image}')
+kubectl scale deploy -n $NS $LEDGER --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+# The password comes from its Secret, never the command line. With a CA Secret instead of
+# plaintext, mount it and set LEDGER_POSTGRES_CA_FILE in place of LEDGER_POSTGRES_PLAINTEXT.
+kubectl run ledger-migrate -n $NS --image="$IMAGE" --restart=Never --overrides='{"spec":{
+  "securityContext":{"runAsUser":1000,"fsGroup":1000},
+  "volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"'$LEDGER'"}}],
+  "containers":[{"name":"m","image":"'$IMAGE'","args":["migrate","/data/ledger.db"],
+    "volumeMounts":[{"name":"d","mountPath":"/data"}],
+    "env":[{"name":"LEDGER_POSTGRES_URL","value":"postgres://ledger@postgres:5432/ledger"},
+           {"name":"LEDGER_POSTGRES_PASSWORD","valueFrom":{"secretKeyRef":{"name":"ledger-pg","key":"password"}}},
+           {"name":"LEDGER_POSTGRES_PLAINTEXT","value":"true"}]}]}}'
+kubectl wait -n $NS pod/ledger-migrate --for=jsonpath='{.status.phase}'=Succeeded --timeout=10m
+kubectl logs -n $NS ledger-migrate          # rows copied per table
+kubectl delete pod -n $NS ledger-migrate
+helm upgrade portus deploy/helm -n $NS --reuse-values \
+  --set aiGateway.ledger.storage.postgres.url=postgres://ledger@postgres:5432/ledger \
+  --set aiGateway.ledger.storage.postgres.passwordSecret.name=ledger-pg \
+  --set aiGateway.ledger.storage.postgres.tls.plaintext=true --set aiGateway.ledger.replicas=2
+```
+
+The SQLite PVC stays (it is kept on uninstall too) until you delete it.
+
 ## Building Images
 
 Each image builds from `rust:1.98-alpine` with musl. `deploy/docker/Dockerfile.{controller,dataplane,ledger,idp}` are the release builds (a `FROM scratch` final stage: no shell, no libc, the binary running as UID 1000); the `.dev` variants build the debug profile on Alpine for fast iteration. BuildKit cache mounts keep the cargo registry and target directory between builds, one target cache per checkout, so every build needs `--build-arg WORKTREE="$PWD"`.
