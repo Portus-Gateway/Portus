@@ -104,6 +104,10 @@ message DeclareAck {
 message SyncBatch {
   string node = 1;
   repeated SpendSync subjects = 2;
+  // Unique per node and sync, the same on every resend: the ledger applies
+  // a sync once, so a resend after a lost acknowledgement is not counted
+  // twice. Empty: not de-duplicated.
+  string sync_id = 3;
 }
 
 message SpendSync {

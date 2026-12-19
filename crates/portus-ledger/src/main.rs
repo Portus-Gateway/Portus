@@ -328,7 +328,8 @@ impl Budget for Spend {
             syncs.push(budget::SpendSync { policy: s.policy, subject: s.subject, window: s.window, delta: s.spent_delta, shape });
         }
         let delta: u64 = syncs.iter().map(|s| s.delta).sum();
-        let results = self.0.store.sync_spend(syncs, now_micros()).await.map_err(|e| status(&format!("budget sync from {}", batch.node), &e))?;
+        let once = (!batch.sync_id.is_empty()).then(|| (batch.node.clone(), batch.sync_id));
+        let results = self.0.store.sync_spend(once, syncs, now_micros()).await.map_err(|e| status(&format!("budget sync from {}", batch.node), &e))?;
         for (i, synced) in index.into_iter().zip(results) {
             if let Some(s) = synced {
                 totals[i] = SpendTotal { spent_total: s.spent_total, window_end_unix_micros: s.window_end_unix_micros };
@@ -1282,7 +1283,7 @@ mod tests {
         // A data plane syncs the big key's spend under a daily policy.
         let spend = Spend(Arc::clone(&shared));
         let req = SpendSync { policy: "llm/daily".into(), subject: id.to_string(), window: "DAILY".into(), spent_delta: 1_500, limit: 1_000_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: true, subject_limit: 200_000_000 };
-        let totals = spend.sync_all(Request::new(SyncBatch { node: "pod".into(), subjects: vec![SpendSync { policy: String::new(), ..req.clone() }, req] })).await.unwrap().into_inner().totals;
+        let totals = spend.sync_all(Request::new(SyncBatch { node: "pod".into(), sync_id: String::new(), subjects: vec![SpendSync { policy: String::new(), ..req.clone() }, req] })).await.unwrap().into_inner().totals;
         assert_eq!((totals[0].window_end_unix_micros, totals[1].spent_total), (0, 1_500), "a subject without a policy is not counted; the next is");
         let (status, body) = call(&app, "GET", "/v1/limits", Some("Bearer secret-admin"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");

@@ -230,8 +230,11 @@ Requirements for more than one replica:
 
 A replica that cannot reach Postgres for three key refreshes (3 s) ends its key streams and
 refuses new ones, so data planes move to a replica that sees revokes made elsewhere; it fails
-`/readyz` meanwhile. A revoke made through another replica then reaches every data plane
-within about 6 s (three refreshes, the reconnect and the next refresh).
+`/readyz` meanwhile (probed every 2 s, out of the Service after two failures). A revoke made
+through another replica then reaches every data plane within about 13 s: 3 s for the cut
+replica to give up on the store, up to 4 s for it to leave the Service (a data plane that
+reconnects to it before then is refused and tries again), a reconnect within 5 s and the
+next refresh. Measured on k3d: 3.1 and 3.3 s (9.2 s with a 10 s readiness probe).
 
 Restore with the ledger scaled to 0, then scale it back:
 

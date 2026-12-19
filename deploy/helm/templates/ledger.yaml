@@ -182,7 +182,11 @@ spec:
               path: /readyz
               port: http
             initialDelaySeconds: 2
-            periodSeconds: 10
+            # A replica cut off from its store leaves the Service within
+            # about 4 s, so data planes reconnecting do not land on it again
+            # (the revoke bound in docs/deployment.md).
+            periodSeconds: 2
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /healthz

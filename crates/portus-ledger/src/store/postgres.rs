@@ -24,7 +24,10 @@ use crate::keys::{self, KeyPatch, KeyRow, Labels, NewKey};
 /// holds one connection and the syncs use the others.
 const POOL_SIZE: usize = 16;
 /// How long a call waits for a connection, or to open one.
-const POOL_WAIT: Duration = Duration::from_secs(5);
+/// Under the data plane's 2 s call deadline, so a call the data plane has
+/// given up on fails here instead of committing later.
+const POOL_WAIT: Duration = Duration::from_secs(1);
+const _: () = assert!(POOL_WAIT.as_millis() < 2_000, "the data plane gives up on a ledger call after 2 s (RPC_DEADLINE)");
 /// Server-side bound on any one statement; a summary over the whole
 /// retention is the longest.
 const STATEMENT_TIMEOUT: &str = "30s";
@@ -74,6 +77,8 @@ CREATE INDEX IF NOT EXISTS usage_key_ts ON usage (key_id, ts_unix_micros);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage_batches (node TEXT NOT NULL, batch_id TEXT NOT NULL, stored_unix_micros BIGINT NOT NULL, PRIMARY KEY (node, batch_id));
 CREATE INDEX IF NOT EXISTS usage_batches_stored ON usage_batches (stored_unix_micros);
+CREATE TABLE IF NOT EXISTS spend_syncs (node TEXT NOT NULL, sync_id TEXT NOT NULL, stored_unix_micros BIGINT NOT NULL, PRIMARY KEY (node, sync_id));
+CREATE INDEX IF NOT EXISTS spend_syncs_stored ON spend_syncs (stored_unix_micros);
 CREATE TABLE IF NOT EXISTS api_keys (
     id BIGINT PRIMARY KEY,
     hash BYTEA NOT NULL UNIQUE,
@@ -416,8 +421,10 @@ async fn upsert_policy(c: &impl GenericClient, policy: &str, window: &str, s: &S
 impl Store for Postgres {
     async fn forget_batches(&self, before_micros: u64) -> R<usize> {
         let c = self.conn().await?;
-        let n = c.execute("DELETE FROM usage_batches WHERE stored_unix_micros < $1", &[&(before_micros.min(i64::MAX as u64) as i64)]).await.map_err(pe)?;
-        Ok(n as usize)
+        let before = before_micros.min(i64::MAX as u64) as i64;
+        let usage = c.execute("DELETE FROM usage_batches WHERE stored_unix_micros < $1", &[&before]).await.map_err(pe)?;
+        let syncs = c.execute("DELETE FROM spend_syncs WHERE stored_unix_micros < $1", &[&before]).await.map_err(pe)?;
+        Ok((usage + syncs) as usize)
     }
 
     async fn insert_report(&self, node: String, batch_id: String, records: Vec<UsageRecord>) -> R<usize> {
@@ -684,7 +691,7 @@ impl Store for Postgres {
         bump_key_version(&self.conn().await?).await
     }
 
-    async fn sync_spend(&self, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>> {
+    async fn sync_spend(&self, once: Option<(String, String)>, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>> {
         let thresholds = self.events.as_ref().map(|e| e.thresholds.as_slice()).unwrap_or(&[]);
         let mut c = self.conn().await?;
         let policies: BTreeMap<&str, (&str, &Shape)> = syncs
@@ -704,6 +711,15 @@ impl Store for Postgres {
             e.1 = e.1.max(subject_limit);
         }
         let tx = c.transaction().await.map_err(pe)?;
+        let applied = match &once {
+            Some((node, id)) => {
+                tx.execute("INSERT INTO spend_syncs (node, sync_id, stored_unix_micros) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", &[node, id, &n(keys::now_micros())])
+                    .await
+                    .map_err(pe)?
+                    == 0
+            }
+            None => false,
+        };
         // Policies, then counters, each in sorted order (the BTreeMaps and
         // ORDER BY): two replicas' batches wait for each other, never deadlock.
         for (policy, (window, shape)) in &stale {
@@ -714,7 +730,7 @@ impl Store for Postgres {
             policy.push(*p);
             subject.push(*s);
             end.push(n(*e));
-            delta.push(n(*d));
+            delta.push(if applied { 0 } else { n(*d) });
             limit.push(n(*l));
         }
         let rows = tx

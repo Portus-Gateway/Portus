@@ -61,7 +61,7 @@ pub trait Store: Send + Sync {
     /// id) was already stored (a resend after a lost acknowledgement) adds
     /// nothing and returns 0. An empty id is not de-duplicated.
     async fn insert_report(&self, node: String, batch_id: String, records: Vec<UsageRecord>) -> R<usize>;
-    /// Forget the batch ids stored before `before_micros`.
+    /// Forget the usage batch and spend sync ids stored before `before_micros`.
     async fn forget_batches(&self, before_micros: u64) -> R<usize>;
     /// Rows oldest first, at most `limit`: with `after_id`, the rows stored
     /// after that row id (a cursor that never repeats or skips a row);
@@ -103,7 +103,10 @@ pub trait Store: Send + Sync {
     /// Add each subject's delta to its window's counter and return the new
     /// totals, in order; `None` for an unknown window. With events on, a
     /// threshold a total crossed is queued in the same transaction.
-    async fn sync_spend(&self, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>>;
+    /// With `once` (node, sync id), a sync whose id was already applied (a
+    /// resend after a lost acknowledgement) adds nothing and returns the
+    /// current totals.
+    async fn sync_spend(&self, once: Option<(String, String)>, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>>;
     /// Policies a data plane holds, before any spend; how many were valid.
     async fn declare(&self, policies: Vec<Declared>, now_micros: u64) -> R<usize>;
     /// Every recently declared or synced policy with the current window's
@@ -312,6 +315,13 @@ CREATE TABLE IF NOT EXISTS usage_batches (
     PRIMARY KEY (node, batch_id)
 );
 CREATE INDEX IF NOT EXISTS usage_batches_stored ON usage_batches (stored_unix_micros);
+CREATE TABLE IF NOT EXISTS spend_syncs (
+    node TEXT NOT NULL,
+    sync_id TEXT NOT NULL,
+    stored_unix_micros INTEGER NOT NULL,
+    PRIMARY KEY (node, sync_id)
+);
+CREATE INDEX IF NOT EXISTS spend_syncs_stored ON spend_syncs (stored_unix_micros);
 ";
 
 
@@ -797,7 +807,9 @@ impl Store for Sqlite {
     }
 
     async fn forget_batches(&self, before_micros: u64) -> R<usize> {
-        self.write(move |c, _| c.execute("DELETE FROM usage_batches WHERE stored_unix_micros < ?1", params![before_micros.min(i64::MAX as u64) as i64])).await
+        let before = before_micros.min(i64::MAX as u64) as i64;
+        self.write(move |c, _| Ok(c.execute("DELETE FROM usage_batches WHERE stored_unix_micros < ?1", params![before])? + c.execute("DELETE FROM spend_syncs WHERE stored_unix_micros < ?1", params![before])?))
+            .await
     }
 
     async fn export(&self, since: u64, after_id: Option<i64>, limit: usize) -> R<Vec<Row>> {
@@ -866,13 +878,20 @@ impl Store for Sqlite {
         self.write(|c, _| bump_key_version(c)).await
     }
 
-    async fn sync_spend(&self, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>> {
+    async fn sync_spend(&self, once: Option<(String, String)>, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>> {
         self.write(move |c, events| {
             let thresholds = events.map(|e| e.thresholds.as_slice()).unwrap_or(&[]);
             let tx = c.transaction()?;
+            let applied = match &once {
+                Some((node, id)) => {
+                    tx.execute("INSERT INTO spend_syncs (node, sync_id, stored_unix_micros) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", params![node, id, keys::now_micros() as i64])? == 0
+                }
+                None => false,
+            };
             let mut out = Vec::with_capacity(syncs.len());
             for s in &syncs {
-                let synced = budget::sync_alerting(&tx, &s.policy, &s.subject, &s.window, s.delta, now_micros, s.shape.as_ref(), thresholds)?;
+                let delta = if applied { 0 } else { s.delta };
+                let synced = budget::sync_alerting(&tx, &s.policy, &s.subject, &s.window, delta, now_micros, s.shape.as_ref(), thresholds)?;
                 if let Some(done) = synced.as_ref().filter(|d| !d.crossed.is_empty()) {
                     let key = match events::subject_key(&s.subject) {
                         Some(w) => keys::list(&tx)?.into_iter().find(|k| k.id == w.key_id),
@@ -1019,6 +1038,7 @@ mod tests {
         a_long_summary_does_not_hold_up_budget_syncs,
         a_batch_naming_a_subject_twice_adds_both_deltas,
         a_resent_usage_batch_is_stored_once,
+        a_resent_spend_sync_is_counted_once,
     );
 
     const NOW: u64 = 1_789_673_548_000_000; // 2026-09-17T19:32:28Z
@@ -1045,10 +1065,26 @@ mod tests {
         assert_eq!(store.insert_report("pod-a".into(), "b1".into(), rows(1)).await.unwrap(), 1);
     }
 
+    async fn a_resent_spend_sync_is_counted_once(b: Backend) {
+        let store = b.open(None).await;
+        let shape = Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
+        let once = |node: &str, id: &str| Some((node.to_string(), id.to_string()));
+        // (node and sync id, delta sent, total after): the ledger committed
+        // s1 and its acknowledgement was lost, so the pod sends s1 again.
+        let cases = [(once("pod-a", "s1"), 10, 10), (once("pod-a", "s1"), 10, 10), (once("pod-b", "s1"), 5, 15), (once("pod-a", "s2"), 1, 16), (None, 1, 17), (None, 1, 18)];
+        for (id, delta, want) in cases {
+            let got = store.sync_spend(id.clone(), vec![spend("p", "7", "DAILY", delta, Some(&shape))], NOW).await.unwrap();
+            assert_eq!(total(&got[0]), want, "{id:?}");
+        }
+        // Ids are remembered for a bounded time, then forgotten.
+        store.forget_batches(u64::MAX).await.unwrap();
+        assert_eq!(total(&store.sync_spend(once("pod-a", "s1"), vec![spend("p", "7", "DAILY", 1, Some(&shape))], NOW).await.unwrap()[0]), 19);
+    }
+
     async fn a_batch_naming_a_subject_twice_adds_both_deltas(b: Backend) {
         let store = b.open(None).await;
         let shape = Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
-        let got = store.sync_spend(vec![spend("p", "a", "DAILY", 10, Some(&shape)), spend("p", "b", "DAILY", 1, Some(&shape)), spend("p", "a", "DAILY", 5, Some(&shape))], NOW).await.unwrap();
+        let got = store.sync_spend(None, vec![spend("p", "a", "DAILY", 10, Some(&shape)), spend("p", "b", "DAILY", 1, Some(&shape)), spend("p", "a", "DAILY", 5, Some(&shape))], NOW).await.unwrap();
         assert_eq!(got.iter().map(total).collect::<Vec<_>>(), vec![15, 1, 15]);
     }
 
@@ -1103,12 +1139,12 @@ mod tests {
         let store = b.open(None).await;
         let shape = |limit: u64, subject_limit: u64| Shape { limit, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit };
         let out = store
-            .sync_spend(vec![spend("llm/daily", "101", "DAILY", 400, Some(&shape(1_000, 0))), spend("llm/daily", "202", "DAILY", 4_500, Some(&shape(1_000, 5_000))), spend("x", "y", "WEEKLY", 1, None)], NOW)
+            .sync_spend(None, vec![spend("llm/daily", "101", "DAILY", 400, Some(&shape(1_000, 0))), spend("llm/daily", "202", "DAILY", 4_500, Some(&shape(1_000, 5_000))), spend("x", "y", "WEEKLY", 1, None)], NOW)
             .await
             .unwrap();
         assert_eq!((total(&out[0]), total(&out[1]), out[2].is_none()), (400, 4_500, true), "in order; an unknown window is None");
         assert_eq!(out[0].as_ref().unwrap().window_end_unix_micros, window_end("DAILY", NOW).unwrap());
-        let out = store.sync_spend(vec![spend("llm/daily", "101", "DAILY", 100, None), spend("llm/hourly", "101", "HOURLY", 7, None)], NOW).await.unwrap();
+        let out = store.sync_spend(None, vec![spend("llm/daily", "101", "DAILY", 100, None), spend("llm/hourly", "101", "HOURLY", 7, None)], NOW).await.unwrap();
         assert_eq!((total(&out[0]), total(&out[1])), (500, 7), "another pod's delta adds; policies are separate");
         store.declare(vec![Declared { policy: "mcp/calls".into(), window: "Hourly".into(), shape: Shape { limit: 50, unit: "CALLS".into(), per: "SUBJECT".into(), fail_open: false, subject_limit: 0 } }], NOW).await.unwrap();
         let l = store.limits(NOW).await.unwrap();
@@ -1120,13 +1156,13 @@ mod tests {
         assert_eq!((l[1].window.as_str(), l[1].limit, l[1].subjects.len()), ("HOURLY", 50, 0));
         let next_hour = window_end("HOURLY", NOW).unwrap() + 1;
         assert_eq!(store.prune_spend(next_hour).await.unwrap(), 1, "the closed hourly window goes; the daily ones stay");
-        assert_eq!(total(&store.sync_spend(vec![spend("llm/daily", "101", "DAILY", 0, None)], next_hour).await.unwrap()[0]), 500);
+        assert_eq!(total(&store.sync_spend(None, vec![spend("llm/daily", "101", "DAILY", 0, None)], next_hour).await.unwrap()[0]), 500);
     }
 
     async fn an_event_is_claimed_by_one_delivery_at_a_time(b: Backend) {
         let store = b.open(Some(EventConfig::parse("50", "budget_exhausted").unwrap())).await;
         let shape = Shape { limit: 10, unit: "CALLS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
-        store.sync_spend(vec![spend("p", "1", "DAILY", 6, Some(&shape)), spend("p", "2", "DAILY", 6, Some(&shape))], NOW).await.unwrap();
+        store.sync_spend(None, vec![spend("p", "1", "DAILY", 6, Some(&shape)), spend("p", "2", "DAILY", 6, Some(&shape))], NOW).await.unwrap();
         let first = store.due_events(NOW, 1).await.unwrap();
         let second = store.due_events(NOW, 10).await.unwrap();
         assert_eq!((first.len(), second.len()), (1, 1), "a claimed event is not handed out again");
@@ -1179,7 +1215,7 @@ mod tests {
         // readiness and the key stream make.
         let shape = crate::budget::Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
         for i in 0..20u64 {
-            store.sync_spend(vec![spend("llm/daily", &i.to_string(), "DAILY", 10, Some(&shape))], NOW).await.unwrap();
+            store.sync_spend(None, vec![spend("llm/daily", &i.to_string(), "DAILY", 10, Some(&shape))], NOW).await.unwrap();
             store.insert_report("pod".into(), String::new(), vec![record(400_000 + i, "m", None)]).await.unwrap();
         }
         store.ping().await.unwrap();
@@ -1583,9 +1619,9 @@ mod tests {
         let (key, _) = store.issue_key(NewKey { labels: [("expert".to_string(), "ns".to_string())].into_iter().collect(), ..keys::new_key("team-a", "ns") }).await.unwrap();
         let shape = Shape { limit: 100, unit: "CALLS".into(), per: "SUBJECT".into(), fail_open: false, subject_limit: 0 };
         let subject = format!("{}:alice@example.com", key.id);
-        store.sync_spend(vec![spend("mcp/calls", &subject, "DAILY", 79, Some(&shape))], 1_000).await.unwrap();
+        store.sync_spend(None, vec![spend("mcp/calls", &subject, "DAILY", 79, Some(&shape))], 1_000).await.unwrap();
         assert_eq!(store.events_pending().await.unwrap(), 0);
-        store.sync_spend(vec![spend("mcp/calls", &subject, "DAILY", 30, Some(&shape))], 1_000).await.unwrap();
+        store.sync_spend(None, vec![spend("mcp/calls", &subject, "DAILY", 30, Some(&shape))], 1_000).await.unwrap();
         let due = store.due_events(1_000, 10).await.unwrap();
         let kinds: Vec<serde_json::Value> = due.iter().map(|p| serde_json::from_str(&p.body).unwrap()).collect();
         assert_eq!(kinds.iter().map(|e| e["threshold_pct"].as_u64().unwrap()).collect::<Vec<_>>(), vec![80, 100], "109 of 100 crosses both");
@@ -1593,7 +1629,7 @@ mod tests {
         for p in &due {
             store.event_delivered(p.id).await.unwrap();
         }
-        store.sync_spend(vec![spend("mcp/calls", &subject, "DAILY", 5, Some(&shape))], 1_000).await.unwrap();
+        store.sync_spend(None, vec![spend("mcp/calls", &subject, "DAILY", 5, Some(&shape))], 1_000).await.unwrap();
         assert_eq!(store.events_pending().await.unwrap(), 0, "each threshold once");
         let mut refused = record(2_000, "tools/call", None);
         refused.dialect = "mcp".into();
@@ -1609,7 +1645,7 @@ mod tests {
         assert_eq!((e["type"].as_str(), e["tool"].as_str(), e["key_labels"]["expert"].as_str()), (Some("refusal"), Some("qompass.fleet_report"), Some("ns")));
         // No webhook configured: no outbox writes.
         let quiet = b.open(None).await;
-        quiet.sync_spend(vec![spend("mcp/calls", "7", "DAILY", 500, Some(&shape))], 1_000).await.unwrap();
+        quiet.sync_spend(None, vec![spend("mcp/calls", "7", "DAILY", 500, Some(&shape))], 1_000).await.unwrap();
         let mut r = record(1, "m", None);
         r.refusal = "budget_exhausted".into();
         quiet.insert_report("pod".into(), String::new(), vec![r]).await.unwrap();
@@ -1683,7 +1719,7 @@ mod tests {
                 let shape = Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
                 let answered = tokio::time::timeout(Duration::from_secs(3), async {
                     store.ping().await.unwrap();
-                    store.sync_spend(vec![spend("llm/daily", "7", "DAILY", 10, Some(&shape))], NOW).await.unwrap();
+                    store.sync_spend(None, vec![spend("llm/daily", "7", "DAILY", 10, Some(&shape))], NOW).await.unwrap();
                     store.key_version().await.unwrap();
                 })
                 .await;
@@ -1725,7 +1761,7 @@ mod tests {
             let (gone, _) = src.issue_key(keys::new_key("team-a", "gone")).await.unwrap();
             src.revoke_key(gone.id).await.unwrap();
             let shape = Shape { limit: 100, unit: "TOKENS".into(), per: "KEY".into(), fail_open: true, subject_limit: 0 };
-            src.sync_spend(vec![spend("llm/daily", &kept.id.to_string(), "DAILY", 60, Some(&shape))], NOW).await.unwrap();
+            src.sync_spend(None, vec![spend("llm/daily", &kept.id.to_string(), "DAILY", 60, Some(&shape))], NOW).await.unwrap();
             src.insert_report("pod".into(), String::new(), (0..1_234).map(|i| record(NOW + i, "m", Some((1, 2)))).collect()).await.unwrap();
             let version = src.key_version().await.unwrap();
             let want = (src.key_snapshot(version).await.unwrap().keys, src.list_keys().await.unwrap(), src.limits(NOW).await.unwrap(), src.export(0, None, 5_000).await.unwrap(), src.events_pending().await.unwrap());
@@ -1757,13 +1793,13 @@ mod tests {
             for _ in 0..50 {
                 // Opposite orders in the two batches: rows are locked in one order, so no deadlock.
                 let (x, y) = tokio::join!(
-                    a.sync_spend(vec![spend("p", "7", "DAILY", 10, Some(&shape)), spend("p", "8", "DAILY", 10, Some(&shape))], NOW),
-                    b.sync_spend(vec![spend("p", "8", "DAILY", 10, Some(&shape)), spend("p", "7", "DAILY", 10, Some(&shape))], NOW),
+                    a.sync_spend(None, vec![spend("p", "7", "DAILY", 10, Some(&shape)), spend("p", "8", "DAILY", 10, Some(&shape))], NOW),
+                    b.sync_spend(None, vec![spend("p", "8", "DAILY", 10, Some(&shape)), spend("p", "7", "DAILY", 10, Some(&shape))], NOW),
                 );
                 x.unwrap();
                 y.unwrap();
             }
-            let totals = b.sync_spend(vec![spend("p", "7", "DAILY", 0, None), spend("p", "8", "DAILY", 0, None)], NOW).await.unwrap();
+            let totals = b.sync_spend(None, vec![spend("p", "7", "DAILY", 0, None), spend("p", "8", "DAILY", 0, None)], NOW).await.unwrap();
             assert_eq!((total(&totals[0]), total(&totals[1])), (1_000, 1_000), "no delta lost between replicas");
             assert_eq!(a.events_pending().await.unwrap(), 4, "50 % and 100 % once per subject");
         }
@@ -1775,12 +1811,12 @@ mod tests {
             let store = &db.stores[0];
             let shape = Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
             let updated = |now| async move { store.limits(now).await.unwrap()[0].updated_unix_micros };
-            store.sync_spend(vec![spend("p", "a", "DAILY", 1, Some(&shape))], NOW).await.unwrap();
-            store.sync_spend(vec![spend("p", "a", "DAILY", 1, Some(&shape))], NOW + 30_000_000).await.unwrap();
+            store.sync_spend(None, vec![spend("p", "a", "DAILY", 1, Some(&shape))], NOW).await.unwrap();
+            store.sync_spend(None, vec![spend("p", "a", "DAILY", 1, Some(&shape))], NOW + 30_000_000).await.unwrap();
             assert_eq!(updated(NOW + 30_000_000).await, NOW, "same shape within a minute: not rewritten");
-            store.sync_spend(vec![spend("p", "a", "DAILY", 1, Some(&Shape { limit: 2_000, ..shape.clone() }))], NOW + 40_000_000).await.unwrap();
+            store.sync_spend(None, vec![spend("p", "a", "DAILY", 1, Some(&Shape { limit: 2_000, ..shape.clone() }))], NOW + 40_000_000).await.unwrap();
             assert_eq!((updated(NOW + 40_000_000).await, store.limits(NOW + 40_000_000).await.unwrap()[0].limit), (NOW + 40_000_000, 2_000), "a new limit is written at once");
-            store.sync_spend(vec![spend("p", "a", "DAILY", 1, Some(&Shape { limit: 2_000, ..shape.clone() }))], NOW + 101_000_000).await.unwrap();
+            store.sync_spend(None, vec![spend("p", "a", "DAILY", 1, Some(&Shape { limit: 2_000, ..shape.clone() }))], NOW + 101_000_000).await.unwrap();
             assert_eq!(updated(NOW + 101_000_000).await, NOW + 101_000_000, "touched after a minute so /v1/limits keeps it");
         }
 
@@ -1799,7 +1835,7 @@ mod tests {
                     let b = batch(pod);
                     async move {
                         let t = std::time::Instant::now();
-                        store.sync_spend(b, NOW).await.unwrap();
+                        store.sync_spend(None, b, NOW).await.unwrap();
                         t.elapsed()
                     }
                 });

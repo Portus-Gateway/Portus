@@ -611,23 +611,57 @@ async fn tick_loop(budgets: Arc<Budgets>) {
 
 /// Send every queued sync request in as few calls as the subject limit
 /// allows: what a tick queued, plus any cold or urgent subjects with it.
+/// A sync sent and not acknowledged: resent as it is, under the same id, so
+/// the ledger applies it once whether or not the first try committed.
+struct Unacked {
+    id: String,
+    asks: Vec<SyncAsk>,
+    subjects: Vec<SpendSync>,
+    window_ends: Vec<u64>,
+}
+
+impl Unacked {
+    /// Leave out the subjects whose window has closed: their spend belongs to
+    /// a window the ledger no longer counts.
+    fn without_closed(mut self, now_micros: u64) -> Self {
+        let keep: Vec<bool> = self.window_ends.iter().map(|end| now_micros < *end).collect();
+        for (s, _) in self.subjects.iter().zip(&keep).filter(|(_, k)| !**k) {
+            if s.spent_delta > 0 {
+                log::warn!("dropping {} unsynced budget spend for {}/{}: its window closed before the ledger took it", s.spent_delta, s.policy, s.subject);
+            }
+        }
+        let mut k = keep.iter();
+        self.asks.retain(|_| *k.next().unwrap_or(&false));
+        let mut k = keep.iter();
+        self.subjects.retain(|_| *k.next().unwrap_or(&false));
+        self.window_ends.retain(|end| now_micros < *end);
+        self
+    }
+}
+
 async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<Vec<SyncAsk>>, endpoint_for: super::ledger::EndpointFor) {
     let mut client: Option<BudgetClient<tonic::transport::Channel>> = None;
     let mut pending: Vec<SyncAsk> = Vec::new();
+    let mut unacked: Option<Unacked> = None;
+    // The random part keeps a restarted pod (same name, count from 0) from
+    // repeating an id.
+    let run: u64 = rand::random();
+    let mut next_id: u64 = 0;
     loop {
-        if pending.is_empty() {
-            match asks.recv().await {
-                Some(first) => pending = first,
-                None => return,
+        if unacked.is_none() {
+            if pending.is_empty() {
+                match asks.recv().await {
+                    Some(first) => pending = first,
+                    None => return,
+                }
+            }
+            while pending.len() < MAX_SYNC_SUBJECTS {
+                match asks.try_recv() {
+                    Ok(more) => pending.extend(more),
+                    Err(_) => break,
+                }
             }
         }
-        while pending.len() < MAX_SYNC_SUBJECTS {
-            match asks.try_recv() {
-                Ok(more) => pending.extend(more),
-                Err(_) => break,
-            }
-        }
-        let batch: Vec<SyncAsk> = pending.drain(..pending.len().min(MAX_SYNC_SUBJECTS)).collect();
         if client.is_none() {
             match endpoint_for(&addr) {
                 Ok(endpoint) => match super::ledger::connect(endpoint, &addr).await {
@@ -638,51 +672,66 @@ async fn sync_loop(addr: String, node: String, mut asks: mpsc::Receiver<Vec<Sync
             }
         }
         let Some(c) = client.as_mut() else {
-            for ask in &batch {
-                ask.counter.sync_failed(0, u64::MAX, 0);
+            if unacked.is_none() {
+                for ask in pending.drain(..pending.len().min(MAX_SYNC_SUBJECTS)) {
+                    ask.counter.sync_failed(0, u64::MAX, 0);
+                }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };
-        let deltas: Vec<u64> = batch.iter().map(|ask| ask.counter.unsynced_spent.swap(0, Ordering::Relaxed)).collect();
-        let sent_at = now_micros();
-        let window_ends: Vec<u64> = batch.iter().map(|ask| ask.counter.window().end_of(sent_at)).collect();
-        let subjects = batch
-            .iter()
-            .zip(&deltas)
-            .map(|(ask, delta)| SpendSync {
-                policy: ask.policy_id.to_string(),
-                subject: ask.subject.to_string(),
-                window: ask.counter.window().as_str().to_string(),
-                spent_delta: *delta,
-                limit: ask.counter.route_limit.load(Ordering::Relaxed),
-                unit: ask.counter.unit.as_str().to_string(),
-                per: ask.counter.per.as_str().to_string(),
-                fail_open: ask.counter.fail_open,
-                subject_limit: ask.counter.budget.load(Ordering::Relaxed),
-            })
-            .collect();
-        let result = super::ledger::within(c.sync_all(SyncBatch { node: node.clone(), subjects })).await;
+        let sync = match unacked.take() {
+            Some(resend) => resend.without_closed(now_micros()),
+            None => {
+                let batch: Vec<SyncAsk> = pending.drain(..pending.len().min(MAX_SYNC_SUBJECTS)).collect();
+                let sent_at = now_micros();
+                let subjects = batch
+                    .iter()
+                    .map(|ask| SpendSync {
+                        policy: ask.policy_id.to_string(),
+                        subject: ask.subject.to_string(),
+                        window: ask.counter.window().as_str().to_string(),
+                        spent_delta: ask.counter.unsynced_spent.swap(0, Ordering::Relaxed),
+                        limit: ask.counter.route_limit.load(Ordering::Relaxed),
+                        unit: ask.counter.unit.as_str().to_string(),
+                        per: ask.counter.per.as_str().to_string(),
+                        fail_open: ask.counter.fail_open,
+                        subject_limit: ask.counter.budget.load(Ordering::Relaxed),
+                    })
+                    .collect();
+                let window_ends = batch.iter().map(|ask| ask.counter.window().end_of(sent_at)).collect();
+                next_id += 1;
+                Unacked { id: format!("{run:016x}-{next_id}"), asks: batch, subjects, window_ends }
+            }
+        };
+        if sync.asks.is_empty() {
+            continue;
+        }
+        let request = SyncBatch { node: node.clone(), subjects: sync.subjects.clone(), sync_id: sync.id.clone() };
+        let result = super::ledger::within(c.sync_all(request)).await;
         let now = now_micros();
         match result {
             Ok(resp) => {
                 let totals = resp.into_inner().totals;
-                for (i, ((ask, delta), end)) in batch.iter().zip(deltas).zip(window_ends).enumerate() {
+                for (i, ((ask, s), end)) in sync.asks.iter().zip(&sync.subjects).zip(&sync.window_ends).enumerate() {
                     match totals.get(i).filter(|t| t.window_end_unix_micros > 0) {
                         Some(t) => ask.counter.apply_sync(t.spent_total, t.window_end_unix_micros),
                         None => {
                             log::warn!("the ledger did not take the budget sync for {}/{}", ask.policy_id, ask.subject);
-                            ask.counter.sync_failed(delta, end, now);
+                            ask.counter.sync_failed(s.spent_delta, *end, now);
                         }
                     }
                 }
             }
             Err(e) => {
-                log::warn!("budget sync of {} subjects failed: {e}", batch.len());
+                log::warn!("budget sync of {} subjects failed: {e}; resending it", sync.asks.len());
                 client = None;
-                for ((ask, delta), end) in batch.iter().zip(deltas).zip(window_ends) {
-                    ask.counter.sync_failed(delta, end, now);
+                // The ledger may have applied it: the delta stays with the
+                // resend, not back in the counter.
+                for (ask, end) in sync.asks.iter().zip(&sync.window_ends) {
+                    ask.counter.sync_failed(0, *end, now);
                 }
+                unacked = Some(sync);
             }
         }
     }
@@ -1080,6 +1129,85 @@ mod tests {
         tokio::time::sleep(SYNC_INTERVAL * 2 + Duration::from_millis(500)).await;
         assert_eq!(*ledger.calls.lock().unwrap(), vec![50], "one call carrying all 50 subjects, and none once nothing is left to sync");
         assert!(subjects.iter().all(|s| budgets.counter(&p, s).remaining() == 1_000_000 - 7), "every total was applied");
+    }
+
+    /// A ledger that applies each sync id once, and loses the acknowledgement
+    /// of the first sync after applying it. Records (sync id, delta) per call.
+    #[derive(Clone, Default)]
+    struct LosesFirstAck {
+        sent: Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+        applied: Arc<std::sync::Mutex<(std::collections::HashSet<String>, u64)>>,
+    }
+
+    #[tonic::async_trait]
+    impl portus_types::proto::portus::ledger::v1::budget_server::Budget for LosesFirstAck {
+        async fn sync_all(&self, request: tonic::Request<SyncBatch>) -> Result<tonic::Response<portus_types::proto::portus::ledger::v1::SyncBatchResponse>, tonic::Status> {
+            use portus_types::proto::portus::ledger::v1::{SpendTotal, SyncBatchResponse};
+            let batch = request.into_inner();
+            let delta: u64 = batch.subjects.iter().map(|s| s.spent_delta).sum();
+            let calls = {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push((batch.sync_id.clone(), delta));
+                sent.len()
+            };
+            let total = {
+                let mut applied = self.applied.lock().unwrap();
+                if batch.sync_id.is_empty() || applied.0.insert(batch.sync_id.clone()) {
+                    applied.1 += delta;
+                }
+                applied.1
+            };
+            if calls == 1 {
+                return Err(tonic::Status::unavailable("acknowledgement lost after commit"));
+            }
+            let end = Window::Hourly.end_of(now_micros());
+            let totals = batch.subjects.iter().map(|_| SpendTotal { spent_total: total, window_end_unix_micros: end }).collect();
+            Ok(tonic::Response::new(SyncBatchResponse { totals }))
+        }
+
+        async fn declare(
+            &self,
+            _: tonic::Request<portus_types::proto::portus::ledger::v1::PolicyDeclaration>,
+        ) -> Result<tonic::Response<portus_types::proto::portus::ledger::v1::DeclareAck>, tonic::Status> {
+            Ok(tonic::Response::new(Default::default()))
+        }
+    }
+
+    #[test]
+    fn a_resend_leaves_out_subjects_whose_window_closed() {
+        let (budgets, _asks) = Budgets::detached();
+        let p = policy(1_000);
+        let ask = |key: &str| SyncAsk { policy_id: Arc::from("llm/p"), subject: Arc::from(key), counter: budgets.counter(&p, &Arc::from(key)) };
+        let sync = |key: &str| SpendSync { subject: key.to_string(), spent_delta: 10, ..Default::default() };
+        let end = Window::Hourly.end_of(NOW);
+        let unacked = Unacked { id: "s1".into(), asks: vec![ask("open"), ask("closed")], subjects: vec![sync("open"), sync("closed")], window_ends: vec![end + 3_600_000_000, end] };
+        let resend = unacked.without_closed(end);
+        assert_eq!(resend.id, "s1");
+        assert_eq!(resend.subjects.iter().map(|s| s.subject.as_str()).collect::<Vec<_>>(), vec!["open"]);
+        assert_eq!((resend.asks.len(), resend.window_ends.len()), (1, 1));
+        assert_eq!(&*resend.asks[0].subject, "open");
+    }
+
+    #[tokio::test]
+    async fn a_sync_resent_after_a_lost_acknowledgement_is_counted_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let ledger = LosesFirstAck::default();
+        let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(ledger.clone());
+        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+        let budgets = Budgets::start_with(addr, "pod".into(), plain_text);
+        let p = policy(1_000);
+        let subject: Arc<str> = Arc::from("key-1");
+        let now = now_micros();
+        budgets.counter(&p, &subject).apply_sync(0, Window::Hourly.end_of(now));
+        let Verdict::Allow(r) = budgets.check(&p, &subject, 10, now) else { panic!("within budget") };
+        r.settle(Some(&tokens(7)));
+        tokio::time::sleep(SYNC_INTERVAL * 3 + Duration::from_millis(500)).await;
+        let sent = ledger.sent.lock().unwrap().clone();
+        assert!(sent.len() >= 2, "sent, then resent: {sent:?}");
+        assert!(!sent[0].0.is_empty() && sent[0] == sent[1], "the resend is the same sync: {sent:?}");
+        assert_eq!(ledger.applied.lock().unwrap().1, 7, "spent once: {sent:?}");
+        assert_eq!(budgets.counter(&p, &subject).remaining(), 1_000 - 7);
     }
 
     #[test]
