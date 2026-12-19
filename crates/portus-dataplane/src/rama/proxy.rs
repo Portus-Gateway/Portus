@@ -46,7 +46,7 @@ use super::usage::{observe, record_refusal, RequestSide};
 use portus_dataplane_core::ai::usage::RefusalKind;
 use portus_dataplane_core::ai::budget::{cost, exhausted_reply, now_micros, remaining_header, rewrite_model, BudgetPolicy, Scope, Verdict, FALLBACK_HEADER};
 use portus_dataplane_core::ai::keys::{authorize, check_access, key_tool_refusal, presented_key, upstream_unavailable_reply, Access, KeyInfo, Refusal};
-use portus_dataplane_core::ai::jwt::{challenge_header, step_up_header, tool_refusal};
+use portus_dataplane_core::ai::jwt::{challenge_header, step_up_header, tool_refusal, UNNAMED_TOOL_REFUSAL};
 use portus_dataplane_core::readiness::unix_now;
 use portus_dataplane_core::ai::usage::Dialect;
 use portus_dataplane_core::ai::mcp::{error_body as mcp_error_body, split_session, tag_session, CODE_INVALID_REQUEST};
@@ -234,6 +234,7 @@ impl ProxyService {
                     peer_ip,
                     client_cert: client_cert.as_deref(),
                     body_fields: body_fields.as_ref(),
+                    body_ended: req.body().is_end_stream(),
                 };
                 match plan_request(&snap, facts, &self.metrics).await {
                     Plan::Respond(reply) => {
@@ -270,11 +271,10 @@ impl ProxyService {
             }
         };
         // R-64: the tool check reads the fields above, the server reads the
-        // body; refuse a body they could disagree on. A federated route
-        // rebuilds the body from the fields, so it is not affected.
+        // body (a federation forwards it whole for all but tools/call);
+        // refuse a body they could disagree on.
         if let (Some(why), Some(ai)) = (unreadable.as_deref(), plan.ai.as_ref())
             && ai.dialect == Dialect::Mcp
-            && ai.federation.is_none()
         {
             plan.finish(400);
             if let Some((method, path)) = &logged {
@@ -385,6 +385,9 @@ impl ProxyService {
                     let mut reply = match (refusal, ai.jwt.as_ref(), known.as_ref(), subject) {
                         (Refusal::ToolNotAllowed, Some(policy), Some(info), Some(tool)) if via_jwt => refusal.reply_with(ai.dialect, &tool_refusal(policy, info, tool), request_id),
                         (Refusal::ToolNotAllowed, _, Some(info), Some(tool)) if !via_jwt => refusal.reply_with(ai.dialect, &key_tool_refusal(info, tool), request_id),
+                        // No scope could grant a call without a readable tool
+                        // name, so there is no step-up challenge; still 403.
+                        (Refusal::ToolNotAllowed, Some(_), Some(_), None) if via_jwt => Reply { status: 403, ..refusal.reply_with(ai.dialect, UNNAMED_TOOL_REFUSAL, request_id) },
                         (Refusal::Unauthenticated, ..) => refusal.reply_with(ai.dialect, ai.unauthenticated_message(), request_id),
                         _ => refusal.reply(ai.dialect, subject, request_id),
                     };
@@ -1303,11 +1306,22 @@ mod tests {
 
         async fn call_on(proxy: &ProxyService, host: &'static str, bearer: Option<&str>, body: &str) -> (u16, Option<String>, String) {
             let mut req = Request::new(Body::from(body.to_string()));
+            req.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+            send(proxy, host, bearer, req).await
+        }
+
+        /// The body in two frames and no Content-Length, as HTTP/2 may send it.
+        async fn call_streamed(proxy: &ProxyService, bearer: Option<&str>, body: &str) -> (u16, Option<String>, String) {
+            let (a, b) = body.split_at(body.len() / 2);
+            let frames: Vec<Result<Bytes, BoxError>> = vec![Ok(Bytes::copy_from_slice(a.as_bytes())), Ok(Bytes::copy_from_slice(b.as_bytes()))];
+            send(proxy, TOOLS_HOST, bearer, Request::new(Body::from_stream(futures::stream::iter(frames)))).await
+        }
+
+        async fn send(proxy: &ProxyService, host: &'static str, bearer: Option<&str>, mut req: Request) -> (u16, Option<String>, String) {
             *req.method_mut() = Method::POST;
             *req.uri_mut() = "/mcp".parse().expect("uri");
             req.headers_mut().insert(HOST, HeaderValue::from_static(host));
             req.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            req.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
             if let Some(t) = bearer {
                 req.headers_mut().insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {t}")).expect("header"));
             }
@@ -1373,14 +1387,83 @@ mod tests {
                 (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","id":8,"params":{"name":"echo"}}"#, 400),
                 (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo"},"params":{"name":"shell"}}"#, 400),
                 (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","name":"shell"}}"#, 400),
+                (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo"}}{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"shell"}}"#, 400),
+                (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo"}} x"#, 400),
+                // Without Content-Length (HTTP/2) the body is still read.
+                (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"shell","arguments":{}}}"#, 403),
             ] {
                 let (status, _, reply) = call(&proxy, Some(&t), body).await;
                 assert_eq!(status, want, "{body}: {reply}");
+                assert_eq!(call_streamed(&proxy, Some(&t), body).await.0, want, "no Content-Length: {body}");
                 if want == 400 {
                     let v: serde_json::Value = serde_json::from_str(&reply).expect("json");
                     assert_eq!((v["id"].is_null(), v["error"]["code"].as_i64()), (true, Some(-32600)), "{reply}");
                     assert!(v["error"]["message"].as_str().is_some_and(|m| m.starts_with("the request body cannot be read unambiguously: ")), "{reply}");
                 }
+            }
+        }
+
+        /// A tools/call whose params.name cannot be read is refused 403 on a
+        /// JWT route, in words for a token; the tool name is found past any
+        /// size of arguments.
+        #[tokio::test]
+        async fn a_jwt_route_refuses_a_tools_call_without_a_readable_name_and_finds_it_past_big_arguments() {
+            let (key, jwks) = issuer_keys();
+            let proxy = serving(policy(ISSUER), jwks).await;
+            let t = token(&key, "openid echo");
+            for params in [r#"{"name":7}"#, r#"{"arguments":{}}"#, r#"["echo"]"#] {
+                let body = format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{params}}}"#);
+                let (status, _, reply) = call(&proxy, Some(&t), &body).await;
+                assert_eq!(status, 403, "{params}: {reply}");
+                assert_eq!(reply, format!(r#"{{"jsonrpc":"2.0","id":7,"error":{{"code":-32002,"message":"{UNNAMED_TOOL_REFUSAL}"}}}}"#), "{params}");
+            }
+            let blob = "z".repeat(1 << 20);
+            let big = |tool: &str| format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"arguments":{{"blob":"{blob}"}},"name":"{tool}"}}}}"#);
+            assert_eq!(call(&proxy, Some(&t), &big("shell")).await.0, 403, "1 MiB of arguments, then a forbidden name");
+            assert_eq!(call(&proxy, Some(&t), &big("echo")).await.0, 200, "1 MiB of arguments, then a granted name");
+        }
+
+        /// R-64 holds on a federated route too: it forwards the body of
+        /// everything but tools/call to its members whole.
+        #[tokio::test]
+        async fn a_federated_route_refuses_a_body_a_member_could_read_differently() {
+            let (key, jwks) = issuer_keys();
+            let gate = Gate::new().await;
+            let port = u32::from(gate.port);
+            apply_config(
+                CompiledConfig {
+                    routes: vec![RouteConfig {
+                        host: TOOLS_HOST.into(),
+                        paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                        service_name: "tools".into(),
+                        port,
+                        ai_dialect: "mcp".into(),
+                        ai_provider: "apps/fed".into(),
+                        ai_federation: "apps/fed".into(),
+                        ai_jwt: Some(policy(ISSUER)),
+                        ..Default::default()
+                    }],
+                    backends: vec![BackendGroup { service_name: "tools".into(), port, endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port }], health_check: None, backend_tls: None }],
+                    mcp_federations: vec![portus_types::McpFederation {
+                        name: "apps/fed".into(),
+                        members: vec![portus_types::McpMember { name: "a".into(), service_name: "tools".into(), port, host: "tools".into(), path: "/mcp".into(), ..Default::default() }],
+                    }],
+                    issuer_keys: vec![IssuerKeys { issuer: ISSUER.into(), jwks_json: jwks, ..Default::default() }],
+                    ..Default::default()
+                },
+                &gate.state,
+            );
+            let t = token(&key, "openid a.echo");
+            let list = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+            assert_eq!(call(&gate.proxy, Some(&t), list).await.0, 200, "a well-formed tools/list is answered");
+            for body in [
+                r#"[{"jsonrpc":"2.0","id":7,"method":"tools/list"}]"#,
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","method":"notifications/x"}"#,
+                r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}} {"x":1}"#,
+            ] {
+                let (status, _, reply) = call(&gate.proxy, Some(&t), body).await;
+                assert_eq!(status, 400, "{body}: {reply}");
+                assert!(reply.contains("-32600"), "{reply}");
             }
         }
 

@@ -195,8 +195,9 @@ Every response on an AI route carries `x-portus-request-id`, the id of the ledge
 row's `client_request_id`, so a turn's tokens can be tied to the gateway's bill.
 
 The body is scanned as it streams for `model`, `stream`, `max_tokens`, `method`, `id`
-and `params` (`params` kept up to 64 KiB to read the tool name). Bodies over 8 MiB are
-refused with 413; the bytes read are replayed to the provider unchanged.
+and `params.name` (the tool), whatever the size of `params`, with or without a
+Content-Length. Bodies over 8 MiB are refused with 413; the bytes read are replayed to
+the provider unchanged.
 
 ## AIUsagePolicy
 
@@ -306,7 +307,8 @@ cases.
 | No key or unknown key | 401 `authentication_error` | 401, JSON-RPC error `-32001` |
 | Model not in `allowed_models` | 403 `permission_error` | n/a |
 | Tool not in `allowed_tools` | n/a | 200, JSON-RPC error `-32002` with the request's `id` |
-| Body a server could read differently from the gateway's tool check: a JSON-RPC batch (array), invalid or cut-off JSON, a key with an escape, or a repeated `method`, `id`, `params` or `params.name` (not on federated routes, which rebuild the body) | n/a | 400, JSON-RPC error `-32600`, `id` null |
+| `tools/call` whose `params.name` is missing or not a string, on an `auth.jwt` route, by a token not granted `*` | n/a | 403, JSON-RPC error `-32002` with the request's `id` |
+| Body a server could read differently from the gateway's tool check: a JSON-RPC batch (array), invalid or cut-off JSON, anything but whitespace after the object, a key with an escape, or a repeated `method`, `id`, `params` or `params.name` (federated routes included) | n/a | 400, JSON-RPC error `-32600`, `id` null |
 | Budget spent or too small for the request | 429 `rate_limit_error` / `insufficient_quota`, `Retry-After` | 200, JSON-RPC error `-32003` with the request's `id`, `Retry-After` |
 | Provider's minted credential not held (`credential.oauth2`) | 503 `api_error` / `upstream_credential_unavailable` | 503, JSON-RPC error `-32005` |
 

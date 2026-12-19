@@ -185,6 +185,10 @@ pub struct GrantsSeen {
     pub groups: Vec<String>,
 }
 
+/// Why a verified token without `*` may not make a `tools/call` whose
+/// `params.name` is missing or not a string.
+pub const UNNAMED_TOOL_REFUSAL: &str = "tools/call is refused: params.name is not a string, and this token is granted named tools, not any tool";
+
 /// Why a verified token may not call `tool`: what granted it which tools,
 /// and the setting that grants more. Names claim values, never the token.
 pub fn tool_refusal(policy: &JwtPolicy, info: &KeyInfo, tool: &str) -> String {

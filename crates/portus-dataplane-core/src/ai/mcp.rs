@@ -2,30 +2,6 @@
 //! gateway: JSON-RPC requests whose routing keys are the top-level `method`
 //! and, for `tools/call`, `params.name`.
 
-use super::scan::{FieldScanner, Progress, Scalar};
-
-/// Bytes of a request's `params` object kept to read the tool name from. A
-/// `tools/call` with bigger arguments still routes on `method`; it just has
-/// no `tool` field to match.
-pub const PARAMS_CAPTURE_LIMIT: usize = 64 * 1024;
-
-const NAME_KEYS: &[&str] = &["name"];
-
-/// The tool a `tools/call` names: `params.name`, read from the captured
-/// `params` object. `Err` says why a server could read another name: an
-/// escaped key or a second `name`.
-pub fn tool_name(params: &[u8]) -> Result<Option<String>, String> {
-    let mut scanner = FieldScanner::new(NAME_KEYS).strict();
-    let progress = scanner.feed(params);
-    if let Some(why) = scanner.ambiguity() {
-        return Err(format!("params: {why}"));
-    }
-    Ok(match (progress, scanner.get("name")) {
-        (Progress::Complete, Some(Scalar::Str(s))) => Some(s.clone()),
-        _ => None,
-    })
-}
-
 /// A JSON-RPC error object, the shape an MCP client surfaces to its user.
 /// `id` is the request's id as JSON text (`"abc"`, `7`) or `null`.
 pub fn error_body(id: Option<&str>, code: i32, message: &str) -> String {
@@ -66,16 +42,6 @@ pub const CODE_UPSTREAM_UNAVAILABLE: i32 = -32005;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_tool_name_comes_out_of_params_whatever_else_is_in_there() {
-        assert_eq!(tool_name(br#"{"arguments":{"name":"decoy","q":"}"},"name":"github.search"}"#), Ok(Some("github.search".into())));
-        assert_eq!(tool_name(br#"{"name":"a\/b"}"#), Ok(Some("a/b".into())));
-        assert_eq!(tool_name(br#"{"arguments":{}}"#), Ok(None));
-        assert_eq!(tool_name(br#"{"name":7}"#), Ok(None));
-        assert_eq!(tool_name(b"[1,2]"), Ok(None));
-        assert_eq!(tool_name(b"{"), Ok(None), "a truncated capture is not a name");
-    }
 
     #[test]
     fn session_ids_carry_the_endpoint_tag_in_front_of_the_servers_id() {

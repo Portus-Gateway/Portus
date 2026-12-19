@@ -61,6 +61,9 @@ pub struct RequestFacts<'a, H: RequestHeaders + ?Sized> {
     /// Fields the body scanner extracted, on the second pass after a
     /// [`Plan::NeedsBody`]. `None` on the first pass.
     pub body_fields: Option<&'a BodyFields>,
+    /// The network stack knows the request body is empty: its stream ended
+    /// with the headers.
+    pub body_ended: bool,
 }
 
 /// The routes for this host match on request body fields: scan the body for
@@ -77,47 +80,43 @@ pub const OAUTH_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 
 /// Top-level JSON keys an AI route can match on: the LLM ones (`model`,
 /// `stream`, `max_tokens`) and the MCP ones (`method`, `id`, `params`, the
-/// last captured so `params.name` becomes the `tool` field).
+/// last read inside so `params.name` becomes the `tool` field).
 pub const AI_BODY_KEYS: &[&str] = &["model", "stream", "max_tokens", "method", "id", "params"];
 
 /// The scanner a network stack runs over a request body for [`BodyNeed`].
 /// Strict, so [`unreadable_body`] can tell when a server would read the
-/// body differently.
+/// body differently; `params` is read inside for `name` at any size.
 pub fn body_scanner(need: &BodyNeed) -> FieldScanner {
-    FieldScanner::new(need.keys).strict().capturing_compounds().capture_limit(crate::ai::mcp::PARAMS_CAPTURE_LIMIT)
+    FieldScanner::new(need.keys).strict().reading_inside("params", &["name"])
 }
 
 /// Why a JSON-RPC server could read the scanned body differently from the
 /// fields the scanner extracted: not one JSON object (a batch, invalid or
-/// cut-off JSON), a key with an escape, or a repeated key, `params.name`
-/// included. Call once the scanner finished or the body ended.
+/// cut-off JSON, data after the object), a key with an escape, or a
+/// repeated key, `params.name` included. An empty body has nothing to
+/// disagree on. Call once the scanner finished or the body ended.
 pub fn unreadable_body(scanner: &FieldScanner) -> Option<String> {
     match scanner.progress() {
-        Progress::Invalid => return Some("the body is not a single JSON object (JSON-RPC batches are not accepted)".into()),
-        Progress::NeedMore => return Some("the body ends before its JSON object closes".into()),
-        Progress::Complete => {}
-    }
-    if let Some(why) = scanner.ambiguity() {
-        return Some(why.to_string());
-    }
-    match scanner.get("params") {
-        Some(Scalar::Raw(raw)) => crate::ai::mcp::tool_name(raw).err(),
-        _ => None,
+        Progress::Invalid => Some("the body is not a single JSON object (JSON-RPC batches and data after the object are not accepted)".into()),
+        Progress::NeedMore if scanner.consumed() == 0 => None,
+        Progress::NeedMore => Some("the body ends before its JSON object closes".into()),
+        Progress::Complete => scanner.ambiguity().map(str::to_string),
     }
 }
 
 /// Turn what the scanner found into the request's body fields: scalars as
 /// text, `id` as JSON text so a refusal can echo it verbatim, and `tool`
-/// derived from a captured `params` object. Compound values are otherwise
-/// not fields.
+/// from a `params` object that closed with a string `name`. Compound values
+/// are otherwise not fields.
 pub fn body_fields_from(scanner: &FieldScanner, need: &BodyNeed) -> BodyFields {
     let mut fields: BodyFields = Vec::with_capacity(need.keys.len());
     for &key in need.keys {
         let value = match (key, scanner.get(key)) {
             ("id", Some(Scalar::Str(s))) => serde_json::to_string(s).unwrap_or_default(),
-            ("params", Some(Scalar::Raw(raw))) => {
-                if let Ok(Some(tool)) = crate::ai::mcp::tool_name(raw) {
-                    fields.push(("tool", tool));
+            ("params", _) => {
+                let params = scanner.inner().filter(|p| p.progress() == Progress::Complete);
+                if let Some(Scalar::Str(tool)) = params.and_then(|p| p.get("name")) {
+                    fields.push(("tool", tool.clone()));
                 }
                 continue;
             }
@@ -136,10 +135,11 @@ pub fn body_fields_from(scanner: &FieldScanner, need: &BodyNeed) -> BodyFields {
 /// `messages`, so a 200k-token prompt puts it ~800 KB in.
 pub const AI_BODY_SCAN_LIMIT: usize = 8 * 1024 * 1024;
 
-/// Whether the request carries a body worth scanning.
-fn has_request_body(headers: &(impl RequestHeaders + ?Sized)) -> bool {
-    headers.contains("transfer-encoding")
-        || header_str(headers, "content-length").is_some_and(|cl| cl.trim() != "0")
+/// Whether the request may carry a body. HTTP/2 makes Content-Length
+/// optional, so only a stream that already ended or a zero length rules one
+/// out.
+fn has_request_body<H: RequestHeaders + ?Sized>(facts: &RequestFacts<'_, H>) -> bool {
+    !facts.body_ended && header_str(facts.headers, "content-length").is_none_or(|cl| cl.trim() != "0")
 }
 
 /// A response the data plane sends itself instead of proxying.
@@ -423,7 +423,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     });
     if facts.body_fields.is_none()
         && host_routes.is_some_and(|hr| hr.needs_body)
-        && has_request_body(facts.headers)
+        && has_request_body(&facts)
     {
         return Plan::NeedsBody(BodyNeed { keys: AI_BODY_KEYS, max_bytes: AI_BODY_SCAN_LIMIT });
     }
@@ -465,6 +465,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
                 peer_ip: facts.peer_ip,
                 client_cert: facts.client_cert,
                 body_fields: facts.body_fields,
+                body_ended: facts.body_ended,
             };
             let mutations = changes.clone().into_mutations();
             plan_matched(snap, facts, metrics, original_scheme, local_port, host_routes, Some(mutations)).await
@@ -987,6 +988,7 @@ mod tests {
             peer_ip: None,
             client_cert: None,
             body_fields,
+            body_ended: false,
         }
     }
 
@@ -1003,8 +1005,12 @@ mod tests {
     fn a_body_a_server_could_read_differently_is_unreadable() {
         let need = BodyNeed { keys: AI_BODY_KEYS, max_bytes: AI_BODY_SCAN_LIMIT };
         let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"name":"x"}}}"#;
-        let cases: [(&str, Option<&str>); 11] = [
+        let cases: [(&str, Option<&str>); 15] = [
             (call, None),
+            ("", None),
+            (" ", Some("ends before")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell"}}"#, Some("data after the object")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}} x"#, Some("data after the object")),
             (r#"{"model":"m","stream":true,"max_tokens":1,"method":"ping","id":1,"params":{}}"#, None),
             (r#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}}]"#, Some("not a single JSON object")),
             (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}"#, Some("ends before")),
@@ -1017,7 +1023,7 @@ mod tests {
             (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"na\u006de":"shell"}}"#, Some("params: the key")),
         ];
         for (body, want) in cases {
-            for chunk in [body.len(), 1] {
+            for chunk in [body.len().max(1), 1] {
                 let mut scanner = body_scanner(&need);
                 for part in body.as_bytes().chunks(chunk) {
                     scanner.feed(part);
@@ -1056,9 +1062,19 @@ mod tests {
             fields_of(r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#),
             vec![("method", "notifications/initialized".to_string())]
         );
-        // Arguments past the capture limit still leave method routable.
-        let huge = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"big","arguments":{{"blob":"{}"}}}}}}"#, "z".repeat(crate::ai::mcp::PARAMS_CAPTURE_LIMIT + 10));
-        assert_eq!(fields_of(&huge), vec![("method", "tools/call".to_string()), ("id", "1".to_string())]);
+        // The tool is params.name at any size of arguments, before or after it.
+        let blob = "z".repeat(1 << 20);
+        for params in [format!(r#"{{"name":"big","arguments":{{"blob":"{blob}"}}}}"#), format!(r#"{{"arguments":{{"blob":"{blob}","name":"decoy"}},"name":"big"}}"#)] {
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{params}}}"#);
+            assert_eq!(fields_of(&body), vec![("method", "tools/call".to_string()), ("id", "1".to_string()), ("tool", "big".to_string())]);
+        }
+        // An escaped name is decoded; a name that is not a string, or params
+        // that are not an object, give no tool.
+        let tool = |params: &str| fields_of(&format!(r#"{{"method":"tools/call","params":{params}}}"#)).into_iter().find(|(k, _)| *k == "tool").map(|(_, v)| v);
+        assert_eq!(tool(r#"{"name":"a\/b"}"#).as_deref(), Some("a/b"));
+        assert_eq!(tool(r#"{"name":7}"#), None);
+        assert_eq!(tool(r#"["echo"]"#), None);
+        assert_eq!(tool(r#"{"arguments":{}}"#), None);
     }
 
     #[tokio::test]
@@ -1087,6 +1103,7 @@ mod tests {
         facts.path = OAUTH_METADATA_PATH;
         facts.path_and_query = OAUTH_METADATA_PATH;
         facts.method = "GET";
+        facts.body_ended = true;
         match plan_request(&snap, facts, metrics()).await {
             Plan::Respond(r) => {
                 assert_eq!(r.status, 200);
@@ -1097,6 +1114,7 @@ mod tests {
         }
         // The path-suffixed form names the resource the challenge was for.
         let mut facts = facts_for(&headers);
+        facts.body_ended = true;
         facts.path = "/.well-known/oauth-protected-resource/mcp/";
         facts.path_and_query = facts.path;
         match plan_request(&snap, facts, metrics()).await {
@@ -1118,6 +1136,22 @@ mod tests {
 
     fn facts_for(headers: &HeaderMap) -> RequestFacts<'_, HeaderMap> {
         facts(headers, None)
+    }
+
+    /// HTTP/2 makes Content-Length optional: a body route scans unless the
+    /// stream already ended or the length is zero.
+    #[tokio::test]
+    async fn a_body_route_scans_any_body_not_known_to_be_empty() {
+        let snap = snapshot_with(vec![messages_route("opus", Some("claude-opus-5")), messages_route("fallback", None)]);
+        let none = HeaderMap::new();
+        let mut zero = HeaderMap::new();
+        zero.insert("content-length", "0".parse().unwrap());
+        let mut chunked = HeaderMap::new();
+        chunked.insert("transfer-encoding", "chunked".parse().unwrap());
+        for (headers, body_ended, scans) in [(&none, false, true), (&chunked, false, true), (&none, true, false), (&zero, false, false)] {
+            let plan = plan_request(&snap, RequestFacts { body_ended, ..facts(headers, None) }, metrics()).await;
+            assert_eq!(matches!(plan, Plan::NeedsBody(_)), scans, "{headers:?} ended {body_ended}");
+        }
     }
 
     #[tokio::test]
@@ -1154,7 +1188,7 @@ mod tests {
         let snap = snapshot_with(vec![messages_route("opus", Some("claude-opus-5")), messages_route("fallback", None)]);
         let metrics = metrics();
         let headers = HeaderMap::new();
-        match plan_request(&snap, facts(&headers, None), metrics).await {
+        match plan_request(&snap, RequestFacts { body_ended: true, ..facts(&headers, None) }, metrics).await {
             Plan::Forward(f) => assert_eq!(f.service_name.as_ref(), "fallback"),
             _ => panic!("expected the fallback route"),
         }
@@ -1236,6 +1270,7 @@ mod tests {
             peer_ip: None,
             client_cert: None,
             body_fields: None,
+            body_ended: true,
         }
     }
 
