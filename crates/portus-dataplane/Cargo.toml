@@ -11,6 +11,8 @@ categories = ["network-programming"]
 
 [dependencies]
 portus-dataplane-core = { path = "../portus-dataplane-core" }
+# Shutdown timing shared with the provisioner (portus_types::drain).
+portus-types = { path = "../portus-types" }
 rama = { version = "0.4.0", features = ["http-full", "rustls", "ring"] }
 x509-parser = { workspace = true }
 dashmap = { workspace = true }

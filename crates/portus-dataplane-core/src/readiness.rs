@@ -53,10 +53,8 @@ mod tests {
         }
     }
 
-    /// The controller stream dropping and no config change for a day must not
-    /// take a configured pod out of its Service (0.9.0 did after 120 s).
     #[test]
-    fn a_configured_pod_stays_ready_after_a_long_quiet_period_with_the_stream_down() {
+    fn mark_configured_makes_ready_until_start_draining() {
         let r = Readiness::default();
         assert!(!r.is_ready());
         r.mark_configured();

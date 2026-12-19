@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment};
 use k8s_openapi::api::core::v1::{
-    Affinity, Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, PodAffinityTerm, PodAntiAffinity,
+    Affinity, Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, HTTPGetAction, PodAffinityTerm, PodAntiAffinity,
     PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource,
     SecurityContext, Service, ServicePort, ServiceSpec, TopologySpreadConstraint, Volume, VolumeMount,
     WeightedPodAffinityTerm,
@@ -404,6 +404,9 @@ fn http_probe(path: &str, initial: i32, period: i32) -> Probe {
     }
 }
 
+/// Where a dataplane keeps its last applied config (a memory-backed emptyDir).
+const CONFIG_CACHE_DIR: &str = "/var/cache/portus";
+
 /// The dedicated dataplane Deployment for a Gateway.
 pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deployment {
     let selector = pod_selector(gw);
@@ -461,6 +464,24 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     } else {
         envs.push(env("GRPC_TLS_INSECURE", "true"));
     }
+    // The last applied config, so a container restarted while the controller
+    // is unreachable serves it instead of crash-looping. Memory-backed: it
+    // carries TLS private keys and must not reach the node's disk.
+    envs.push(env("PORTUS_CONFIG_CACHE", &format!("{CONFIG_CACHE_DIR}/config.pb")));
+    volumes.push(Volume {
+        name: "config-cache".into(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            medium: Some("Memory".into()),
+            size_limit: Some(Quantity("130Mi".into())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    mounts.push(VolumeMount {
+        name: "config-cache".into(),
+        mount_path: CONFIG_CACHE_DIR.into(),
+        ..Default::default()
+    });
 
     let mut container_ports: Vec<ContainerPort> = service_ports(gw)
         .into_iter()
@@ -490,7 +511,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         image_pull_policy: Some(tpl.image_pull_policy.clone()),
         ports: Some(container_ports),
         env: Some(envs),
-        volume_mounts: if mounts.is_empty() { None } else { Some(mounts) },
+        volume_mounts: Some(mounts),
         // Poll readiness once a second from one second in. A dataplane serves
         // traffic within ~1 s of its first config, and the conformance suite
         // gates every test on *all* pods in the Gateway's namespace being
@@ -576,10 +597,9 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
-                    // Longer than the dataplane's shutdown: 5 s unready but
-                    // still accepting, then up to 25 s for responses in
-                    // flight, LLM streams included.
-                    termination_grace_period_seconds: Some(35),
+                    // The dataplane refuses to start with a drain that does
+                    // not fit this, and uses the same defaults.
+                    termination_grace_period_seconds: Some(portus_types::drain::TERMINATION_GRACE_SECONDS as i64),
                     affinity,
                     topology_spread_constraints,
                     service_account_name: tpl.service_account.clone(),
@@ -591,7 +611,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                         ..Default::default()
                     }),
                     containers: vec![container],
-                    volumes: if volumes.is_empty() { None } else { Some(volumes) },
+                    volumes: Some(volumes),
                     ..Default::default()
                 }),
             },
@@ -916,7 +936,11 @@ mod tests {
         assert_eq!(ru.max_unavailable, Some(IntOrString::Int(0)));
         let pod = spec.template.spec.unwrap();
         assert_eq!(pod.automount_service_account_token, Some(false));
-        assert_eq!(pod.termination_grace_period_seconds, Some(35));
+        assert_eq!(
+            pod.termination_grace_period_seconds,
+            Some(portus_types::drain::TERMINATION_GRACE_SECONDS as i64),
+            "the dataplane's drain defaults fit the grace period it checks at startup"
+        );
         assert_eq!(pod.service_account_name.as_deref(), Some("portus-dataplane"));
         let c = &pod.containers[0];
         let readiness = c.readiness_probe.as_ref().unwrap();
@@ -937,11 +961,22 @@ mod tests {
         assert_eq!(envs["PORTUS_ACCESS_LOG"], "false", "access log off by default");
         assert_eq!(envs["GRPC_TLS_CA"], "/etc/grpc-tls/ca.crt");
         assert!(!envs.contains_key("GRPC_TLS_INSECURE"));
+        assert!(!envs.contains_key("PORTUS_DRAIN_SECONDS") && !envs.contains_key("PORTUS_DRAIN_DELAY_SECONDS"), "drain knobs are standalone only");
+        let volumes = pod.volumes.clone().unwrap();
         assert_eq!(
-            pod.volumes.unwrap()[0].secret.as_ref().unwrap().secret_name.as_deref(),
+            volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
             Some("portus-same-namespace-uid123"),
             "mounts the Gateway-owned copy in its own namespace, not the controller's Secret"
         );
+        // The last applied config survives a container restart, in memory
+        // only: it carries TLS private keys.
+        let cache = volumes.iter().find(|v| v.name == "config-cache").expect("config cache volume");
+        let empty_dir = cache.empty_dir.as_ref().expect("emptyDir");
+        assert_eq!(empty_dir.medium.as_deref(), Some("Memory"));
+        assert_eq!(empty_dir.size_limit, Some(Quantity("130Mi".into())), "two copies at the 64 MiB config limit while one replaces the other");
+        let mount = c.volume_mounts.as_ref().unwrap().iter().find(|m| m.name == "config-cache").expect("mounted");
+        assert_eq!(envs["PORTUS_CONFIG_CACHE"], format!("{}/config.pb", mount.mount_path));
+        assert_ne!(mount.read_only, Some(true));
         let names: Vec<String> = c.ports.clone().unwrap().into_iter().filter_map(|p| p.name).collect();
         assert_eq!(names, vec!["tcp-80", "tcp-443", "tcp-8080", "health", "metrics"]);
         let sc = c.security_context.as_ref().unwrap();
@@ -989,7 +1024,8 @@ mod tests {
         let envs: Vec<String> = pod.containers[0].env.clone().unwrap().into_iter().map(|e| e.name).collect();
         assert!(envs.contains(&"GRPC_TLS_INSECURE".to_string()));
         assert!(!envs.contains(&"GRPC_TLS_CA".to_string()));
-        assert!(pod.volumes.is_none());
+        let volumes: Vec<String> = pod.volumes.unwrap().into_iter().map(|v| v.name).collect();
+        assert_eq!(volumes, vec!["config-cache"], "no TLS Secret mounted");
     }
 
     fn source_secret(data: &[(&str, &str)]) -> Secret {

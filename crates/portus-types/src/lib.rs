@@ -48,3 +48,15 @@ pub mod proto {
 
 // Re-export for convenience
 pub use proto::portus::config::v1::*;
+
+/// Data plane shutdown timing, shared by the provisioner (the pod's grace
+/// period) and the data plane (its defaults and startup check).
+pub mod drain {
+    /// Seconds a data plane keeps accepting after SIGTERM while reporting unready.
+    pub const DELAY_SECONDS: u64 = 5;
+    /// Seconds it then waits for requests and L4 sessions in flight.
+    pub const DRAIN_SECONDS: u64 = 25;
+    /// A provisioned pod's `terminationGracePeriodSeconds`: delay and drain,
+    /// plus 5 s for the process to exit before the kubelet kills it.
+    pub const TERMINATION_GRACE_SECONDS: u64 = DELAY_SECONDS + DRAIN_SECONDS + 5;
+}

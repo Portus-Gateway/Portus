@@ -32,6 +32,9 @@ fn main() {
         .expect("failed to install rustls crypto provider");
     init_logging();
 
+    // Checked before waiting for a config, so a bad value fails the rollout
+    // at once instead of at the first SIGTERM.
+    let drain = rama::drain::DrainSettings::from_env().unwrap_or_else(|e| fatal(&e));
     let boot = bootstrap().unwrap_or_else(|e| fatal(&e));
-    rama::run(boot);
+    rama::run(boot, drain);
 }

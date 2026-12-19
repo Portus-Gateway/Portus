@@ -1825,6 +1825,7 @@ pub async fn config_stream_loop(
     state: Arc<ProxyState>,
     readiness: Arc<Readiness>,
     metrics: Arc<crate::metrics::ProxyMetrics>,
+    cache: Option<std::path::PathBuf>,
 ) {
     use std::time::Duration;
 
@@ -1851,6 +1852,7 @@ pub async fn config_stream_loop(
     // What this data plane is running, carried across reconnects so an
     // identical config from a restarted controller is not re-applied.
     let mut applied = AppliedConfig::default();
+    let mut cache_tried = false;
 
     loop {
         metrics.grpc_stream_connected.set(0.0);
@@ -1861,6 +1863,7 @@ pub async fn config_stream_loop(
             &readiness,
             &metrics,
             &mut applied,
+            cache.as_deref(),
         )
         .await
         {
@@ -1874,11 +1877,38 @@ pub async fn config_stream_loop(
                     .with_label_values(&["grpc_config_stream"])
                     .inc();
                 log::warn!("config stream error: {}, retrying in {}ms", e, backoff_ms);
+                // A container that restarted while the controller is away
+                // serves the config it last applied rather than none.
+                if let (Some(path), false) = (cache.as_deref(), cache_tried) {
+                    cache_tried = true;
+                    if !readiness.config_received.load(std::sync::atomic::Ordering::Acquire)
+                        && let Some(cached) = serve_cached(path, &state, &readiness)
+                    {
+                        applied = cached;
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = next_backoff(backoff_ms);
             }
         }
     }
+}
+
+/// Apply the config cached at `path`, if there is a trustworthy one, and mark
+/// the data plane configured. Returns its identity, which the next connect
+/// reports so the controller resends only a different config.
+fn serve_cached(path: &std::path::Path, state: &ProxyState, readiness: &Readiness) -> Option<AppliedConfig> {
+    let config = crate::config_cache::load(path)?;
+    let applied = AppliedConfig { fingerprint: config.fingerprint, version: config.version };
+    log::warn!(
+        "controller unreachable: serving the config cached at {} (v{}, fingerprint {:#x}) until it is back",
+        path.display(),
+        applied.version,
+        applied.fingerprint
+    );
+    apply_config(config, state);
+    readiness.mark_configured();
+    Some(applied)
 }
 
 /// Identity of the config currently applied by this data plane.
@@ -1962,6 +1992,7 @@ async fn connect_and_stream(
     readiness: &Readiness,
     metrics: &Arc<crate::metrics::ProxyMetrics>,
     applied: &mut AppliedConfig,
+    cache: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
 
@@ -2069,8 +2100,15 @@ async fn connect_and_stream(
                 .with_label_values(&[group.service_name.as_str()])
                 .set(group.endpoints.len() as i64);
         }
+        // Encoded before applying: apply_config zeroizes the credentials.
+        let encoded = cache.map(|_| prost::Message::encode_to_vec(&config));
         apply_config(config, state);
         *applied = AppliedConfig { fingerprint, version };
+        if let (Some(path), Some(bytes)) = (cache, encoded)
+            && let Err(e) = crate::config_cache::save(path, &bytes)
+        {
+            log::warn!("could not cache config v{} at {}: {}; a container restart while the controller is away will not have it", version, path.display(), e);
+        }
 
         // Programmed ACK. Best effort: the controller also learns what we run
         // from the next (re)connect request, so a failed report only delays
@@ -2219,6 +2257,36 @@ mod tests {
             out.extend(b.exact.keys().cloned());
         }
         out
+    }
+
+    #[test]
+    fn a_cached_config_is_served_when_the_controller_is_unreachable() {
+        let dir = std::env::temp_dir().join(format!("portus-serve-cached-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.pb");
+        let state = empty_proxy_state();
+        let readiness = Readiness::default();
+        assert!(serve_cached(&path, &state, &readiness).is_none(), "no cache, nothing served");
+        assert!(!readiness.is_ready());
+
+        let cached = portus_types::CompiledConfig {
+            version: 7,
+            fingerprint: 0xfeed,
+            schema_version: "1.0.0".into(),
+            routes: vec![RouteConfig {
+                host: "cached.example.com".into(),
+                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                service_name: "backend".into(),
+                port: 8080,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::config_cache::save(&path, &prost::Message::encode_to_vec(&cached)).expect("save");
+        let applied = serve_cached(&path, &state, &readiness).expect("the cached config is served");
+        assert_eq!((applied.version, applied.fingerprint), (7, 0xfeed), "reported on the next connect");
+        assert!(readiness.is_ready());
+        assert!(snapshot_flat_exact(&state.snapshot.load()).contains(&"cached.example.com".to_string()));
     }
 
     fn empty_proxy_state() -> ProxyState {

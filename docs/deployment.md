@@ -267,8 +267,12 @@ The controller hardcodes the gRPC listen address to `[::]:50051`. This is not co
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
-| `PORTUS_DRAIN_DELAY_SECONDS` | `5` | How long a pod keeps accepting new connections after SIGTERM while reporting unready, so the Service and load balancers drop it before it stops accepting. |
-| `PORTUS_DRAIN_SECONDS` | `25` | How long a pod then waits for requests already in flight. The provisioner sets the pod's `terminationGracePeriodSeconds` to 35, which must exceed the two together. |
+| `PORTUS_DRAIN_DELAY_SECONDS` | `5` | Standalone mode. How long the data plane keeps accepting new connections after SIGTERM while reporting unready, so the Service and load balancers drop it before it stops accepting. |
+| `PORTUS_DRAIN_SECONDS` | `25` | Standalone mode. How long it then waits for requests and L4 sessions already in flight. |
+| `PORTUS_TERMINATION_GRACE_SECONDS` | `35` | Standalone mode. The pod's `terminationGracePeriodSeconds`. The data plane refuses to start unless delay + drain is less than this, or if any of the three is not a whole number of seconds. |
+| `PORTUS_CONFIG_CACHE` | unset | File that keeps the last applied config, so a container restarted while the controller is unreachable serves it. The provisioner sets it to `/var/cache/portus/config.pb` on a memory-backed emptyDir (130 MiB limit); the file holds TLS private keys, so keep it off disk. |
+
+Provisioned dataplanes run with the defaults: the drain knobs apply to standalone mode only, and the provisioner sets `terminationGracePeriodSeconds` to 35 from the same constants.
 
 ## Health Checks
 
@@ -277,9 +281,9 @@ The dataplane exposes health and readiness endpoints on port 8081:
 - **`/healthz`** -- always returns 200. The process is alive.
 - **`/readyz`** -- returns 200 once the dataplane has applied its first config, until it starts draining on SIGTERM. Returns 503 before the first config and while draining.
 
-Readiness does not depend on the controller. A dataplane whose stream to the controller is down keeps serving its last config, Ready, for as long as the controller is away; the stream reconnects on its own. A controller outage therefore shows only in the metrics (`grpc_stream_connected`, see [Key Metrics to Alert On](#key-metrics-to-alert-on)), never as a Gateway leaving its Service.
+Readiness does not depend on the controller. A dataplane whose stream to the controller is down keeps serving its last config, Ready, for as long as the controller is away; the stream reconnects on its own. A controller outage therefore shows only in the metrics (`grpc_stream_connected`, see [Key Metrics to Alert On](#key-metrics-to-alert-on)), never as a Gateway leaving its Service. A dataplane container that restarts in that time (an OOM kill, a liveness failure) serves the last config it applied, kept in its pod's memory-backed `PORTUS_CONFIG_CACHE`; a new pod has no cache and waits for the controller.
 
-On SIGTERM (a rollout, a scale-down, a node drain) a pod reports 503 on `/readyz` at once but keeps accepting new connections for `PORTUS_DRAIN_DELAY_SECONDS` (5 s), while the Service and load balancers stop sending it traffic. It then stops accepting, lets idle keep-alive connections close and requests in flight finish, and exits 0 once they have, or 1 after `PORTUS_DRAIN_SECONDS` more. Rollouts therefore neither refuse new connections nor lose requests that had already reached the pod.
+On SIGTERM (a rollout, a scale-down, a node drain) a pod reports 503 on `/readyz` at once but keeps accepting new connections for 5 s, while the Service and load balancers stop sending it traffic. It then closes its listening sockets, so a late client is refused and retries elsewhere, lets idle keep-alive connections close and requests, TCPRoute and TLSRoute connections and UDPRoute sessions in flight finish, and exits 0 once they have, or 1 after 25 s more. Rollouts therefore neither refuse new connections nor lose requests that had already reached the pod; an L4 session longer than the drain is cut.
 
 With `dataplane.replicasPerGateway` of 2 or more, a Gateway's pods prefer different nodes (pod anti-affinity on `kubernetes.io/hostname`) and spread across zones (`topology.kubernetes.io/zone`, `ScheduleAnyway`). Both are preferences: pods still schedule when there are fewer nodes or zones than replicas.
 

@@ -15,7 +15,7 @@ use log::{error, info, warn};
 use rustls::ServerConfig;
 
 use crate::config_receiver::{config_stream_loop, ProxyState, TlsCertSlot};
-use crate::l4_proxy::{self, Handoffs, L4Config, L4ConfigSlot};
+use crate::l4_proxy::{self, Handoffs, L4Config, L4ConfigSlot, L4Drain};
 use crate::metrics::ProxyMetrics;
 use crate::outlier::{OutlierConfig, Outliers};
 use crate::readiness::Readiness;
@@ -59,6 +59,8 @@ pub struct Bootstrap {
     pub http_handoff: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
     /// HTTPS connections the SNI mux decided to terminate here.
     pub https_handoff: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
+    /// Stops the listener manager and tracks its L4 sessions on shutdown.
+    pub l4_drain: L4Drain,
 }
 
 /// Read the environment, load the first config and start the background
@@ -111,7 +113,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
                     .enable_all()
                     .build()
                     .expect("config receiver runtime")
-                    .block_on(config_stream_loop(addr, state, readiness, metrics));
+                    .block_on(config_stream_loop(addr, state, readiness, metrics, crate::config_cache::path_from_env()));
             })
         };
 
@@ -165,16 +167,18 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
     // original socket, so the stack sees the real client address and port.
     let (http_tx, http_handoff) = tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
     let (https_tx, https_handoff) = tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
+    let l4_drain = L4Drain::default();
     {
         let l4_cfg = l4_config.clone();
         let l4_lbs = lbs.clone();
+        let drain = l4_drain.clone();
         let handoffs = Handoffs { http: http_tx, https: https_tx };
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("listener manager runtime")
-                .block_on(l4_proxy::run_l4_proxy(l4_cfg, l4_lbs, handoffs));
+                .block_on(l4_proxy::run_l4_proxy(l4_cfg, l4_lbs, handoffs, drain));
         });
     }
 
@@ -193,6 +197,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         tls,
         http_handoff,
         https_handoff,
+        l4_drain,
     })
 }
 

@@ -17,6 +17,7 @@ pub mod ai;
 pub mod auth;
 pub mod bootstrap;
 pub mod circuit_breaker;
+pub mod config_cache;
 pub mod ext_auth;
 pub mod config_receiver;
 pub mod h2;

@@ -11,6 +11,8 @@ categories = ["network-programming"]
 
 [dependencies]
 portus-types = { path = "../portus-types" }
+# Encode/decode the cached last-applied config (already in the tree via portus-types).
+prost = { workspace = true }
 arc-swap = { workspace = true }
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
 tokio = { workspace = true }

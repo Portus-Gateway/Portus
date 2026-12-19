@@ -6,10 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- A data plane keeps the last config it applied in a memory-backed emptyDir (`PORTUS_CONFIG_CACHE`, set by the provisioner). A container that restarts while the controller is unreachable, after an OOM kill for example, serves that config instead of crash-looping on the first-config timeout. A cache file that is too large, torn or corrupt is ignored and logged.
+
 ### Changed
-- A data plane stays Ready while its stream to the controller is down, for any length of time; it is unready only before its first config and while draining. In 0.9.0 it went unready once the stream was down and its last config change was over 120 s old, so stopping the controller on a quiet cluster took every Gateway out of its Service within seconds. Alert on `grpc_stream_connected == 0` instead.
-- On SIGTERM a data plane reports unready at once and keeps accepting new connections for `PORTUS_DRAIN_DELAY_SECONDS` (default 5), then stops accepting and waits up to `PORTUS_DRAIN_SECONDS` (25) for requests in flight. Before, it stopped accepting at once and refused connections the Service still sent it during a rollout. Dataplane pods' `terminationGracePeriodSeconds` is 35 (was 30).
+- On SIGTERM a data plane reports unready at once and keeps accepting new connections for 5 s, then closes its listening sockets (late clients are refused, not reset) and waits up to 25 s for requests and for TCPRoute, TLSRoute and UDPRoute sessions in flight. Before, it stopped accepting at once while the Service still sent it connections, and exited without waiting for L4 sessions. Dataplane pods' `terminationGracePeriodSeconds` is 35 (was 30).
 - With `dataplane.replicasPerGateway` of 2 or more, a Gateway's dataplane pods carry a preferred pod anti-affinity on `kubernetes.io/hostname` and a topology spread on `topology.kubernetes.io/zone` (`ScheduleAnyway`).
+- Standalone mode: `PORTUS_DRAIN_DELAY_SECONDS` (default 5) sets the delay. A malformed `PORTUS_DRAIN_DELAY_SECONDS` or `PORTUS_DRAIN_SECONDS` now stops the data plane at startup (it fell back to the default), and so does a delay plus drain that is not less than `PORTUS_TERMINATION_GRACE_SECONDS` (default 35).
+
+### Migration
+- **A data plane no longer goes unready when its controller stream is down.** It is unready only before its first config and while draining. In 0.9.0 it went unready once the stream was down and its last config change was over 120 s old, so stopping the controller on a quiet cluster took every Gateway out of its Service within seconds. Alerts or runbooks that read dataplane readiness as controller health must alert on `grpc_stream_connected == 0` instead (for more than 5 minutes).
+- Standalone mode: if you set `PORTUS_DRAIN_SECONDS` above 29, also set `PORTUS_TERMINATION_GRACE_SECONDS` to your pod's `terminationGracePeriodSeconds`, which must exceed the delay plus the drain, or the data plane refuses to start.
 
 ## [0.9.0] - 2026-12-19
 

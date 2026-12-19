@@ -565,6 +565,63 @@ pub struct Handoffs {
     pub https: Handoff,
 }
 
+/// Shutdown of the listener manager, driven by the network stack: stop
+/// accepting on every listener port (late clients are refused), then let the
+/// L4 sessions in flight (TCP, TLS passthrough and terminate, UDP) finish.
+#[derive(Clone)]
+pub struct L4Drain {
+    stop: Arc<tokio::sync::watch::Sender<bool>>,
+    sessions: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+impl Default for L4Drain {
+    fn default() -> Self {
+        Self {
+            stop: Arc::new(tokio::sync::watch::Sender::new(false)),
+            sessions: Arc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
+}
+
+impl L4Drain {
+    /// Close every listening socket and stop opening UDP sessions.
+    pub fn stop_accepting(&self) {
+        self.stop.send_replace(true);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    pub(crate) async fn stopped(&self) {
+        // The sender lives in `self`, so the wait cannot fail.
+        if let Err(e) = self.stop.subscribe().wait_for(|stopped| *stopped).await {
+            warn!("L4 proxy: drain stop signal lost: {e}");
+        }
+    }
+
+    /// Resolves once no L4 session is in flight.
+    pub async fn idle(&self) {
+        if let Err(e) = self.sessions.subscribe().wait_for(|n| *n == 0).await {
+            warn!("L4 proxy: drain session count lost: {e}");
+        }
+    }
+
+    /// Count an L4 session until the guard drops.
+    pub(crate) fn session(&self) -> SessionGuard {
+        self.sessions.send_modify(|n| *n += 1);
+        SessionGuard(Arc::clone(&self.sessions))
+    }
+}
+
+pub(crate) struct SessionGuard(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
 /// Perform TLS termination on a raw TCP stream and proxy to a backend.
 ///
 /// 1. Build a rustls ServerConfig with the provided cert
@@ -705,6 +762,7 @@ async fn accept_loop(
     l4_config: L4ConfigSlot,
     lbs: ServiceLbMap,
     handoffs: Handoffs,
+    drain: L4Drain,
 ) {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -727,8 +785,10 @@ async fn accept_loop(
         let cfg = l4_config.clone();
         let lb = lbs.clone();
         let handoffs = handoffs.clone();
+        let session = drain.session();
         tokio::spawn(async move {
             let _permit = permit; // held for connection duration
+            let _session = session;
             if let Err(e) = handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs).await {
                 warn!("L4 proxy: connection from {} on port {} failed: {}", peer, port, e);
             }
@@ -749,7 +809,7 @@ async fn accept_loop(
 /// - HTTP-only port: hand the socket to the stack's HTTP service untouched
 /// - otherwise: peek the ClientHello, decide per SNI - TLS passthrough,
 ///   TLSRoute terminate, HTTPS hand-off to the stack, or reject
-pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: Handoffs) {
+pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: Handoffs, drain: L4Drain) {
     let mut bound: HashMap<u16, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut bound_udp: HashMap<u16, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut warned_bind_failure: std::collections::HashSet<u16> = std::collections::HashSet::new();
@@ -786,6 +846,7 @@ pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: 
                                 port,
                                 l4_config.clone(),
                                 lbs.clone(),
+                                drain.clone(),
                             )),
                         );
                     }
@@ -829,6 +890,7 @@ pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: 
                                 l4_config.clone(),
                                 lbs.clone(),
                                 handoffs.clone(),
+                                drain.clone(),
                             )),
                         );
                     }
@@ -842,7 +904,23 @@ pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: 
             last_cfg = Some(cfg);
         }
 
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            () = drain.stopped() => {
+                // Dropping each accept loop closes its listening socket, so
+                // late clients are refused rather than accepted and reset.
+                // UDP loops drain themselves. Returning would drop this
+                // runtime and every session on it, so wait for them.
+                for (_, h) in bound.drain() {
+                    h.abort();
+                }
+                drop(handoffs);
+                info!("L4 proxy: stopped accepting; waiting for L4 sessions in flight");
+                drain.idle().await;
+                info!("L4 proxy: no L4 session in flight");
+                return;
+            }
+        }
     }
 }
 
@@ -1430,6 +1508,79 @@ mod tests {
             Some(&("api-svc.default".to_string(), 8443))
         );
         assert_eq!(routes.get("unknown.example.com"), None);
+    }
+
+    /// A TCP server that echoes every byte back.
+    async fn tcp_echo() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn echoes(session: &mut tokio::net::TcpStream, msg: &[u8]) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = vec![0u8; msg.len()];
+        session.write_all(msg).await.is_ok()
+            && tokio::time::timeout(std::time::Duration::from_secs(2), session.read_exact(&mut buf)).await.is_ok_and(|r| r.is_ok())
+            && buf == msg
+    }
+
+    /// Poll `port` every 10 ms for up to 2 s until a connect attempt gives
+    /// the wanted result: accepted (`true`) or refused (`false`).
+    async fn connect_until(port: u16, accepted: bool) -> Option<tokio::net::TcpStream> {
+        for _ in 0..200 {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(s) if accepted => return Some(s),
+                Err(e) if !accepted && e.kind() == std::io::ErrorKind::ConnectionRefused => return None,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+        panic!("port {port} never became {}", if accepted { "accepting" } else { "refusing" });
+    }
+
+    #[tokio::test]
+    async fn on_stop_late_clients_are_refused_and_a_tcp_session_in_flight_finishes() {
+        let backend = tcp_echo().await;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut cfg = L4Config::default();
+        cfg.tcp_proxy.insert(port, tcp_target(&[("echo", 7, 1)]));
+        let mut lbs = HashMap::new();
+        lbs.insert((Arc::from("echo"), 7), Arc::new(crate::pool::Pool::new([backend], None)));
+        let (http, _http_rx) = tokio::sync::mpsc::channel(1);
+        let (https, _https_rx) = tokio::sync::mpsc::channel(1);
+        let drain = L4Drain::default();
+        let manager = tokio::spawn(run_l4_proxy(
+            Arc::new(ArcSwap::from_pointee(cfg)),
+            Arc::new(ArcSwap::from_pointee(lbs)),
+            Handoffs { http, https },
+            drain.clone(),
+        ));
+
+        let mut session = connect_until(port, true).await.expect("bound");
+        assert!(echoes(&mut session, b"before").await);
+        drain.stop_accepting();
+        connect_until(port, false).await;
+        assert!(echoes(&mut session, b"during the drain").await, "the session in flight keeps working");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!manager.is_finished(), "the listener manager waits for the session");
+        drop(session);
+        tokio::time::timeout(std::time::Duration::from_secs(2), manager)
+            .await
+            .expect("the listener manager returns once its last session ends")
+            .expect("no panic");
     }
 
     fn tcp_target(backends: &[(&str, u16, u32)]) -> Arc<L4RouteTarget> {
