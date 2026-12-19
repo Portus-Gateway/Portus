@@ -322,7 +322,7 @@ pub fn evaluate_listener_set(
         // ResolvedRefs and rejects the listener (NoValidCACertificate).
         let frontend_validation_error: Option<(String, String)> = if l.protocol == "HTTPS" {
             store
-                .gw.gateway_tls
+                .gw.tls
                 .get(&parent_key)
                 .and_then(|tls| match tls.frontend_validation_for_port(l.port) {
                     Some(crate::store::ClientValidationOutcome::Invalid { reason, message }) => {
@@ -335,7 +335,7 @@ pub fn evaluate_listener_set(
             None
         };
         let no_valid_ca = l.protocol == "HTTPS"
-            && store.gw.gateway_tls.get(&parent_key).is_some_and(|tls| {
+            && store.gw.tls.get(&parent_key).is_some_and(|tls| {
                 matches!(
                     tls.frontend_validation_for_port(l.port),
                     Some(crate::store::ClientValidationOutcome::Invalid { .. })

@@ -131,7 +131,7 @@ fn gateway_reference(gw: &Gateway) -> Option<Result<NamespacedName, String>> {
 }
 
 fn lookup(store: &ConfigStore, key: &NamespacedName) -> Result<GatewayParametersSpec, String> {
-    match store.gw.gateway_parameters.get(key).map(|e| e.value().clone()) {
+    match store.gw.parameters.get(key).map(|e| e.value().clone()) {
         Some(Ok(spec)) => Ok(spec),
         Some(Err(why)) => Err(format!("{KIND} {key} is invalid: {why}")),
         None if sync_state(store) == SyncState::Unlisted => Err(format!(
@@ -158,7 +158,7 @@ pub fn class_uses(class: &crate::gateway_types::GatewayClass, key: &NamespacedNa
 /// cannot be used. The chart's values in `tpl` fill what no level sets.
 pub fn resolve(store: &ConfigStore, gw: &Gateway, tpl: &DataplaneTemplate) -> Result<GatewayParametersSpec, String> {
     let class = store
-        .gw.gateway_classes
+        .gw.classes
         .get(&gw.spec.gateway_class_name)
         .and_then(|c| c.parameters.clone());
     let mut params = GatewayParametersSpec::default();
@@ -213,7 +213,7 @@ fn exposure_rank(service_type: &str) -> u8 {
 pub fn gateway_uses(store: &ConfigStore, gw: &Gateway, key: &NamespacedName) -> bool {
     let names = |r: Option<Result<NamespacedName, String>>| r.is_some_and(|r| r.as_ref() == Ok(key));
     names(gateway_reference(gw))
-        || names(store.gw.gateway_classes.get(&gw.spec.gateway_class_name).and_then(|c| c.parameters.clone()))
+        || names(store.gw.classes.get(&gw.spec.gateway_class_name).and_then(|c| c.parameters.clone()))
 }
 
 /// Store the object; tell its Gateways when it changed.
@@ -226,7 +226,7 @@ pub fn reconcile_inner(obj: &GatewayParameters, store: &ConfigStore) -> Result<(
     if let Err(why) = &state {
         log::warn!("{KIND} {key} is invalid: {why}");
     }
-    if store.insert_and_notify(&store.gw.gateway_parameters, key.clone(), state) {
+    if store.insert_and_notify(&store.gw.parameters, key.clone(), state) {
         store.publish(Event::GatewayParameters(key));
     }
     Ok(())
@@ -235,7 +235,7 @@ pub fn reconcile_inner(obj: &GatewayParameters, store: &ConfigStore) -> Result<(
 /// Eviction hook: drop the object and tell its Gateways.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
-    let gone = store.remove_and_notify(&store.gw.gateway_parameters, &key).is_some();
+    let gone = store.remove_and_notify(&store.gw.parameters, &key).is_some();
     if gone {
         store.publish(Event::GatewayParameters(key));
     }
@@ -258,7 +258,7 @@ pub enum SyncState {
 }
 
 pub fn sync_state(store: &ConfigStore) -> SyncState {
-    match store.gw.gateway_parameters_sync.load(std::sync::atomic::Ordering::Acquire) {
+    match store.gw.parameters_sync.load(std::sync::atomic::Ordering::Acquire) {
         0 => SyncState::Waiting,
         1 => SyncState::Synced,
         _ => SyncState::Unlisted,
@@ -266,7 +266,7 @@ pub fn sync_state(store: &ConfigStore) -> SyncState {
 }
 
 fn set_sync_state(store: &ConfigStore, state: SyncState) {
-    store.gw.gateway_parameters_sync.store(state as u8, std::sync::atomic::Ordering::Release);
+    store.gw.parameters_sync.store(state as u8, std::sync::atomic::Ordering::Release);
 }
 
 /// Until the GatewayParameters cache has its first full list, a missing
@@ -345,7 +345,7 @@ mod tests {
 
     fn store_with_class(class_ref: Option<Result<NamespacedName, String>>) -> ConfigStore {
         let store = ConfigStore::new();
-        store.gw.gateway_classes.insert("portus".into(), GatewayClassState { accepted: true, generation: 1, parameters: class_ref });
+        store.gw.classes.insert("portus".into(), GatewayClassState { accepted: true, generation: 1, parameters: class_ref });
         store
     }
 
@@ -373,8 +373,8 @@ mod tests {
             ..Default::default()
         };
         let own = GatewayParametersSpec { replicas: Some(3), ..Default::default() };
-        store.gw.gateway_parameters.insert(nn("defaults", "class"), Ok(class));
-        store.gw.gateway_parameters.insert(nn("infra", "own"), Ok(own));
+        store.gw.parameters.insert(nn("defaults", "class"), Ok(class));
+        store.gw.parameters.insert(nn("infra", "own"), Ok(own));
 
         let only_class = resolve(&store, &gateway(None), &chart("ClusterIP")).unwrap();
         assert_eq!(only_class.autoscaling.as_ref().map(|a| a.max_replicas), Some(5));
@@ -395,8 +395,8 @@ mod tests {
     #[test]
     fn unresolved_references_say_why() {
         let store = store_with_class(None);
-        store.gw.gateway_parameters.insert(nn("other", "elsewhere"), Ok(GatewayParametersSpec::default()));
-        store.gw.gateway_parameters.insert(nn("infra", "broken"), Err("replicas must be 1 to 100".into()));
+        store.gw.parameters.insert(nn("other", "elsewhere"), Ok(GatewayParametersSpec::default()));
+        store.gw.parameters.insert(nn("infra", "broken"), Err("replicas must be 1 to 100".into()));
         let cases = [
             (Some(("invalid.io", "InvalidParameters", "x")), "invalid.io/InvalidParameters 'x' is not a supported parameters kind"),
             (Some((GROUP, "ConfigMap", "x")), "portus-gateway.dev/ConfigMap 'x' is not a supported parameters kind"),
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn load_balancer_fields_need_a_service_that_has_one() {
         let store = store_with_class(Some(Ok(nn("defaults", "class"))));
-        store.gw.gateway_parameters.insert(nn("defaults", "class"), Ok(GatewayParametersSpec { service: service(None, Some("lb")), ..Default::default() }));
+        store.gw.parameters.insert(nn("defaults", "class"), Ok(GatewayParametersSpec { service: service(None, Some("lb")), ..Default::default() }));
         let gw = gateway(None);
         assert!(resolve(&store, &gw, &chart("ClusterIP")).unwrap_err().contains("loadBalancerClass needs a LoadBalancer"));
         assert!(resolve(&store, &gw, &chart("LoadBalancer")).is_ok(), "the chart's type counts when no level sets one");
@@ -461,13 +461,13 @@ mod tests {
             external_traffic_policy: Some("Local".into()),
             ..Default::default()
         });
-        store.gw.gateway_parameters.insert(nn("defaults", "class"), Ok(GatewayParametersSpec { service: class, ..Default::default() }));
+        store.gw.parameters.insert(nn("defaults", "class"), Ok(GatewayParametersSpec { service: class, ..Default::default() }));
         for (own_type, lb_class, etp) in [
             ("ClusterIP", None, None),
             ("NodePort", None, Some("Local")),
             ("LoadBalancer", Some("lb"), Some("Local")),
         ] {
-            store.gw.gateway_parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { service: service(Some(own_type), None), ..Default::default() }));
+            store.gw.parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { service: service(Some(own_type), None), ..Default::default() }));
             let svc = resolve(&store, &gateway(Some((GROUP, KIND, "own"))), &chart("LoadBalancer")).unwrap().service.unwrap();
             assert_eq!((svc.load_balancer_class.as_deref(), svc.external_traffic_policy.as_deref()), (lb_class, etp), "{own_type}");
         }
@@ -489,8 +489,8 @@ mod tests {
         ];
         for (class_type, chart_type, own_type, ok) in cases {
             let store = store_with_class(Some(Ok(nn("defaults", "class"))));
-            store.gw.gateway_parameters.insert(nn("defaults", "class"), Ok(GatewayParametersSpec { service: service(class_type, None), ..Default::default() }));
-            store.gw.gateway_parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { service: service(Some(own_type), None), ..Default::default() }));
+            store.gw.parameters.insert(nn("defaults", "class"), Ok(GatewayParametersSpec { service: service(class_type, None), ..Default::default() }));
+            store.gw.parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { service: service(Some(own_type), None), ..Default::default() }));
             let got = resolve(&store, &gateway(Some((GROUP, KIND, "own"))), &chart(chart_type));
             assert_eq!(got.is_ok(), ok, "class {class_type:?} chart {chart_type} own {own_type}: {got:?}");
             if let Err(e) = got {
@@ -520,11 +520,11 @@ mod tests {
         ];
         let gw = gateway(Some((GROUP, KIND, "own")));
         for (spec, field) in cases {
-            store.gw.gateway_parameters.insert(nn("infra", "own"), Ok(spec.clone()));
+            store.gw.parameters.insert(nn("infra", "own"), Ok(spec.clone()));
             let err = resolve(&store, &gw, &chart("LoadBalancer")).unwrap_err();
             assert!(err.contains(&format!("sets {field}, which only the GatewayClass")), "{field}: {err}");
             let class_store = store_with_class(Some(Ok(nn("defaults", "class"))));
-            class_store.gw.gateway_parameters.insert(nn("defaults", "class"), Ok(spec));
+            class_store.gw.parameters.insert(nn("defaults", "class"), Ok(spec));
             assert!(resolve(&class_store, &gateway(None), &chart("LoadBalancer")).is_ok(), "{field} from the class");
         }
     }
@@ -540,9 +540,9 @@ mod tests {
             requests: Some([("memory".to_string(), Quantity("1Gi".into()))].into()),
             ..Default::default()
         };
-        store.gw.gateway_parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { autoscaling: auto.clone(), resources: Some(memory_only), ..Default::default() }));
+        store.gw.parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { autoscaling: auto.clone(), resources: Some(memory_only), ..Default::default() }));
         assert!(resolve(&store, &gw, &chart("LoadBalancer")).unwrap_err().contains("autoscaling needs resources.requests.cpu"));
-        store.gw.gateway_parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { autoscaling: auto, ..Default::default() }));
+        store.gw.parameters.insert(nn("infra", "own"), Ok(GatewayParametersSpec { autoscaling: auto, ..Default::default() }));
         assert!(resolve(&store, &gw, &chart("LoadBalancer")).is_ok(), "the chart's CPU request counts");
         let no_chart_cpu = DataplaneTemplate { cpu_request: String::new(), ..chart("LoadBalancer") };
         assert!(resolve(&store, &gw, &no_chart_cpu).is_err());
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn a_class_reports_its_own_unresolved_reference() {
         let store = store_with_class(None);
-        store.gw.gateway_parameters.insert(nn("defaults", "ok"), Ok(GatewayParametersSpec::default()));
+        store.gw.parameters.insert(nn("defaults", "ok"), Ok(GatewayParametersSpec::default()));
         assert_eq!(class_parameters_error(&store, &None), None);
         assert_eq!(class_parameters_error(&store, &Some(Ok(nn("defaults", "ok")))), None);
         assert_eq!(class_parameters_error(&store, &Some(Ok(nn("defaults", "gone")))).as_deref(), Some("GatewayParameters defaults/gone not found"));

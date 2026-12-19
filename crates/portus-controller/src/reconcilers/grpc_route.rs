@@ -209,7 +209,7 @@ pub fn reconcile_grpc_route_inner(
         name: name.to_string(),
     };
     if !super::any_parent_known(store, &parent_refs) {
-        super::remove_route(store, &store.routes.grpc_routes, RouteKind::Grpc, &key);
+        super::remove_route(store, &store.routes.grpc, RouteKind::Grpc, &key);
         return Ok(());
     }
 
@@ -222,7 +222,7 @@ pub fn reconcile_grpc_route_inner(
         creation_timestamp: route.metadata.creation_timestamp.clone(),
     };
 
-    super::store_route(store, &store.routes.grpc_routes, RouteKind::Grpc, key, state);
+    super::store_route(store, &store.routes.grpc, RouteKind::Grpc, key, state);
 
     Ok(())
 }
@@ -242,7 +242,7 @@ pub async fn reconcile_grpc_route(
             namespace: namespace.to_string(),
             name: name.to_string(),
         };
-        super::remove_route(&ctx.store, &ctx.store.routes.grpc_routes, RouteKind::Grpc, &key);
+        super::remove_route(&ctx.store, &ctx.store.routes.grpc, RouteKind::Grpc, &key);
         return Ok(Action::await_change());
     }
 
@@ -254,7 +254,7 @@ pub async fn reconcile_grpc_route(
         name: name.to_string(),
     };
 
-    if let Some(stored) = ctx.store.routes.grpc_routes.get(&route_key) {
+    if let Some(stored) = ctx.store.routes.grpc.get(&route_key) {
         let mut parent_statuses = Vec::new();
         let mut desired_conditions: Vec<Condition> = Vec::new();
 
@@ -475,7 +475,7 @@ mod tests {
             vec![],
         );
         reconcile_grpc_route_inner(&route, &store).unwrap();
-        assert!(store.routes.grpc_routes.is_empty(), "not ours to program");
+        assert!(store.routes.grpc.is_empty(), "not ours to program");
         assert!(!store.take_dirty(), "and not worth a compile");
         assert!(events.try_recv().is_err());
 
@@ -486,7 +486,7 @@ mod tests {
             make_gateway("someone-elses", "default", vec![make_listener("http", "HTTP", true)]),
         );
         reconcile_grpc_route_inner(&route, &store).unwrap();
-        assert_eq!(store.routes.grpc_routes.len(), 1);
+        assert_eq!(store.routes.grpc.len(), 1);
         assert!(store.take_dirty());
         match events.try_recv().unwrap() {
             Event::Route { kind: RouteKind::Grpc, key, parents, .. } => {
@@ -506,7 +506,7 @@ mod tests {
         // names the parent that lost it.
         store.gw.gateways.clear();
         reconcile_grpc_route_inner(&route, &store).unwrap();
-        assert!(store.routes.grpc_routes.is_empty());
+        assert!(store.routes.grpc.is_empty());
         assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1));
     }
 
@@ -757,7 +757,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-route".to_string(),
         };
-        let entry = store.routes.grpc_routes.get(&key).expect("route should be stored");
+        let entry = store.routes.grpc.get(&key).expect("route should be stored");
         assert_eq!(entry.generation, 3);
         assert_eq!(entry.hostnames, vec!["grpc.example.com".to_string()]);
         assert_eq!(entry.parent_refs.len(), 1);
@@ -820,7 +820,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-route".to_string(),
         };
-        let entry = store.routes.grpc_routes.get(&key).expect("route should be stored");
+        let entry = store.routes.grpc.get(&key).expect("route should be stored");
         // ResolvedRefs should be false because cross-namespace ref without grant
         assert!(!entry.parent_refs[0].resolved_refs);
     }
@@ -932,7 +932,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-hdr-route".to_string(),
         };
-        let entry = store.routes.grpc_routes.get(&key).expect("route should be stored");
+        let entry = store.routes.grpc.get(&key).expect("route should be stored");
         assert_eq!(entry.rules[0].matches[0].headers.len(), 1);
         assert_eq!(
             entry.rules[0].matches[0].headers[0],

@@ -147,7 +147,7 @@ fn is_protected(header: &str) -> bool {
 
 /// The Service reconciler or the EndpointSlice reconciler has seen it.
 fn service_exists(store: &ConfigStore, namespace: &str, name: &str) -> bool {
-    store.services.service_port_map.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
+    store.services.port_map.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
         || store.services.endpoints.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
 }
 
@@ -192,7 +192,7 @@ mod tests {
 
     fn store_with_service(namespace: &str, name: &str) -> ConfigStore {
         let store = ConfigStore::new();
-        store.services.service_port_map.insert(ServiceKey { namespace: namespace.into(), name: name.into(), port: 9000 }, 9000);
+        store.services.port_map.insert(ServiceKey { namespace: namespace.into(), name: name.into(), port: 9000 }, 9000);
         store
     }
 

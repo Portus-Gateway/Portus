@@ -332,9 +332,9 @@ mod tests {
     async fn test_stream_config_records_applied_fingerprint_on_connect() {
         let store = Arc::new(ConfigStore::new());
         store
-            .compiled.compiled_fingerprint
+            .compiled.fingerprint
             .store(0x5150, std::sync::atomic::Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(
+        store.compiled.gateway_fingerprints.insert(
             crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
             0x5150,
         );
@@ -390,9 +390,9 @@ mod tests {
     async fn test_dropping_the_stream_forgets_the_data_plane() {
         let store = Arc::new(ConfigStore::new());
         store
-            .compiled.compiled_fingerprint
+            .compiled.fingerprint
             .store(0x77, std::sync::atomic::Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(
+        store.compiled.gateway_fingerprints.insert(
             crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
             0x77,
         );
@@ -422,9 +422,9 @@ mod tests {
     async fn test_report_applied_updates_programmed_state() {
         let store = Arc::new(ConfigStore::new());
         store
-            .compiled.compiled_fingerprint
+            .compiled.fingerprint
             .store(0xbeef, std::sync::atomic::Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(
+        store.compiled.gateway_fingerprints.insert(
             crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
             0xbeef,
         );

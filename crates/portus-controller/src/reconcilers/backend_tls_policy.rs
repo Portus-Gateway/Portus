@@ -178,10 +178,10 @@ pub fn reconcile_inner(
             accepted: resolved_refs_ok, // Only accept if refs resolved
         };
 
-        store.policies.backend_tls_policies.insert(my_key.clone(), state);
+        store.policies.backend_tls.insert(my_key.clone(), state);
 
         if resolved_refs_ok {
-            resolve_conflicts(&my_key, &target, &store.policies.backend_tls_policies);
+            resolve_conflicts(&my_key, &target, &store.policies.backend_tls);
         }
     }
 
@@ -191,7 +191,7 @@ pub fn reconcile_inner(
         name: name.to_string(),
     };
     let accepted = store
-        .policies.backend_tls_policies
+        .policies.backend_tls
         .get(&my_key)
         .map(|s| s.accepted)
         .unwrap_or(false);
@@ -228,7 +228,7 @@ pub fn reconcile_inner(
             name: target.name.clone(),
             section_name: target.section_name.clone(),
         };
-        let winner_msg = find_winner_key(&target_key, &my_key, &store.policies.backend_tls_policies)
+        let winner_msg = find_winner_key(&target_key, &my_key, &store.policies.backend_tls)
             .map(|k| format!("Older BackendTLSPolicy {} takes precedence", k))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         conditions.push(status::build_condition(
@@ -264,7 +264,7 @@ pub fn find_ancestor_gateways(
         .collect();
 
     let mut ancestors: Vec<(String, String)> = Vec::new();
-    for entry in store.routes.http_routes.iter() {
+    for entry in store.routes.http.iter() {
         let route = entry.value();
         let references_target = route.rules.iter().any(|rule| {
             rule.backend_refs.iter().any(|br| {
@@ -314,7 +314,7 @@ pub async fn reconcile_backend_tls_policy(
     }
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.policies.backend_tls_policies,
+        &ctx.store.policies.backend_tls,
         "BackendTLSPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -629,8 +629,8 @@ mod tests {
         // Verify store state
         let old_key = NamespacedName { namespace: "default".to_string(), name: "policy-old".to_string() };
         let new_key = NamespacedName { namespace: "default".to_string(), name: "policy-new".to_string() };
-        assert!(store.policies.backend_tls_policies.get(&old_key).unwrap().accepted);
-        assert!(!store.policies.backend_tls_policies.get(&new_key).unwrap().accepted);
+        assert!(store.policies.backend_tls.get(&old_key).unwrap().accepted);
+        assert!(!store.policies.backend_tls.get(&new_key).unwrap().accepted);
     }
 
     // -----------------------------------------------------------------------
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(conditions[0].status, "True");
 
         let key = NamespacedName { namespace: "default".to_string(), name: "san-dns".to_string() };
-        let state = store.policies.backend_tls_policies.get(&key).unwrap();
+        let state = store.policies.backend_tls.get(&key).unwrap();
         assert_eq!(state.subject_alt_names.len(), 1);
         assert_eq!(state.subject_alt_names[0].san_type, "Hostname");
         assert_eq!(state.subject_alt_names[0].value, "abc.example.com");
@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(conditions[0].status, "True");
 
         let key = NamespacedName { namespace: "default".to_string(), name: "san-uri".to_string() };
-        let state = store.policies.backend_tls_policies.get(&key).unwrap();
+        let state = store.policies.backend_tls.get(&key).unwrap();
         assert_eq!(state.subject_alt_names[0].san_type, "URI");
         assert_eq!(state.subject_alt_names[0].value, "spiffe://abc.example.com/test-identity");
     }
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(conditions[0].status, "True");
 
         let key = NamespacedName { namespace: "default".to_string(), name: "multi-san".to_string() };
-        let state = store.policies.backend_tls_policies.get(&key).unwrap();
+        let state = store.policies.backend_tls.get(&key).unwrap();
         assert_eq!(state.subject_alt_names.len(), 2);
     }
 
@@ -787,7 +787,7 @@ mod tests {
         );
 
         // HTTPRoute attached to gw-a, referencing "target-svc"
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "ns".to_string(), name: "route-1".to_string() },
             HTTPRouteState {
                 namespace: "ns".to_string(),
@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(names[0], "gw-00");
 
         // Route-derived ancestors are exact even when many Gateways exist.
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "ns".to_string(), name: "route".to_string() },
             HTTPRouteState {
                 namespace: "ns".to_string(),

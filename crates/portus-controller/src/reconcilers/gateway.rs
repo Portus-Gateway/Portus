@@ -144,12 +144,12 @@ pub(crate) fn attached_routes(
     };
     let count = match listener.protocol.as_str() {
         "HTTP" | "HTTPS" => {
-            store.routes.http_routes.iter().filter(|e| e.parent_refs.iter().any(selects) && http_hosts(&e.hostnames) && admits("HTTPRoute", &e.namespace)).count()
-                + store.routes.grpc_routes.iter().filter(|e| e.parent_refs.iter().any(selects) && http_hosts(&e.hostnames) && admits("GRPCRoute", &e.namespace)).count()
+            store.routes.http.iter().filter(|e| e.parent_refs.iter().any(selects) && http_hosts(&e.hostnames) && admits("HTTPRoute", &e.namespace)).count()
+                + store.routes.grpc.iter().filter(|e| e.parent_refs.iter().any(selects) && http_hosts(&e.hostnames) && admits("GRPCRoute", &e.namespace)).count()
         }
-        "TLS" => store.routes.tls_routes.iter().filter(|e| e.parent_refs.iter().any(selects) && tls_hosts(&e.hostnames) && admits("TLSRoute", &e.namespace)).count(),
-        "TCP" => l4(&store.routes.tcp_routes, "TCPRoute"),
-        "UDP" => l4(&store.routes.udp_routes, "UDPRoute"),
+        "TLS" => store.routes.tls.iter().filter(|e| e.parent_refs.iter().any(selects) && tls_hosts(&e.hostnames) && admits("TLSRoute", &e.namespace)).count(),
+        "TCP" => l4(&store.routes.tcp, "TCPRoute"),
+        "UDP" => l4(&store.routes.udp, "UDPRoute"),
         _ => 0,
     };
     i64::try_from(count).unwrap_or(i64::MAX)
@@ -536,7 +536,7 @@ fn evaluate_gateway(
 
     // Check GatewayClass exists and is accepted
     let gc_accepted = store
-        .gw.gateway_classes
+        .gw.classes
         .get(gateway_class_name)
         .map(|gc| gc.accepted)
         .unwrap_or(false);
@@ -1037,7 +1037,7 @@ pub async fn reconcile_gateway(
             namespace: namespace.to_string(),
             name: name.to_string(),
         };
-        ctx.store.gw.gateway_tls.remove(&key);
+        ctx.store.gw.tls.remove(&key);
         ctx.store.remove_and_notify(&ctx.store.gw.gateways, &key);
         return Ok(Action::await_change());
     }
@@ -1047,7 +1047,7 @@ pub async fn reconcile_gateway(
     // class appear later (or be ours but not cached yet at startup), its
     // `Event::GatewayClass` re-runs this Gateway.
     let gateway_class_name = &gw.spec.gateway_class_name;
-    if !ctx.store.gw.gateway_classes.contains_key(gateway_class_name.as_str()) {
+    if !ctx.store.gw.classes.contains_key(gateway_class_name.as_str()) {
         log::info!("Gateway {}/{} references GatewayClass '{}', which is not ours (yet)", namespace, name, gateway_class_name);
         return Ok(Action::await_change());
     }
@@ -1170,9 +1170,9 @@ fn evaluate_and_store(gw: &Gateway, namespace: &str, name: &str, store: &ConfigS
         name: name.to_string(),
     };
     let tls_changed = if gateway_tls == GatewayTlsState::default() {
-        store.gw.gateway_tls.remove(&key).is_some()
+        store.gw.tls.remove(&key).is_some()
     } else {
-        store.gw.gateway_tls.insert(key.clone(), gateway_tls.clone()) != Some(gateway_tls.clone())
+        store.gw.tls.insert(key.clone(), gateway_tls.clone()) != Some(gateway_tls.clone())
     };
     let state_changed = store.insert_and_notify(&store.gw.gateways, key.clone(), state);
     if tls_changed && !state_changed {
@@ -1892,7 +1892,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
     fn make_store_with_class() -> Arc<ConfigStore> {
         let store = Arc::new(ConfigStore::new());
-        store.gw.gateway_classes.insert(
+        store.gw.classes.insert(
             "my-class".to_string(),
             GatewayClassState {
                 accepted: true,
@@ -1971,8 +1971,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     fn test_listener_not_programmed_until_a_data_plane_applies_it() {
         let store = make_store_with_class();
         // Compiled, but no data plane has reported applying this content yet.
-        store.compiled.compiled_version.store(1, Ordering::Release);
-        store.compiled.compiled_fingerprint.store(0xf00d, Ordering::Release);
+        store.compiled.version.store(1, Ordering::Release);
+        store.compiled.fingerprint.store(0xf00d, Ordering::Release);
         let listeners = vec![make_listener_spec("http", 80, "HTTP", None)];
 
         let (state, conditions, _) =
@@ -1996,9 +1996,9 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     #[test]
     fn test_listener_port_bound_and_programmed() {
         let store = make_store_with_class();
-        store.compiled.compiled_version.store(5, Ordering::Release);
-        store.compiled.compiled_fingerprint.store(0xf00d, Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(
+        store.compiled.version.store(5, Ordering::Release);
+        store.compiled.fingerprint.store(0xf00d, Ordering::Release);
+        store.compiled.gateway_fingerprints.insert(
             NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
             0xf00d,
         );
@@ -2090,7 +2090,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             // Nothing on the conflicted port is compiled, not even a TCPRoute
             // that names it.
             store.gw.gateways.insert(NamespacedName { namespace: "default".into(), name: "my-gw".into() }, state);
-            store.routes.tcp_routes.insert(
+            store.routes.tcp.insert(
                 NamespacedName { namespace: "default".into(), name: "tcp".into() },
                 crate::store::L4RouteState {
                     namespace: "default".into(),
@@ -2240,7 +2240,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     #[test]
     fn test_listener_filter_status_follows_gep_5224() {
         let store = make_store_with_class();
-        store.services.service_port_map.insert(crate::store::ServiceKey { namespace: "default".into(), name: "authz".into(), port: 9000 }, 9000);
+        store.services.port_map.insert(crate::store::ServiceKey { namespace: "default".into(), name: "authz".into(), port: 9000 }, 9000);
         let listeners = vec![
             listener_with_filter("good", ext_auth_filter("authz", "HTTP")),
             listener_with_filter("missing", ext_auth_filter("nope", "HTTP")),
@@ -2291,8 +2291,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let store = make_store_with_class();
         // A data plane runs this Gateway's current config, so the Gateway is programmed.
         let gw = NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() };
-        store.compiled.compiled_fingerprint.store(0xf00d, Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(gw.clone(), 0xf00d);
+        store.compiled.fingerprint.store(0xf00d, Ordering::Release);
+        store.compiled.gateway_fingerprints.insert(gw.clone(), 0xf00d);
         store.compiled.data_plane_applied.insert((gw.clone(), "node-1".to_string()), crate::store::AppliedState { gateway: gw, fingerprint: 0xf00d });
         let listeners = vec![
             make_listener_spec("health", 8081, "HTTP", None),
@@ -2499,7 +2499,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         };
 
         // Route 1: hostnames include "very.specific.com" -> matches listener-1
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "infra".to_string(), name: "route-specific".to_string() },
             HTTPRouteState {
                 namespace: "infra".to_string(),
@@ -2512,7 +2512,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
 
         // Route 2: hostnames include "foo.wildcard.io" -> matches listener-2
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "infra".to_string(), name: "route-wildcard".to_string() },
             HTTPRouteState {
                 namespace: "infra".to_string(),
@@ -2525,7 +2525,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
 
         // Route 3: hostnames include "*.specific.com" -> matches listener-1 (wildcard match)
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "infra".to_string(), name: "route-wildcard-specific".to_string() },
             HTTPRouteState {
                 namespace: "infra".to_string(),
@@ -2538,7 +2538,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
 
         // Route 4: hostnames include "*.anotherwildcard.io" -> matches listener-3
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "infra".to_string(), name: "route-another".to_string() },
             HTTPRouteState {
                 namespace: "infra".to_string(),
@@ -2556,7 +2556,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             reject_reason: Some("NoMatchingListenerHostname".to_string()),
             ..parent.clone()
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "infra".to_string(), name: "route-no-match".to_string() },
             HTTPRouteState {
                 namespace: "infra".to_string(),
@@ -2639,10 +2639,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         for (name, tls_parent, http_parent, parent_kind, parent_name, listener, want) in cases {
             let store = ConfigStore::new();
             if let Some(p) = tls_parent {
-                store.routes.tls_routes.insert(key("r"), tls_route(p));
+                store.routes.tls.insert(key("r"), tls_route(p));
             }
             if let Some(p) = http_parent {
-                store.routes.http_routes.insert(key("r"), http_route(p));
+                store.routes.http.insert(key("r"), http_route(p));
             }
             assert_eq!(attached_routes(&store, parent_kind, "default", parent_name, listener), want, "{name}");
         }
@@ -2688,7 +2688,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
 
         // Rejected route (cross-namespace, not allowed)
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "other-ns".to_string(), name: "rejected-route".to_string() },
             HTTPRouteState {
                 namespace: "other-ns".to_string(),
@@ -2778,7 +2778,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
 
         // Route for Terminate listener: hostname tls.example.com
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: "infra".to_string(), name: "terminate-route".to_string() },
             crate::store::TLSRouteState {
                 namespace: "infra".to_string(),
@@ -2800,7 +2800,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
 
         // Route for Passthrough listener: hostname abc.example.com
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: "infra".to_string(), name: "passthrough-route".to_string() },
             crate::store::TLSRouteState {
                 namespace: "infra".to_string(),
@@ -3167,7 +3167,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     fn test_gateway_tls_state_marks_client_cert_secret_as_referenced() {
         let store = ConfigStore::new();
         assert!(!store.is_secret_referenced("default", "client"));
-        store.gw.gateway_tls.insert(
+        store.gw.tls.insert(
             NamespacedName { namespace: "default".to_string(), name: "gw".to_string() },
             GatewayTlsState {
                 backend_client_cert_ref: Some(NamespacedName { namespace: "default".to_string(), name: "client".to_string() }),

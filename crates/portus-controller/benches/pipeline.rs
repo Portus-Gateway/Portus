@@ -93,7 +93,7 @@ fn add_http_route(
         namespace: ns.to_string(),
         name: name.to_string(),
     };
-    store.routes.http_routes.insert(
+    store.routes.http.insert(
         key,
         HTTPRouteState {
             namespace: ns.to_string(),

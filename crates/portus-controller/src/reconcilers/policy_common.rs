@@ -192,8 +192,8 @@ pub fn shadowed_by(store: &ConfigStore, kind: &str, target: &PolicyTargetKey) ->
             })
     };
     let higher = [
-        ("BasicAuthPolicy", find(&store.policies.basic_auth_policies, |t| t == target), find(&store.policies.basic_auth_policies, on_gateway)),
-        ("APIKeyAuthPolicy", find(&store.policies.api_key_auth_policies, |t| t == target), find(&store.policies.api_key_auth_policies, on_gateway)),
+        ("BasicAuthPolicy", find(&store.policies.basic_auth, |t| t == target), find(&store.policies.basic_auth, on_gateway)),
+        ("APIKeyAuthPolicy", find(&store.policies.api_key_auth, |t| t == target), find(&store.policies.api_key_auth, on_gateway)),
     ];
     higher.into_iter().filter(|(k, ..)| outranks(k, kind)).find_map(|(k, same, gateway)| match (same, gateway) {
         (Some(key), _) => Some(format!("{k} {key} on the same target")),
@@ -208,8 +208,8 @@ pub fn shadowed_by(store: &ConfigStore, kind: &str, target: &PolicyTargetKey) ->
 fn route_gateways(store: &ConfigStore, target: &PolicyTargetKey) -> Vec<(String, String, Vec<String>)> {
     let key = NamespacedName { namespace: target.namespace.clone(), name: target.name.clone() };
     let parents = match target.kind.as_str() {
-        "HTTPRoute" => store.routes.http_routes.get(&key).map(|r| r.parent_refs.clone()),
-        "GRPCRoute" => store.routes.grpc_routes.get(&key).map(|r| r.parent_refs.clone()),
+        "HTTPRoute" => store.routes.http.get(&key).map(|r| r.parent_refs.clone()),
+        "GRPCRoute" => store.routes.grpc.get(&key).map(|r| r.parent_refs.clone()),
         _ => None,
     };
     parents

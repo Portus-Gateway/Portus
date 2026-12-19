@@ -184,14 +184,14 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
     let gone = store.remove_and_notify(&store.idp.agents, &key).is_some();
     if gone {
-        store.idp.idp_changed.notify_one();
+        store.idp.changed.notify_one();
     }
     gone
 }
 
 fn store_agent(store: &ConfigStore, key: NamespacedName, state: AgentState) {
     if store.insert_and_notify(&store.idp.agents, key, state) {
-        store.idp.idp_changed.notify_one();
+        store.idp.changed.notify_one();
     }
 }
 
@@ -203,7 +203,7 @@ pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str
         Ok(v) => v,
         Err(why) => return (None, vec![cond("Accepted", false, "Invalid", &why)]),
     };
-    let Some(idp) = store.idp.identity_providers.get(&idp_key).map(|s| s.clone()) else {
+    let Some(idp) = store.idp.providers.get(&idp_key).map(|s| s.clone()) else {
         return (None, super::identity_provider::not_found_conditions(store, &idp_key, generation));
     };
     let deny = |agent: Agent, reason: &str, msg: &str| {
@@ -248,7 +248,7 @@ pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str
 /// `Err` is the condition's reason and message.
 fn issuer_requests_client_certificates(store: &ConfigStore, idp: &NamespacedName) -> Result<(), (&'static str, String)> {
     let route_key = NamespacedName { namespace: idp.namespace.clone(), name: format!("idp-{}", idp.name) };
-    let parents = store.routes.http_routes.get(&route_key).map(|r| r.parent_refs.clone()).unwrap_or_default();
+    let parents = store.routes.http.get(&route_key).map(|r| r.parent_refs.clone()).unwrap_or_default();
     let mut ports = Vec::new();
     for p in parents.iter().filter(|p| p.accepted && p.parent_kind == crate::store::ParentKind::Gateway) {
         let gateway = NamespacedName { namespace: p.gateway_namespace.clone(), name: p.gateway_name.clone() };
@@ -269,7 +269,7 @@ fn issuer_requests_client_certificates(store: &ConfigStore, idp: &NamespacedName
     let missing: Vec<String> = ports
         .iter()
         .filter(|(gw, port)| {
-            !store.gw.gateway_tls.get(gw).is_some_and(|t| matches!(t.frontend_validation_for_port(*port), Some(crate::store::ClientValidationOutcome::Valid(_))))
+            !store.gw.tls.get(gw).is_some_and(|t| matches!(t.frontend_validation_for_port(*port), Some(crate::store::ClientValidationOutcome::Valid(_))))
         })
         .map(|(gw, port)| format!("Gateway {gw} port {port}"))
         .collect();
@@ -355,7 +355,7 @@ mod tests {
 
     fn store_with(agents: AllowedClientsState, delegation: AllowedClientsState) -> ConfigStore {
         let store = ConfigStore::new();
-        store.idp.identity_providers.insert(
+        store.idp.providers.insert(
             NamespacedName { namespace: "portus".into(), name: "corp".into() },
             IdentityProviderState { issuer: "https://login.example.com".into(), allowed_agents: agents, allowed_delegation: delegation, ..Default::default() },
         );
@@ -464,7 +464,7 @@ mod tests {
         assert!(conds[0].message.contains("spiffeIDPrefixes") && conds[0].message.contains("site/a"), "{}", conds[0].message);
 
         let key = NamespacedName { namespace: "portus".into(), name: "corp".into() };
-        store.idp.identity_providers.alter(&key, |_, mut idp| {
+        store.idp.providers.alter(&key, |_, mut idp| {
             idp.spiffe_id_prefixes = vec![("agentkit".into(), "spiffe://agentkit.qumulo.com/site/".into())];
             idp
         });
@@ -538,15 +538,15 @@ mod tests {
         };
         store.gw.gateways.insert(gw.clone(), GatewayState { name: "shared".into(), namespace: "portus".into(), listeners: vec![listener("http", 80, "HTTP"), listener("https", 443, "HTTPS"), listener("admin", 8443, "HTTPS")], ..Default::default() });
         let parent = ParentRefState { parent_kind: ParentKind::Gateway, gateway_namespace: "portus".into(), gateway_name: "shared".into(), section_name: Some("https".into()), port: None, accepted: true, resolved_refs: true, reject_reason: None };
-        store.routes.http_routes.insert(NamespacedName { namespace: "portus".into(), name: "idp-corp".into() }, HTTPRouteState { namespace: "portus".into(), hostnames: vec!["login.example.com".into()], parent_refs: vec![parent], rules: Vec::new(), generation: 1, creation_timestamp: None });
+        store.routes.http.insert(NamespacedName { namespace: "portus".into(), name: "idp-corp".into() }, HTTPRouteState { namespace: "portus".into(), hostnames: vec!["login.example.com".into()], parent_refs: vec![parent], rules: Vec::new(), generation: 1, creation_timestamp: None });
         let (status, reason, message) = condition(&bound).unwrap();
         assert_eq!((status.as_str(), reason.as_str()), ("False", "NotRequested"));
         assert_eq!(message, "certificateBound: true, but Gateway portus/shared port 443 serves the issuer without client-certificate validation, so the Agent's pods present no certificate and every login is refused with a 401. Set spec.tls.frontend (default, or perPort for that port) on the Gateway");
 
         let valid = ClientValidationOutcome::Valid(ClientValidationRefs { ca_config_maps: vec![], mode: "AllowValidOnly".into(), ref_error: None });
-        store.gw.gateway_tls.insert(gw.clone(), GatewayTlsState { frontend_per_port: [(8443, valid.clone())].into_iter().collect(), ..Default::default() });
+        store.gw.tls.insert(gw.clone(), GatewayTlsState { frontend_per_port: [(8443, valid.clone())].into_iter().collect(), ..Default::default() });
         assert_eq!(condition(&bound).unwrap().1, "NotRequested", "validation on another port does not count");
-        store.gw.gateway_tls.insert(gw, GatewayTlsState { frontend_default: Some(valid), ..Default::default() });
+        store.gw.tls.insert(gw, GatewayTlsState { frontend_default: Some(valid), ..Default::default() });
         let (status, reason, _) = condition(&bound).unwrap();
         assert_eq!((status.as_str(), reason.as_str()), ("True", "Requested"));
     }
@@ -556,7 +556,7 @@ mod tests {
         use super::super::identity_provider::build_config;
         let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
         let idp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
-        store.idp.identity_providers.alter(&idp, |_, mut s| {
+        store.idp.providers.alter(&idp, |_, mut s| {
             s.provider = Some(portus_types::idp::Provider { key: "portus/corp".into(), ..Default::default() });
             s
         });

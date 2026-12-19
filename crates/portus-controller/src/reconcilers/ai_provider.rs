@@ -44,7 +44,7 @@ fn federation_members(spec: &AIProviderSpec, namespace: &str, store: &ConfigStor
             return Err(format!("member name {name:?} is used twice"));
         }
         let provider = m.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(name).to_string();
-        match store.ai.ai_providers.get(&NamespacedName { namespace: namespace.to_string(), name: provider.clone() }) {
+        match store.ai.providers.get(&NamespacedName { namespace: namespace.to_string(), name: provider.clone() }) {
             Some(p) if p.r#type == "mcp" => {}
             Some(p) => return Err(format!("member {name}: AIProvider {provider} is type {}, not mcp", p.r#type)),
             None => return Err(format!("member {name}: AIProvider {namespace}/{provider} not found or not accepted")),
@@ -199,8 +199,8 @@ pub fn oauth2_settings(o: &AIOAuth2Spec) -> Result<OAuth2Settings, String> {
 
 /// The `CredentialReady` condition of a provider whose credential is minted.
 fn credential_condition(store: &ConfigStore, key: &NamespacedName, generation: i64) -> Condition {
-    let token = store.ai.ai_provider_tokens.get(key).map(|t| t.client_id.clone());
-    let status = store.ai.ai_credential_status.get(key).map(|s| s.clone()).unwrap_or_default();
+    let token = store.ai.provider_tokens.get(key).map(|t| t.client_id.clone());
+    let status = store.ai.credential_status.get(key).map(|s| s.clone()).unwrap_or_default();
     match (token, status.last_error) {
         (Some(client), None) => status::build_condition("CredentialReady", true, "Minted", &format!("token for client {client} held"), generation),
         (Some(client), Some(e)) => status::build_condition(
@@ -287,8 +287,8 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
             members,
             generation,
         };
-        store.insert_and_notify(&store.ai.ai_providers, key.clone(), state);
-    } else if let Some((_, gone)) = store.remove_and_notify(&store.ai.ai_providers, &key) {
+        store.insert_and_notify(&store.ai.providers, key.clone(), state);
+    } else if let Some((_, gone)) = store.remove_and_notify(&store.ai.providers, &key) {
         store.services.endpoints.remove(&gone.service_key());
     }
 
@@ -308,7 +308,7 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
         if programmed { "Configuration programmed in data plane" } else { "Waiting for data plane to apply configuration" },
         generation,
     ));
-    if accepted && store.ai.ai_providers.get(&key).is_some_and(|p| matches!(p.credential.as_ref().map(|c| &c.source), Some(AICredentialSource::OAuth2(_)))) {
+    if accepted && store.ai.providers.get(&key).is_some_and(|p| matches!(p.credential.as_ref().map(|c| &c.source), Some(AICredentialSource::OAuth2(_)))) {
         conditions.push(credential_condition(store, &key, generation));
     }
     Ok(conditions)
@@ -318,7 +318,7 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
     super::ai_credential::forget(store, &key);
-    match store.remove_and_notify(&store.ai.ai_providers, &key) {
+    match store.remove_and_notify(&store.ai.providers, &key) {
         Some((_, gone)) => {
             store.services.endpoints.remove(&gone.service_key());
             true
@@ -356,7 +356,7 @@ pub async fn reconcile_ai_provider(provider: Arc<AIProvider>, ctx: Arc<Reconcile
     resolve_all(&ctx.store).await;
 
     let minted = desired_conditions.iter().any(|c| c.type_ == "CredentialReady");
-    let desired_credential = if minted { ctx.store.ai.ai_credential_status.get(&key).map(|s| s.clone()) } else { None };
+    let desired_credential = if minted { ctx.store.ai.credential_status.get(&key).map(|s| s.clone()) } else { None };
     let current_conditions: Vec<Condition> =
         provider.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
     let current_credential = provider.status.as_ref().and_then(|s| s.credential.clone());
@@ -435,7 +435,7 @@ pub fn sync_cluster_local(store: &ConfigStore, provider: &AIProviderState) -> bo
 /// follow it at once instead of at the next resolve tick.
 pub fn refresh_for_service(store: &ConfigStore, namespace: &str, service: &str) {
     let providers: Vec<AIProviderState> = store
-        .ai.ai_providers
+        .ai.providers
         .iter()
         .filter(|e| cluster_local_service(&e.value().host, &e.value().namespace).is_some_and(|(ns, n)| ns == namespace && n == service))
         .map(|e| e.value().clone())
@@ -447,7 +447,7 @@ pub fn refresh_for_service(store: &ConfigStore, namespace: &str, service: &str) 
 
 /// Resolve every provider host once and record the addresses that changed.
 pub async fn resolve_all(store: &ConfigStore) {
-    let providers: Vec<AIProviderState> = store.ai.ai_providers.iter().map(|e| e.value().clone()).collect();
+    let providers: Vec<AIProviderState> = store.ai.providers.iter().map(|e| e.value().clone()).collect();
     for provider in providers {
         // A federation has no address; its members resolve on their own.
         if provider.r#type == FEDERATION || sync_cluster_local(store, &provider) {
@@ -523,7 +523,7 @@ mod tests {
         let store = ConfigStore::new();
         let conditions = reconcile_inner(&parsed, &store).unwrap();
         assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
-        let state = store.ai.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).unwrap().clone();
+        let state = store.ai.providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).unwrap().clone();
         assert!(state.session_affinity, "type mcp decides the default affinity");
 
         // An object still carrying spec.kind must fail on its own: a parse
@@ -539,7 +539,7 @@ mod tests {
             let c = reconcile_inner(&p, &store).unwrap();
             assert_eq!((c[0].status.as_str(), c[0].message.as_str()), ("False", want));
         }
-        assert!(store.ai.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).is_none(), "spec.kind has no alias");
+        assert!(store.ai.providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).is_none(), "spec.kind has no alias");
     }
 
     #[test]
@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
         // Clone out of the map: holding a DashMap guard across the next
         // reconcile would deadlock on the shard.
-        let state = store.ai.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
+        let state = store.ai.providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
         assert_eq!(state.service_name(), "aiprovider/llm/anthropic");
         assert_eq!((state.tls, state.host.as_str(), state.port), (true, "api.anthropic.com", 443));
         let cred = state.credential.clone().unwrap();
@@ -579,7 +579,7 @@ mod tests {
             Some(AICredentialSpec { secret_ref: Some(AISecretKeyRef { name: "anthropic-key".into(), key: None }), oauth2: None, header: None, prefix: None }),
         );
         reconcile_inner(&openai, &store).unwrap();
-        let cred = store.ai.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().credential.clone().unwrap();
+        let cred = store.ai.providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().credential.clone().unwrap();
         assert_eq!((cred.header.as_str(), cred.prefix.as_str()), ("authorization", "Bearer "));
 
         // An MCP server is a provider too: bearer credential, plain HTTP allowed.
@@ -590,16 +590,16 @@ mod tests {
         );
         let conditions = reconcile_inner(&mcp, &store).unwrap();
         assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
-        let state = store.ai.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
+        let state = store.ai.providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
         assert_eq!((state.r#type.as_str(), state.tls, state.host.as_str(), state.port), ("mcp", false, "github-mcp.tools", 8080));
         assert_eq!(state.credential.unwrap().header, "authorization");
         assert!(state.session_affinity, "MCP providers pin sessions by default");
-        let llm = store.ai.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() });
+        let llm = store.ai.providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() });
         drop(llm);
         let mut off = provider("mcp", "http://github-mcp.tools:8080", None);
         off.spec.session_affinity = Some("none".into());
         reconcile_inner(&off, &store).unwrap();
-        assert!(!store.ai.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().session_affinity);
+        assert!(!store.ai.providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().session_affinity);
         let mut bad = provider("mcp", "http://github-mcp.tools:8080", None);
         bad.spec.session_affinity = Some("cookie".into());
         let conditions = reconcile_inner(&bad, &store).unwrap();
@@ -623,7 +623,7 @@ mod tests {
 
         let ok = reconcile_inner(&fed(vec![m("gh", Some("anthropic"), None), m("wiki", Some("anthropic"), Some("/"))]), &store).unwrap();
         assert_eq!(ok[0].status, "True", "{}", ok[0].message);
-        let state = store.ai.ai_providers.get(&key).unwrap().clone();
+        let state = store.ai.providers.get(&key).unwrap().clone();
         assert_eq!((state.r#type.as_str(), state.host.as_str(), state.port), ("mcp-federation", "", 0));
         assert_eq!(state.members, vec![AIFederationMember { name: "gh".into(), provider: "anthropic".into(), path: "/mcp".into() }, AIFederationMember { name: "wiki".into(), provider: "anthropic".into(), path: "/".into() }]);
 
@@ -638,7 +638,7 @@ mod tests {
             assert_eq!(conditions[0].status, "False", "{expect}");
             assert!(conditions[0].message.contains(expect), "{} should mention {expect}", conditions[0].message);
         }
-        assert!(store.ai.ai_providers.get(&key).is_none(), "a rejected federation leaves the store");
+        assert!(store.ai.providers.get(&key).is_none(), "a rejected federation leaves the store");
         // A member that is an LLM provider is refused; members on a non-federation are refused.
         let mut llm = provider("anthropic", "https://api.anthropic.com", None);
         llm.metadata.name = Some("claude".into());
@@ -666,7 +666,7 @@ mod tests {
     fn a_provider_fronting_a_service_takes_the_services_pod_endpoints() {
         let store = ConfigStore::new();
         // Service everything: port 3001 -> targetPort 8080, two ready pods.
-        store.services.service_port_map.insert(ServiceKey { namespace: "bench".into(), name: "everything".into(), port: 3001 }, 8080);
+        store.services.port_map.insert(ServiceKey { namespace: "bench".into(), name: "everything".into(), port: 3001 }, 8080);
         store.services.endpoints.insert(
             ServiceKey { namespace: "bench".into(), name: "everything".into(), port: 8080 },
             vec![BackendEndpoint { address: "10.42.0.5".into(), port: 8080 }, BackendEndpoint { address: "10.42.0.9".into(), port: 8080 }],
@@ -674,7 +674,7 @@ mod tests {
         let mut p = provider("mcp", "http://everything.bench.svc.cluster.local:3001", None);
         p.metadata.namespace = Some("bench".into());
         reconcile_inner(&p, &store).unwrap();
-        let state = store.ai.ai_providers.get(&NamespacedName { namespace: "bench".into(), name: "anthropic".into() }).unwrap().clone();
+        let state = store.ai.providers.get(&NamespacedName { namespace: "bench".into(), name: "anthropic".into() }).unwrap().clone();
         assert!(sync_cluster_local(&store, &state));
         let eps = store.services.endpoints.get(&state.service_key()).unwrap().clone();
         assert_eq!(eps.iter().map(|e| (e.address.as_str(), e.port)).collect::<Vec<_>>(), vec![("10.42.0.5", 8080), ("10.42.0.9", 8080)]);
@@ -688,7 +688,7 @@ mod tests {
         refresh_for_service(&store, "bench", "everything");
         assert_eq!(store.services.endpoints.get(&state.service_key()).unwrap().len(), 1);
         // An internet host is not cluster-local.
-        let ext = store.ai.ai_providers.get(&NamespacedName { namespace: "bench".into(), name: "anthropic".into() }).unwrap().clone();
+        let ext = store.ai.providers.get(&NamespacedName { namespace: "bench".into(), name: "anthropic".into() }).unwrap().clone();
         let ext = AIProviderState { host: "api.anthropic.com".into(), ..ext };
         assert!(!sync_cluster_local(&store, &ext));
     }
@@ -699,7 +699,7 @@ mod tests {
         secret(&store, "k", "api-key", "x");
         let good = provider("anthropic", "https://api.anthropic.com", None);
         reconcile_inner(&good, &store).unwrap();
-        assert_eq!(store.ai.ai_providers.len(), 1);
+        assert_eq!(store.ai.providers.len(), 1);
 
         for (kind, url, cred) in [
             ("cohere", "https://api.anthropic.com", None),
@@ -710,7 +710,7 @@ mod tests {
             let conditions = reconcile_inner(&provider(kind, url, cred), &store).unwrap();
             assert_eq!(conditions[0].status, "False", "{kind} {url}");
             assert_eq!(conditions[0].reason, "Invalid");
-            assert!(store.ai.ai_providers.is_empty(), "{kind} {url}: an invalid provider must not stay routable");
+            assert!(store.ai.providers.is_empty(), "{kind} {url}: an invalid provider must not stay routable");
         }
     }
 
@@ -740,7 +740,7 @@ mod tests {
         let p = provider("mcp", "https://tools.example.com", oauth2(AIOAuth2Spec { scopes: vec![" mcp ".into(), "".into()], audience: Some("tools".into()), ..dex() }));
         let conditions = reconcile_inner(&p, &store).unwrap();
         assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
-        let state = store.ai.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
+        let state = store.ai.providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
         let cred = state.credential.unwrap();
         assert_eq!((cred.header.as_str(), cred.prefix.as_str()), ("authorization", "Bearer "));
         assert_eq!(
@@ -760,14 +760,14 @@ mod tests {
         let ready = conditions.iter().find(|c| c.type_ == "CredentialReady").expect("a minted credential reports CredentialReady");
         assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("False", "Pending"));
         let key = NamespacedName { namespace: "llm".into(), name: "anthropic".into() };
-        store.ai.ai_credential_status.insert(key.clone(), crate::ai_types::AICredentialStatus { last_error: Some("invalid_client (HTTP 401)".into()), ..Default::default() });
+        store.ai.credential_status.insert(key.clone(), crate::ai_types::AICredentialStatus { last_error: Some("invalid_client (HTTP 401)".into()), ..Default::default() });
         let ready = reconcile_inner(&p, &store).unwrap().into_iter().find(|c| c.type_ == "CredentialReady").unwrap();
         assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("False", "FetchFailed"));
         assert!(ready.message.contains("invalid_client (HTTP 401)"), "{}", ready.message);
-        store.ai.ai_provider_tokens.insert(key.clone(), crate::store::MintedToken { value: "t".into(), client_id: "svc".into(), expires_at: u64::MAX });
+        store.ai.provider_tokens.insert(key.clone(), crate::store::MintedToken { value: "t".into(), client_id: "svc".into(), expires_at: u64::MAX });
         let ready = reconcile_inner(&p, &store).unwrap().into_iter().find(|c| c.type_ == "CredentialReady").unwrap();
         assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("True", "RefreshFailing"), "a held token still serves while refreshing fails");
-        store.ai.ai_credential_status.insert(key, crate::ai_types::AICredentialStatus::default());
+        store.ai.credential_status.insert(key, crate::ai_types::AICredentialStatus::default());
         let ready = reconcile_inner(&p, &store).unwrap().into_iter().find(|c| c.type_ == "CredentialReady").unwrap();
         assert_eq!((ready.status.as_str(), ready.reason.as_str()), ("True", "Minted"));
         // A static key reports no CredentialReady.
@@ -822,9 +822,9 @@ mod tests {
         client_secret(&store);
         reconcile_inner(&provider("mcp", "https://tools.example.com", oauth2(dex())), &store).unwrap();
         let key = NamespacedName { namespace: "llm".into(), name: "anthropic".into() };
-        store.ai.ai_provider_tokens.insert(key.clone(), crate::store::MintedToken { value: "t".into(), client_id: "svc".into(), expires_at: u64::MAX });
-        store.ai.ai_credential_status.insert(key.clone(), Default::default());
+        store.ai.provider_tokens.insert(key.clone(), crate::store::MintedToken { value: "t".into(), client_id: "svc".into(), expires_at: u64::MAX });
+        store.ai.credential_status.insert(key.clone(), Default::default());
         assert!(forget(&store, "llm", "anthropic"));
-        assert!(!store.ai.ai_provider_tokens.contains_key(&key) && !store.ai.ai_credential_status.contains_key(&key));
+        assert!(!store.ai.provider_tokens.contains_key(&key) && !store.ai.credential_status.contains_key(&key));
     }
 }

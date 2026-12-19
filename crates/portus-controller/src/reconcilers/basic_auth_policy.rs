@@ -77,13 +77,13 @@ pub fn reconcile_inner(
         creation_timestamp: creation_ts,
         accepted: true,
     };
-    store.policies.basic_auth_policies.insert(my_key.clone(), state);
-    resolve_conflicts(&my_key, &target, &store.policies.basic_auth_policies);
-    let accepted = store.policies.basic_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
+    store.policies.basic_auth.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.basic_auth);
+    let accepted = store.policies.basic_auth.get(&my_key).is_some_and(|s| s.accepted);
     let accepted_condition = if accepted {
         status::build_condition("Accepted", true, "Accepted", "Policy accepted", generation)
     } else {
-        let winner = find_winner_key(&target, &my_key, &store.policies.basic_auth_policies)
+        let winner = find_winner_key(&target, &my_key, &store.policies.basic_auth)
             .map(|k| format!("Older BasicAuthPolicy {k} takes precedence"))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         status::build_condition("Accepted", false, "Conflicted", &winner, generation)
@@ -102,7 +102,7 @@ pub async fn reconcile_basic_auth_policy(
     super::referenced::ensure::<k8s_openapi::api::core::v1::Secret>(&ctx.client, &ctx.store, secret.namespace.as_deref().unwrap_or(policy_ns), &secret.name).await?;
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.policies.basic_auth_policies,
+        &ctx.store.policies.basic_auth,
         "BasicAuthPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -252,8 +252,8 @@ mod tests {
             name: "ba-newer".to_string(),
         };
 
-        let older_state = store.policies.basic_auth_policies.get(&older_key).unwrap();
-        let newer_state = store.policies.basic_auth_policies.get(&newer_key).unwrap();
+        let older_state = store.policies.basic_auth.get(&older_key).unwrap();
+        let newer_state = store.policies.basic_auth.get(&newer_key).unwrap();
 
         assert!(older_state.accepted, "older policy should be accepted");
         assert!(!newer_state.accepted, "newer policy should NOT be accepted");
@@ -279,7 +279,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "ba1".to_string(),
         };
-        let stored = store.policies.basic_auth_policies.get(&key).unwrap();
+        let stored = store.policies.basic_auth.get(&key).unwrap();
         assert_eq!(stored.realm, "Restricted");
     }
 }

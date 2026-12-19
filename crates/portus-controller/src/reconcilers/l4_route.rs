@@ -52,7 +52,7 @@ impl L4Route for TCPRoute {
     const PROTOCOL: &'static str = "TCP";
     const ROUTE_KIND: RouteKind = RouteKind::Tcp;
     fn routes(store: &ConfigStore) -> &DashMap<NamespacedName, L4RouteState> {
-        &store.routes.tcp_routes
+        &store.routes.tcp
     }
     fn parent_refs(&self) -> &[ParentReference] {
         &self.spec.parent_refs
@@ -70,7 +70,7 @@ impl L4Route for UDPRoute {
     const PROTOCOL: &'static str = "UDP";
     const ROUTE_KIND: RouteKind = RouteKind::Udp;
     fn routes(store: &ConfigStore) -> &DashMap<NamespacedName, L4RouteState> {
-        &store.routes.udp_routes
+        &store.routes.udp
     }
     fn parent_refs(&self) -> &[ParentReference] {
         &self.spec.parent_refs
@@ -232,7 +232,7 @@ pub fn reconcile_l4_route_inner<K: L4Route>(
 
             // The Service must exist: seen by the Service reconciler (ports) or
             // by the EndpointSlice reconciler (endpoints).
-            let svc_exists = store.services.service_port_map.iter().any(|entry| {
+            let svc_exists = store.services.port_map.iter().any(|entry| {
                 let key = entry.key();
                 key.namespace == ns && key.name == bref.name
             }) || store.services.endpoints.iter().any(|entry| {
@@ -652,7 +652,7 @@ mod tests {
             NamespacedName { namespace: "default".into(), name: "udp-gateway".into() },
             make_gateway("udp-gateway", "default", vec![make_listener("coredns", "UDP", 5300, true)]),
         );
-        store.services.service_port_map.insert(
+        store.services.port_map.insert(
             crate::store::ServiceKey { namespace: "default".into(), name: "coredns".into(), port: 53 },
             53,
         );
@@ -664,8 +664,8 @@ mod tests {
         );
         reconcile_l4_route_inner(&route, &store).unwrap();
         let key = NamespacedName { namespace: "default".into(), name: "udp-coredns".into() };
-        let stored = store.routes.udp_routes.get(&key).expect("stored under udp_routes");
-        assert!(store.routes.tcp_routes.get(&key).is_none(), "never under tcp_routes");
+        let stored = store.routes.udp.get(&key).expect("stored under udp_routes");
+        assert!(store.routes.tcp.get(&key).is_none(), "never under tcp_routes");
         assert!(stored.parent_refs[0].accepted);
         assert!(stored.parent_refs[0].resolved_refs);
         assert_eq!(stored.backend_refs[0].port, 53);
@@ -689,7 +689,7 @@ mod tests {
         let key = NamespacedName { namespace: "default".into(), name: "cross".into() };
         {
             // Scoped: a live DashMap guard would deadlock the re-reconcile below.
-            let stored = store.routes.udp_routes.get(&key).unwrap();
+            let stored = store.routes.udp.get(&key).unwrap();
             assert!(stored.parent_refs[0].accepted);
             assert!(!stored.parent_refs[0].resolved_refs);
             assert_eq!(stored.resolved_refs_reason.as_deref(), Some("RefNotPermitted"));
@@ -708,12 +708,12 @@ mod tests {
                 to: vec![crate::store::ReferenceGrantTo { group: String::new(), kind: "Service".into(), name: None }],
             },
         );
-        store.services.service_port_map.insert(
+        store.services.port_map.insert(
             crate::store::ServiceKey { namespace: "other".into(), name: "udp-echo".into(), port: 8080 },
             8080,
         );
         reconcile_l4_route_inner(&route, &store).unwrap();
-        let stored = store.routes.udp_routes.get(&key).unwrap();
+        let stored = store.routes.udp.get(&key).unwrap();
         assert!(stored.parent_refs[0].resolved_refs);
         assert!(stored.resolved_refs_reason.is_none());
         assert_eq!(stored.backend_refs.len(), 1);
@@ -755,7 +755,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tcp-route-1".to_string(),
         };
-        assert!(store.routes.tcp_routes.get(&key1).unwrap().parent_refs[0].accepted);
+        assert!(store.routes.tcp.get(&key1).unwrap().parent_refs[0].accepted);
 
         let route2 = make_tcp_route(
             "tcp-route-2",
@@ -777,7 +777,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tcp-route-2".to_string(),
         };
-        let stored2 = store.routes.tcp_routes.get(&key2).unwrap();
+        let stored2 = store.routes.tcp.get(&key2).unwrap();
         assert!(
             stored2.parent_refs[0].accepted,
             "both routes report Accepted=True; the listener-attachment conflict is resolved by the compiler (oldest wins)"
@@ -798,7 +798,7 @@ mod tests {
             make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
         );
 
-        store.services.service_port_map.insert(
+        store.services.port_map.insert(
             crate::store::ServiceKey { namespace: "default".into(), name: "pg-svc".into(), port: 5432 },
             5432,
         );
@@ -823,7 +823,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tcp-route".to_string(),
         };
-        let stored = store.routes.tcp_routes.get(&key).unwrap();
+        let stored = store.routes.tcp.get(&key).unwrap();
         assert_eq!(stored.backend_refs.len(), 1);
         assert_eq!(stored.backend_refs[0].name, "pg-svc");
         assert_eq!(stored.backend_refs[0].port, 5432);
@@ -846,7 +846,7 @@ mod tests {
         );
         reconcile_l4_route_inner(&route, &store).unwrap();
         let stored = store
-            .routes.tcp_routes
+            .routes.tcp
             .get(&NamespacedName { namespace: "default".into(), name: "tcp-route-invalid-backend-ref-nonexistent".into() })
             .unwrap();
         assert!(stored.parent_refs[0].accepted, "route is still Accepted");
@@ -891,7 +891,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tcp-route".to_string(),
         };
-        let stored = store.routes.tcp_routes.get(&key).unwrap();
+        let stored = store.routes.tcp.get(&key).unwrap();
         assert!(!stored.parent_refs[0].resolved_refs);
         assert_eq!(stored.resolved_refs_reason.as_deref(), Some("RefNotPermitted"));
         assert!(stored.backend_refs.is_empty());

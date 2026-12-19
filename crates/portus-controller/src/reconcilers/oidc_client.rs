@@ -217,7 +217,7 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
     let gone = store.idp.oidc_clients.remove(&key).is_some();
     if gone {
-        store.idp.idp_changed.notify_one();
+        store.idp.changed.notify_one();
     }
     gone
 }
@@ -226,7 +226,7 @@ fn store_client(store: &ConfigStore, key: NamespacedName, state: OidcClientState
     let changed = store.idp.oidc_clients.get(&key).is_none_or(|c| *c != state);
     if changed {
         store.idp.oidc_clients.insert(key, state);
-        store.idp.idp_changed.notify_one();
+        store.idp.changed.notify_one();
     }
 }
 
@@ -252,7 +252,7 @@ pub async fn reconcile_oidc_client(c: Arc<OIDCClient>, ctx: Arc<ReconcileContext
     let conditions: Vec<Condition> = match validate(&c.spec, &namespace, &name) {
         Err(why) => refuse("Invalid", &why),
         Ok(valid) => {
-            let idp = ctx.store.idp.identity_providers.get(&valid.identity_provider).map(|s| s.clone());
+            let idp = ctx.store.idp.providers.get(&valid.identity_provider).map(|s| s.clone());
             match idp {
                 None => {
                     forget(&ctx.store, &namespace, &name);
@@ -357,7 +357,7 @@ mod tests {
             }
         });
         let store = Arc::new(ConfigStore::new());
-        store.idp.identity_providers.insert(NamespacedName { namespace: "portus".into(), name: "corp".into() }, Default::default());
+        store.idp.providers.insert(NamespacedName { namespace: "portus".into(), name: "corp".into() }, Default::default());
         let ctx = Arc::new(ReconcileContext { store, client: kube::Client::new(svc, "default") });
         let mut sp = spec();
         sp.identity_provider_ref.name = "portus-idp".into();

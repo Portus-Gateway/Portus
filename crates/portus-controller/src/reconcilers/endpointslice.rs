@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn an_unchanged_slice_does_not_wake_the_compiler() {
         let store = make_store();
-        store.compiled.compiled_services.write().unwrap().insert(NamespacedName { namespace: "default".into(), name: "svc".into() });
+        store.compiled.services.write().unwrap().insert(NamespacedName { namespace: "default".into(), name: "svc".into() });
         store.take_dirty();
         let slice = make_endpoint_slice(
             "svc-abc",
@@ -590,7 +590,7 @@ mod tests {
         for (case, compiled, compiling, wakes) in cases {
             let store = make_store();
             if compiled {
-                store.compiled.compiled_services.write().unwrap().insert(svc.clone());
+                store.compiled.services.write().unwrap().insert(svc.clone());
             }
             store.compiled.compiling.store(compiling, std::sync::atomic::Ordering::SeqCst);
             store.take_dirty();

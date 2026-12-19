@@ -629,7 +629,7 @@ fn resolve_backend_refs(
         // This avoids false BackendNotFound for services that exist but have
         // no ready endpoints yet (e.g., headless services, services with
         // manually-managed EndpointSlices).
-        let svc_exists = store.services.service_port_map.iter().any(|entry| {
+        let svc_exists = store.services.port_map.iter().any(|entry| {
             let key = entry.key();
             key.namespace == ns && key.name == bref.name
         }) || store.services.endpoints.iter().any(|entry| {
@@ -682,7 +682,7 @@ pub async fn reconcile_http_route(
             namespace: namespace.to_string(),
             name: name.to_string(),
         };
-        super::remove_route(&ctx.store, &ctx.store.routes.http_routes, RouteKind::Http, &key);
+        super::remove_route(&ctx.store, &ctx.store.routes.http, RouteKind::Http, &key);
         return Ok(Action::await_change());
     }
 
@@ -762,7 +762,7 @@ pub async fn reconcile_http_route(
 
     if !super::any_parent_known(store, &parent_refs) {
         let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
-        if super::remove_route(store, &store.routes.http_routes, RouteKind::Http, &key) {
+        if super::remove_route(store, &store.routes.http, RouteKind::Http, &key) {
             log::info!("HTTPRoute {}/{}: no parent of ours any more; dropped", namespace, name);
         }
         return Ok(Action::await_change());
@@ -863,7 +863,7 @@ pub async fn reconcile_http_route(
         name: name.to_string(),
     };
 
-    super::store_route(store, &store.routes.http_routes, RouteKind::Http, key, route_state);
+    super::store_route(store, &store.routes.http, RouteKind::Http, key, route_state);
 
     // Write per-parentRef status conditions to Kubernetes, keeping other
     // controllers' entries.
@@ -1596,7 +1596,7 @@ mod tests {
             name: "my-route".to_string(),
         };
         let entry = store
-            .routes.http_routes
+            .routes.http
             .get(&route_key)
             .expect("route should be stored");
         assert_eq!(entry.generation, 3);
@@ -1694,7 +1694,7 @@ mod tests {
             name: "bad-route".to_string(),
         };
         let entry = store
-            .routes.http_routes
+            .routes.http
             .get(&route_key)
             .expect("route should be stored");
         assert!(entry.parent_refs[0].accepted);
@@ -2079,7 +2079,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "timeout-route".to_string(),
         };
-        let entry = store.routes.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         let rule = &entry.rules[0];
         assert_eq!(rule.request_timeout_ms, Some(10_000));
         assert_eq!(rule.backend_request_timeout_ms, Some(5_000));
@@ -2125,7 +2125,7 @@ mod tests {
         let ctx = Arc::new(ReconcileContext { store: store.clone(), client: dummy_client() });
         reconcile_http_route(route, ctx).await.unwrap();
 
-        let stored = store.routes.http_routes.get(&NamespacedName { namespace: "default".into(), name: "retries".into() }).unwrap();
+        let stored = store.routes.http.get(&NamespacedName { namespace: "default".into(), name: "retries".into() }).unwrap();
         assert_eq!(stored.rules[0].retry, Some(RouteRetryState { codes: vec![500], attempts: 3 }));
         assert_eq!(stored.rules[1].retry, Some(RouteRetryState { codes: vec![500, 502, 503, 504], attempts: 2 }));
         assert_eq!(stored.rules[2].retry, Some(RouteRetryState { codes: vec![503], attempts: 1 }), "attempts defaults to 1");
@@ -2199,7 +2199,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "regex-bad-route".to_string(),
         };
-        let entry = store.routes.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         assert!(
             !entry.parent_refs[0].resolved_refs,
             "invalid regex should set resolved_refs = false"
@@ -2303,7 +2303,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "invalid-backend-ref-unknown-kind".to_string(),
         };
-        let entry = store.routes.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         // Conformance: Route must be Accepted
         assert!(
             entry.parent_refs[0].accepted,
@@ -2357,7 +2357,7 @@ mod tests {
         // Service exists in service_port_map (Service reconciler ran) but has
         // no endpoints yet (EndpointSlice reconciler hasn't run or slices are
         // pending manual patching, as in the ServiceTypes conformance test).
-        store.services.service_port_map.insert(
+        store.services.port_map.insert(
             ServiceKey {
                 namespace: "gateway-conformance-infra".to_string(),
                 name: "manual-endpointslices".to_string(),
@@ -2473,7 +2473,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "invalid-nonexistent-backend-ref".to_string(),
         };
-        let entry = store.routes.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         assert!(entry.parent_refs[0].accepted, "route should be accepted");
         assert!(
             !entry.parent_refs[0].resolved_refs,
@@ -2566,7 +2566,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "invalid-cross-namespace-backend-ref".to_string(),
         };
-        let entry = store.routes.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         assert!(entry.parent_refs[0].accepted, "route should be accepted");
         assert!(
             !entry.parent_refs[0].resolved_refs,
@@ -2791,7 +2791,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "disallowed-kind".to_string(),
         };
-        let entry = store.routes.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         assert!(!entry.parent_refs[0].accepted, "should not be accepted");
         assert_eq!(
             entry.parent_refs[0].reject_reason.as_deref(),
@@ -2868,7 +2868,7 @@ mod tests {
             name: "observed-generation-bump".to_string(),
         };
         {
-            let entry = store.routes.http_routes.get(&route_key).expect("route stored");
+            let entry = store.routes.http.get(&route_key).expect("route stored");
             assert_eq!(entry.generation, 1);
         }
 
@@ -2916,7 +2916,7 @@ mod tests {
 
         let _ = reconcile_http_route(route_gen2, ctx).await;
 
-        let entry = store.routes.http_routes.get(&route_key).expect("route stored");
+        let entry = store.routes.http.get(&route_key).expect("route stored");
         assert_eq!(
             entry.generation, 2,
             "generation should be bumped to 2 after update"
@@ -3116,7 +3116,7 @@ mod tests {
             name: "reference-grant".to_string(),
         };
         {
-            let entry = store.routes.http_routes.get(&route_key).expect("route stored");
+            let entry = store.routes.http.get(&route_key).expect("route stored");
             assert!(entry.parent_refs[0].accepted, "should be accepted");
             assert!(
                 entry.parent_refs[0].resolved_refs,
@@ -3130,7 +3130,7 @@ mod tests {
         let _ = reconcile_http_route(make_route(), ctx).await;
 
         {
-            let entry = store.routes.http_routes.get(&route_key).expect("route stored");
+            let entry = store.routes.http.get(&route_key).expect("route stored");
             assert!(entry.parent_refs[0].accepted, "should still be accepted");
             assert!(
                 !entry.parent_refs[0].resolved_refs,
@@ -3352,7 +3352,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "invalid-reference-grant".to_string(),
         };
-        let entry = store.routes.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
 
         // Route should be Accepted (parent binding is valid)
         assert!(entry.parent_refs[0].accepted, "route should be accepted");

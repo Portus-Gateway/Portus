@@ -562,7 +562,7 @@ pub fn gateway_refs(gw: &crate::gateway_types::Gateway) -> (Vec<NamespacedName>,
 pub fn owned_gateway_refs(store: &ConfigStore, gateways: &[Arc<crate::gateway_types::Gateway>]) -> (HashSet<NamespacedName>, HashSet<NamespacedName>) {
     let mut secrets = HashSet::new();
     let mut config_maps = HashSet::new();
-    for gw in gateways.iter().filter(|gw| store.gw.gateway_classes.contains_key(gw.spec.gateway_class_name.as_str())) {
+    for gw in gateways.iter().filter(|gw| store.gw.classes.contains_key(gw.spec.gateway_class_name.as_str())) {
         let (s, c) = gateway_refs(gw);
         secrets.extend(s);
         config_maps.extend(c);
@@ -639,7 +639,7 @@ mod tests {
     }
 
     fn reference(store: &ConfigStore, name: &str) {
-        store.policies.basic_auth_policies.insert(
+        store.policies.basic_auth.insert(
             key("ns", "policy"),
             BasicAuthPolicyState {
                 target: PolicyTargetKey::of("HTTPRoute", "ns", "route"),
@@ -839,7 +839,7 @@ mod tests {
 
         cluster.down.store(true, Ordering::SeqCst);
         event(&store, watcher::Event::Apply(meta::<Secret>("s")), &cluster).await;
-        store.policies.basic_auth_policies.clear();
+        store.policies.basic_auth.clear();
         store.referenced.secrets.clear();
         tokio::time::advance(RETRY_CAP).await;
         let gets = cluster.gets.load(Ordering::SeqCst);
@@ -975,14 +975,14 @@ mod tests {
             creation_timestamp: None,
             accepted: true,
         };
-        store.policies.backend_tls_policies.insert(key("ns", "uses-ca"), policy("ca"));
-        store.policies.backend_tls_policies.insert(key("ns", "other"), policy("other-ca"));
+        store.policies.backend_tls.insert(key("ns", "uses-ca"), policy("ca"));
+        store.policies.backend_tls.insert(key("ns", "other"), policy("other-ca"));
         store.take_dirty();
         let (names, _writer) = reflector::store::<PartialObjectMeta<ConfigMap>>();
         let watched = Watched::<ConfigMap> { names, refs: Arc::new(|_| HashSet::new()) };
         assert_eq!(watched.prune_unreferenced(&store), 1);
-        assert_eq!(store.policies.backend_tls_policies.get(&key("ns", "uses-ca")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some(""));
-        assert_eq!(store.policies.backend_tls_policies.get(&key("ns", "other")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some("PEM"));
+        assert_eq!(store.policies.backend_tls.get(&key("ns", "uses-ca")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some(""));
+        assert_eq!(store.policies.backend_tls.get(&key("ns", "other")).map(|p| p.ca_cert_pem.clone()).as_deref(), Some("PEM"));
         assert!(store.take_dirty(), "a compile follows");
     }
 
@@ -1109,7 +1109,7 @@ mod tests {
     #[test]
     fn only_gateways_of_owned_classes_reference() {
         let store = ConfigStore::new();
-        store.gw.gateway_classes.insert("portus".into(), crate::store::GatewayClassState { accepted: true, generation: 1, parameters: None });
+        store.gw.classes.insert("portus".into(), crate::store::GatewayClassState { accepted: true, generation: 1, parameters: None });
         let gateways = [Arc::new(gateway("portus")), Arc::new(gateway("other"))];
         let (secrets, config_maps) = owned_gateway_refs(&store, &gateways[1..]);
         assert!(secrets.is_empty() && config_maps.is_empty(), "other class");
@@ -1131,9 +1131,9 @@ mod tests {
         }))
         .expect("policy");
         let policies = [Arc::new(policy)];
-        store.services.service_port_map.insert(ServiceKey { namespace: "apps".into(), name: "api".into(), port: 443 }, 8443);
+        store.services.port_map.insert(ServiceKey { namespace: "apps".into(), name: "api".into(), port: 443 }, 8443);
         assert!(backend_tls_ca_refs(&store, &policies).is_empty(), "no route sends to the Service");
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key("apps", "web"),
             HTTPRouteState {
                 namespace: "apps".into(),

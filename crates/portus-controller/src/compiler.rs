@@ -191,7 +191,7 @@ fn client_validation_for_listener(
     port: u16,
 ) -> Option<ClientValidation> {
     let key = NamespacedName { namespace: gw_ns.to_string(), name: gw_name.to_string() };
-    let tls = store.gw.gateway_tls.get(&key)?;
+    let tls = store.gw.tls.get(&key)?;
     let refs = match tls.frontend_validation_for_port(port)? {
         crate::store::ClientValidationOutcome::Valid(v) => v,
         crate::store::ClientValidationOutcome::Invalid { .. } => return None,
@@ -217,7 +217,7 @@ fn client_validation_for_listener(
 /// per Gateway whose referenced Secret is present with `tls.crt`/`tls.key`.
 fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
     let mut out: Vec<GatewayBackendTls> = store
-        .gw.gateway_tls
+        .gw.tls
         .iter()
         .filter_map(|entry| {
             let secret_key = entry.value().backend_client_cert_ref.as_ref()?;
@@ -275,24 +275,24 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         .iter()
         .cloned()
         .collect();
-    let mut http_routes: Vec<(NamespacedName, HTTPRouteState)> = store.routes.http_routes.iter()
+    let mut http_routes: Vec<(NamespacedName, HTTPRouteState)> = store.routes.http.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
     // AIRoutes are HTTPRoutes whose matches include body fields and whose
     // backends are provider hosts; they go through the same compile loop.
     http_routes.extend(ai_routes_as_http_routes(store));
     http_routes.sort_by(|(ka, a), (kb, b)| route_precedence((&a.creation_timestamp, ka), (&b.creation_timestamp, kb)));
-    let mut grpc_routes: Vec<(NamespacedName, GRPCRouteState)> = store.routes.grpc_routes.iter()
+    let mut grpc_routes: Vec<(NamespacedName, GRPCRouteState)> = store.routes.grpc.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
     grpc_routes.sort_by(|(ka, a), (kb, b)| route_precedence((&a.creation_timestamp, ka), (&b.creation_timestamp, kb)));
-    let tls_routes: Vec<(NamespacedName, TLSRouteState)> = store.routes.tls_routes.iter()
+    let tls_routes: Vec<(NamespacedName, TLSRouteState)> = store.routes.tls.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let tcp_routes: Vec<(NamespacedName, L4RouteState)> = store.routes.tcp_routes.iter()
+    let tcp_routes: Vec<(NamespacedName, L4RouteState)> = store.routes.tcp.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let udp_routes: Vec<(NamespacedName, L4RouteState)> = store.routes.udp_routes.iter()
+    let udp_routes: Vec<(NamespacedName, L4RouteState)> = store.routes.udp.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
 
@@ -804,7 +804,7 @@ fn apply_app_protocols(store: &ConfigStore, routes: &mut [RouteConfig]) {
                 name: name.clone(),
                 port: u16::try_from(route.port).unwrap_or(0),
             };
-            if let Some(app_proto) = store.services.service_app_protocols.get(&key) {
+            if let Some(app_proto) = store.services.app_protocols.get(&key) {
                 match app_proto.as_str() {
                     "kubernetes.io/h2c" => route.protocol = "H2C".to_string(),
                     "kubernetes.io/ws" => route.protocol = "WS".to_string(),
@@ -832,7 +832,7 @@ fn apply_app_protocols(store: &ConfigStore, routes: &mut [RouteConfig]) {
 /// trusted to act on behalf of others, and its AIUsagePolicy budget.
 fn apply_ai_route_auth(store: &ConfigStore, routes: &mut [RouteConfig], route_sources: &[RouteSource]) {
     let api_keys: std::collections::HashSet<(String, String)> = store
-        .ai.ai_routes
+        .ai.routes
         .iter()
         .filter(|e| e.value().api_keys)
         .map(|e| (e.key().namespace.clone(), e.key().name.clone()))
@@ -840,7 +840,7 @@ fn apply_ai_route_auth(store: &ConfigStore, routes: &mut [RouteConfig], route_so
     // AIUsagePolicy budgets: one accepted policy per AIRoute, attached to
     // every RouteConfig synthesized from it.
     let budgets: HashMap<(String, String), portus_types::AiBudget> = store
-        .ai.ai_usage_policies
+        .ai.usage_policies
         .iter()
         .filter(|e| e.value().accepted && e.value().target.kind == "AIRoute")
         .map(|e| {
@@ -861,7 +861,7 @@ fn apply_ai_route_auth(store: &ConfigStore, routes: &mut [RouteConfig], route_so
         })
         .collect();
     let on_behalf_ofs: HashMap<(String, String), portus_types::AiOnBehalfOf> = store
-        .ai.ai_routes
+        .ai.routes
         .iter()
         .filter_map(|e| {
             let o = e.value().on_behalf_of.as_ref()?;
@@ -893,19 +893,19 @@ fn apply_ai_route_auth(store: &ConfigStore, routes: &mut [RouteConfig], route_so
 /// resolves to.
 fn ai_route_jwts(store: &ConfigStore) -> HashMap<(String, String), portus_types::AiJwt> {
     store
-        .ai.ai_routes
+        .ai.routes
         .iter()
         .filter_map(|e| {
             let j = e.value().jwt.as_ref()?;
             // An IdentityProvider that is gone names no issuer: every token is refused.
             let issuer = match &j.identity_provider {
-                Some(idp) => store.idp.identity_providers.get(idp).map(|s| s.issuer.clone()).unwrap_or_default(),
+                Some(idp) => store.idp.providers.get(idp).map(|s| s.issuer.clone()).unwrap_or_default(),
                 None => j.issuer.clone(),
             };
             let key_set = match &j.identity_provider {
                 _ if issuer.is_empty() => String::new(),
                 // Named by reference: that IdentityProvider's keys, wherever the route lives.
-                Some(idp) if store.idp.idp_issuers.get(&issuer).is_some_and(|k| *k == *idp) => crate::reconcilers::jwt_auth_policy::idp_key_set(&issuer),
+                Some(idp) if store.idp.issuers.get(&issuer).is_some_and(|k| *k == *idp) => crate::reconcilers::jwt_auth_policy::idp_key_set(&issuer),
                 _ => crate::reconcilers::jwt_auth_policy::key_set(store, &e.key().namespace, (&issuer, None)),
             };
             Some((
@@ -936,7 +936,7 @@ fn apply_ai_providers(store: &ConfigStore, routes: &mut [RouteConfig]) {
         let Some((ns, name)) = rest.split_once('/') else {
             continue;
         };
-        if let Some(provider) = store.ai.ai_providers.get(&NamespacedName { namespace: ns.to_string(), name: name.to_string() }) {
+        if let Some(provider) = store.ai.providers.get(&NamespacedName { namespace: ns.to_string(), name: name.to_string() }) {
             route.ai_dialect = match provider.r#type.as_str() {
                 "anthropic" => "anthropic".to_string(),
                 "mcp" | "mcp-federation" => "mcp".to_string(),
@@ -1076,7 +1076,7 @@ fn compile_backend(store: &ConfigStore, key: &ServiceKey) -> BackendGroup {
         .unwrap_or_default();
 
     // Look up HealthCheckPolicy targeting this Service
-    let health_check = store.policies.health_check_policies.iter().find_map(|entry| {
+    let health_check = store.policies.health_check.iter().find_map(|entry| {
         let policy = entry.value();
         if policy.accepted
             && policy.target.kind == "Service"
@@ -1113,13 +1113,13 @@ fn compile_backend(store: &ConfigStore, key: &ServiceKey) -> BackendGroup {
 /// oldest policy wins (GEP-713).
 fn backend_tls(store: &ConfigStore, key: &ServiceKey) -> (Option<BackendTlsConfig>, bool) {
     let port_name = store
-        .services.service_port_names
+        .services.port_names
         .get(key)
         .map(|v| v.value().clone());
     let mut section_match: Option<&crate::store::BackendTLSPolicyState> = None;
     let mut service_wide: Option<&crate::store::BackendTLSPolicyState> = None;
     // We need to hold refs across iteration, so snapshot first
-    let btls_snapshot: Vec<_> = store.policies.backend_tls_policies.iter()
+    let btls_snapshot: Vec<_> = store.policies.backend_tls.iter()
         .map(|e| e.value().clone())
         .collect();
     // A policy for this port that was rejected because its CA does not
@@ -1206,7 +1206,7 @@ fn denied_agents(store: &ConfigStore, issuer: &str) -> Vec<String> {
     let mut denied: Vec<String> = store
         .idp.agents
         .iter()
-        .filter(|a| !a.enabled && store.idp.identity_providers.get(&a.identity_provider).is_some_and(|i| i.issuer == issuer))
+        .filter(|a| !a.enabled && store.idp.providers.get(&a.identity_provider).is_some_and(|i| i.issuer == issuer))
         .map(|a| a.agent.id.clone())
         .collect();
     denied.sort();
@@ -1220,7 +1220,7 @@ fn revoked_agents(store: &ConfigStore, issuer: &str) -> Vec<portus_types::Subjec
     let mut revoked: Vec<portus_types::SubjectCutoff> = store
         .idp.agents
         .iter()
-        .filter(|a| a.enabled && store.idp.identity_providers.get(&a.identity_provider).is_some_and(|i| i.issuer == issuer))
+        .filter(|a| a.enabled && store.idp.providers.get(&a.identity_provider).is_some_and(|i| i.issuer == issuer))
         .filter_map(|a| a.agent.tokens_revoked_before().map(|issued_before| portus_types::SubjectCutoff { subject: a.agent.id.clone(), issued_before }))
         .collect();
     revoked.sort_by(|a, b| a.subject.cmp(&b.subject));
@@ -1523,10 +1523,10 @@ pub struct AuthPolicyKeys {
 
 /// Whether every listed auth policy has a ConfigStore entry.
 pub fn auth_policies_stored(store: &ConfigStore, listed: &AuthPolicyKeys) -> bool {
-    listed.basic.iter().all(|k| store.policies.basic_auth_policies.contains_key(k))
-        && listed.api_key.iter().all(|k| store.policies.api_key_auth_policies.contains_key(k))
-        && listed.jwt.iter().all(|k| store.policies.jwt_auth_policies.contains_key(k))
-        && listed.ext.iter().all(|k| store.policies.ext_auth_policies.contains_key(k))
+    listed.basic.iter().all(|k| store.policies.basic_auth.contains_key(k))
+        && listed.api_key.iter().all(|k| store.policies.api_key_auth.contains_key(k))
+        && listed.jwt.iter().all(|k| store.policies.jwt_auth.contains_key(k))
+        && listed.ext.iter().all(|k| store.policies.ext_auth.contains_key(k))
 }
 
 /// Find the first policy (by index) that matches a route source.
@@ -1614,41 +1614,41 @@ fn apply_policies(
     let mut winners: Vec<_> = store.traffic_policy_winners().into_iter().collect();
     winners.sort();
     for (target, key) in winners {
-        let Some(policy) = store.policies.traffic_policies.get(&key) else { continue };
+        let Some(policy) = store.policies.traffic.get(&key) else { continue };
         rate_limits.extend(policy.rate_limit.clone().map(|member| Targeted { target: target.clone(), member }));
         retries.extend(policy.retry.clone().map(|member| Targeted { target: target.clone(), member }));
         cors_policies.extend(policy.cors.clone().map(|member| Targeted { target: target.clone(), member }));
         timeouts.extend(policy.timeouts.clone().map(|member| Targeted { target: target.clone(), member }));
     }
-    let circuit_breakers: Vec<_> = store.policies.circuit_breaker_policies.iter()
+    let circuit_breakers: Vec<_> = store.policies.circuit_breaker.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
-    let connections: Vec<_> = store.policies.connection_policies.iter()
+    let connections: Vec<_> = store.policies.connection.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
-    let basic_auths: Vec<_> = store.policies.basic_auth_policies.iter()
+    let basic_auths: Vec<_> = store.policies.basic_auth.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
-    let api_key_auths: Vec<_> = store.policies.api_key_auth_policies.iter()
+    let api_key_auths: Vec<_> = store.policies.api_key_auth.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
-    let jwt_auths: Vec<_> = store.policies.jwt_auth_policies.iter()
+    let jwt_auths: Vec<_> = store.policies.jwt_auth.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
-    let ext_auths: Vec<_> = store.policies.ext_auth_policies.iter()
+    let ext_auths: Vec<_> = store.policies.ext_auth.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
-    let ip_allowlists: Vec<_> = store.policies.ip_allowlist_policies.iter()
+    let ip_allowlists: Vec<_> = store.policies.ip_allowlist.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
-    let body_size_limits: Vec<_> = store.policies.request_body_size_limit_policies.iter()
+    let body_size_limits: Vec<_> = store.policies.request_body_size_limit.iter()
         .filter(|e| e.value().accepted)
         .map(|e| e.value().clone())
         .collect();
@@ -1844,7 +1844,7 @@ fn provider_request_headers(store: &ConfigStore, provider: &crate::store::AIProv
         }
         // No token: the route answers 503 (`provider_unavailable`), so no header.
         crate::store::AICredentialSource::OAuth2(_) => {
-            if let Some(token) = store.ai.ai_provider_tokens.get(&provider_key(provider)) {
+            if let Some(token) = store.ai.provider_tokens.get(&provider_key(provider)) {
                 set.push((cred.header.clone(), format!("{}{}", cred.prefix, token.value)));
             }
         }
@@ -1861,11 +1861,11 @@ fn provider_key(provider: &crate::store::AIProviderState) -> NamespacedName {
 /// Both empty for any other provider.
 fn provider_minted_credential(store: &ConfigStore, provider: &crate::store::AIProviderState) -> (String, String) {
     match provider.credential.as_ref().map(|c| &c.source) {
-        Some(crate::store::AICredentialSource::OAuth2(_)) => match store.ai.ai_provider_tokens.get(&provider_key(provider)) {
+        Some(crate::store::AICredentialSource::OAuth2(_)) => match store.ai.provider_tokens.get(&provider_key(provider)) {
             Some(token) => (String::new(), token.client_id.clone()),
             None => {
                 let why = store
-                    .ai.ai_credential_status
+                    .ai.credential_status
                     .get(&provider_key(provider))
                     .and_then(|s| s.last_error.clone())
                     .unwrap_or_else(|| "not minted yet".to_string());
@@ -1882,7 +1882,7 @@ fn provider_minted_credential(store: &ConfigStore, provider: &crate::store::AIPr
 /// reports them); the member Services join `backend_keys` so they get pools.
 fn compile_mcp_federations(store: &ConfigStore, backend_keys: &mut std::collections::HashSet<ServiceKey>) -> Vec<portus_types::McpFederation> {
     let mut out: Vec<portus_types::McpFederation> = store
-        .ai.ai_providers
+        .ai.providers
         .iter()
         .filter(|e| e.value().r#type == "mcp-federation")
         .map(|e| {
@@ -1891,7 +1891,7 @@ fn compile_mcp_federations(store: &ConfigStore, backend_keys: &mut std::collecti
                 .members
                 .iter()
                 .filter_map(|m| {
-                    let p = store.ai.ai_providers.get(&NamespacedName { namespace: fed.namespace.clone(), name: m.provider.clone() })?;
+                    let p = store.ai.providers.get(&NamespacedName { namespace: fed.namespace.clone(), name: m.provider.clone() })?;
                     backend_keys.insert(ServiceKey { namespace: p.namespace.clone(), name: p.service_name(), port: p.port });
                     Some(portus_types::McpMember {
                         name: m.name.clone(),
@@ -1915,7 +1915,7 @@ fn compile_mcp_federations(store: &ConfigStore, backend_keys: &mut std::collecti
 
 fn ai_routes_as_http_routes(store: &ConfigStore) -> Vec<(NamespacedName, HTTPRouteState)> {
     let ai_routes: Vec<(NamespacedName, crate::store::AIRouteState)> =
-        store.ai.ai_routes.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
+        store.ai.routes.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
     ai_routes
         .into_iter()
         .map(|(key, ar)| {
@@ -1925,7 +1925,7 @@ fn ai_routes_as_http_routes(store: &ConfigStore) -> Vec<(NamespacedName, HTTPRou
                 .map(|rule| {
                     // A federation has no host of its own: the gateway sets
                     // each member's headers when it fans out.
-                    let set: Vec<(String, String)> = match store.ai.ai_providers.get(&rule.provider) {
+                    let set: Vec<(String, String)> = match store.ai.providers.get(&rule.provider) {
                         Some(provider) if provider.r#type != "mcp-federation" => provider_request_headers(store, &provider),
                         _ => Vec::new(),
                     };
@@ -1933,7 +1933,7 @@ fn ai_routes_as_http_routes(store: &ConfigStore) -> Vec<(NamespacedName, HTTPRou
                     // provider that appeared after the route reconciled still
                     // gets traffic; the reconcile-time refs only drive status.
                     let backend_refs = store
-                        .ai.ai_providers
+                        .ai.providers
                         .get(&rule.provider)
                         .map(|p| {
                             vec![crate::store::BackendRefState {
@@ -2240,7 +2240,7 @@ async fn run_compilation_loop(
 
         let compiled = portus_types::panic::catch(|| compile(&store));
         if let Ok(config) = &compiled {
-            *store.compiled.compiled_services.write().unwrap_or_else(std::sync::PoisonError::into_inner) = compiled_services(config);
+            *store.compiled.services.write().unwrap_or_else(std::sync::PoisonError::into_inner) = compiled_services(config);
         }
         store.compiled.compiling.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut config = match compiled {
@@ -2274,8 +2274,8 @@ async fn run_compilation_loop(
             // Published BEFORE any slice is sent so that when a data plane
             // applies it and reports back, is_programmed() already compares
             // against it.
-            store.compiled.compiled_version.store(version, Ordering::Release);
-            store.compiled.compiled_fingerprint.store(fp, Ordering::Release);
+            store.compiled.version.store(version, Ordering::Release);
+            store.compiled.fingerprint.store(fp, Ordering::Release);
         }
         config.version = version;
         config.fingerprint = fp;
@@ -2294,7 +2294,7 @@ async fn run_compilation_loop(
         {
             let live: std::collections::HashSet<NamespacedName> = store.gw.gateways.iter().map(|e| e.key().clone()).collect();
             let departed: Vec<NamespacedName> = store
-                .compiled.compiled_gateway_fingerprints
+                .compiled.gateway_fingerprints
                 .iter()
                 .map(|e| e.key().clone())
                 .filter(|k| !live.contains(k))
@@ -2362,7 +2362,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "my-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2422,9 +2422,9 @@ mod tests {
             generation: 1,
         };
         store.services.endpoints.insert(provider.service_key(), vec![BackendEndpoint { address: "10.0.0.9".into(), port: 443 }]);
-        store.ai.ai_providers.insert(NamespacedName { namespace: "default".into(), name: "mcp".into() }, provider);
+        store.ai.providers.insert(NamespacedName { namespace: "default".into(), name: "mcp".into() }, provider);
         let idp = NamespacedName { namespace: "portus".into(), name: "login".into() };
-        store.ai.ai_routes.insert(
+        store.ai.routes.insert(
             NamespacedName { namespace: "default".into(), name: "tools".into() },
             AIRouteState {
                 namespace: "default".into(),
@@ -2442,8 +2442,8 @@ mod tests {
         assert_eq!(issuer(&config).as_deref(), Some(""), "an IdentityProvider that does not exist names no issuer, so every token is refused");
         assert!(config.issuer_keys.is_empty());
 
-        store.idp.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
-        store.idp.idp_issuers.insert("https://login.example.com".into(), idp);
+        store.idp.providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
+        store.idp.issuers.insert("https://login.example.com".into(), idp);
         keys_in(&store, &crate::reconcilers::jwt_auth_policy::idp_key_set("https://login.example.com"), "https://login.example.com", Some(r#"{"keys":[]}"#));
         let config = compile_config(&store);
         assert_eq!(issuer(&config).as_deref(), Some("https://login.example.com"));
@@ -2457,7 +2457,7 @@ mod tests {
         use crate::store::{AgentState, IdentityProviderState};
         let store = empty_store();
         let idp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
-        store.idp.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
+        store.idp.providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
         let agent = |name: &str, enabled: bool| AgentState {
             identity_provider: idp.clone(),
             agent: portus_types::idp::Agent { id: format!("agent:apps/{name}"), ..Default::default() },
@@ -2466,7 +2466,7 @@ mod tests {
         store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: "on".into() }, agent("on", true));
         store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: "off".into() }, agent("off", false));
         let other = NamespacedName { namespace: "portus".into(), name: "other".into() };
-        store.idp.identity_providers.insert(other.clone(), IdentityProviderState { issuer: "https://other.example.com".into(), ..Default::default() });
+        store.idp.providers.insert(other.clone(), IdentityProviderState { issuer: "https://other.example.com".into(), ..Default::default() });
         store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: "x".into() }, AgentState { identity_provider: other, ..agent("x", false) });
         assert_eq!(denied_agents(&store, "https://login.example.com"), vec!["agent:apps/off".to_string()]);
         assert!(denied_agents(&store, "https://elsewhere.example.com").is_empty());
@@ -2477,7 +2477,7 @@ mod tests {
         use crate::store::{AgentState, IdentityProviderState};
         let store = empty_store();
         let idp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
-        store.idp.identity_providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
+        store.idp.providers.insert(idp.clone(), IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
         let agent = |name: &str, enabled: bool, cutoffs: &[(&str, u64)]| AgentState {
             identity_provider: idp.clone(),
             agent: portus_types::idp::Agent {
@@ -2502,12 +2502,12 @@ mod tests {
         setup_default_gateway(&store);
         let provider = AIProviderState { namespace: "default".into(), name: "tools".into(), r#type: "mcp".into(), tls: false, host: "tools.default".into(), port: 8080, credential: None, session_affinity: false, members: Vec::new(), generation: 1 };
         store.services.endpoints.insert(provider.service_key(), vec![BackendEndpoint { address: "10.0.0.7".into(), port: 8080 }]);
-        store.ai.ai_providers.insert(NamespacedName { namespace: "default".into(), name: "tools".into() }, provider);
+        store.ai.providers.insert(NamespacedName { namespace: "default".into(), name: "tools".into() }, provider);
         let compiled = |auth: &str| {
             let yaml = format!("metadata: {{name: tools, namespace: default, generation: 1}}\nspec:\n  parentRefs: [{{name: test-gw}}]\n  hostnames: [mcp.example.com]\n  auth: {auth}\n  rules: [{{providerRefs: [{{name: tools}}]}}]\n");
             let route: crate::ai_types::AIRoute = serde_saphyr::from_str(&yaml).expect("parses as an AIRoute");
             let (state, _) = crate::reconcilers::ai_route::reconcile_inner(&route, &store).unwrap();
-            store.ai.ai_routes.insert(NamespacedName { namespace: "default".into(), name: "tools".into() }, state);
+            store.ai.routes.insert(NamespacedName { namespace: "default".into(), name: "tools".into() }, state);
             let config = compile_config(&store);
             let r = config.routes.iter().find(|r| r.host == "mcp.example.com").expect("compiled").clone();
             (r.ai_api_keys, r.ai_jwt.map(|j| (j.tools_claim, j.tools_any)))
@@ -2559,8 +2559,8 @@ mod tests {
             provider.service_key(),
             vec![BackendEndpoint { address: "160.79.104.10".into(), port: 443 }],
         );
-        store.ai.ai_providers.insert(NamespacedName { namespace: "default".into(), name: "anthropic".into() }, provider.clone());
-        store.ai.ai_routes.insert(
+        store.ai.providers.insert(NamespacedName { namespace: "default".into(), name: "anthropic".into() }, provider.clone());
+        store.ai.routes.insert(
             NamespacedName { namespace: "default".into(), name: "claude".into() },
             AIRouteState {
                 namespace: "default".into(),
@@ -2586,7 +2586,7 @@ mod tests {
             },
         );
 
-        store.ai.ai_usage_policies.insert(
+        store.ai.usage_policies.insert(
             NamespacedName { namespace: "default".into(), name: "cap".into() },
             crate::store::AIUsagePolicyState {
                 target: crate::store::PolicyTargetKey { group: "portus-gateway.dev".into(), kind: "AIRoute".into(), namespace: "default".into(), name: "claude".into(), section_name: None },
@@ -2619,9 +2619,9 @@ mod tests {
         for (name, host) in [("github", "github-mcp.tools"), ("wiki", "wiki.tools")] {
             let p = member(name, host);
             store.services.endpoints.insert(p.service_key(), vec![BackendEndpoint { address: "10.0.0.7".into(), port: 3001 }]);
-            store.ai.ai_providers.insert(NamespacedName { namespace: "default".into(), name: name.into() }, p);
+            store.ai.providers.insert(NamespacedName { namespace: "default".into(), name: name.into() }, p);
         }
-        store.ai.ai_providers.insert(
+        store.ai.providers.insert(
             NamespacedName { namespace: "default".into(), name: "fed".into() },
             AIProviderState {
                 r#type: "mcp-federation".into(),
@@ -2635,7 +2635,7 @@ mod tests {
                 ..member("fed", "")
             },
         );
-        store.ai.ai_routes.insert(
+        store.ai.routes.insert(
             NamespacedName { namespace: "default".into(), name: "tools".into() },
             AIRouteState {
                 namespace: "default".into(),
@@ -2656,7 +2656,7 @@ mod tests {
 
         // Ordinary policies target the AIRoute by its own kind and name.
         use crate::store::{PolicyTargetKey, TrafficPolicyState, TrafficRateLimitState, TrafficTimeoutsState};
-        store.policies.traffic_policies.insert(
+        store.policies.traffic.insert(
             NamespacedName { namespace: "default".into(), name: "slow-llm".into() },
             TrafficPolicyState {
                 timeouts: Some(TrafficTimeoutsState { request_ms: 600_000, ..Default::default() }),
@@ -2665,7 +2665,7 @@ mod tests {
             },
         );
         // An HTTPRoute policy with the same name must not leak onto the AIRoute.
-        store.policies.traffic_policies.insert(
+        store.policies.traffic.insert(
             NamespacedName { namespace: "default".into(), name: "other".into() },
             TrafficPolicyState {
                 rate_limit: Some(TrafficRateLimitState { requests_per_second: 99, per_client: false }),
@@ -2763,8 +2763,8 @@ mod tests {
         };
         store.services.endpoints.insert(tools.service_key(), vec![BackendEndpoint { address: "10.0.0.9".into(), port: 443 }]);
         let key = NamespacedName { namespace: "default".into(), name: "tools".into() };
-        store.ai.ai_providers.insert(key.clone(), tools.clone());
-        store.ai.ai_providers.insert(
+        store.ai.providers.insert(key.clone(), tools.clone());
+        store.ai.providers.insert(
             NamespacedName { namespace: "default".into(), name: "fed".into() },
             AIProviderState {
                 name: "fed".into(),
@@ -2777,7 +2777,7 @@ mod tests {
             },
         );
         for (name, host, provider) in [("direct", "tools.mcp.example.com", "tools"), ("tools", "tools.example.com", "fed")] {
-            store.ai.ai_routes.insert(
+            store.ai.routes.insert(
                 NamespacedName { namespace: "default".into(), name: name.into() },
                 AIRouteState {
                     namespace: "default".into(),
@@ -2798,7 +2798,7 @@ mod tests {
         }
 
         // No token yet: no credential header, and the route and member say why.
-        store.ai.ai_credential_status.insert(key.clone(), crate::ai_types::AICredentialStatus { last_error: Some("invalid_client (HTTP 401)".into()), ..Default::default() });
+        store.ai.credential_status.insert(key.clone(), crate::ai_types::AICredentialStatus { last_error: Some("invalid_client (HTTP 401)".into()), ..Default::default() });
         let config = compile_config(&store);
         let route = config.routes.iter().find(|r| r.host == "tools.mcp.example.com").expect("direct route");
         let set = &route.request_headers.as_ref().unwrap().set;
@@ -2812,7 +2812,7 @@ mod tests {
         assert_eq!(fed_route.ai_upstream_unavailable, "", "the federation itself stays up; its member fails");
 
         // Minted: the header carries the token, the route names the client.
-        store.ai.ai_provider_tokens.insert(key.clone(), MintedToken { value: "eyJ.tok.sig".into(), client_id: "svc-tools".into(), expires_at: u64::MAX });
+        store.ai.provider_tokens.insert(key.clone(), MintedToken { value: "eyJ.tok.sig".into(), client_id: "svc-tools".into(), expires_at: u64::MAX });
         let config = compile_config(&store);
         let route = config.routes.iter().find(|r| r.host == "tools.mcp.example.com").unwrap();
         assert_eq!(route.request_headers.as_ref().unwrap().set.get("authorization").map(String::as_str), Some("Bearer eyJ.tok.sig"));
@@ -2821,7 +2821,7 @@ mod tests {
         assert_eq!((member.headers.get("authorization").map(String::as_str), member.unavailable.as_str()), (Some("Bearer eyJ.tok.sig"), ""));
 
         // A new token is a new config.
-        store.ai.ai_provider_tokens.insert(key, MintedToken { value: "eyJ.tok2.sig".into(), client_id: "svc-tools".into(), expires_at: u64::MAX });
+        store.ai.provider_tokens.insert(key, MintedToken { value: "eyJ.tok2.sig".into(), client_id: "svc-tools".into(), expires_at: u64::MAX });
         let again = compile_config(&store);
         assert_ne!(config_fingerprint(&config), config_fingerprint(&again), "a refreshed token changes the fingerprint, so it is pushed");
     }
@@ -2833,7 +2833,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "header-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2879,7 +2879,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "redirect-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2933,7 +2933,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "rewrite-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2983,7 +2983,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "header-mod-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3034,7 +3034,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-route".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -3144,7 +3144,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "ep-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3211,7 +3211,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "mirror-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3267,7 +3267,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "multi-mirror-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3325,7 +3325,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "pct-mirror-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3377,7 +3377,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "weighted-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3437,7 +3437,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "timeout-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3483,7 +3483,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "regex-header-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3557,7 +3557,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tls-route".to_string(),
         };
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             key,
             TLSRouteState {
                 namespace: "default".to_string(),
@@ -3605,7 +3605,7 @@ mod tests {
     fn test_compile_backend_tls_policy_on_a_tls_route_backend() {
         let store = empty_store();
         setup_tls_gateway(&store, "default", "my-gw", "tls-listener", None);
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: "default".to_string(), name: "tls-route".to_string() },
             TLSRouteState {
                 namespace: "default".to_string(),
@@ -3631,7 +3631,7 @@ mod tests {
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
-        store.services.service_port_names.insert(
+        store.services.port_names.insert(
             ServiceKey { namespace: "default".to_string(), name: "btls-backend".to_string(), port: 8443 },
             "btls".to_string(),
         );
@@ -3651,14 +3651,14 @@ mod tests {
             creation_timestamp: None,
             accepted: true,
         };
-        store.policies.backend_tls_policies.insert(NamespacedName { namespace: "default".to_string(), name: "btls".to_string() }, policy("btls"));
+        store.policies.backend_tls.insert(NamespacedName { namespace: "default".to_string(), name: "btls".to_string() }, policy("btls"));
 
         let config = compile_config(&store);
         let group = config.backends.iter().find(|b| b.service_name == "default/btls-backend" && b.port == 8443).expect("backend group");
         assert_eq!(group.backend_tls.as_ref().map(|t| t.hostname.as_str()), Some("abc.example.com"));
 
         // A policy for another port name does not apply.
-        store.policies.backend_tls_policies.insert(NamespacedName { namespace: "default".to_string(), name: "btls".to_string() }, policy("other"));
+        store.policies.backend_tls.insert(NamespacedName { namespace: "default".to_string(), name: "btls".to_string() }, policy("other"));
         let config = compile_config(&store);
         let group = config.backends.iter().find(|b| b.service_name == "default/btls-backend").expect("backend group");
         assert!(group.backend_tls.is_none());
@@ -3666,7 +3666,7 @@ mod tests {
 
     fn route_to_svc(store: &ConfigStore) {
         let parent = setup_default_gateway(store);
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".into(), name: "r".into() },
             make_http_route("default", vec!["a.example.com"], vec![parent], "/", "svc"),
         );
@@ -3697,9 +3697,9 @@ mod tests {
             accepted: true,
         };
         let name = NamespacedName { namespace: "default".into(), name: "btls".into() };
-        store.policies.backend_tls_policies.insert(name.clone(), policy("PEM"));
+        store.policies.backend_tls.insert(name.clone(), policy("PEM"));
         assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![8080]));
-        store.policies.backend_tls_policies.insert(name, policy(""));
+        store.policies.backend_tls.insert(name, policy(""));
         assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![]), "denied until the CA is fetched again");
     }
 
@@ -3730,8 +3730,8 @@ mod tests {
             ("unresolved, for another port name", policy("", false, Some("other")), Some(vec![8080])),
         ];
         for (case, state, expected) in cases {
-            store.policies.backend_tls_policies.clear();
-            store.policies.backend_tls_policies.insert(NamespacedName { namespace: "default".into(), name: "btls".into() }, state);
+            store.policies.backend_tls.clear();
+            store.policies.backend_tls.insert(NamespacedName { namespace: "default".into(), name: "btls".into() }, state);
             assert_eq!(svc_endpoints(&compile_config(&store)), expected, "{case}");
         }
     }
@@ -3747,7 +3747,7 @@ mod tests {
         route_to_svc(&store);
         let config = compile_config(&store);
         assert_eq!(svc_endpoints(&config), Some(vec![]), "no Service yet");
-        *store.compiled.compiled_services.write().expect("lock") = compiled_services(&config);
+        *store.compiled.services.write().expect("lock") = compiled_services(&config);
         store.take_dirty();
 
         let service = Service {
@@ -3780,7 +3780,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tls-no-backend".to_string(),
         };
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             key,
             TLSRouteState {
                 namespace: "default".to_string(),
@@ -3821,7 +3821,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tls-rejected".to_string(),
         };
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             key,
             TLSRouteState {
                 namespace: "default".to_string(),
@@ -3891,7 +3891,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tcp-route".to_string(),
         };
-        store.routes.tcp_routes.insert(
+        store.routes.tcp.insert(
             key,
             L4RouteState {
                 namespace: "default".to_string(),
@@ -3975,7 +3975,7 @@ mod tests {
         backends: &[(&str, u16, u32)],
         created_secs: Option<i64>,
     ) {
-        l4_route(&store.routes.tcp_routes, name, gw, section, port, backends, created_secs);
+        l4_route(&store.routes.tcp, name, gw, section, port, backends, created_secs);
     }
 
     fn l4_route(
@@ -4139,8 +4139,8 @@ mod tests {
                 allowed_listener_match_labels: Vec::new(),
             },
         );
-        l4_route(&store.routes.udp_routes, "udp-coredns", "udp-gateway", None, None, &[("coredns", 53, 1)], Some(1));
-        l4_route(&store.routes.tcp_routes, "tcp-echo", "udp-gateway", None, None, &[("tcp-echo", 3000, 1)], Some(1));
+        l4_route(&store.routes.udp, "udp-coredns", "udp-gateway", None, None, &[("coredns", 53, 1)], Some(1));
+        l4_route(&store.routes.tcp, "tcp-echo", "udp-gateway", None, None, &[("tcp-echo", 3000, 1)], Some(1));
         let config = compile_config(&store);
 
         assert_eq!(config.udp_proxy_routes.len(), 1);
@@ -4158,8 +4158,8 @@ mod tests {
         // udproute-weighted-routing (70/30/0) and udproute-multiple-routes-attachment (oldest wins).
         let store = empty_store();
         l4_gateway(&store, "udp-weighted-gateway", "UDP", &[("udp", 5300)]);
-        l4_route(&store.routes.udp_routes, "newer", "udp-weighted-gateway", Some("udp"), None, &[("udp-attach-backend-2", 8080, 1)], Some(200));
-        l4_route(&store.routes.udp_routes, "older", "udp-weighted-gateway", Some("udp"), None,
+        l4_route(&store.routes.udp, "newer", "udp-weighted-gateway", Some("udp"), None, &[("udp-attach-backend-2", 8080, 1)], Some(200));
+        l4_route(&store.routes.udp, "older", "udp-weighted-gateway", Some("udp"), None,
             &[("udp-backend-v1", 8080, 70), ("udp-backend-v2", 8080, 30), ("udp-backend-v3", 8080, 0)], Some(100));
         let config = compile_config(&store);
         assert_eq!(config.udp_proxy_routes.len(), 1, "one programmed route per UDP listener");
@@ -4173,7 +4173,7 @@ mod tests {
         // udproute-parentref-attach-all-listeners + udproute-parentref-port-and-section-name
         let store = empty_store();
         l4_gateway(&store, "gw", "UDP", &[("udp-1", 5310), ("udp-2", 5311), ("udp-3", 5312)]);
-        l4_route(&store.routes.udp_routes, "attach-all", "gw", None, None, &[("udp-echo-attach-all", 8080, 1)], Some(1));
+        l4_route(&store.routes.udp, "attach-all", "gw", None, None, &[("udp-echo-attach-all", 8080, 1)], Some(1));
         let config = compile_config(&store);
         let mut ports: Vec<u32> = config.udp_proxy_routes.iter().map(|r| r.listener_port).collect();
         ports.sort();
@@ -4181,9 +4181,9 @@ mod tests {
 
         let store = empty_store();
         l4_gateway(&store, "gw", "UDP", &[("by-port", 5300), ("by-section", 5301), ("by-section-and-port", 5302)]);
-        l4_route(&store.routes.udp_routes, "by-port", "gw", None, Some(5300), &[("udp-echo-by-port", 8080, 1)], Some(1));
-        l4_route(&store.routes.udp_routes, "by-section", "gw", Some("by-section"), None, &[("udp-echo-by-section", 8080, 1)], Some(1));
-        l4_route(&store.routes.udp_routes, "both", "gw", Some("by-section-and-port"), Some(5302), &[("udp-echo-both", 8080, 1)], Some(1));
+        l4_route(&store.routes.udp, "by-port", "gw", None, Some(5300), &[("udp-echo-by-port", 8080, 1)], Some(1));
+        l4_route(&store.routes.udp, "by-section", "gw", Some("by-section"), None, &[("udp-echo-by-section", 8080, 1)], Some(1));
+        l4_route(&store.routes.udp, "both", "gw", Some("by-section-and-port"), Some(5302), &[("udp-echo-both", 8080, 1)], Some(1));
         let config = compile_config(&store);
         let mut got: Vec<(u32, String)> = config.udp_proxy_routes.iter().map(|r| (r.listener_port, r.backend_service.clone())).collect();
         got.sort();
@@ -4195,8 +4195,8 @@ mod tests {
         let store = empty_store();
         l4_gateway(&store, "a", "UDP", &[("udp", 5300)]);
         l4_gateway(&store, "b", "UDP", &[("udp", 5301)]);
-        l4_route(&store.routes.udp_routes, "ra", "a", None, None, &[("svc-a", 53, 1)], Some(1));
-        l4_route(&store.routes.udp_routes, "rb", "b", None, None, &[("svc-b", 53, 1)], Some(1));
+        l4_route(&store.routes.udp, "ra", "a", None, None, &[("svc-a", 53, 1)], Some(1));
+        l4_route(&store.routes.udp, "rb", "b", None, None, &[("svc-b", 53, 1)], Some(1));
         let config = compile_config(&store);
         let a = scope_config(&config, "default", "a");
         assert_eq!(a.udp_proxy_routes.len(), 1);
@@ -4221,7 +4221,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tls-route".to_string(),
         };
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             tls_key,
             TLSRouteState {
                 namespace: "default".to_string(),
@@ -4292,7 +4292,7 @@ mod tests {
         assert_eq!(config.schema_version, portus_types::SCHEMA_VERSION);
         assert_eq!(
             store
-                .compiled.compiled_version
+                .compiled.version
                 .load(std::sync::atomic::Ordering::Acquire),
             1
         );
@@ -4333,7 +4333,7 @@ mod tests {
         })
         .await
         .expect("first compile of an empty cluster");
-        assert_eq!(store.compiled.compiled_version.load(Ordering::Acquire), 1);
+        assert_eq!(store.compiled.version.load(Ordering::Acquire), 1);
         handle.abort();
     }
 
@@ -4499,7 +4499,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "test-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             route_key.clone(),
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -4549,7 +4549,7 @@ mod tests {
         assert_eq!(config.version, 1);
 
         // Step 2: Delete the HTTPRoute (simulating what reconciler does on deletion)
-        store.routes.http_routes.remove(&route_key);
+        store.routes.http.remove(&route_key);
         store.notify_change();
 
         // Should receive config with 0 routes
@@ -4603,7 +4603,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "or-match-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -4668,7 +4668,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "and-match-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -4718,7 +4718,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "path-header-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -4765,7 +4765,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "multi-path-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -4821,7 +4821,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "method-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -4976,7 +4976,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "redirect-only".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -5024,7 +5024,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "redirect-path".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -5072,7 +5072,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "multi-redirect".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -5221,7 +5221,7 @@ mod tests {
         let store = empty_store();
         let parent = setup_default_gateway(&store);
         for i in 0..4 {
-            store.routes.http_routes.insert(
+            store.routes.http.insert(
                 NamespacedName { namespace: "default".into(), name: format!("r{i}") },
                 make_http_route(
                     "default",
@@ -5450,7 +5450,7 @@ mod tests {
         );
 
         // Route 1: specific-host-matches-listener-specific-host
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "specific-host-matches-listener-specific-host".to_string() },
             make_http_route(
                 ns,
@@ -5462,7 +5462,7 @@ mod tests {
         );
 
         // Route 2: specific-host-matches-listener-wildcard-host
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "specific-host-matches-listener-wildcard-host".to_string() },
             make_http_route(
                 ns,
@@ -5474,7 +5474,7 @@ mod tests {
         );
 
         // Route 3: wildcard-host-matches-listener-specific-host
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "wildcard-host-matches-listener-specific-host".to_string() },
             make_http_route(
                 ns,
@@ -5486,7 +5486,7 @@ mod tests {
         );
 
         // Route 4: wildcard-host-matches-listener-wildcard-host
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "wildcard-host-matches-listener-wildcard-host".to_string() },
             make_http_route(
                 ns,
@@ -5498,7 +5498,7 @@ mod tests {
         );
 
         // Route 5: no-intersecting-hosts (should produce NO routes)
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "no-intersecting-hosts".to_string() },
             make_http_route(
                 ns,
@@ -5510,7 +5510,7 @@ mod tests {
         );
 
         // Route 6: httproute-hostname-intersection-all (no-hostname listener)
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "httproute-hostname-intersection-all".to_string() },
             make_http_route(
                 ns,
@@ -5733,7 +5733,7 @@ mod tests {
         let mut unresolved_parent = parent.clone();
         unresolved_parent.resolved_refs = false;
 
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "ref-not-permitted".to_string() },
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -5779,7 +5779,7 @@ mod tests {
         let store = empty_store();
         let parent = setup_default_gateway(&store);
 
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "good-route".to_string() },
             make_http_route("default", vec![], vec![parent], "/", "my-svc"),
         );
@@ -5830,7 +5830,7 @@ mod tests {
             vec![portus_types::BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
 
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "cross-ns-route".to_string() },
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -5874,7 +5874,7 @@ mod tests {
 
         // NO ReferenceGrant — cross-namespace ref is not permitted
 
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "no-grant-route".to_string() },
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -5941,7 +5941,7 @@ mod tests {
             vec![portus_types::BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
 
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "ref-grant-route".to_string() },
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -6141,7 +6141,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-port-80".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key1,
             make_http_route(
                 "default",
@@ -6162,7 +6162,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-port-8080".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key2,
             make_http_route(
                 "default",
@@ -6183,7 +6183,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-port-8090".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key3,
             make_http_route(
                 "default",
@@ -6294,15 +6294,15 @@ mod tests {
         let store = empty_store();
         setup_gateway_with_listeners(&store, "infra", "same-namespace", vec![make_listener("http", None)]);
         setup_gateway_with_listeners(&store, "infra", "all-namespaces", vec![make_listener("http", None)]);
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "infra".into(), name: "same-dedicated".into() },
             make_http_route("infra", vec![], vec![make_parent_ref("infra", "same-namespace", None)], "/", "infra-backend-v2"),
         );
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "infra".into(), name: "all-dedicated".into() },
             make_http_route("infra", vec![], vec![make_parent_ref("infra", "all-namespaces", None)], "/", "infra-backend-v3"),
         );
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "infra".into(), name: "shared".into() },
             make_http_route(
                 "infra",
@@ -6380,7 +6380,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-listener-4".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             make_http_route(
                 "default",
@@ -6435,7 +6435,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-route".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -6485,7 +6485,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-headers".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -6530,7 +6530,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-or".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -6583,7 +6583,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-weighted".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -6683,7 +6683,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tls-route".to_string(),
         };
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             key,
             TLSRouteState {
                 namespace: "default".to_string(),
@@ -6763,7 +6763,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "tls-route".to_string(),
         };
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             key,
             TLSRouteState {
                 namespace: "default".to_string(),
@@ -6856,7 +6856,7 @@ mod tests {
         );
 
         // Add a TLSRoute bound to the Terminate listener
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "tls-terminate-route".to_string(),
@@ -6933,7 +6933,7 @@ mod tests {
             },
         );
 
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "tls-pt-route".to_string(),
@@ -7056,8 +7056,8 @@ mod tests {
             ("listenerset only", vec![parent(ParentKind::ListenerSet, "extra", None)], vec![10443]),
         ];
         for (name, parent_refs, want) in cases {
-            store.routes.tls_routes.clear();
-            store.routes.tls_routes.insert(NamespacedName { namespace: "s1".to_string(), name: "echo".to_string() }, route(parent_refs, "echo"));
+            store.routes.tls.clear();
+            store.routes.tls.insert(NamespacedName { namespace: "s1".to_string(), name: "echo".to_string() }, route(parent_refs, "echo"));
             let slice = scope_config(&compile_config(&store), "s1", "web");
             let mut got: Vec<u32> = slice.tls_passthrough_routes.iter().map(|t| t.listener_port).collect();
             got.sort();
@@ -7084,8 +7084,8 @@ mod tests {
             });
             setup_gateway_with_listeners(&store, "default", "gw", listeners.to_vec());
             let key = |n: &str| NamespacedName { namespace: "default".to_string(), name: n.to_string() };
-            store.routes.http_routes.insert(key("http"), make_http_route("default", vec![], vec![make_parent_ref("default", "gw", None)], "/", "web"));
-            store.routes.tls_routes.insert(
+            store.routes.http.insert(key("http"), make_http_route("default", vec![], vec![make_parent_ref("default", "gw", None)], "/", "web"));
+            store.routes.tls.insert(
                 key("tls"),
                 TLSRouteState {
                     namespace: "default".to_string(),
@@ -7179,7 +7179,7 @@ mod tests {
 
         // TLSRoute for Terminate: tls.example.com → tcp-backend:3000
         // No sectionName — binds by hostname match
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "gateway-conformance-mixed-terminateroute".to_string(),
@@ -7211,7 +7211,7 @@ mod tests {
 
         // TLSRoute for Passthrough: abc.example.com → tcp-backend:8443
         // No sectionName — binds by hostname match
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "gateway-conformance-mixed-passthroughroute".to_string(),
@@ -7352,7 +7352,7 @@ mod tests {
 
         // TLS Route 1: *.example.com → gw1 (exact "abc.example.com")
         // Intersection: abc.example.com (exact wins over wildcard)
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "tlsroute-more-specific-wc-hostname-x-1".to_string() },
             TLSRouteState {
                 namespace: ns.to_string(),
@@ -7381,7 +7381,7 @@ mod tests {
 
         // TLS Route 2: abc.example.com → gw2 (wildcard "*.example.com")
         // Intersection: abc.example.com
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "tlsroute-exact-hostname-x-2".to_string() },
             TLSRouteState {
                 namespace: ns.to_string(),
@@ -7410,7 +7410,7 @@ mod tests {
 
         // TLS Route 3: *.com → gw2 (wildcard "*.example.com")
         // Intersection: *.example.com (more specific wildcard)
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "tlsroute-less-specific-wc-hostname-x-2".to_string() },
             TLSRouteState {
                 namespace: ns.to_string(),
@@ -7439,7 +7439,7 @@ mod tests {
 
         // TLS Route 4: abc.example.com → gw3 (wildcard "*.com")
         // Intersection: abc.example.com
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "tlsroute-exact-hostname-x-3".to_string() },
             TLSRouteState {
                 namespace: ns.to_string(),
@@ -7468,7 +7468,7 @@ mod tests {
 
         // TLS Route 5: *.example.com → gw3 (wildcard "*.com")
         // Intersection: *.example.com
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "tlsroute-more-specific-wc-hostname-x-3".to_string() },
             TLSRouteState {
                 namespace: ns.to_string(),
@@ -7497,7 +7497,7 @@ mod tests {
 
         // TLS Route 6: abc.example.com → gw4 (no hostname)
         // Intersection: abc.example.com
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "tlsroute-exact-hostname-x-4".to_string() },
             TLSRouteState {
                 namespace: ns.to_string(),
@@ -7526,7 +7526,7 @@ mod tests {
 
         // TLS Route 7: *.com → gw4 (no hostname)
         // Intersection: *.com (route hostname preserved)
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "tlsroute-less-specific-wc-hostname-x-4".to_string() },
             TLSRouteState {
                 namespace: ns.to_string(),
@@ -7629,7 +7629,7 @@ mod tests {
                 allowed_listener_match_labels: Vec::new(),
             },
         );
-        store.routes.tls_routes.insert(
+        store.routes.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "tls-route".to_string() },
             TLSRouteState {
                 namespace: ns.to_string(),
@@ -7738,7 +7738,7 @@ mod tests {
         ]);
 
         // HTTPRoute 1: hostname "example.org" on "https" listener
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "httproute-https-test".to_string() },
             HTTPRouteState {
                 namespace: ns.to_string(),
@@ -7774,7 +7774,7 @@ mod tests {
 
         // HTTPRoute 2: NO hostname, attaches to "https-with-hostname" listener
         // Should inherit listener's hostname "second-example.org"
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "httproute-https-test-no-hostname".to_string() },
             HTTPRouteState {
                 namespace: ns.to_string(),
@@ -7840,7 +7840,7 @@ mod tests {
         backend: &str,
     ) {
         let parent = setup_default_gateway(store);
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: route_name.to_string() },
             make_http_route(ns, vec!["example.com"], vec![parent], "/", backend),
         );
@@ -7879,7 +7879,7 @@ mod tests {
     ) {
         let mut policy = crate::store::TrafficPolicyState::on(targets, created);
         set(&mut policy);
-        store.policies.traffic_policies.insert(NamespacedName { namespace: "default".to_string(), name: name.to_string() }, policy);
+        store.policies.traffic.insert(NamespacedName { namespace: "default".to_string(), name: name.to_string() }, policy);
     }
 
     fn retry(attempts: u32, codes: &[u32]) -> Option<crate::store::TrafficRetryState> {
@@ -7908,9 +7908,9 @@ mod tests {
         setup_route_with_backend(&store, "default", "retries", "infra-backend-v3");
         {
             let key = NamespacedName { namespace: "default".into(), name: "retries".into() };
-            let mut route = store.routes.http_routes.get(&key).unwrap().clone();
+            let mut route = store.routes.http.get(&key).unwrap().clone();
             route.rules[0].retry = Some(crate::store::RouteRetryState { codes: vec![500, 502, 503, 504], attempts: 2 });
-            store.routes.http_routes.insert(key, route);
+            store.routes.http.insert(key, route);
         }
         put_traffic(&store, "retry-pol", 100, vec![route_target("default", "retries")], |p| p.retry = retry(7, &[429]));
         let config = compile_config(&store);
@@ -7977,7 +7977,7 @@ mod tests {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
 
-        store.policies.ip_allowlist_policies.insert(
+        store.policies.ip_allowlist.insert(
             NamespacedName { namespace: "default".to_string(), name: "ip-pol".to_string() },
             IPAllowlistPolicyState {
                 target: route_target("default", "my-route"),
@@ -8002,7 +8002,7 @@ mod tests {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
 
-        store.policies.ip_allowlist_policies.insert(
+        store.policies.ip_allowlist.insert(
             NamespacedName { namespace: "default".to_string(), name: "ip-pol".to_string() },
             IPAllowlistPolicyState {
                 target: route_target("default", "other-route"),
@@ -8025,7 +8025,7 @@ mod tests {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
 
-        store.policies.ip_allowlist_policies.insert(
+        store.policies.ip_allowlist.insert(
             NamespacedName { namespace: "default".to_string(), name: "ip-pol".to_string() },
             IPAllowlistPolicyState {
                 target: route_target("default", "my-route"),
@@ -8050,7 +8050,7 @@ mod tests {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
 
-        store.policies.request_body_size_limit_policies.insert(
+        store.policies.request_body_size_limit.insert(
             NamespacedName { namespace: "default".to_string(), name: "bsl-pol".to_string() },
             RequestBodySizeLimitPolicyState {
                 target: route_target("default", "my-route"),
@@ -8071,7 +8071,7 @@ mod tests {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
 
-        store.policies.request_body_size_limit_policies.insert(
+        store.policies.request_body_size_limit.insert(
             NamespacedName { namespace: "default".to_string(), name: "bsl-pol".to_string() },
             RequestBodySizeLimitPolicyState {
                 target: route_target("default", "other-route"),
@@ -8092,7 +8092,7 @@ mod tests {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
 
-        store.policies.request_body_size_limit_policies.insert(
+        store.policies.request_body_size_limit.insert(
             NamespacedName { namespace: "default".to_string(), name: "bsl-pol".to_string() },
             RequestBodySizeLimitPolicyState {
                 target: route_target("default", "my-route"),
@@ -8121,7 +8121,7 @@ mod tests {
             vec![BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
 
-        store.policies.health_check_policies.insert(
+        store.policies.health_check.insert(
             NamespacedName { namespace: "default".to_string(), name: "hc-pol".to_string() },
             HealthCheckPolicyState {
                 target: service_target("default", "backend-v1"),
@@ -8158,7 +8158,7 @@ mod tests {
             vec![BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
 
-        store.policies.health_check_policies.insert(
+        store.policies.health_check.insert(
             NamespacedName { namespace: "default".to_string(), name: "hc-pol".to_string() },
             HealthCheckPolicyState {
                 target: service_target("default", "other-service"),
@@ -8190,7 +8190,7 @@ mod tests {
             vec![BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
 
-        store.policies.health_check_policies.insert(
+        store.policies.health_check.insert(
             NamespacedName { namespace: "default".to_string(), name: "hc-pol".to_string() },
             HealthCheckPolicyState {
                 target: service_target("default", "backend-v1"),
@@ -8222,7 +8222,7 @@ mod tests {
             vec![BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
 
-        store.policies.health_check_policies.insert(
+        store.policies.health_check.insert(
             NamespacedName { namespace: "default".to_string(), name: "hc-pol".to_string() },
             HealthCheckPolicyState {
                 target: service_target("default", "backend-v1"),
@@ -8299,7 +8299,7 @@ mod tests {
         let parent = setup_default_gateway(&store);
 
         // Create a route WITH a CORS filter on the rule
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "my-route".to_string() },
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -8407,9 +8407,9 @@ mod tests {
         setup_route_with_backend(&store, "default", "my-route", "backend-v1");
         {
             let key = NamespacedName { namespace: "default".into(), name: "my-route".into() };
-            let mut route = store.routes.http_routes.get(&key).unwrap().clone();
+            let mut route = store.routes.http.get(&key).unwrap().clone();
             route.rules[0].request_timeout_ms = Some(10_000);
-            store.routes.http_routes.insert(key, route);
+            store.routes.http.insert(key, route);
         }
         put_traffic(&store, "timeout-pol", 100, vec![route_target("default", "my-route")], |p| p.timeouts = timeouts(60_000, 4_000, 1_500));
 
@@ -8449,7 +8449,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "protected-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             route_key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -8491,7 +8491,7 @@ mod tests {
         );
 
         // APIKeyAuthPolicy targeting the route
-        store.policies.api_key_auth_policies.insert(
+        store.policies.api_key_auth.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "ak-policy".to_string(),
@@ -8648,7 +8648,7 @@ mod tests {
 
     fn basic_auth_on(store: &ConfigStore, name: &str, kind: &str, target: &str, section: Option<&str>) {
         store.referenced.secrets.insert(NamespacedName { namespace: "default".into(), name: "creds".into() }, SecretState { data: HashMap::from([("alice".into(), "hash".into())]) });
-        store.policies.basic_auth_policies.insert(
+        store.policies.basic_auth.insert(
             NamespacedName { namespace: "default".into(), name: name.into() },
             BasicAuthPolicyState {
                 target: PolicyTargetKey { group: "gateway.networking.k8s.io".into(), kind: kind.into(), namespace: "default".into(), name: target.into(), section_name: section.map(str::to_string) },
@@ -8673,7 +8673,7 @@ mod tests {
         assert!(!auth_policies_stored(&store, &listed));
         basic_auth_on(&store, "basic", "HTTPRoute", "api", None);
         assert!(!auth_policies_stored(&store, &listed), "the JWTAuthPolicy is not stored yet");
-        store.policies.jwt_auth_policies.insert(key("jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]));
+        store.policies.jwt_auth.insert(key("jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]));
         assert!(auth_policies_stored(&store, &listed));
         let listed = AuthPolicyKeys { ext: vec![key("ext")], ..listed };
         assert!(!auth_policies_stored(&store, &listed), "each kind is checked in its own map");
@@ -8847,7 +8847,7 @@ mod tests {
     // ---- JWTAuthPolicy -------------------------------------------------------
 
     fn insert_prefix_route(store: &ConfigStore, parent: &ParentRefState, name: &str, host: &str) {
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: name.to_string() },
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -8918,11 +8918,11 @@ mod tests {
         insert_prefix_route(&store, &parent, "web", "web.example.com");
         insert_prefix_route(&store, &parent, "open", "open.example.com");
         let nn = |n: &str| NamespacedName { namespace: "default".to_string(), name: n.to_string() };
-        store.policies.jwt_auth_policies.insert(nn("api-jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com", "https://down.example.com"]));
-        store.policies.jwt_auth_policies.insert(nn("web-jwt"), jwt_policy("HTTPRoute", "web", &["https://dex.example.com"]));
+        store.policies.jwt_auth.insert(nn("api-jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com", "https://down.example.com"]));
+        store.policies.jwt_auth.insert(nn("web-jwt"), jwt_policy("HTTPRoute", "web", &["https://dex.example.com"]));
         let mut rejected = jwt_policy("HTTPRoute", "open", &["https://other.example.com"]);
         rejected.accepted = false;
-        store.policies.jwt_auth_policies.insert(nn("open-jwt"), rejected);
+        store.policies.jwt_auth.insert(nn("open-jwt"), rejected);
         keys(&store, "https://dex.example.com", Some(r#"{"keys":[1]}"#));
         keys(&store, "https://down.example.com", None);
         keys(&store, "https://unused.example.com", Some(r#"{"keys":[2]}"#));
@@ -8957,8 +8957,8 @@ mod tests {
         insert_prefix_route(&store, &parent, "api", "api.example.com");
         insert_prefix_route(&store, &parent, "basic", "basic.example.com");
         let nn = |n: &str| NamespacedName { namespace: "default".to_string(), name: n.to_string() };
-        store.policies.jwt_auth_policies.insert(nn("gw-jwt"), jwt_policy("Gateway", "test-gw", &["https://dex.example.com"]));
-        store.policies.basic_auth_policies.insert(
+        store.policies.jwt_auth.insert(nn("gw-jwt"), jwt_policy("Gateway", "test-gw", &["https://dex.example.com"]));
+        store.policies.basic_auth.insert(
             nn("basic-auth"),
             BasicAuthPolicyState {
                 target: PolicyTargetKey {
@@ -8998,7 +8998,7 @@ mod tests {
         let nn = |ns: &str, n: &str| NamespacedName { namespace: ns.to_string(), name: n.to_string() };
         let mut policy = jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]);
         policy.providers[0].jwks_uri = Some("https://a.example.com/keys".into());
-        store.policies.jwt_auth_policies.insert(nn("default", "api-jwt"), policy);
+        store.policies.jwt_auth.insert(nn("default", "api-jwt"), policy);
         let provider = JwtProviderState { issuer: "https://dex.example.com".into(), audiences: vec!["api".into()], jwks_uri: Some("https://b.example.com/keys".into()), claim_to_headers: vec![] };
         store.policies.request_filters.insert(nn("team-b", "jwt"), RequestFilterState::Jwt(vec![provider]));
         store.gw.gateways.get_mut(&nn("default", "test-gw")).unwrap().listeners[0].filters = vec![ListenerFilterState::RequestFilter(nn("team-b", "jwt"))];
@@ -9020,7 +9020,7 @@ mod tests {
         let parent = setup_default_gateway(&store);
         insert_prefix_route(&store, &parent, "api", "api.example.com");
         let nn = |n: &str| NamespacedName { namespace: "default".to_string(), name: n.to_string() };
-        store.policies.jwt_auth_policies.insert(nn("api-jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]));
+        store.policies.jwt_auth.insert(nn("api-jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]));
         keys(&store, "https://dex.example.com", Some(r#"{"keys":[1]}"#));
         let mut config = compile_config(&store);
         config.issuer_keys.push(IssuerKeys { issuer: "https://elsewhere.example.com".to_string(), key_set: "default https://elsewhere.example.com ".to_string(), jwks_json: "{}".to_string(), ..Default::default() });
@@ -9126,7 +9126,7 @@ mod tests {
             ServiceKey { namespace: "default".to_string(), name: "oauth2-proxy".to_string(), port: 4180 },
             vec![BackendEndpoint { address: "10.1.0.7".to_string(), port: 4180 }],
         );
-        store.policies.ext_auth_policies.insert(NamespacedName { namespace: "default".to_string(), name: "web-auth".to_string() }, ext_auth_policy("web", "default"));
+        store.policies.ext_auth.insert(NamespacedName { namespace: "default".to_string(), name: "web-auth".to_string() }, ext_auth_policy("web", "default"));
 
         let config = compile_config(&store);
         let route = |host: &str| config.routes.iter().find(|r| r.host == host).unwrap();
@@ -9146,7 +9146,7 @@ mod tests {
         let store = empty_store();
         let parent = setup_default_gateway(&store);
         insert_prefix_route(&store, &parent, "web", "web.example.com");
-        store.policies.ext_auth_policies.insert(NamespacedName { namespace: "default".to_string(), name: "web-auth".to_string() }, ext_auth_policy("web", "auth"));
+        store.policies.ext_auth.insert(NamespacedName { namespace: "default".to_string(), name: "web-auth".to_string() }, ext_auth_policy("web", "auth"));
         let config = compile_config(&store);
         let ext = config.routes[0].ext_auth.as_ref().expect("the route keeps its policy");
         assert!(ext.service_name.is_empty(), "no grant: no service, every request refused");
@@ -9184,7 +9184,7 @@ mod tests {
         );
 
         // Route on "http" listener
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "http-route".to_string() },
             make_http_route(
                 "default",
@@ -9196,7 +9196,7 @@ mod tests {
         );
 
         // Route on "https" listener
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "https-route".to_string() },
             make_http_route(
                 "default",
@@ -9248,7 +9248,7 @@ mod tests {
         );
 
         // Route on "http" listener
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "http-route".to_string() },
             make_http_route(
                 "default",
@@ -9260,7 +9260,7 @@ mod tests {
         );
 
         // Route on "https" listener
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "default".to_string(), name: "https-route".to_string() },
             make_http_route(
                 "default",
@@ -9305,7 +9305,7 @@ mod tests {
                 vec![make_listener_on_port("http", None, 80), make_listener_on_port("https", None, 443)],
             );
             for (route, listener, backend) in [("http-route", "http", "backend-http"), ("https-route", "https", "backend-https")] {
-                store.routes.http_routes.insert(
+                store.routes.http.insert(
                     NamespacedName { namespace: "default".to_string(), name: route.to_string() },
                     make_http_route("default", vec!["example.com"], vec![make_parent_ref("default", "multi-gw", Some(listener))], "/", backend),
                 );
@@ -9367,7 +9367,7 @@ mod tests {
     #[test]
     fn test_compile_listener_client_validation_default_and_per_port() {
         let store = tls_gateway_store();
-        store.gw.gateway_tls.insert(
+        store.gw.tls.insert(
             NamespacedName { namespace: "default".to_string(), name: "mtls-gw".to_string() },
             crate::store::GatewayTlsState {
                 frontend_default: Some(valid_refs("default-ca", "AllowValidOnly")),
@@ -9401,7 +9401,7 @@ mod tests {
     #[test]
     fn test_compile_listener_client_validation_skips_missing_config_map_and_invalid_outcome() {
         let store = tls_gateway_store();
-        store.gw.gateway_tls.insert(
+        store.gw.tls.insert(
             NamespacedName { namespace: "default".to_string(), name: "mtls-gw".to_string() },
             crate::store::GatewayTlsState {
                 frontend_default: Some(crate::store::ClientValidationOutcome::Valid(crate::store::ClientValidationRefs {
@@ -9442,7 +9442,7 @@ mod tests {
                 ]),
             },
         );
-        store.gw.gateway_tls.insert(
+        store.gw.tls.insert(
             NamespacedName { namespace: "default".to_string(), name: "mtls-gw".to_string() },
             crate::store::GatewayTlsState {
                 backend_client_cert_ref: Some(NamespacedName { namespace: "default".to_string(), name: "client-cert".to_string() }),
@@ -9450,7 +9450,7 @@ mod tests {
             },
         );
         // A Gateway whose Secret is gone contributes nothing.
-        store.gw.gateway_tls.insert(
+        store.gw.tls.insert(
             NamespacedName { namespace: "other".to_string(), name: "plain-gw".to_string() },
             crate::store::GatewayTlsState {
                 backend_client_cert_ref: Some(NamespacedName { namespace: "other".to_string(), name: "missing".to_string() }),
@@ -9621,7 +9621,7 @@ mod tests {
         let store = empty_store();
         let parent = setup_default_gateway(&store);
         for (name, ts) in routes {
-            store.routes.http_routes.insert(
+            store.routes.http.insert(
                 NamespacedName { namespace: "default".into(), name: name.into() },
                 HTTPRouteState {
                     namespace: "default".into(),
@@ -9639,7 +9639,7 @@ mod tests {
                     creation_timestamp: created(ts),
                 },
             );
-            store.routes.grpc_routes.insert(
+            store.routes.grpc.insert(
                 NamespacedName { namespace: "default".into(), name: name.into() },
                 GRPCRouteState {
                     namespace: "default".into(),
@@ -9814,7 +9814,7 @@ mod tests {
             let store = empty_store();
             let parent = setup_default_gateway(&store);
             let route = http_route(&store, parent, &standalone.listeners[0].routes[0]);
-            store.routes.http_routes.insert(NamespacedName { namespace: "default".into(), name: "r".into() }, route);
+            store.routes.http.insert(NamespacedName { namespace: "default".into(), name: "r".into() }, route);
             let from_controller = compile_config(&store);
 
             assert_eq!(normalized(from_controller), normalized(from_standalone), "{name}");

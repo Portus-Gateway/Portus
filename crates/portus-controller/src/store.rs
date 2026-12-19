@@ -44,49 +44,49 @@ pub struct ConfigStore {
 
 /// GatewayClasses, Gateways, ListenerSets and what configures them.
 pub struct GatewayMaps {
-    pub gateway_classes: DashMap<String, GatewayClassState>,
+    pub classes: DashMap<String, GatewayClassState>,
     pub gateways: DashMap<NamespacedName, GatewayState>,
     pub listener_sets: DashMap<NamespacedName, ListenerSetState>,
     /// Gateway-wide TLS settings (`spec.tls`), keyed by Gateway. Written by the
     /// Gateway reconciler next to `gateways`; absent = no mTLS on that Gateway.
-    pub gateway_tls: DashMap<NamespacedName, GatewayTlsState>,
+    pub tls: DashMap<NamespacedName, GatewayTlsState>,
     /// GatewayParameters: a spec that passed validation, or why it did not.
-    pub gateway_parameters: DashMap<NamespacedName, Result<crate::policy_types::GatewayParametersSpec, String>>,
+    pub parameters: DashMap<NamespacedName, Result<crate::policy_types::GatewayParametersSpec, String>>,
     /// Whether the GatewayParameters cache has listed every object: see
     /// `reconcilers::gateway_parameters::SyncState`.
-    pub gateway_parameters_sync: std::sync::atomic::AtomicU8,
+    pub parameters_sync: std::sync::atomic::AtomicU8,
 }
 
 impl Default for GatewayMaps {
     fn default() -> Self {
         Self {
-            gateway_classes: DashMap::new(),
+            classes: DashMap::new(),
             gateways: DashMap::new(),
             listener_sets: DashMap::new(),
-            gateway_tls: DashMap::new(),
-            gateway_parameters: DashMap::new(),
-            gateway_parameters_sync: std::sync::atomic::AtomicU8::new(0),
+            tls: DashMap::new(),
+            parameters: DashMap::new(),
+            parameters_sync: std::sync::atomic::AtomicU8::new(0),
         }
     }
 }
 
 /// Routes of every kind.
 pub struct RouteMaps {
-    pub http_routes: DashMap<NamespacedName, HTTPRouteState>,
-    pub grpc_routes: DashMap<NamespacedName, GRPCRouteState>,
-    pub tls_routes: DashMap<NamespacedName, TLSRouteState>,
-    pub tcp_routes: DashMap<NamespacedName, L4RouteState>,
-    pub udp_routes: DashMap<NamespacedName, L4RouteState>,
+    pub http: DashMap<NamespacedName, HTTPRouteState>,
+    pub grpc: DashMap<NamespacedName, GRPCRouteState>,
+    pub tls: DashMap<NamespacedName, TLSRouteState>,
+    pub tcp: DashMap<NamespacedName, L4RouteState>,
+    pub udp: DashMap<NamespacedName, L4RouteState>,
 }
 
 impl Default for RouteMaps {
     fn default() -> Self {
         Self {
-            http_routes: DashMap::new(),
-            grpc_routes: DashMap::new(),
-            tls_routes: DashMap::new(),
-            tcp_routes: DashMap::new(),
-            udp_routes: DashMap::new(),
+            http: DashMap::new(),
+            grpc: DashMap::new(),
+            tls: DashMap::new(),
+            tcp: DashMap::new(),
+            udp: DashMap::new(),
         }
     }
 }
@@ -105,15 +105,15 @@ pub struct ServiceMaps {
     /// Populated by the Service reconciler. Used by the compiler to translate
     /// service ports (referenced in HTTPRoute backendRefs) to endpoint ports
     /// (stored by EndpointSlice reconciler).
-    pub service_port_map: DashMap<ServiceKey, u16>,
+    pub port_map: DashMap<ServiceKey, u16>,
     /// Maps (namespace, service_name, service_port) → appProtocol string.
     /// Populated by the Service reconciler. Used by the compiler to set the
     /// backend protocol (e.g., "kubernetes.io/h2c" → H2C, "kubernetes.io/ws" → WebSocket).
-    pub service_app_protocols: DashMap<ServiceKey, String>,
+    pub app_protocols: DashMap<ServiceKey, String>,
     /// Maps (namespace, service_name, service_port) → port name (e.g., "https", "btls").
     /// Populated by the Service reconciler. Used by the compiler to match
     /// BackendTLSPolicy sectionName to a specific service port.
-    pub service_port_names: DashMap<ServiceKey, String>,
+    pub port_names: DashMap<ServiceKey, String>,
     /// (Service, port name) → the port its endpoints listen on, from the
     /// EndpointSlices (whose ports carry the Service port's name, `""` for a
     /// Service's one unnamed port). It resolves a named `targetPort`, which
@@ -126,9 +126,9 @@ impl Default for ServiceMaps {
         Self {
             endpoints: DashMap::new(),
             endpoint_slices: DashMap::new(),
-            service_port_map: DashMap::new(),
-            service_app_protocols: DashMap::new(),
-            service_port_names: DashMap::new(),
+            port_map: DashMap::new(),
+            app_protocols: DashMap::new(),
+            port_names: DashMap::new(),
             endpoint_port_names: DashMap::new(),
         }
     }
@@ -138,41 +138,41 @@ impl Default for ServiceMaps {
 pub struct PolicyMaps {
     /// TrafficPolicies that passed validation; conflicts are resolved per
     /// target by [`ConfigStore::traffic_policy_winners`].
-    pub traffic_policies: DashMap<NamespacedName, TrafficPolicyState>,
-    pub circuit_breaker_policies: DashMap<NamespacedName, CircuitBreakerPolicyState>,
-    pub connection_policies: DashMap<NamespacedName, ConnectionPolicyState>,
-    pub basic_auth_policies: DashMap<NamespacedName, BasicAuthPolicyState>,
-    pub api_key_auth_policies: DashMap<NamespacedName, ApiKeyAuthPolicyState>,
-    pub jwt_auth_policies: DashMap<NamespacedName, JwtAuthPolicyState>,
-    pub ext_auth_policies: DashMap<NamespacedName, ExtAuthPolicyState>,
+    pub traffic: DashMap<NamespacedName, TrafficPolicyState>,
+    pub circuit_breaker: DashMap<NamespacedName, CircuitBreakerPolicyState>,
+    pub connection: DashMap<NamespacedName, ConnectionPolicyState>,
+    pub basic_auth: DashMap<NamespacedName, BasicAuthPolicyState>,
+    pub api_key_auth: DashMap<NamespacedName, ApiKeyAuthPolicyState>,
+    pub jwt_auth: DashMap<NamespacedName, JwtAuthPolicyState>,
+    pub ext_auth: DashMap<NamespacedName, ExtAuthPolicyState>,
     /// RequestFilters: the targets of listener filters' `extensionRef`.
     pub request_filters: DashMap<NamespacedName, RequestFilterState>,
     /// JWT key sets, by key set id (`reconcilers::jwt_auth_policy::key_set`):
     /// fetched per (namespace, issuer, JWKS URI), or an IdentityProvider's.
     /// At most `MAX_KEY_SETS` fetched ones.
     pub issuer_keys: DashMap<String, IssuerKeysState>,
-    pub ip_allowlist_policies: DashMap<NamespacedName, IPAllowlistPolicyState>,
-    pub request_body_size_limit_policies: DashMap<NamespacedName, RequestBodySizeLimitPolicyState>,
-    pub health_check_policies: DashMap<NamespacedName, HealthCheckPolicyState>,
-    pub backend_tls_policies: DashMap<NamespacedName, BackendTLSPolicyState>,
+    pub ip_allowlist: DashMap<NamespacedName, IPAllowlistPolicyState>,
+    pub request_body_size_limit: DashMap<NamespacedName, RequestBodySizeLimitPolicyState>,
+    pub health_check: DashMap<NamespacedName, HealthCheckPolicyState>,
+    pub backend_tls: DashMap<NamespacedName, BackendTLSPolicyState>,
 }
 
 impl Default for PolicyMaps {
     fn default() -> Self {
         Self {
-            traffic_policies: DashMap::new(),
-            circuit_breaker_policies: DashMap::new(),
-            connection_policies: DashMap::new(),
-            basic_auth_policies: DashMap::new(),
-            api_key_auth_policies: DashMap::new(),
-            jwt_auth_policies: DashMap::new(),
-            ext_auth_policies: DashMap::new(),
+            traffic: DashMap::new(),
+            circuit_breaker: DashMap::new(),
+            connection: DashMap::new(),
+            basic_auth: DashMap::new(),
+            api_key_auth: DashMap::new(),
+            jwt_auth: DashMap::new(),
+            ext_auth: DashMap::new(),
             request_filters: DashMap::new(),
             issuer_keys: DashMap::new(),
-            ip_allowlist_policies: DashMap::new(),
-            request_body_size_limit_policies: DashMap::new(),
-            health_check_policies: DashMap::new(),
-            backend_tls_policies: DashMap::new(),
+            ip_allowlist: DashMap::new(),
+            request_body_size_limit: DashMap::new(),
+            health_check: DashMap::new(),
+            backend_tls: DashMap::new(),
         }
     }
 }
@@ -180,30 +180,30 @@ impl Default for PolicyMaps {
 /// What portus-idp serves: IdentityProviders, OIDCClients and Agents.
 pub struct IdpMaps {
     /// IdentityProviders, as portus-idp is to serve them.
-    pub identity_providers: DashMap<NamespacedName, IdentityProviderState>,
+    pub providers: DashMap<NamespacedName, IdentityProviderState>,
     /// OIDCClients that are registered with an IdentityProvider.
     pub oidc_clients: DashMap<NamespacedName, OidcClientState>,
     /// Agents, enabled or not.
     pub agents: DashMap<NamespacedName, AgentState>,
     /// Issuer URL -> the IdentityProvider serving it. These issuers' keys
     /// come from the IdentityProvider, never from a fetch.
-    pub idp_issuers: DashMap<String, NamespacedName>,
+    pub issuers: DashMap<String, NamespacedName>,
     /// Held while an IdentityProvider claims or releases an issuer, so two
     /// reconciles cannot both serve one.
-    pub idp_claims: std::sync::Mutex<()>,
+    pub claims: std::sync::Mutex<()>,
     /// Signalled when what portus-idp serves changed (providers or clients).
-    pub idp_changed: Notify,
+    pub changed: Notify,
 }
 
 impl Default for IdpMaps {
     fn default() -> Self {
         Self {
-            identity_providers: DashMap::new(),
+            providers: DashMap::new(),
             oidc_clients: DashMap::new(),
             agents: DashMap::new(),
-            idp_issuers: DashMap::new(),
-            idp_claims: std::sync::Mutex::new(()),
-            idp_changed: Notify::new(),
+            issuers: DashMap::new(),
+            claims: std::sync::Mutex::new(()),
+            changed: Notify::new(),
         }
     }
 }
@@ -211,28 +211,28 @@ impl Default for IdpMaps {
 /// AI gateway: LLM providers, the routes that pick between them, and their credentials.
 pub struct AiMaps {
     /// AI gateway: LLM providers and the routes that pick between them.
-    pub ai_providers: DashMap<NamespacedName, AIProviderState>,
-    pub ai_routes: DashMap<NamespacedName, AIRouteState>,
-    pub ai_usage_policies: DashMap<NamespacedName, AIUsagePolicyState>,
+    pub providers: DashMap<NamespacedName, AIProviderState>,
+    pub routes: DashMap<NamespacedName, AIRouteState>,
+    pub usage_policies: DashMap<NamespacedName, AIUsagePolicyState>,
     /// Tokens minted for providers with `credential.oauth2`; the compiler
     /// sets them as the provider's credential header. A provider with no
     /// entry here has no valid token and its routes answer 503.
-    pub ai_provider_tokens: DashMap<NamespacedName, MintedToken>,
+    pub provider_tokens: DashMap<NamespacedName, MintedToken>,
     /// What AIProvider status reports about each minted credential.
-    pub ai_credential_status: DashMap<NamespacedName, crate::ai_types::AICredentialStatus>,
-    /// The minting state behind `ai_provider_tokens` (refresh tokens, backoff).
-    pub ai_minters: crate::reconcilers::ai_credential::Minters,
+    pub credential_status: DashMap<NamespacedName, crate::ai_types::AICredentialStatus>,
+    /// The minting state behind `provider_tokens` (refresh tokens, backoff).
+    pub minters: crate::reconcilers::ai_credential::Minters,
 }
 
 impl Default for AiMaps {
     fn default() -> Self {
         Self {
-            ai_providers: DashMap::new(),
-            ai_routes: DashMap::new(),
-            ai_usage_policies: DashMap::new(),
-            ai_provider_tokens: DashMap::new(),
-            ai_credential_status: DashMap::new(),
-            ai_minters: Default::default(),
+            providers: DashMap::new(),
+            routes: DashMap::new(),
+            usage_policies: DashMap::new(),
+            provider_tokens: DashMap::new(),
+            credential_status: DashMap::new(),
+            minters: Default::default(),
         }
     }
 }
@@ -272,13 +272,13 @@ impl Default for ReferencedData {
 pub struct CompiledState {
     /// Generation counter of the last compiled config (restarts with the
     /// controller; informational, used for /readyz and logs).
-    pub compiled_version: AtomicU64,
+    pub version: AtomicU64,
     /// Content fingerprint of the last compiled config. Stable across
     /// controller restarts and instances: identical content => identical value.
-    pub compiled_fingerprint: AtomicU64,
+    pub fingerprint: AtomicU64,
     /// Fingerprint of each Gateway's slice of the last compiled config
     /// (`compiler::scope_config`), for per-Gateway Programmed decisions.
-    pub compiled_gateway_fingerprints: DashMap<NamespacedName, u64>,
+    pub gateway_fingerprints: DashMap<NamespacedName, u64>,
     /// Fingerprints a Gateway's slice had before its current one, with the
     /// moment each was superseded. A data plane still running one of these
     /// keeps the Gateway Programmed for [`PROGRAMMED_GRACE`] while it picks up
@@ -293,22 +293,22 @@ pub struct CompiledState {
     pub gateway_slices: DashMap<NamespacedName, GatewaySlice>,
     /// Services the last compiled config has backends for; see
     /// [`Self::endpoints_matter`].
-    pub compiled_services: RwLock<HashSet<NamespacedName>>,
+    pub services: RwLock<HashSet<NamespacedName>>,
     /// True from just before the compile loop reads the store until it has
-    /// replaced `compiled_services`.
+    /// replaced `services`.
     pub compiling: AtomicBool,
 }
 
 impl Default for CompiledState {
     fn default() -> Self {
         Self {
-            compiled_version: AtomicU64::new(0),
-            compiled_fingerprint: AtomicU64::new(0),
-            compiled_gateway_fingerprints: DashMap::new(),
+            version: AtomicU64::new(0),
+            fingerprint: AtomicU64::new(0),
+            gateway_fingerprints: DashMap::new(),
             superseded_slices: DashMap::new(),
             data_plane_applied: DashMap::new(),
             gateway_slices: DashMap::new(),
-            compiled_services: RwLock::new(HashSet::new()),
+            services: RwLock::new(HashSet::new()),
             compiling: AtomicBool::new(false),
         }
     }
@@ -398,10 +398,10 @@ impl ConfigStore {
     /// of the same name (this resolves a named `targetPort`), else the
     /// Service's numeric `targetPort`, else the port itself.
     pub fn target_port(&self, key: &ServiceKey) -> u16 {
-        let Some(mapped) = self.services.service_port_map.get(key).map(|p| *p) else {
+        let Some(mapped) = self.services.port_map.get(key).map(|p| *p) else {
             return key.port;
         };
-        let name = self.services.service_port_names.get(key).map(|n| n.clone()).unwrap_or_default();
+        let name = self.services.port_names.get(key).map(|n| n.clone()).unwrap_or_default();
         let service = NamespacedName { namespace: key.namespace.clone(), name: key.name.clone() };
         self.services.endpoint_port_names.get(&(service, name)).map_or(mapped, |p| *p)
     }
@@ -491,7 +491,7 @@ impl ConfigStore {
     /// the last [`PROGRAMMED_GRACE`]: a data plane on the previous slice while
     /// a new one streams to it is not a Gateway that stopped working.
     fn slice_is_current_or_in_grace(&self, gateway: &NamespacedName, fingerprint: u64) -> bool {
-        if self.compiled.compiled_gateway_fingerprints.get(gateway).is_some_and(|fp| *fp == fingerprint) {
+        if self.compiled.gateway_fingerprints.get(gateway).is_some_and(|fp| *fp == fingerprint) {
             return true;
         }
         self.compiled.superseded_slices.get(gateway).is_some_and(|old| {
@@ -504,12 +504,12 @@ impl ConfigStore {
     /// compile. Policies use this aggregate; Gateways use
     /// [`Self::is_programmed_for`].
     pub fn is_programmed(&self) -> bool {
-        if self.compiled.compiled_fingerprint.load(Ordering::Acquire) == 0 {
+        if self.compiled.fingerprint.load(Ordering::Acquire) == 0 {
             return false;
         }
         self.compiled.data_plane_applied.iter().any(|entry| {
             let applied = entry.value();
-            self.compiled.compiled_gateway_fingerprints.contains_key(&applied.gateway)
+            self.compiled.gateway_fingerprints.contains_key(&applied.gateway)
                 && self.slice_is_current_or_in_grace(&applied.gateway, applied.fingerprint)
         })
     }
@@ -518,8 +518,8 @@ impl ConfigStore {
     /// fingerprint of its config slice, or the previous one within the grace
     /// window.
     pub fn is_programmed_for(&self, gateway: &NamespacedName) -> bool {
-        if self.compiled.compiled_fingerprint.load(Ordering::Acquire) == 0
-            || !self.compiled.compiled_gateway_fingerprints.contains_key(gateway)
+        if self.compiled.fingerprint.load(Ordering::Acquire) == 0
+            || !self.compiled.gateway_fingerprints.contains_key(gateway)
         {
             return false;
         }
@@ -534,7 +534,7 @@ impl ConfigStore {
     pub fn traffic_policy_winners(&self) -> HashMap<PolicyTargetKey, NamespacedName> {
         let mut winners: HashMap<PolicyTargetKey, (NamespacedName, Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>)> =
             HashMap::new();
-        for entry in self.policies.traffic_policies.iter() {
+        for entry in self.policies.traffic.iter() {
             let (key, policy) = (entry.key(), entry.value());
             for target in &policy.targets {
                 let beats = |(held, held_ts): &(NamespacedName, _)| {
@@ -564,7 +564,7 @@ impl ConfigStore {
     /// replaces is kept for [`PROGRAMMED_GRACE`]. Returns whether it changed.
     pub fn set_compiled_slice(&self, gateway: &NamespacedName, fingerprint: u64) -> bool {
         self.with_programmed_change(gateway, || {
-            let previous = self.compiled.compiled_gateway_fingerprints.insert(gateway.clone(), fingerprint);
+            let previous = self.compiled.gateway_fingerprints.insert(gateway.clone(), fingerprint);
             match previous {
                 Some(prev) if prev == fingerprint => false,
                 Some(prev) => {
@@ -581,7 +581,7 @@ impl ConfigStore {
     /// Forget a departed Gateway's slice.
     pub fn remove_compiled_slice(&self, gateway: &NamespacedName) {
         self.with_programmed_change(gateway, || {
-            self.compiled.compiled_gateway_fingerprints.remove(gateway);
+            self.compiled.gateway_fingerprints.remove(gateway);
             self.compiled.superseded_slices.remove(gateway);
         });
     }
@@ -652,10 +652,10 @@ impl ConfigStore {
         for ls in self.gw.listener_sets.iter() {
             listener_certs(&ls.listeners, &mut refs);
         }
-        refs.extend(self.gw.gateway_tls.iter().filter_map(|t| t.backend_client_cert_ref.clone()));
-        refs.extend(self.policies.basic_auth_policies.iter().map(|p| key(&p.secret_namespace, &p.secret_name)));
-        refs.extend(self.policies.api_key_auth_policies.iter().map(|p| key(&p.secret_namespace, &p.secret_name)));
-        refs.extend(self.ai.ai_providers.iter().filter_map(|p| {
+        refs.extend(self.gw.tls.iter().filter_map(|t| t.backend_client_cert_ref.clone()));
+        refs.extend(self.policies.basic_auth.iter().map(|p| key(&p.secret_namespace, &p.secret_name)));
+        refs.extend(self.policies.api_key_auth.iter().map(|p| key(&p.secret_namespace, &p.secret_name)));
+        refs.extend(self.ai.providers.iter().filter_map(|p| {
             let name = match &p.credential.as_ref()?.source {
                 AICredentialSource::Secret { name, .. } => name,
                 AICredentialSource::OAuth2(settings) => &settings.secret_name,
@@ -678,7 +678,7 @@ impl ConfigStore {
     /// compile reads the endpoints it wrote.
     pub fn endpoints_matter(&self, service: &NamespacedName) -> bool {
         self.compiled.compiling.load(Ordering::SeqCst)
-            || self.compiled.compiled_services.read().unwrap_or_else(PoisonError::into_inner).contains(service)
+            || self.compiled.services.read().unwrap_or_else(PoisonError::into_inner).contains(service)
     }
 
     /// The config stream for `gateway`'s data planes: its current slice at
@@ -1736,13 +1736,13 @@ mod tests {
         assert!(store.take_dirty(), "starts dirty so the first compile happens");
         let key = NamespacedName { namespace: "ns".into(), name: "gc".into() };
         let state = GatewayClassState { accepted: true, generation: 1, parameters: None };
-        assert!(store.insert_and_notify(&store.gw.gateway_classes, key.name.clone(), state.clone()));
+        assert!(store.insert_and_notify(&store.gw.classes, key.name.clone(), state.clone()));
         assert!(store.take_dirty());
         // Same value again: nothing written, compiler left alone.
-        assert!(!store.insert_and_notify(&store.gw.gateway_classes, key.name.clone(), state.clone()));
+        assert!(!store.insert_and_notify(&store.gw.classes, key.name.clone(), state.clone()));
         assert!(!store.take_dirty());
         // A different value is a change.
-        assert!(store.insert_and_notify(&store.gw.gateway_classes, key.name, GatewayClassState { accepted: true, generation: 2, parameters: None }));
+        assert!(store.insert_and_notify(&store.gw.classes, key.name, GatewayClassState { accepted: true, generation: 2, parameters: None }));
         assert!(store.take_dirty());
     }
 
@@ -1764,7 +1764,7 @@ mod tests {
     #[test]
     fn a_node_id_is_scoped_to_its_gateway() {
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(1, Ordering::Release);
+        store.compiled.fingerprint.store(1, Ordering::Release);
         let a = NamespacedName { namespace: "ns".into(), name: "a".into() };
         let b = NamespacedName { namespace: "ns".into(), name: "b".into() };
         store.set_compiled_slice(&a, 1);
@@ -1787,31 +1787,31 @@ mod tests {
     #[test]
     fn test_new_creates_empty_store() {
         let store = ConfigStore::new();
-        assert!(store.gw.gateway_classes.is_empty());
+        assert!(store.gw.classes.is_empty());
         assert!(store.gw.gateways.is_empty());
-        assert!(store.routes.http_routes.is_empty());
-        assert!(store.routes.grpc_routes.is_empty());
-        assert!(store.routes.tls_routes.is_empty());
-        assert!(store.routes.tcp_routes.is_empty());
-        assert!(store.routes.udp_routes.is_empty());
+        assert!(store.routes.http.is_empty());
+        assert!(store.routes.grpc.is_empty());
+        assert!(store.routes.tls.is_empty());
+        assert!(store.routes.tcp.is_empty());
+        assert!(store.routes.udp.is_empty());
         assert!(store.reference_grants.is_empty());
         assert!(store.services.endpoints.is_empty());
-        assert!(store.policies.traffic_policies.is_empty());
-        assert!(store.policies.circuit_breaker_policies.is_empty());
-        assert!(store.policies.connection_policies.is_empty());
-        assert!(store.policies.basic_auth_policies.is_empty());
-        assert!(store.policies.api_key_auth_policies.is_empty());
-        assert!(store.policies.ip_allowlist_policies.is_empty());
-        assert!(store.policies.request_body_size_limit_policies.is_empty());
-        assert!(store.policies.health_check_policies.is_empty());
-        assert!(store.policies.backend_tls_policies.is_empty());
+        assert!(store.policies.traffic.is_empty());
+        assert!(store.policies.circuit_breaker.is_empty());
+        assert!(store.policies.connection.is_empty());
+        assert!(store.policies.basic_auth.is_empty());
+        assert!(store.policies.api_key_auth.is_empty());
+        assert!(store.policies.ip_allowlist.is_empty());
+        assert!(store.policies.request_body_size_limit.is_empty());
+        assert!(store.policies.health_check.is_empty());
+        assert!(store.policies.backend_tls.is_empty());
         assert!(store.referenced.secrets.is_empty());
         assert!(store.referenced.config_maps.is_empty());
-        assert!(store.services.service_port_map.is_empty());
-        assert!(store.services.service_app_protocols.is_empty());
-        assert!(store.services.service_port_names.is_empty());
-        assert_eq!(store.compiled.compiled_version.load(Ordering::Relaxed), 0);
-        assert_eq!(store.compiled.compiled_fingerprint.load(Ordering::Relaxed), 0);
+        assert!(store.services.port_map.is_empty());
+        assert!(store.services.app_protocols.is_empty());
+        assert!(store.services.port_names.is_empty());
+        assert_eq!(store.compiled.version.load(Ordering::Relaxed), 0);
+        assert_eq!(store.compiled.fingerprint.load(Ordering::Relaxed), 0);
         assert!(store.compiled.data_plane_applied.is_empty());
     }
 
@@ -1842,7 +1842,7 @@ mod tests {
     #[test]
     fn test_dashmap_insert_remove() {
         let store = ConfigStore::new();
-        store.gw.gateway_classes.insert(
+        store.gw.classes.insert(
             "test".to_string(),
             GatewayClassState {
                 accepted: true,
@@ -1850,11 +1850,11 @@ mod tests {
                 parameters: None,
             },
         );
-        assert_eq!(store.gw.gateway_classes.len(), 1);
-        assert!(store.gw.gateway_classes.get("test").unwrap().accepted);
+        assert_eq!(store.gw.classes.len(), 1);
+        assert!(store.gw.classes.get("test").unwrap().accepted);
 
-        store.gw.gateway_classes.remove("test");
-        assert!(store.gw.gateway_classes.is_empty());
+        store.gw.classes.remove("test");
+        assert!(store.gw.classes.is_empty());
     }
 
     #[tokio::test]
@@ -1934,7 +1934,7 @@ mod tests {
     #[test]
     fn test_is_programmed_false_with_no_data_planes() {
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(0xabc, Ordering::Release);
+        store.compiled.fingerprint.store(0xabc, Ordering::Release);
         assert!(!store.is_programmed());
     }
 
@@ -1959,8 +1959,8 @@ mod tests {
     #[test]
     fn test_is_programmed_true_when_a_data_plane_runs_its_current_slice() {
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(0xabc, Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 0x111);
+        store.compiled.fingerprint.store(0xabc, Ordering::Release);
+        store.compiled.gateway_fingerprints.insert(gw("ns", "gw"), 0x111);
         store.compiled.data_plane_applied.insert((gw("ns", "gw"), "node-1".into()), dedicated("ns", "gw", 0x111));
         assert!(store.is_programmed());
         assert!(store.is_programmed_for(&gw("ns", "gw")));
@@ -1972,8 +1972,8 @@ mod tests {
         // Fingerprints are content hashes, not ordered: "newer" has no meaning,
         // only equality with the compiled slice counts.
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(0xabc, Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 0x111);
+        store.compiled.fingerprint.store(0xabc, Ordering::Release);
+        store.compiled.gateway_fingerprints.insert(gw("ns", "gw"), 0x111);
         store.compiled.data_plane_applied.insert((gw("ns", "gw"), "node-1".into()), dedicated("ns", "gw", 0xdef));
         store.compiled.data_plane_applied.insert((gw("ns", "gw"), "node-2".into()), dedicated("ns", "gw", 0x123));
         assert!(!store.is_programmed());
@@ -1982,9 +1982,9 @@ mod tests {
     #[test]
     fn test_is_programmed_for_uses_the_gateway_slice_fingerprint() {
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(0xabc, Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(gw("ns", "a"), 0xa);
-        store.compiled.compiled_gateway_fingerprints.insert(gw("ns", "b"), 0xb);
+        store.compiled.fingerprint.store(0xabc, Ordering::Release);
+        store.compiled.gateway_fingerprints.insert(gw("ns", "a"), 0xa);
+        store.compiled.gateway_fingerprints.insert(gw("ns", "b"), 0xb);
         // Dedicated data plane for `a` on the current slice.
         store.compiled.data_plane_applied.insert((gw("ns", "a"), "dp-a".into()), dedicated("ns", "a", 0xa));
         assert!(store.is_programmed_for(&gw("ns", "a")));
@@ -2006,7 +2006,7 @@ mod tests {
         // while the new slice is in flight (PERF-CP-3); the old behaviour
         // flipped it to False on every recompile.
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(1, Ordering::Release);
+        store.compiled.fingerprint.store(1, Ordering::Release);
         assert!(store.set_compiled_slice(&gw("ns", "gw"), 0xa));
         assert!(store.record_applied("dp", gw("ns", "gw"), 0xa));
         assert!(store.is_programmed_for(&gw("ns", "gw")));
@@ -2030,7 +2030,7 @@ mod tests {
     #[test]
     fn programmed_lapses_when_the_grace_window_passes() {
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(1, Ordering::Release);
+        store.compiled.fingerprint.store(1, Ordering::Release);
         store.set_compiled_slice(&gw("ns", "gw"), 0xa);
         store.record_applied("dp", gw("ns", "gw"), 0xa);
         store.set_compiled_slice(&gw("ns", "gw"), 0xb);
@@ -2052,7 +2052,7 @@ mod tests {
     #[test]
     fn programmed_events_fire_only_when_the_answer_moves() {
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(1, Ordering::Release);
+        store.compiled.fingerprint.store(1, Ordering::Release);
         let mut rx = store.events.subscribe();
         // First slice: no data plane yet, still not programmed -> silence.
         store.set_compiled_slice(&gw("ns", "gw"), 0xa);
@@ -2077,8 +2077,8 @@ mod tests {
     #[test]
     fn test_forget_data_plane_frees_the_cap_and_may_unprogram() {
         let store = ConfigStore::new();
-        store.compiled.compiled_fingerprint.store(9, Ordering::Release);
-        store.compiled.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 9);
+        store.compiled.fingerprint.store(9, Ordering::Release);
+        store.compiled.gateway_fingerprints.insert(gw("ns", "gw"), 9);
         assert!(store.record_applied("dp-1", gw("ns", "gw"), 9));
         assert!(store.is_programmed());
 
@@ -2106,12 +2106,12 @@ mod tests {
     #[tokio::test]
     async fn test_record_applied_wakes_programmed_waiters_on_catch_up() {
         let store = std::sync::Arc::new(ConfigStore::new());
-        store.compiled.compiled_fingerprint.store(7, Ordering::Release);
+        store.compiled.fingerprint.store(7, Ordering::Release);
         let mut events = store.events.subscribe();
         let waiter = tokio::spawn(async move {
             matches!(events.recv().await, Ok(Event::Programmed(g)) if g == gw("ns", "gw"))
         });
-        store.compiled.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 7);
+        store.compiled.gateway_fingerprints.insert(gw("ns", "gw"), 7);
         tokio::task::yield_now().await;
         // Stale fingerprint: recorded, not programmed, nothing to announce.
         assert!(store.record_applied("node-1", gw("ns", "gw"), 6));
@@ -2183,7 +2183,7 @@ mod tests {
     #[test]
     fn test_is_secret_referenced_by_basic_auth_policy() {
         let store = ConfigStore::new();
-        store.policies.basic_auth_policies.insert(
+        store.policies.basic_auth.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "ba-pol".to_string(),
@@ -2212,7 +2212,7 @@ mod tests {
     #[test]
     fn test_is_secret_referenced_by_api_key_auth_policy() {
         let store = ConfigStore::new();
-        store.policies.api_key_auth_policies.insert(
+        store.policies.api_key_auth.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "ak-pol".to_string(),

@@ -141,12 +141,12 @@ mod parent_known_tests {
             creation_timestamp: None,
             resolved_refs_reason: None,
         };
-        assert!(super::store_route(&store, &store.routes.tcp_routes, RouteKind::Tcp, key.clone(), state("a")));
+        assert!(super::store_route(&store, &store.routes.tcp, RouteKind::Tcp, key.clone(), state("a")));
         assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents == vec![(ParentKind::Gateway, NamespacedName { namespace: "infra".into(), name: "a".into() })]));
-        assert!(!super::store_route(&store, &store.routes.tcp_routes, RouteKind::Tcp, key.clone(), state("a")), "unchanged");
+        assert!(!super::store_route(&store, &store.routes.tcp, RouteKind::Tcp, key.clone(), state("a")), "unchanged");
         assert!(events.try_recv().is_err());
         // Re-pointed at Gateway b: a loses a route, b gains one; both are named.
-        assert!(super::store_route(&store, &store.routes.tcp_routes, RouteKind::Tcp, key.clone(), state("b")));
+        assert!(super::store_route(&store, &store.routes.tcp, RouteKind::Tcp, key.clone(), state("b")));
         match events.try_recv().unwrap() {
             Event::Route { parents, .. } => {
                 let names: Vec<&str> = parents.iter().map(|(_, k)| k.name.as_str()).collect();
@@ -154,9 +154,9 @@ mod parent_known_tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert!(super::remove_route(&store, &store.routes.tcp_routes, RouteKind::Tcp, &key));
+        assert!(super::remove_route(&store, &store.routes.tcp, RouteKind::Tcp, &key));
         assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1));
-        assert!(!super::remove_route(&store, &store.routes.tcp_routes, RouteKind::Tcp, &key));
+        assert!(!super::remove_route(&store, &store.routes.tcp, RouteKind::Tcp, &key));
     }
 
     fn pref(kind: ParentKind, ns: &str, name: &str) -> ParentRefState {

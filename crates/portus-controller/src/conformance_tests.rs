@@ -294,7 +294,7 @@ mod tests {
             namespace: ns.to_string(),
             name: name.to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: ns.to_string(),
@@ -361,7 +361,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "exact-matching".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -471,7 +471,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "header-matching".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -642,7 +642,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "redirect-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -729,7 +729,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "303-redirect".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -785,7 +785,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "307-redirect".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -835,7 +835,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "308-redirect".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -889,8 +889,8 @@ mod tests {
             name: "infra-backend-v1".to_string(),
             port: 8081,
         };
-        store.services.service_port_map.insert(svc_key.clone(), 3001);
-        store.services.service_app_protocols.insert(svc_key.clone(), "kubernetes.io/h2c".to_string());
+        store.services.port_map.insert(svc_key.clone(), 3001);
+        store.services.app_protocols.insert(svc_key.clone(), "kubernetes.io/h2c".to_string());
 
         add_endpoints(&store, "gateway-conformance-infra", "infra-backend-v1", 3001, &["10.0.0.1"]);
 
@@ -898,7 +898,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "backend-protocol-h2c".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "gateway-conformance-infra".to_string(),
@@ -945,8 +945,8 @@ mod tests {
             name: "infra-backend-v1".to_string(),
             port: 8082,
         };
-        store.services.service_port_map.insert(svc_key.clone(), 3000);
-        store.services.service_app_protocols.insert(svc_key.clone(), "kubernetes.io/ws".to_string());
+        store.services.port_map.insert(svc_key.clone(), 3000);
+        store.services.app_protocols.insert(svc_key.clone(), "kubernetes.io/ws".to_string());
 
         add_endpoints(&store, "gateway-conformance-infra", "infra-backend-v1", 3000, &["10.0.0.1"]);
 
@@ -954,7 +954,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "backend-protocol-ws".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "gateway-conformance-infra".to_string(),
@@ -999,7 +999,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "cors-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1061,7 +1061,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "cors-creds-false".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key1,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1103,7 +1103,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "cors-creds-true".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key2,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1172,7 +1172,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "hostname-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1259,7 +1259,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "temp-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key.clone(),
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1296,7 +1296,7 @@ mod tests {
         assert!(m.is_some(), "/api should match in v1");
 
         // Remove the route from the store
-        store.routes.http_routes.remove(&key);
+        store.routes.http.remove(&key);
 
         // Second compile: route should be gone
         let config_v2 = compile_config(&store);
@@ -1333,7 +1333,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "or-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1408,7 +1408,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "mixed-paths".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1496,7 +1496,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "prefix-precedence".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1600,7 +1600,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "method-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1746,7 +1746,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "shared-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1819,7 +1819,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "api-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key1,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1854,7 +1854,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "web-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key2,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -1925,7 +1925,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "catchall".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2019,7 +2019,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "rejected-route".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2183,7 +2183,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-v1".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key1,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2228,7 +2228,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-v2".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key2,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2284,7 +2284,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-v3".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key3,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2459,7 +2459,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-v1".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key1,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2498,7 +2498,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-v3".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key3,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -2609,7 +2609,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "exact-matching".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -2708,7 +2708,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-header-matching".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -3009,7 +3009,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-route-bar".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key1,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -3049,7 +3049,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-route-foo-bar".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key2,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -3089,7 +3089,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "grpc-route-wildcard".to_string(),
         };
-        store.routes.grpc_routes.insert(
+        store.routes.grpc.insert(
             key3,
             GRPCRouteState {
                 namespace: "default".to_string(),
@@ -3180,7 +3180,7 @@ mod tests {
             namespace: ns.to_string(),
             name: route_name.to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: ns.to_string(),
@@ -3304,7 +3304,7 @@ mod tests {
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, "apps", "gw");
         add_simple_http_route(&store, "apps", "web", parent, "app");
-        store.routes.http_routes.alter(&NamespacedName { namespace: "apps".into(), name: "web".into() }, |_, mut r| {
+        store.routes.http.alter(&NamespacedName { namespace: "apps".into(), name: "web".into() }, |_, mut r| {
             r.rules[0].backend_refs[0].port = 80;
             r
         });
@@ -3351,7 +3351,7 @@ mod tests {
         });
         for (ns, path, ip) in [("team-a", "/a", "10.1.0.1"), ("team-b", "/b", "10.2.0.1")] {
             add_simple_http_route(&store, ns, "web", parent.clone(), "backend");
-            store.routes.http_routes.alter(&NamespacedName { namespace: ns.into(), name: "web".into() }, |_, mut r| {
+            store.routes.http.alter(&NamespacedName { namespace: ns.into(), name: "web".into() }, |_, mut r| {
                 r.rules[0].matches[0].path = Some((path.to_string(), "Prefix".to_string()));
                 r
             });
@@ -3408,7 +3408,7 @@ mod tests {
 
     /// Helper: register a service port name mapping (used for BackendTLSPolicy sectionName resolution).
     fn add_service_port_name(store: &ConfigStore, ns: &str, svc: &str, port: u16, port_name: &str) {
-        store.services.service_port_names.insert(
+        store.services.port_names.insert(
             ServiceKey {
                 namespace: ns.to_string(),
                 name: svc.to_string(),
@@ -3434,7 +3434,7 @@ mod tests {
             namespace: ns.to_string(),
             name: route_name.to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: ns.to_string(),
@@ -3478,7 +3478,7 @@ mod tests {
     ) {
         let mut policy = crate::store::TrafficPolicyState::on(targets, created);
         set(&mut policy);
-        store.policies.traffic_policies.insert(NamespacedName { namespace: ns.to_string(), name: name.to_string() }, policy);
+        store.policies.traffic.insert(NamespacedName { namespace: ns.to_string(), name: name.to_string() }, policy);
     }
 
     // -----------------------------------------------------------------------
@@ -3510,7 +3510,7 @@ mod tests {
             backend_request_timeout_ms: None,
             retry: Some(crate::store::RouteRetryState { codes, attempts }),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: "gateway-conformance-infra".to_string(), name: "retries".to_string() },
             HTTPRouteState {
                 namespace: "gateway-conformance-infra".to_string(),
@@ -3569,7 +3569,7 @@ mod tests {
             backend_request_timeout_ms: None,
             retry: Some(crate::store::RouteRetryState { codes, attempts }),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             NamespacedName { namespace: ns.to_string(), name: "retries".to_string() },
             HTTPRouteState {
                 namespace: ns.to_string(),
@@ -3631,7 +3631,7 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, "default", "gw");
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
-        store.policies.ip_allowlist_policies.insert(
+        store.policies.ip_allowlist.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "ip-pol".to_string(),
@@ -3667,7 +3667,7 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, "default", "gw");
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
-        store.policies.request_body_size_limit_policies.insert(
+        store.policies.request_body_size_limit.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "body-limit-pol".to_string(),
@@ -3741,7 +3741,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-with-cors-filter".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -3844,7 +3844,7 @@ mod tests {
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
         // HealthCheckPolicy targets the Service (not the route)
-        store.policies.health_check_policies.insert(
+        store.policies.health_check.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "hc-pol".to_string(),
@@ -3926,7 +3926,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "route-b".to_string(),
         };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
@@ -4054,7 +4054,7 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         // Service port mapping: 443 → 8443 (matching conformance YAML)
-        store.services.service_port_map.insert(
+        store.services.port_map.insert(
             ServiceKey { namespace: ns.to_string(), name: "backendtlspolicy-test".to_string(), port: 443 },
             8443,
         );
@@ -4068,7 +4068,7 @@ mod tests {
         );
 
         // Valid BackendTLSPolicy targeting the service port
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "normative-test".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-test", "btls"),
@@ -4117,21 +4117,21 @@ mod tests {
             "backendtlspolicy-conflicted-with-section-name-test",
             "backendtlspolicy-not-conflicted-test",
         ] {
-            store.services.service_port_map.insert(
+            store.services.port_map.insert(
                 ServiceKey { namespace: ns.to_string(), name: svc.to_string(), port: 443 },
                 8443,
             );
             add_endpoints(&store, ns, svc, 8443, &["10.0.0.1"]);
         }
         // not-conflicted-test also has port 8443
-        store.services.service_port_map.insert(
+        store.services.port_map.insert(
             ServiceKey { namespace: ns.to_string(), name: "backendtlspolicy-not-conflicted-test".to_string(), port: 8443 },
             8443,
         );
 
         // HTTPRoute with 4 rules (exact match from conformance YAML)
         let key = NamespacedName { namespace: ns.to_string(), name: "backendtlspolicy-conflict-resolution".to_string() };
-        store.routes.http_routes.insert(
+        store.routes.http.insert(
             key,
             HTTPRouteState {
                 namespace: ns.to_string(),
@@ -4240,7 +4240,7 @@ mod tests {
         add_service_port_name(&store, ns, "backendtlspolicy-host-mismatch-test", 443, "btls");
 
         // Policy with hostname that doesn't match the backend cert
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "host-mismatch".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-host-mismatch-test", "btls"),
@@ -4297,13 +4297,13 @@ mod tests {
         );
 
         // Service has appProtocol: HTTPS (matching conformance YAML)
-        store.services.service_app_protocols.insert(
+        store.services.app_protocols.insert(
             ServiceKey { namespace: ns.to_string(), name: "backendtlspolicy-nonexistent-test".to_string(), port: 443 },
             "HTTPS".to_string(),
         );
 
         // Policy with accepted=false (controller rejected due to bad CA cert ref)
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "nonexistent-ca".to_string() },
             BackendTLSPolicyState {
                 target: service_target(ns, "backendtlspolicy-nonexistent-test"),
@@ -4365,7 +4365,7 @@ mod tests {
         );
 
         // Policy with accepted=false (controller rejected due to invalid CACertRef kind)
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "invalid-kind".to_string() },
             BackendTLSPolicyState {
                 target: service_target(ns, "backendtlspolicy-invalid-kind-test"),
@@ -4411,7 +4411,7 @@ mod tests {
         );
 
         // Policy 1: older (should win)
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "conflicted-without-section-name-1".to_string() },
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
@@ -4428,7 +4428,7 @@ mod tests {
         );
 
         // Policy 2: newer (should lose — Conflicted)
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "conflicted-without-section-name-2".to_string() },
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
@@ -4479,7 +4479,7 @@ mod tests {
         add_service_port_name(&store, ns, svc, 443, "https-1");
 
         // Policy 1 with sectionName: older (should win)
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "conflicted-with-section-name-1".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
@@ -4496,7 +4496,7 @@ mod tests {
         );
 
         // Policy 2 with same sectionName: newer (should lose)
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "conflicted-with-section-name-2".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
@@ -4558,7 +4558,7 @@ mod tests {
         add_service_port_name(&store, ns, svc, 8443, "https-2");
 
         // Policy with sectionName "https-1" → targets port 443 specifically
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "not-conflicted-with-section-name".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
@@ -4573,7 +4573,7 @@ mod tests {
         );
 
         // Policy without sectionName → targets all ports (but sectionName policy takes precedence for port 443)
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "not-conflicted-without-section-name".to_string() },
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
@@ -4630,7 +4630,7 @@ mod tests {
         );
         add_service_port_name(&store, ns, "backendtlspolicy-san-dns-test", 443, "btls");
 
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "san-dns".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-san-dns-test", "btls"),
@@ -4678,7 +4678,7 @@ mod tests {
         );
         add_service_port_name(&store, ns, "backendtlspolicy-san-uri-test", 443, "btls");
 
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "san-uri".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-san-uri-test", "btls"),
@@ -4725,7 +4725,7 @@ mod tests {
         );
         add_service_port_name(&store, ns, "backendtlspolicy-multiple-sans-test", 443, "btls");
 
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "multiple-sans".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-multiple-sans-test", "btls"),
@@ -4770,7 +4770,7 @@ mod tests {
         add_simple_http_route(&store, ns, "my-route", parent, "backend-svc");
 
         // Policy targeting a DIFFERENT service
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "wrong-target".to_string() },
             BackendTLSPolicyState {
                 target: service_target(ns, "other-service"),
@@ -4814,7 +4814,7 @@ mod tests {
         add_service_port_name(&store, ns, "backend-svc", 443, "https");
 
         // Policy targets sectionName "grpc" but service port 443 is named "https"
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: "wrong-section".to_string() },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backend-svc", "grpc"),
@@ -4851,7 +4851,7 @@ mod tests {
         add_simple_http_route(&store, "default", "my-route", parent, "backend-svc");
 
         // IPAllowlistPolicy targeting a DIFFERENT route name
-        store.policies.ip_allowlist_policies.insert(
+        store.policies.ip_allowlist.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "ip-pol".to_string(),
@@ -5587,7 +5587,7 @@ mod tests {
             assert_eq!(got, claimed, "{state}: ports claiming SNI echo.example.com");
         };
         check("no TLSRoute", &[8443]);
-        store.routes.tls_routes.insert(tls_route_key, echo_tls_route(vec![parent_ref_section("s1", "web", "tls")]));
+        store.routes.tls.insert(tls_route_key, echo_tls_route(vec![parent_ref_section("s1", "web", "tls")]));
         check("TLSRoute attached", &[8443]);
         store.gw.gateways.insert(gw_key, gateway(None));
         check("hostname removed", &[]);
@@ -5621,7 +5621,7 @@ mod tests {
             ("port 9443", ParentRefState { port: Some(9443), ..whole_gateway }, vec![9443]),
         ];
         for (name, parent, served) in cases {
-            store.routes.tls_routes.insert(key.clone(), echo_tls_route(vec![parent]));
+            store.routes.tls.insert(key.clone(), echo_tls_route(vec![parent]));
             let slice = crate::compiler::scope_config(&compile_config(&store), "s1", "web");
             assert_eq!(sni_served_ports(&slice, "echo.example.com"), served, "{name}: served");
             let claimed: Vec<u32> = sni_claimed_ports(&slice, "echo.example.com").into_iter().collect();
@@ -5934,7 +5934,7 @@ fn insert_http_route_multi_parent(
         namespace: ns.to_string(),
         name: name.to_string(),
     };
-    store.routes.http_routes.insert(
+    store.routes.http.insert(
         key,
         HTTPRouteState {
             namespace: ns.to_string(),
@@ -6059,7 +6059,7 @@ fn insert_http_route_multi_parent(
         let gw = "client-validation-default";
         let store = empty_store();
         client_validation_gateway(&store, ns, gw);
-        store.gw.gateway_tls.insert(
+        store.gw.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: gw.to_string() },
             crate::store::GatewayTlsState {
                 frontend_default: Some(client_validation_refs(ns, "tls-validity-checks-ca-certificate", "AllowValidOnly")),
@@ -6097,7 +6097,7 @@ fn insert_http_route_multi_parent(
         let gw = "client-validation-insecure-fallback";
         let store = empty_store();
         client_validation_gateway(&store, ns, gw);
-        store.gw.gateway_tls.insert(
+        store.gw.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: gw.to_string() },
             crate::store::GatewayTlsState {
                 frontend_default: Some(client_validation_refs(ns, "tls-validity-checks-ca-certificate", "AllowInsecureFallback")),
@@ -6133,7 +6133,7 @@ fn insert_http_route_multi_parent(
             "tls-backend-with-client-cert-validation", 443,
         );
         add_endpoints(&store, ns, "tls-backend-with-client-cert-validation", 443, &["10.0.0.9"]);
-        store.policies.backend_tls_policies.insert(
+        store.policies.backend_tls.insert(
             NamespacedName { namespace: ns.to_string(), name: format!("{gw}-test") },
             crate::store::BackendTLSPolicyState {
                 target: crate::store::PolicyTargetKey {
@@ -6161,7 +6161,7 @@ fn insert_http_route_multi_parent(
                 ]),
             },
         );
-        store.gw.gateway_tls.insert(
+        store.gw.tls.insert(
             NamespacedName { namespace: ns.to_string(), name: gw.to_string() },
             crate::store::GatewayTlsState {
                 backend_client_cert_ref: Some(NamespacedName {
@@ -6201,7 +6201,7 @@ fn insert_http_route_multi_parent(
             let parent = setup_gateway_no_hostname(&store, "default", "gw");
             for (name, created) in [("newer", 2_000), ("older", 1_000)] {
                 insert_simple_http_route(&store, "default", name, parent.clone(), &["same.example.com"], "/", name, 80);
-                store.routes.http_routes.get_mut(&NamespacedName { namespace: "default".into(), name: name.into() }).unwrap().creation_timestamp =
+                store.routes.http.get_mut(&NamespacedName { namespace: "default".into(), name: name.into() }).unwrap().creation_timestamp =
                     Some(Time(k8s_openapi::jiff::Timestamp::from_second(created).unwrap()));
             }
             let config = compile_config(&store);

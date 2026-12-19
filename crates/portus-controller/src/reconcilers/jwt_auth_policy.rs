@@ -122,7 +122,7 @@ pub fn idp_key_set(issuer: &str) -> String {
 /// Whether an IdentityProvider in `namespace` serves `issuer`: only then do
 /// its keys serve objects in `namespace` that name the issuer.
 fn served_here(store: &ConfigStore, namespace: &str, issuer: &str) -> bool {
-    store.idp.idp_issuers.get(issuer).is_some_and(|k| k.namespace == namespace)
+    store.idp.issuers.get(issuer).is_some_and(|k| k.namespace == namespace)
 }
 
 /// The key set an object in `namespace` naming `source` verifies tokens
@@ -161,7 +161,7 @@ pub fn next_refresh(store: &ConfigStore, namespace: &str, sources: &[KeySource<'
 /// Every fetched key set some object in the store names.
 fn referenced_key_sets(store: &ConfigStore) -> HashSet<String> {
     let mut wanted = HashSet::new();
-    for p in store.policies.jwt_auth_policies.iter() {
+    for p in store.policies.jwt_auth.iter() {
         wanted.extend(p.providers.iter().map(|j| key_set(store, &p.key().namespace, (&j.issuer, j.jwks_uri.as_deref()))));
     }
     for f in store.policies.request_filters.iter() {
@@ -169,7 +169,7 @@ fn referenced_key_sets(store: &ConfigStore) -> HashSet<String> {
             wanted.extend(providers.iter().map(|j| key_set(store, &f.key().namespace, (&j.issuer, j.jwks_uri.as_deref()))));
         }
     }
-    for r in store.ai.ai_routes.iter() {
+    for r in store.ai.routes.iter() {
         if let Some(j) = r.jwt.as_ref().filter(|j| !j.issuer.is_empty()) {
             wanted.insert(key_set(store, &r.key().namespace, (&j.issuer, None)));
         }
@@ -339,7 +339,7 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
     // An invalid spec stays attached with no issuers, so its routes refuse
     // every token; only losing a conflict detaches a policy.
     let validated = validate(&policy.spec);
-    store.policies.jwt_auth_policies.insert(
+    store.policies.jwt_auth.insert(
         my_key.clone(),
         JwtAuthPolicyState {
             target: target.clone(),
@@ -349,11 +349,11 @@ pub fn reconcile_inner(policy: &JWTAuthPolicy, store: &ConfigStore) -> Result<Ve
             accepted: true,
         },
     );
-    resolve_conflicts(&my_key, &target, &store.policies.jwt_auth_policies);
-    let accepted = store.policies.jwt_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
+    resolve_conflicts(&my_key, &target, &store.policies.jwt_auth);
+    let accepted = store.policies.jwt_auth.get(&my_key).is_some_and(|s| s.accepted);
     store.notify_change();
     if !accepted {
-        let winner = find_winner_key(&target, &my_key, &store.policies.jwt_auth_policies)
+        let winner = find_winner_key(&target, &my_key, &store.policies.jwt_auth)
             .map(|k| format!("Older JWTAuthPolicy {k} takes precedence"))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         return Ok(vec![status::build_condition("Accepted", false, "Conflicted", &winner, generation)]);
@@ -385,7 +385,7 @@ pub async fn reconcile_jwt_auth_policy(policy: Arc<JWTAuthPolicy>, ctx: Arc<Reco
     }
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.policies.jwt_auth_policies,
+        &ctx.store.policies.jwt_auth,
         "JWTAuthPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -528,7 +528,7 @@ mod tests {
             let accepted = condition(&conditions, "Accepted");
             assert_eq!((accepted.status.as_str(), accepted.reason.as_str()), ("False", "Invalid"), "{why}");
             assert!(accepted.message.contains(why), "{} should mention {why}", accepted.message);
-            let stored = store.policies.jwt_auth_policies.iter().next().unwrap().clone();
+            let stored = store.policies.jwt_auth.iter().next().unwrap().clone();
             assert!(stored.accepted && stored.providers.is_empty(), "{why}: attached with no issuers");
         }
     }
@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(condition(&conditions, "Accepted").status, "True");
         let keys = condition(&conditions, "ResolvedRefs");
         assert_eq!((keys.status.as_str(), keys.reason.as_str()), ("False", "JWKSUnavailable"));
-        let state = store.policies.jwt_auth_policies.iter().next().unwrap().clone();
+        let state = store.policies.jwt_auth.iter().next().unwrap().clone();
         assert_eq!(state.providers[0].issuer, "https://dex.example.com", "trailing slash dropped");
         assert_eq!(state.providers[0].claim_to_headers, vec![("sub".to_string(), "x-user".to_string())]);
 
@@ -626,7 +626,7 @@ mod tests {
 
     fn name(store: &ConfigStore, namespace: &str, policy: &str, issuer: &str) {
         let state = JwtAuthPolicyState { target: target(), providers: validate(&make_policy("p", vec![provider(issuer)]).spec).unwrap(), generation: 1, creation_timestamp: None, accepted: true };
-        store.policies.jwt_auth_policies.insert(NamespacedName { namespace: namespace.into(), name: policy.into() }, state);
+        store.policies.jwt_auth.insert(NamespacedName { namespace: namespace.into(), name: policy.into() }, state);
     }
 
     #[test]
@@ -714,7 +714,7 @@ mod tests {
         let (base, _, hits) = issuer(vec![("/a", 200, JWKS.to_string())]).await;
         let a_uri = format!("{base}/a");
         let store = ConfigStore::new();
-        store.idp.idp_issuers.insert(base.clone(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        store.idp.issuers.insert(base.clone(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
         store.policies.issuer_keys.insert(idp_key_set(&base), held(Some(IDP), None));
 
         refresh_with(&store, "team-a", &[(&base, Some(&a_uri))], &client()).await;
@@ -736,7 +736,7 @@ mod tests {
         // must not replace them with nothing (every token would be refused).
         let store = ConfigStore::new();
         let issuer = "https://login.example.com";
-        store.idp.idp_issuers.insert(issuer.into(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
+        store.idp.issuers.insert(issuer.into(), NamespacedName { namespace: "portus".into(), name: "corp".into() });
         store.policies.issuer_keys.insert(idp_key_set(issuer), held(Some(JWKS), None));
         record_fetch(&store, "portus", "portus https://login.example.com ", issuer, Err(refused().await));
         let held = store.policies.issuer_keys.get(&idp_key_set(issuer)).unwrap().clone();

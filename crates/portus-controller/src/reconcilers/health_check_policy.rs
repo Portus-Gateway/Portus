@@ -57,11 +57,11 @@ pub fn reconcile_inner(
         accepted: true,
     };
 
-    store.policies.health_check_policies.insert(my_key.clone(), state);
-    resolve_conflicts(&my_key, &target, &store.policies.health_check_policies);
+    store.policies.health_check.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.health_check);
 
     let accepted = store
-        .policies.health_check_policies
+        .policies.health_check
         .get(&my_key)
         .map(|s| s.accepted)
         .unwrap_or(false);
@@ -79,7 +79,7 @@ pub fn reconcile_inner(
             generation,
         ));
     } else {
-        let winner_msg = find_winner_key(&target, &my_key, &store.policies.health_check_policies)
+        let winner_msg = find_winner_key(&target, &my_key, &store.policies.health_check)
             .map(|k| format!("Older HealthCheckPolicy {} takes precedence", k))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         conditions.push(status::build_condition(
@@ -101,7 +101,7 @@ pub async fn reconcile_health_check_policy(
 ) -> Result<Action, ReconcileError> {
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.policies.health_check_policies,
+        &ctx.store.policies.health_check,
         "HealthCheckPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -205,7 +205,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "hc-new".to_string(),
         };
-        assert!(store.policies.health_check_policies.get(&old_key).unwrap().accepted);
-        assert!(!store.policies.health_check_policies.get(&new_key).unwrap().accepted);
+        assert!(store.policies.health_check.get(&old_key).unwrap().accepted);
+        assert!(!store.policies.health_check.get(&new_key).unwrap().accepted);
     }
 }
