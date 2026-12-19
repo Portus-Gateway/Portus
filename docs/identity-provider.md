@@ -685,8 +685,10 @@ idp:
   10 s, and a refresh waits at most 30 s for another replica's refresh of the
   same family. A token request that runs out of any of these, or finds
   Postgres unreachable, gets `503 temporarily_unavailable` with
-  `Retry-After: 1` and has used nothing up: the client retries the same
-  request. `/readyz` reports not ready while Postgres cannot be reached.
+  `Retry-After: 1`. A refresh that could not get its connection or lock has
+  used nothing up, so retrying the same request works. A request that fails
+  after it used its code or refresh token gets `invalid_grant` on retry, as
+  any second use does, and the user logs in again. `/readyz` reports not ready while Postgres cannot be reached.
 
 Capacity per replica:
 

@@ -766,7 +766,7 @@ pub(crate) fn in_allowed_groups(client: &portus_types::idp::Client, claims: &Val
 }
 
 /// A token request that failed in the store: 503 with `Retry-After` when the
-/// store is unavailable (the request used nothing up), 500 otherwise.
+/// store is unavailable, 500 otherwise.
 pub(crate) fn server_error(p: &ProviderRt, e: &StoreError) -> Response {
     log::error!("{}: {e}", p.cfg.key);
     match e {
