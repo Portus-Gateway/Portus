@@ -10,8 +10,9 @@ keywords = ["protobuf", "gateway-api", "types"]
 categories = ["network-programming"]
 
 [dependencies]
+# panic::catch_future logs a panic it cannot return (a future dropped unfinished).
+log = { workspace = true }
 prost = { workspace = true }
-prost-types = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
@@ -21,13 +22,13 @@ webpki-root-certs = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 aws-lc-rs = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
+# jwks: resolves JWKS hosts itself, to refuse link-local and metadata addresses.
 # mtls: certificate parsing, hot-swapped TLS material and the TLS accept loop.
 tokio = { workspace = true, features = ["net", "rt"], optional = true }
 tokio-rustls = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 arc-swap = { workspace = true, optional = true }
-log = { workspace = true, optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 # mtls: verifying a ledger grant's signer as a server certificate of the chart CA (already in the tree via rustls).
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"], optional = true }
@@ -35,12 +36,16 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 
 [features]
-# Fetching issuers' JWKS (controller and ledger).
-jwks = ["dep:reqwest", "dep:serde_json", "dep:rustls", "dep:webpki-root-certs"]
+# The bundled-roots HTTPS client every outbound client builds on.
+https-client = ["dep:reqwest", "dep:rustls", "dep:webpki-root-certs"]
+# Fetching from user-named URLs within the rules (controller): JWKS, token endpoints.
+jwks = ["https-client", "dep:serde_json", "dep:tokio"]
+# Tests serve those fetches from loopback under *.test.svc names; dev-dependencies only.
+test-util = []
 # The controller -> portus-idp configuration document.
 idp = ["dep:serde", "dep:serde_json", "dep:aws-lc-rs", "dep:base64"]
 # Mutual TLS between controller, ledger and data planes (per-Gateway identity, reloading).
-mtls = ["dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-stream", "dep:x509-parser", "dep:arc-swap", "dep:log", "dep:hyper-util", "dep:webpki"]
+mtls = ["dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-stream", "dep:x509-parser", "dep:arc-swap", "dep:hyper-util", "dep:webpki"]
 mtls-testing = ["mtls", "dep:rcgen"]
 
 [dev-dependencies]

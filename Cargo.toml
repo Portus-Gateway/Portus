@@ -3,7 +3,6 @@ members = ["crates/portus-types", "crates/portus-controller", "crates/portus-dat
 resolver = "3"
 
 [workspace.package]
-edition = "2024"
 rust-version = "1.98"
 
 [workspace.dependencies]
@@ -20,7 +19,6 @@ prometheus = { version = "0.14", default-features = false }
 async-trait = "0.1"
 log = "0.4"
 env_logger = "0.11"
-tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-log = "0.2"
 mimalloc = "0.1"
@@ -45,7 +43,6 @@ tonic-build = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 prost = "0.14"
-prost-types = "0.14"
 tokio-stream = { version = "0.1", features = ["sync"] }
 dashmap = "6.1"
 memchr = "2"
@@ -56,12 +53,17 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 arrayvec = "0.7"
 regex = "1"
 hashbrown = "0.17"
+# Every JWT surface (data plane verifier, portus-idp, tests) on one version.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Unwind, so the controller's compile loop (portus_types::panic::catch) and the
+# data plane's CatchPanics (one request, or its response body) survive a panic.
+# Every other panic still aborts the process: portus_types::panic::abort_on_uncaught_panic.
+panic = "unwind"
 strip = true
 
 [profile.profiling]

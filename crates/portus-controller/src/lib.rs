@@ -10,5 +10,6 @@ pub mod policy_types;
 pub mod reconcilers;
 pub mod registry;
 pub mod status;
+pub mod storage_migration;
 pub mod store;
 pub mod triggers;

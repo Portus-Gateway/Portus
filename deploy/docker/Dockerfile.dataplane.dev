@@ -1,5 +1,5 @@
-# syntax=docker/dockerfile:1.7
-FROM rust:1.98-alpine AS builder
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+FROM rust:1.98-alpine@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f AS builder
 RUN apk add --no-cache musl-dev cmake make perl build-base protoc
 
 WORKDIR /src
@@ -10,14 +10,18 @@ COPY proto/ proto/
 # BuildKit cache mounts keep the cargo registry and the target dir between
 # builds, so a code change recompiles only the crates that changed instead of
 # the whole dependency graph (~30 min cold on a laptop, seconds warm).
-# Each binary gets its own target cache so parallel builds do not block.
+# Each binary gets its own target cache so parallel builds do not block, and
+# each checkout its own: cargo judges freshness by file mtimes, so a cache
+# shared between worktrees served one worktree's binary to another (0.9.0).
+ARG WORKTREE
+RUN test -n "$WORKTREE" || { echo 'pass --build-arg WORKTREE="$PWD" (the target cache is per checkout)'; exit 1; }
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=cargo-target-dataplane-debug,target=/src/target \
+    --mount=type=cache,id=cargo-target-dataplane-debug-${WORKTREE},target=/src/target \
     cargo build -p portus-dataplane \
     && mkdir -p /out && cp /src/target/debug/portus-dataplane /out/portus-dataplane
 
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 
 COPY --from=builder /out/portus-dataplane /dataplane
 COPY --from=builder --chown=1000:1000 /tmp /tmp

@@ -40,6 +40,11 @@ pub struct ConfigStore {
     pub ext_auth_policies: DashMap<NamespacedName, ExtAuthPolicyState>,
     /// RequestFilters: the targets of listener filters' `extensionRef`.
     pub request_filters: DashMap<NamespacedName, RequestFilterState>,
+    /// GatewayParameters: a spec that passed validation, or why it did not.
+    pub gateway_parameters: DashMap<NamespacedName, Result<crate::policy_types::GatewayParametersSpec, String>>,
+    /// Whether the GatewayParameters cache has listed every object: see
+    /// `reconcilers::gateway_parameters::SyncState`.
+    pub gateway_parameters_sync: std::sync::atomic::AtomicU8,
     /// IdentityProviders, as portus-idp is to serve them.
     pub identity_providers: DashMap<NamespacedName, IdentityProviderState>,
     /// OIDCClients that are registered with an IdentityProvider.
@@ -49,9 +54,14 @@ pub struct ConfigStore {
     /// Issuer URL -> the IdentityProvider serving it. These issuers' keys
     /// come from the IdentityProvider, never from a fetch.
     pub idp_issuers: DashMap<String, NamespacedName>,
+    /// Held while an IdentityProvider claims or releases an issuer, so two
+    /// reconciles cannot both serve one.
+    pub idp_claims: std::sync::Mutex<()>,
     /// Signalled when what portus-idp serves changed (providers or clients).
     pub idp_changed: Notify,
-    /// Issuers' public keys for JWTAuthPolicies, by issuer, as last fetched.
+    /// JWT key sets, by key set id (`reconcilers::jwt_auth_policy::key_set`):
+    /// fetched per (namespace, issuer, JWKS URI), or an IdentityProvider's.
+    /// At most `MAX_KEY_SETS` fetched ones.
     pub issuer_keys: DashMap<String, IssuerKeysState>,
     pub ip_allowlist_policies: DashMap<NamespacedName, IPAllowlistPolicyState>,
     pub request_body_size_limit_policies: DashMap<NamespacedName, RequestBodySizeLimitPolicyState>,
@@ -153,10 +163,14 @@ pub enum Event {
     Route { kind: RouteKind, key: NamespacedName, parents: Vec<(ParentKind, NamespacedName)>, backends: Vec<NamespacedName> },
     /// A ReferenceGrant in `namespace` changed or was removed.
     ReferenceGrant { namespace: String },
+    /// A stored Secret appeared, changed or was removed. Carries only the key.
+    Secret(NamespacedName),
     /// A Service's ports changed or the Service was removed.
     Service(NamespacedName),
     /// A RequestFilter changed or was removed.
     RequestFilter(NamespacedName),
+    /// A GatewayParameters changed or was removed; the Gateways using it re-run.
+    GatewayParameters(NamespacedName),
     /// An IdentityProvider changed or was removed; its OIDCClients re-run.
     IdentityProvider(NamespacedName),
     /// A Namespace's labels changed or the Namespace was removed.
@@ -240,10 +254,13 @@ impl ConfigStore {
             jwt_auth_policies: DashMap::new(),
             ext_auth_policies: DashMap::new(),
             request_filters: DashMap::new(),
+            gateway_parameters: DashMap::new(),
+            gateway_parameters_sync: std::sync::atomic::AtomicU8::new(0),
             identity_providers: DashMap::new(),
             oidc_clients: DashMap::new(),
             agents: DashMap::new(),
             idp_issuers: DashMap::new(),
+            idp_claims: std::sync::Mutex::new(()),
             idp_changed: Notify::new(),
             issuer_keys: DashMap::new(),
             ip_allowlist_policies: DashMap::new(),
@@ -586,8 +603,8 @@ impl RouteState for AIRouteState {
 pub struct AIProviderState {
     pub namespace: String,
     pub name: String,
-    /// `anthropic`, `openai` or `openai-compatible`.
-    pub kind: String,
+    /// `spec.type`: `anthropic`, `openai`, `openai-compatible`, `mcp` or `mcp-federation`.
+    pub r#type: String,
     pub tls: bool,
     pub host: String,
     pub port: u16,
@@ -706,7 +723,8 @@ pub struct AIJwtState {
     pub issuer: String,
     /// The IdentityProvider whose issuer this is, resolved at compile time.
     pub identity_provider: Option<NamespacedName>,
-    pub audience: Option<String>,
+    /// Required; empty only on an invalid `auth.jwt`, which refuses every token.
+    pub audience: String,
     pub tenant_claim: String,
     /// None: no claim grants tools.
     pub tools_claim: Option<String>,
@@ -795,6 +813,9 @@ impl fmt::Display for NamespacedName {
 pub struct GatewayClassState {
     pub accepted: bool,
     pub generation: i64,
+    /// The GatewayParameters `parametersRef` names, or why it names none we
+    /// can use. None without a `parametersRef`.
+    pub parameters: Option<Result<NamespacedName, String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1276,6 +1297,8 @@ pub struct ExtAuthPolicyState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IdentityProviderState {
     pub issuer: String,
+    /// Decides which of two IdentityProviders naming one issuer serves it.
+    pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
     /// What portus-idp serves for it, without clients; None while it cannot
     /// serve (upstream secret missing), so it fails closed.
     pub provider: Option<portus_types::idp::Provider>,
@@ -1314,16 +1337,18 @@ pub struct OidcClientState {
     pub client: portus_types::idp::Client,
 }
 
-/// One issuer's keys as the controller last fetched them.
+/// One key set as the controller last fetched it (or an IdentityProvider
+/// published it).
 #[derive(Debug, Clone)]
 pub struct IssuerKeysState {
-    /// The JWKS URI the keys came from (`None` = OpenID discovery).
-    pub jwks_uri: Option<String>,
+    pub issuer: String,
     /// The last JWKS document fetched; kept when a later fetch fails.
     pub jwks_json: Option<String>,
-    /// Why the last fetch failed, if it did.
+    /// Why the last fetch failed, if it did: the failure's class only.
     pub error: Option<String>,
     pub fetched_at: std::time::Instant,
+    /// Fetches failed in a row; sets the retry backoff.
+    pub failures: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1466,14 +1491,14 @@ mod tests {
         let store = ConfigStore::new();
         assert!(store.take_dirty(), "starts dirty so the first compile happens");
         let key = NamespacedName { namespace: "ns".into(), name: "gc".into() };
-        let state = GatewayClassState { accepted: true, generation: 1 };
+        let state = GatewayClassState { accepted: true, generation: 1, parameters: None };
         assert!(store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(store.take_dirty());
         // Same value again: nothing written, compiler left alone.
         assert!(!store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(!store.take_dirty());
         // A different value is a change.
-        assert!(store.insert_and_notify(&store.gateway_classes, key.name, GatewayClassState { accepted: true, generation: 2 }));
+        assert!(store.insert_and_notify(&store.gateway_classes, key.name, GatewayClassState { accepted: true, generation: 2, parameters: None }));
         assert!(store.take_dirty());
     }
 
@@ -1578,6 +1603,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                parameters: None,
             },
         );
         assert_eq!(store.gateway_classes.len(), 1);

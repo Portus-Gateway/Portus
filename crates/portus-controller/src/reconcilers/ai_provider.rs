@@ -23,7 +23,7 @@ use portus_types::BackendEndpoint;
 /// How often provider hostnames are re-resolved.
 pub const RESOLVE_INTERVAL: Duration = Duration::from_secs(30);
 
-const KINDS: &[&str] = &["anthropic", "openai", "openai-compatible", "mcp", "mcp-federation"];
+const TYPES: &[&str] = &["anthropic", "openai", "openai-compatible", "mcp", "mcp-federation"];
 const FEDERATION: &str = "mcp-federation";
 
 /// `spec.members` of a federation, validated: at least one, unique prefixes
@@ -45,8 +45,8 @@ fn federation_members(spec: &AIProviderSpec, namespace: &str, store: &ConfigStor
         }
         let provider = m.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(name).to_string();
         match store.ai_providers.get(&NamespacedName { namespace: namespace.to_string(), name: provider.clone() }) {
-            Some(p) if p.kind == "mcp" => {}
-            Some(p) => return Err(format!("member {name}: AIProvider {provider} is kind {}, not mcp", p.kind)),
+            Some(p) if p.r#type == "mcp" => {}
+            Some(p) => return Err(format!("member {name}: AIProvider {provider} is type {}, not mcp", p.r#type)),
             None => return Err(format!("member {name}: AIProvider {namespace}/{provider} not found or not accepted")),
         }
         let path = m.path.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or("/mcp");
@@ -107,7 +107,7 @@ fn session_affinity(spec: &AIProviderSpec) -> bool {
     match spec.session_affinity.as_deref() {
         Some("header") => true,
         Some(_) => false,
-        None => spec.kind == "mcp",
+        None => spec.r#type == "mcp",
     }
 }
 
@@ -115,7 +115,7 @@ fn session_affinity(spec: &AIProviderSpec) -> bool {
 /// and the Secret it names holding the keys it needs.
 pub fn credential_state(spec: &AIProviderSpec, namespace: &str, store: &ConfigStore) -> Result<Option<AICredentialState>, String> {
     let Some(c) = spec.credential.as_ref() else { return Ok(None) };
-    let (header, prefix) = default_credential_header(&spec.kind);
+    let (header, prefix) = default_credential_header(&spec.r#type);
     let secret_has = |name: &str, key: &str| {
         store.secrets.get(&NamespacedName { namespace: namespace.to_string(), name: name.to_string() }).is_some_and(|s| s.data.contains_key(key))
     };
@@ -215,7 +215,7 @@ fn credential_condition(store: &ConfigStore, key: &NamespacedName, generation: i
     }
 }
 
-/// Header and prefix a provider kind authenticates with unless overridden.
+/// Header and prefix a provider type authenticates with unless overridden.
 fn default_credential_header(kind: &str) -> (&'static str, &'static str) {
     match kind {
         "anthropic" => ("x-api-key", ""),
@@ -235,15 +235,17 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
 
     let spec = &provider.spec;
     let mut problems = Vec::new();
-    if !KINDS.contains(&spec.kind.as_str()) {
-        problems.push(format!("kind must be one of {}", KINDS.join(", ")));
+    if spec.r#type.is_empty() {
+        problems.push(format!("spec.type is not set: set it to one of {} (spec.kind was renamed spec.type in 0.10.0)", TYPES.join(", ")));
+    } else if !TYPES.contains(&spec.r#type.as_str()) {
+        problems.push(format!("spec.type must be one of {}, not {:?}", TYPES.join(", "), spec.r#type));
     }
     if let Some(a) = spec.session_affinity.as_deref()
         && !matches!(a, "header" | "none")
     {
         problems.push(format!("sessionAffinity must be header or none, not {a:?}"));
     }
-    let is_federation = spec.kind == FEDERATION;
+    let is_federation = spec.r#type == FEDERATION;
     // A federation has no address of its own; its members do.
     let parsed = if is_federation { Ok((false, String::new(), 0)) } else { parse_provider_url(&spec.url) };
     if let Err(e) = &parsed {
@@ -259,7 +261,7 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
         }
     } else {
         if !spec.members.is_empty() {
-            problems.push("members is only for kind mcp-federation".to_string());
+            problems.push("members is only for type mcp-federation".to_string());
         }
         Vec::new()
     };
@@ -276,7 +278,7 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
         let state = AIProviderState {
             namespace: namespace.to_string(),
             name: name.to_string(),
-            kind: spec.kind.clone(),
+            r#type: spec.r#type.clone(),
             tls,
             host,
             port,
@@ -440,7 +442,7 @@ pub async fn resolve_all(store: &ConfigStore) {
     let providers: Vec<AIProviderState> = store.ai_providers.iter().map(|e| e.value().clone()).collect();
     for provider in providers {
         // A federation has no address; its members resolve on their own.
-        if provider.kind == FEDERATION || sync_cluster_local(store, &provider) {
+        if provider.r#type == FEDERATION || sync_cluster_local(store, &provider) {
             continue;
         }
         let key = provider.service_key();
@@ -492,7 +494,7 @@ mod tests {
                 generation: Some(1),
                 ..Default::default()
             },
-            spec: AIProviderSpec { kind: kind.into(), url: url.into(), credential, session_affinity: None, members: Vec::new() },
+            spec: AIProviderSpec { r#type: kind.into(), url: url.into(), credential, session_affinity: None, members: Vec::new() },
             status: None,
         }
     }
@@ -502,6 +504,34 @@ mod tests {
             NamespacedName { namespace: "llm".into(), name: name.into() },
             SecretState { data: [(key.to_string(), value.to_string())].into_iter().collect() },
         );
+    }
+
+    #[test]
+    fn the_dialect_is_spec_type_and_spec_kind_is_not_read() {
+        let parsed: AIProvider = serde_saphyr::from_str(
+            "apiVersion: portus-gateway.dev/v1beta1\nkind: AIProvider\nmetadata: {name: tools, namespace: llm, generation: 1}\nspec: {type: mcp, url: 'http://tools.llm:8080'}\n",
+        )
+        .unwrap();
+        let store = ConfigStore::new();
+        let conditions = reconcile_inner(&parsed, &store).unwrap();
+        assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
+        let state = store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).unwrap().clone();
+        assert!(state.session_affinity, "type mcp decides the default affinity");
+
+        // An object still carrying spec.kind must fail on its own: a parse
+        // error would fail the controller's list of every AIProvider.
+        let old: AIProvider = serde_saphyr::from_str(
+            "apiVersion: portus-gateway.dev/v1beta1\nkind: AIProvider\nmetadata: {name: tools, namespace: llm}\nspec: {kind: mcp, url: 'http://tools.llm:8080'}\n",
+        )
+        .unwrap();
+        for (p, want) in [
+            (old, "spec.type is not set: set it to one of anthropic, openai, openai-compatible, mcp, mcp-federation (spec.kind was renamed spec.type in 0.10.0)"),
+            (provider("grpc", "http://x:1", None), "spec.type must be one of anthropic, openai, openai-compatible, mcp, mcp-federation, not \"grpc\""),
+        ] {
+            let c = reconcile_inner(&p, &store).unwrap();
+            assert_eq!((c[0].status.as_str(), c[0].message.as_str()), ("False", want));
+        }
+        assert!(store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).is_none(), "spec.kind has no alias");
     }
 
     #[test]
@@ -553,7 +583,7 @@ mod tests {
         let conditions = reconcile_inner(&mcp, &store).unwrap();
         assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
         let state = store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
-        assert_eq!((state.kind.as_str(), state.tls, state.host.as_str(), state.port), ("mcp", false, "github-mcp.tools", 8080));
+        assert_eq!((state.r#type.as_str(), state.tls, state.host.as_str(), state.port), ("mcp", false, "github-mcp.tools", 8080));
         assert_eq!(state.credential.unwrap().header, "authorization");
         assert!(state.session_affinity, "MCP providers pin sessions by default");
         let llm = store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() });
@@ -586,7 +616,7 @@ mod tests {
         let ok = reconcile_inner(&fed(vec![m("gh", Some("anthropic"), None), m("wiki", Some("anthropic"), Some("/"))]), &store).unwrap();
         assert_eq!(ok[0].status, "True", "{}", ok[0].message);
         let state = store.ai_providers.get(&key).unwrap().clone();
-        assert_eq!((state.kind.as_str(), state.host.as_str(), state.port), ("mcp-federation", "", 0));
+        assert_eq!((state.r#type.as_str(), state.host.as_str(), state.port), ("mcp-federation", "", 0));
         assert_eq!(state.members, vec![AIFederationMember { name: "gh".into(), provider: "anthropic".into(), path: "/mcp".into() }, AIFederationMember { name: "wiki".into(), provider: "anthropic".into(), path: "/".into() }]);
 
         for (members, expect) in [
@@ -610,7 +640,7 @@ mod tests {
         let mut plain = provider("mcp", "http://x:1", None);
         plain.spec.members = vec![m("a", None, None)];
         let c = reconcile_inner(&plain, &store).unwrap();
-        assert!(c[0].message.contains("only for kind mcp-federation"), "{}", c[0].message);
+        assert!(c[0].message.contains("only for type mcp-federation"), "{}", c[0].message);
     }
 
     #[test]

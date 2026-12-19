@@ -13,20 +13,23 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use dashmap::DashMap;
 use log::debug;
 use prometheus::{IntCounter, IntCounterVec, Opts};
 use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
-use rama::http::body::GuardedBody;
 use rama::http::core::client::conn::{http1, http2};
 use rama::http::io::upgrade::OnUpgrade;
 use rama::http::layer::version_adapter::adapt_request_version;
-use rama::http::{Body, Request, Response, Version};
+use rama::http::body::{Frame, SizeHint};
+use rama::http::{Body, Request, Response, StreamingBody, Version};
 use rama::net::address::HostWithPort;
 use rama::net::client::{ConnectRequest, ConnectorService, EstablishedClientConnection};
 use rama::net::http::TargetHttpVersion;
@@ -149,7 +152,9 @@ impl Pool {
         .expect("static metric definition");
         // A second Upstream in one process (tests) shares the registry; the
         // counters still work unregistered.
-        let _ = prometheus::register(Box::new(events.clone()));
+        if let Err(e) = prometheus::register(Box::new(events.clone())) {
+            log::warn!("proxy_upstream_pool_events_total not registered: {e}");
+        }
         Self {
             shards: DashMap::new(),
             idle_total: AtomicUsize::new(0),
@@ -262,6 +267,57 @@ impl Drop for Lease {
             self.pool.event("return_skipped_broken");
         } else {
             self.pool.put(self.target, Arc::clone(&self.conn));
+        }
+    }
+}
+
+/// A response body holding its connection's lease. The lease goes back when
+/// the body ends; a body that errors or is dropped before its end (the client
+/// went away, or a body wrapper panicked) leaves unread bytes on an HTTP/1
+/// connection, so that connection is never reused.
+struct LeasedBody<B: StreamingBody> {
+    body: B,
+    lease: Option<Lease>,
+}
+
+impl<B> StreamingBody for LeasedBody<B>
+where
+    B: StreamingBody<Data = Bytes, Error: Into<BoxError>> + Unpin,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let polled = Pin::new(&mut self.body).poll_frame(cx);
+        match &polled {
+            Poll::Ready(None) => drop(self.lease.take()),
+            Poll::Ready(Some(Err(_))) => self.abandon(),
+            _ => {}
+        }
+        polled.map(|frame| frame.map(|r| r.map_err(Into::into)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl<B: StreamingBody> LeasedBody<B> {
+    fn abandon(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            lease.reusable.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl<B: StreamingBody> Drop for LeasedBody<B> {
+    fn drop(&mut self) {
+        if !self.body.is_end_stream() {
+            self.abandon();
         }
     }
 }
@@ -410,7 +466,9 @@ impl Upstream {
 impl Upstream {
     /// Send `req` to `target` and return its response; the connection goes
     /// back to the pool once the response body has been consumed.
-    pub async fn send(&self, mut req: Request, target: UpstreamTarget) -> Result<Response, BoxError> {
+    pub async fn send(&self, req: Request, target: UpstreamTarget) -> Result<Response, BoxError> {
+        // The connection task polls the body: a panic there fails this exchange.
+        let mut req = req.map(|body| super::CatchBody::wrap(body, "request body"));
         let lease = self.lease(&req, target).await?;
         let conn = &lease.conn;
         adapt_request_version(&mut req, conn.version)?;
@@ -443,7 +501,7 @@ impl Upstream {
         if resp.extensions().contains::<OnUpgrade>() {
             lease.reusable.store(false, Ordering::Relaxed);
         }
-        Ok(resp.map(|body| Body::new(GuardedBody::new(body, lease))))
+        Ok(resp.map(|body| Body::new(LeasedBody { body, lease: Some(lease) })))
     }
 }
 
@@ -631,6 +689,67 @@ mod tests {
 
     fn plain(addr: SocketAddr) -> UpstreamTarget {
         UpstreamTarget { addr, tls: false, tls_key: 0, h2: false }
+    }
+
+    /// A keep-alive backend whose 1024-byte answers arrive in two halves,
+    /// 300 ms apart, so a reader can stop in the middle of one.
+    async fn halves_server() -> (SocketAddr, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 4096];
+                    while matches!(sock.read(&mut chunk).await, Ok(n) if n > 0) {
+                        let mut head = b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\n\r\n".to_vec();
+                        head.extend([b'x'; 512]);
+                        if sock.write_all(&head).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        if sock.write_all(&[b'x'; 512]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepted)
+    }
+
+    /// Passes the first frame on, then panics: a body wrapper (usage
+    /// metering) failing in the middle of an upstream answer.
+    struct PanicsAfterFirstFrame(Body, bool);
+
+    impl StreamingBody for PanicsAfterFirstFrame {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            assert!(!self.1, "injected response body panic");
+            let polled = Pin::new(&mut self.0).poll_frame(cx);
+            self.1 = matches!(polled, Poll::Ready(Some(Ok(_))));
+            polled
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_body_that_panics_mid_stream_does_not_return_its_connection() {
+        use rama::http::body::util::BodyExt;
+        let (addr, accepted) = halves_server().await;
+        let upstream = Upstream::new(Executor::default());
+        let resp = upstream.send(get(addr), plain(addr)).await.unwrap();
+        let body = super::super::CatchBody::wrap(Body::new(PanicsAfterFirstFrame(resp.into_body(), false)), "response body");
+        assert!(body.collect().await.is_err(), "the panic ends the body with an error");
+        assert_eq!(upstream.pool.idle_total.load(Ordering::Relaxed), 0, "512 unread bytes: the connection is not pooled");
+        let resp = upstream.send(get(addr), plain(addr)).await.unwrap();
+        assert_eq!(resp.into_body().collect().await.unwrap().to_bytes().len(), 1024, "the next request is answered whole");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "on a new connection");
+        assert_eq!(upstream.pool.idle_total.load(Ordering::Relaxed), 1, "a body read to its end returns its connection");
     }
 
     #[tokio::test]

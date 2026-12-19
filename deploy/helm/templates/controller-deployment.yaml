@@ -47,6 +47,8 @@ spec:
               value: {{ .Values.controller.gatewayClassName }}
             - name: CONTROLLER_NAME
               value: {{ .Values.controller.controllerName }}
+            - name: PORTUS_GRPC_PORT
+              value: {{ .Values.controller.grpcPort | quote }}
             # Per-Gateway dataplane provisioning template (see dataplane in values.yaml)
             - name: PORTUS_NAMESPACE
               valueFrom:
@@ -58,6 +60,11 @@ spec:
               value: {{ .Values.dataplane.image.pullPolicy | quote }}
             - name: PORTUS_DATAPLANE_REPLICAS
               value: {{ .Values.dataplane.replicasPerGateway | default 2 | quote }}
+            {{- if or (not (regexMatch "^[0-9]+$" (toString .Values.dataplane.drainDelaySeconds))) (gt (int64 .Values.dataplane.drainDelaySeconds) 300) }}
+            {{- fail (printf "dataplane.drainDelaySeconds must be a whole number of seconds from 0 to 300, got %v" .Values.dataplane.drainDelaySeconds) }}
+            {{- end }}
+            - name: PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS
+              value: {{ .Values.dataplane.drainDelaySeconds | toString | quote }}
             - name: PORTUS_DATAPLANE_SERVICE_TYPE
               value: {{ .Values.dataplane.service.type | default "LoadBalancer" | quote }}
             {{- if .Values.dataplane.service.annotations }}

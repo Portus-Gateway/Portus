@@ -41,8 +41,9 @@ x509-parser = { workspace = true }
 time = "0.3"
 
 [dev-dependencies]
-portus-types = { path = "../portus-types", features = ["mtls-testing"] }
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { workspace = true }
+# Serves the controller's fetches from loopback in tests (*.test.svc); a throwaway CA for the mTLS tests.
+portus-types = { path = "../portus-types", features = ["test-util", "mtls-testing"] }
 serde-saphyr = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 http = { workspace = true }

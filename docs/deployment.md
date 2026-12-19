@@ -134,6 +134,7 @@ The stream between controller and dataplanes carries the compiled routing config
 - The renewal loop checks every Gateway the controller holds (every tenth of the validity, 1 to 10 minutes), finds its Secret by the name the provisioner gave it, and skips and logs a Secret it cannot read or write.
 - The controller, the ledger and the dataplanes re-read their certificate files every 10 s, so a renewed certificate is used without a restart (kubelet takes up to about a minute to update a mounted Secret). Open connections keep their handshake. Each exports `portus_cert_expiry_timestamp_seconds` (label `cert`: `server` for the controller and ledger, `client` for a dataplane).
 - TLS handshakes run after the connection is accepted, each with a 10 s timeout; a connection is closed at once when 256 handshakes are in flight, or `grpcTls.maxHandshakesPerAddress` (default 16) from its address. Dataplanes behind one SNAT address (a node's pods, or a NAT gateway in front of a remote cluster) share that limit: raise it if their reconnects after a controller restart are refused. After the handshake, one client certificate (one Gateway) may hold 1024 connections, each with at most 32 concurrent streams. Failed handshakes, closed connections and refused calls are logged at most once per 10 s, with a count of the lines held back.
+- Restrict `pods/exec` (and `pods/attach`, `pods/portforward` to the health port is harmless) on dataplane pods to cluster operators. A dataplane pod holds its Gateway's credentials: the mounted client certificate and key, and the cached config in `/var/cache/portus`, with every TLS private key and Basic or API-key credential its routes use, including those another namespace granted it through a ReferenceGrant. Exec into the pod reads all of them.
 
 **Rotating the CA.** `ca.crt` may hold two CAs, so a rotation has an overlap. With `S=<release>-portus-gateway-grpc-tls` in the release namespace:
 
@@ -142,6 +143,65 @@ The stream between controller and dataplanes carries the compiled routing config
 3. Drop the old CA: patch `ca.crt` with `new-ca.crt` alone.
 
 Do not change `ca.key` and `ca.crt` in one step: a dataplane that has not yet received the new bundle cannot reconnect until it does.
+
+### Sizing and exposing each Gateway
+
+The `dataplane.*` values apply to every Gateway. To size or expose one Gateway (or every Gateway of a class) differently, create a `GatewayParameters` (`portus-gateway.dev/v1alpha1`) and reference it. The operator owns the class's parameters; Gateway owners may only size their own Gateway:
+
+```yaml
+# The operator: defaults for every Gateway of the class, kept in the controller's namespace.
+apiVersion: portus-gateway.dev/v1alpha1
+kind: GatewayParameters
+metadata: {name: class-defaults, namespace: portus}
+spec:
+  replicas: 2
+  service:
+    type: LoadBalancer            # ClusterIP, NodePort or LoadBalancer
+    annotations: {service.beta.kubernetes.io/aws-load-balancer-type: nlb}
+    loadBalancerClass: service.k8s.aws/nlb
+    externalTrafficPolicy: Local  # Cluster or Local
+  nodeSelector: {pool: edge}
+  tolerations: [{key: dedicated, operator: Equal, value: edge, effect: NoSchedule}]
+  allowStaticAddresses: false     # true lets Gateways pick their load balancer IP
+  allowGatewayExposureAnnotations: false   # true lets Gateway infrastructure.annotations steer the load balancer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: portus-gateway}
+spec:
+  controllerName: github.com/Portus-Gateway/Portus
+  parametersRef: {group: portus-gateway.dev, kind: GatewayParameters, name: class-defaults, namespace: portus}
+---
+# A Gateway owner: sizing for one Gateway, in the Gateway's namespace.
+apiVersion: portus-gateway.dev/v1alpha1
+kind: GatewayParameters
+metadata: {name: busy, namespace: infra}
+spec:
+  autoscaling: {minReplicas: 2, maxReplicas: 10, targetCPUUtilizationPercentage: 70}   # or replicas: 3
+  resources:
+    requests: {cpu: "1", memory: 512Mi}
+    limits: {memory: 1Gi}
+  service:
+    type: ClusterIP               # may only narrow the class's type
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: public, namespace: infra}
+spec:
+  gatewayClassName: portus-gateway
+  infrastructure:
+    parametersRef: {group: portus-gateway.dev, kind: GatewayParameters, name: busy}
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+```
+
+- **Who sets what.** Where the pods run and how the Service is exposed are the operator's: `nodeSelector`, `tolerations`, `service.annotations`, `service.loadBalancerClass`, `service.externalTrafficPolicy`, `allowStaticAddresses` and `allowGatewayExposureAnnotations` are honoured only from the GatewayClass's parameters. A Gateway's own GatewayParameters that sets one leaves the Gateway `Accepted: False`, reason `InvalidParameters`, naming the field. `replicas`, `autoscaling` and `resources` may be set at either level. A Gateway's `service.type` may only narrow the class's (or the chart's) type, LoadBalancer → NodePort → ClusterIP; a wider one is `InvalidParameters`. Keep the class's GatewayParameters in the controller's namespace, where Gateway owners cannot edit it.
+- **Precedence.** A Gateway's `infrastructure.parametersRef` (a GatewayParameters in the Gateway's namespace) overrides its GatewayClass's `parametersRef` (which must set `namespace`), which overrides the chart's `dataplane.*` values, field by field: a field left out comes from the next level. `service` fields override one by one, and a Gateway that changes `service.type` drops the class's fields the new type cannot carry (`loadBalancerClass` off LoadBalancer, `externalTrafficPolicy` on ClusterIP). `replicas` and `autoscaling` are one choice, taken from the highest level that sets either.
+- **Merging with the chart.** `resources` replaces the chart's `dataplane.resources`. `service.annotations` are added to the chart's `dataplane.service.annotations`, and the chart's win on the same key, so a class cannot drop a scheme the chart sets (an internal load balancer, say). The chart sets no node selector or tolerations, so the class's are the only ones. The Gateway's `infrastructure.annotations` are added to the Service, except keys under load balancer and IP prefixes (`service.beta.kubernetes.io/`, `service.kubernetes.io/`, `metallb.universe.tf/`, `external-dns.alpha.kubernetes.io/`, `cloud.google.com/`, `networking.gke.io/`, `kube-vip.io/`, `lbipam.cilium.io/`, `io.cilium/`), which reach the Service only when the class's parameters set `allowGatewayExposureAnnotations: true`. The Gateway's `Accepted` message names the keys it held back; the Deployment and pods still carry every key.
+- **Autoscaling** creates a HorizontalPodAutoscaler on CPU (named like the Deployment, owned by the Gateway) and leaves the Deployment's replica count to it. It needs metrics-server and a CPU request (from `resources` or the chart). The PodDisruptionBudget keeps one pod available when the floor (`minReplicas` or `replicas`) is above 1, and none at 1, so a single-pod Gateway can still be drained. A new autoscaled Gateway starts at `minReplicas`. Switching from fixed replicas keeps the running pods until the HPA acts; switching back deletes the HPA.
+- **A reference that does not resolve** (missing or deleted object, another kind, a GatewayParameters that fails validation, a class-only field set by a Gateway, `loadBalancerClass` without a LoadBalancer Service, `externalTrafficPolicy` on a ClusterIP Service, autoscaling without a CPU request) leaves the Gateway `Accepted: False`, reason `InvalidParameters`, with the reason in the message. When the GatewayClass's own reference fails, the GatewayClass is also `Accepted: False`, reason `InvalidParameters`. The Gateway keeps its last provisioned dataplane, serving, and its `status.addresses` until the reference resolves again.
+- **GatewayParameters cannot be listed** (CRD not installed, ClusterRole without `list`/`watch` on `gatewayparameters`): Gateway status waits up to 60 s for the first list after a controller start, then the controller logs an error naming the CRD and RBAC. Gateways without a `parametersRef` go ahead; those with one, and GatewayClasses with one, are `Accepted: False`, reason `InvalidParameters`, saying the kind cannot be listed.
+- **A failed write** of the Deployment, Service, PodDisruptionBudget or HPA (an immutable field changed, a quota) leaves the Gateway `Programmed: False`, reason `Invalid`, with the API server's message, and is retried.
+- **Static address.** A Gateway `spec.addresses` entry of type `IPAddress` with a value becomes the Service's `loadBalancerIP`, only when the class's parameters set `allowStaticAddresses: true`; otherwise the Gateway is `Programmed: False`, reason `AddressNotUsable`, and gets an assigned address. When allowed, the Gateway is `Programmed` with that address once the load balancer reports it; until then `Programmed: False`, reason `AddressNotAssigned`, and `AddressNotUsable` when the load balancer assigned another address, the Service is not a LoadBalancer, or the entries cannot be honoured (a Hostname with a value, more than one IP). An address type other than `IPAddress` and `Hostname` leaves the Gateway `Accepted: False`, reason `UnsupportedAddress`.
 
 ### Cloud LoadBalancers
 
@@ -164,8 +224,9 @@ Do not change `ca.key` and `ca.crt` in one step: a dataplane that has not yet re
 | `dataplane.image.repository` | `ghcr.io/portus-gateway/dataplane` | Dataplane image the controller provisions |
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `dataplane.image.pullPolicy` | `IfNotPresent` | Image pull policy |
-| `dataplane.replicasPerGateway` | `2` | Pods per Gateway; the PDB keeps one available |
-| `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit |
+| `dataplane.replicasPerGateway` | `2` | Pods per Gateway; the PDB keeps one available. A GatewayParameters overrides this, `dataplane.resources` and `dataplane.service.type` per Gateway, and adds to `dataplane.service.annotations` ([Sizing](#sizing-and-exposing-each-gateway)) |
+| `dataplane.drainDelaySeconds` | `5` | Seconds a pod keeps accepting after SIGTERM while reporting unready, so load balancers stop sending to it first. Raise it for load balancers slow to deregister a target. The pod's `terminationGracePeriodSeconds` is this plus 30. A value that is not a whole number from 0 to 300 fails the install |
+| `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit. The config cache (a memory-backed emptyDir of up to 20 MiB) counts against the memory limit |
 | `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
 | `dataplane.accessLog` | `false` | One line per request on the `portus_dataplane::access` target (`PORTUS_ACCESS_LOG`) |
@@ -174,8 +235,7 @@ Do not change `ca.key` and `ca.crt` in one step: a dataplane that has not yet re
 | `dataplane.controllerUrl` | `""` | `host:port` the dataplanes dial; empty means the controller Service (`<release>-portus-gateway-controller.<namespace>:<grpcPort>`) |
 | `dataplane.service.type` | `LoadBalancer` | Type of every per-Gateway Service; `ClusterIP` on k3d and for in-cluster clients |
 | `dataplane.service.annotations` | `{}` | Annotations on every per-Gateway Service |
-| `grpcTls.enabled` | `true` | mTLS on the config stream |
-| `grpcTls.secretName` | `""` | Your own Secret (`ca.crt`, `tls.crt`, `tls.key`); empty generates one |
+| `grpcTls.secretName` | `""` | Your own Secret (`ca.crt`, `ca.key`, `tls.crt`, `tls.key`); empty generates one |
 | `crds.install` | `true` | Install and upgrade Portus's CRDs with the chart (kept on uninstall); `false` leaves them to you |
 | `serviceAccount.create` / `.name` / `.annotations` | `true` / `""` / `{}` | Controller ServiceAccount |
 | `nameOverride` / `fullnameOverride` | `""` | Resource naming |
@@ -265,10 +325,11 @@ make clean       # alias for k3d-down
 | `RUST_LOG` | `info` | Log level. Supports `env_logger` filter syntax. |
 | `GATEWAY_CLASS_NAME` | `portus-gateway` | Name of the GatewayClass this controller manages. Only Gateways referencing this class are reconciled. |
 | `CONTROLLER_NAME` | `github.com/Portus-Gateway/Portus` | Controller name string set in the GatewayClass spec. |
+| `PORTUS_GRPC_PORT` | `50051` | Port the config stream listens on. The chart sets it from `controller.grpcPort`. |
 
 The dataplane template the provisioner uses comes from `PORTUS_DATAPLANE_*` variables plus `PORTUS_CONTROLLER_ADDR`, `PORTUS_GRPC_TLS_SECRET` and `PORTUS_NAMESPACE` (downward API), all rendered by the chart from the `dataplane.*` and `grpcTls.*` values; they are not meant to be set by hand.
 
-The controller hardcodes the gRPC listen address to `[::]:50051`. This is not configurable via environment variable -- change `controller.grpcPort` in the Helm values if you need a different port (though you'd also need to update the Dockerfile `EXPOSE` directive and the source).
+The controller listens for the config stream on `[::]:$PORTUS_GRPC_PORT` (default 50051); the chart sets it from `controller.grpcPort`, along with the Service port and the address the dataplanes dial.
 
 ### Dataplane
 
@@ -279,18 +340,29 @@ The controller hardcodes the gRPC listen address to `[::]:50051`. This is not co
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
-| `PORTUS_DRAIN_SECONDS` | `25` | Rama stack: how long a pod keeps serving requests already in flight after SIGTERM. The provisioner sets the pod's `terminationGracePeriodSeconds` to 30, so raise both together. |
+| `PORTUS_DRAIN_DELAY_SECONDS` | `5` | How long the data plane keeps accepting new connections after SIGTERM while reporting unready, so the Service and load balancers drop it before it stops accepting. The provisioner sets it from `dataplane.drainDelaySeconds`. |
+| `PORTUS_DRAIN_SECONDS` | `25` | Standalone mode. How long it then waits for requests and TCP sessions already in flight. |
+| `PORTUS_TERMINATION_GRACE_SECONDS` | `35` | The pod's `terminationGracePeriodSeconds`; the provisioner sets both to the delay plus 30. The data plane refuses to start unless delay + drain is less than this, or if any of the three is not a whole number of seconds. |
+| `PORTUS_CONFIG_CACHE` | unset | File that keeps the last applied config (up to 8 MiB encoded; 1,000 routes and 100 certificates take about 1 MiB), so a container restarted while the controller is unreachable serves it. The provisioner sets it to `/var/cache/portus/config.pb` on a memory-backed emptyDir (20 MiB limit, which counts against the pod's memory limit); the file holds TLS private keys, so keep it off disk. A larger config is served but not cached. |
+
+On provisioned dataplanes the delay comes from `dataplane.drainDelaySeconds` and the drain limit is the default; `PORTUS_DRAIN_SECONDS` applies to standalone mode only.
+
+## Reserved ports
+
+Every dataplane binds health on 8081 and metrics on 9090, whatever its Gateway asks for. A listener on either port is not served: it reports `Accepted: False` with reason `PortUnavailable`. Pick any other port.
 
 ## Health Checks
 
 The dataplane exposes health and readiness endpoints on port 8081:
 
 - **`/healthz`** -- always returns 200. The process is alive.
-- **`/readyz`** -- returns 200 if the dataplane has received at least one config from the controller AND either the gRPC stream is connected or the last config was received within the last 120 seconds (stale grace period). Returns 503 otherwise.
+- **`/readyz`** -- returns 200 once the dataplane has applied its first config, until it starts draining on SIGTERM. Returns 503 before the first config and while draining.
 
-The readiness probe has a 120-second grace period for gRPC disconnects. This means a brief controller restart or network blip won't cause the dataplane to go unready and stop receiving traffic -- it will keep serving with its last known config. If the stream stays down for more than 2 minutes, the pod goes unready.
+Readiness does not depend on the controller. A dataplane whose stream to the controller is down keeps serving its last config, Ready, for as long as the controller is away; the stream reconnects on its own. A controller outage therefore shows only in the metrics (`grpc_stream_connected`, see [Key Metrics to Alert On](#key-metrics-to-alert-on)), never as a Gateway leaving its Service. A dataplane container that restarts in that time (an OOM kill, a liveness failure) serves the last config it applied, kept in its pod's memory-backed `PORTUS_CONFIG_CACHE`, when the controller cannot be reached or answers without a config for 10 s; a new pod has no cache and waits for the controller. A dataplane the controller refuses (`PermissionDenied` or `Unauthenticated`) never serves the cache. If it has no config from the controller yet (a fresh start, or serving the cache), it deletes the cache, goes unready and exits 1 after the drain delay. If it does, it keeps serving that config, stays Ready, logs the refusal and retries; `proxy_watcher_errors_total{watcher="grpc_config_refused"}` counts refusals. A config that cannot be cached (over 8 MiB, a write error) removes the cache file, so a restart never serves an older config.
 
-On SIGTERM (a rollout, a scale-down, a node drain) a Rama-stack pod stops accepting connections, reports 503 on `/readyz` so the Service stops sending it new ones, lets idle keep-alive connections close and requests in flight finish, and exits 0 once they have, or 1 after `PORTUS_DRAIN_SECONDS`. Rollouts therefore lose no requests that had already reached the pod.
+On SIGTERM (a rollout, a scale-down, a node drain) a pod reports 503 on `/readyz` at once but keeps accepting new connections for 5 s (`dataplane.drainDelaySeconds`), while the Service and load balancers stop sending it traffic. It then closes its listening sockets, so a late client is refused and retries elsewhere; a connection the kernel had queued but the pod had not yet accepted may be reset instead. It closes its UDP ports at the same moment (a UDPRoute session has no end to wait for, so its client's next datagram goes to another pod), lets idle keep-alive connections close and requests, TCPRoute and TLSRoute connections in flight finish, and exits 0 once they have, or 1 after 25 s more. Rollouts therefore neither refuse new connections nor lose requests that had already reached the pod; a TCP session longer than the drain is cut.
+
+With `dataplane.replicasPerGateway` of 2 or more, a Gateway's pods prefer different nodes (pod anti-affinity on `kubernetes.io/hostname`) and spread across zones (`topology.kubernetes.io/zone`, `ScheduleAnyway`). Both are preferences: pods still schedule when there are fewer nodes or zones than replicas.
 
 On cold start, the dataplane waits up to 60 seconds for the first config from the controller. If no config arrives within that deadline, the process exits with an error. This prevents the dataplane from starting with an empty route table.
 
@@ -298,7 +370,7 @@ On cold start, the dataplane waits up to 60 seconds for the first config from th
 
 ### Prometheus Metrics
 
-The dataplane exposes Prometheus metrics on port 9090 (configurable via `dataplane.metricsPort`). The dataplane pods are annotated with `prometheus.io/scrape: "true"` and `prometheus.io/port` for automatic discovery.
+The dataplane exposes Prometheus metrics on port 9090. The dataplane pods are annotated with `prometheus.io/scrape: "true"` and `prometheus.io/port` for automatic discovery.
 
 #### Available Metrics
 
@@ -323,7 +395,7 @@ The dataplane exposes Prometheus metrics on port 9090 (configurable via `datapla
 
 #### Key Metrics to Alert On
 
-The two most important operational metrics are `grpc_stream_connected` and `config_last_update_timestamp`. If `grpc_stream_connected` drops to 0 and stays there, the dataplane is running on stale config. If `config_last_update_timestamp` stops advancing, the compilation loop in the controller may have stalled (see Troubleshooting below).
+The two most important operational metrics are `grpc_stream_connected` and `config_last_update_timestamp`. Alert on `grpc_stream_connected == 0` for more than 5 minutes: the dataplane keeps serving and stays Ready, but runs on its last config and sees no route, endpoint or certificate change until the stream is back. If `config_last_update_timestamp` stops advancing, the compilation loop in the controller may have stalled (see Troubleshooting below).
 
 With the AI gateway on, also alert on `proxy_ledger_connected{stream="keys"} == 0` and on a growing `proxy_ledger_pending_records`. A ledger outage does not fail requests (usage is buffered, then the oldest is dropped and counted in `proxy_ledger_records_discarded_total`), so the metrics are where it shows. Keys issued while the ledger is unreachable do not reach the data plane.
 
@@ -374,7 +446,7 @@ kubectl logs -n portus -l app.kubernetes.io/component=dataplane --tail=50 | grep
 kubectl get pods -n portus -l app.kubernetes.io/component=controller
 ```
 
-The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adaptive flow control. If you're seeing disconnects across a service mesh or network policy boundary, make sure port 50051 TCP is allowed between dataplane and controller pods.
+The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adaptive flow control. If you're seeing disconnects across a service mesh or network policy boundary, make sure the controller's gRPC port (`controller.grpcPort`, default 50051) is allowed over TCP between dataplane and controller pods.
 
 ### TLS Certificate Not Loading
 
@@ -422,8 +494,8 @@ kubectl get gateways -A
 
 **What to check**:
 - Is the controller pod running? `kubectl get pods -n portus`
-- Can the dataplane resolve the controller Service? The default address is `<release>-controller:50051`.
-- Is there a NetworkPolicy blocking port 50051 between the components?
+- Can the dataplane resolve the controller Service? The default address is `<release>-portus-gateway-controller.<namespace>:<controller.grpcPort>` (port 50051 unless set).
+- Is there a NetworkPolicy blocking the controller's gRPC port (`controller.grpcPort`, default 50051) between the components?
 
 ## Running Conformance Tests
 

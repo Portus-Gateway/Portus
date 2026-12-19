@@ -346,7 +346,7 @@ async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>,
                             if first || snapshot.version > current.version || current.is_empty() {
                                 first = false;
                                 let set = KeySet::from_snapshot(&snapshot);
-                                log::info!("API key snapshot v{} applied: {} keys, {} OAuth issuers", set.version, set.len(), set.jwks.issuer_count());
+                                log::info!("API key snapshot v{} applied: {} keys", set.version, set.len());
                                 keys.store(Arc::new(set));
                             }
                         }

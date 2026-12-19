@@ -51,7 +51,7 @@ where
             .and_then(|p| self.tls.port_configs.config_for_port(p))
             .unwrap_or_else(|| self.tls.server_config.clone());
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(config)));
-        TlsAcceptorService::new(tls_config, RecordClientCert(self.inner.clone()), true).serve(stream).await
+        TlsAcceptorService::new(tls_config, RecordClientCert::new(self.inner.clone()), true).serve(stream).await
     }
 }
 
@@ -69,27 +69,49 @@ pub struct ClientCert {
 impl rama::extensions::Extension for ClientCert {}
 impl rama::extensions::TlsExtension for ClientCert {}
 
+/// Records the peer chain as a [`ClientCert`]; a panic doing so fails that
+/// handshake only (the data plane catches it, see [`portus_types::panic`]).
 #[derive(Clone)]
-struct RecordClientCert<S>(S);
+struct RecordClientCert<S> {
+    inner: S,
+    record: fn(&[CertificateDer<'_>]) -> ClientCert,
+}
+
+impl<S> RecordClientCert<S> {
+    fn new(inner: S) -> Self {
+        Self { inner, record: client_cert }
+    }
+}
+
+fn client_cert(chain: &[CertificateDer<'_>]) -> ClientCert {
+    use portus_dataplane_core::jwt::{cert_thumbprint, client_cert_header};
+    ClientCert {
+        thumbprint: Arc::from(cert_thumbprint(chain[0].as_ref())),
+        header: Arc::from(client_cert_header(chain.iter().map(|c| c.as_ref()))),
+    }
+}
 
 impl<S> Service<TlsStream<TcpStream>> for RecordClientCert<S>
 where
-    S: Service<TlsStream<TcpStream>>,
+    S: Service<TlsStream<TcpStream>, Error: Into<BoxError>>,
 {
     type Output = S::Output;
-    type Error = S::Error;
+    type Error = BoxError;
 
     async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
         let raw: RustlsTlsStream<TcpStream> = stream.into();
         let (io, connection) = raw.get_ref();
         if let Some(chain) = connection.peer_certificates().filter(|chain| !chain.is_empty()) {
-            use portus_dataplane_core::jwt::{cert_thumbprint, client_cert_header};
-            io.extensions().insert(ClientCert {
-                thumbprint: Arc::from(cert_thumbprint(chain[0].as_ref())),
-                header: Arc::from(client_cert_header(chain.iter().map(|c| c.as_ref()))),
-            });
+            match portus_types::panic::catch(|| (self.record)(chain)) {
+                Ok(cert) => io.extensions().insert(cert),
+                Err(e) => {
+                    let why = portus_types::panic::message(&*e);
+                    log::error!("rama: recording the client certificate panicked ({why}); the connection is closed");
+                    return Err(format!("recording the client certificate panicked: {why}").into());
+                }
+            };
         }
-        self.0.serve(TlsStream::new(raw)).await
+        self.inner.serve(TlsStream::new(raw)).await.map_err(Into::into)
     }
 }
 
@@ -133,15 +155,19 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
     } else {
         let mut roots = RootCertStore::empty();
         for cert in &certs {
-            let _ = roots.add(cert.clone());
+            if let Err(e) = roots.add(cert.clone()) {
+                log::warn!("backend TLS: CA certificate refused for {:?}: {e}", info.subject_alt_names);
+            }
         }
-        WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .ok()
-            .map(|delegate| {
-                Arc::new(SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names)))
-                    as Arc<dyn ServerCertVerifier>
-            })
+        match WebPkiServerVerifier::builder(Arc::new(roots)).build() {
+            Ok(delegate) => Some(Arc::new(SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names))) as Arc<dyn ServerCertVerifier>),
+            Err(e) => {
+                // Without a verifier the SAN requirement would go unchecked:
+                // refuse the backend instead.
+                log::error!("backend TLS: no verifier for {:?} ({e}); every connection is refused", info.subject_alt_names);
+                Some(Arc::new(RefuseAll(format!("no usable CA certificate for the required subjectAltNames: {e}"))) as Arc<dyn ServerCertVerifier>)
+            }
+        }
     };
     let trust = match TlsServerTrustAnchors::try_new(certs) {
         Ok(anchors) => TlsServerTrust::custom(anchors),
@@ -150,6 +176,46 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
         Err(_) => TlsServerTrust::default_roots(),
     };
     UpstreamTls { trust, verifier, key }
+}
+
+/// Rejects every server certificate: a BackendTLSPolicy whose verifier could
+/// not be built.
+#[derive(Debug)]
+struct RefuseAll(String);
+
+impl ServerCertVerifier for RefuseAll {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::General(self.0.clone()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(self.0.clone()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(self.0.clone()))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
+    }
 }
 
 /// The Gateway's backend client certificate as Rama's `ClientAuth`, built
@@ -234,6 +300,19 @@ mod tests {
     /// One handshake through Rama's acceptor and [`RecordClientCert`]: the
     /// client certificate the connection's extensions carry afterwards.
     async fn recorded_cert(client_cert: Option<&Leaf>, pki: &Pki) -> Option<ClientCert> {
+        let (seen, served) = handshake(client_cert, pki, super::client_cert).await;
+        served.expect("the acceptor serves the connection");
+        seen.expect("the connection reached the inner service")
+    }
+
+    /// The handshake behind [`recorded_cert`], with `record` building the
+    /// certificate: what the inner service saw (None: never reached) and how
+    /// the acceptor ended.
+    async fn handshake(
+        client_cert: Option<&Leaf>,
+        pki: &Pki,
+        record: fn(&[CertificateDer<'_>]) -> ClientCert,
+    ) -> (Option<Option<ClientCert>>, Result<(), BoxError>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (ca, (server_cert, server_key), _) = pki;
         let mut roots = RootCertStore::empty();
@@ -254,7 +333,7 @@ mod tests {
         });
         let acceptor = TlsAcceptorService::new(
             TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(Arc::new(server)))),
-            RecordClientCert(inner),
+            RecordClientCert { inner, record },
             true,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -274,9 +353,18 @@ mod tests {
         // TLS 1.3: the server checks the client's certificate after the
         // client's side completes; writing drives it there.
         let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, b"x").await;
-        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
-        serving.await.unwrap().unwrap();
-        seen
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap();
+        (seen, serving.await.expect("the acceptor task did not panic"))
+    }
+
+    #[tokio::test]
+    async fn a_panic_recording_the_client_certificate_fails_that_handshake_only() {
+        let pki = pki();
+        let client = pki.2.clone();
+        let (seen, served) = handshake(Some(&client), &pki, |_| panic!("injected record panic")).await;
+        assert!(seen.is_none(), "the request path never sees the connection");
+        assert!(served.expect_err("the handshake fails").to_string().contains("injected record panic"));
+        assert!(recorded_cert(Some(&client), &pki).await.is_some(), "the next handshake is recorded");
     }
 
     #[tokio::test]
@@ -287,5 +375,29 @@ mod tests {
         assert_eq!(seen.thumbprint.as_ref(), portus_dataplane_core::jwt::cert_thumbprint(&client.0));
         assert_eq!(seen.header.as_ref(), portus_dataplane_core::jwt::client_cert_header([client.0.as_slice()]), "the chain the client sent: here its leaf alone");
         assert!(recorded_cert(None, &pki).await.is_none(), "no certificate, nothing recorded");
+    }
+
+    #[test]
+    fn a_san_requirement_without_a_usable_ca_refuses_every_certificate() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (ca, (server_cert, _), _) = pki();
+        let verify = |ca_der: Vec<u8>| {
+            let info = BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![ca_der]),
+                hostname: Arc::from("localhost"),
+                subject_alt_names: Arc::new(vec![("Hostname".into(), "localhost".into())]),
+                stack: Default::default(),
+            };
+            let verifier = upstream_tls_for(&info).verifier.clone().expect("required SANs always install a verifier");
+            verifier.verify_server_cert(
+                &CertificateDer::from(server_cert.clone()),
+                &[],
+                &rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+                &[],
+                rustls_pki_types::UnixTime::now(),
+            )
+        };
+        assert!(verify(ca).is_ok(), "the CA that signed the server certificate");
+        assert!(verify(b"not a certificate".to_vec()).is_err(), "no usable CA: the SAN check must not be skipped");
     }
 }

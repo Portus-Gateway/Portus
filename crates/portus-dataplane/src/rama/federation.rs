@@ -14,7 +14,6 @@ use log::warn;
 use rama::http::body::util::{BodyExt, Full};
 use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
 use rama::net::address::Host;
-use rama::net::Protocol;
 use rama::net::uri::Uri;
 use rama::tls::client::TlsServerName;
 use rama::extensions::ExtensionsRef;
@@ -268,7 +267,6 @@ impl ProxyService {
             tls_key = (1u64 << 63) | (fxhash(member.sni.as_bytes()) >> 1);
         }
         let target = UpstreamTarget { addr: backend, tls: member.tls, tls_key, h2: false };
-        let _ = Protocol::HTTP;
         let resp = self.attempt(req, target, fan.deadline).await.map_err(|e| format!("{e:?}"))?;
         Ok((resp, backend))
     }
