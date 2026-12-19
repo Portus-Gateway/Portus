@@ -1060,6 +1060,73 @@ pub async fn reconcile_gateway(
     super::referenced::ensure_all::<k8s_openapi::api::core::v1::Secret>(&ctx.client, &ctx.store, &secret_refs).await?;
     super::referenced::ensure_all::<k8s_openapi::api::core::v1::ConfigMap>(&ctx.client, &ctx.store, &config_map_refs).await?;
 
+    let evaluated = evaluate_and_store(&gw, namespace, name, &ctx.store);
+    let generation = evaluated.generation;
+    let gateway_key = NamespacedName {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+    };
+    let listener_statuses = listener_statuses(&ctx.store, &gateway_key, &evaluated.per_listener_conditions);
+
+    let template = dataplane_template();
+    let params = super::gateway_parameters::resolve(&ctx.store, &gw, template);
+    let (gw_accepted, mut gateway_conditions) = gateway_conditions(&gw, &ctx.store, &evaluated, &params);
+
+    // Gateway addresses: the provisioner owns a Deployment, Service and PDB
+    // per Gateway and the Service's address is reported.
+    let allow_static = params.as_ref().is_ok_and(|p| p.allow_static_addresses == Some(true));
+    // Programmed: False with this (reason, message) when a static address
+    // cannot be (or is not yet) honoured, or the dataplane objects could not
+    // be written.
+    let (load_balancer_ip, mut address_problem) = honoured_static_address(&gw.spec.addresses, allow_static);
+    let provisioned = if gw_accepted {
+        provision(&ctx, &gw, &params, load_balancer_ip, template).await
+    } else if params.is_err() {
+        // Parameters that stopped resolving leave the dataplane as last
+        // provisioned, serving, so its address stays.
+        Provisioned { addresses: current_addresses(&gw), ..Default::default() }
+    } else {
+        // A Gateway that is not accepted gets no dataplane and therefore no address.
+        Provisioned::default()
+    };
+    address_problem = provisioned.problem.or(address_problem);
+
+    if let Some((reason, message)) = &address_problem
+        && let Some(programmed) = gateway_conditions.iter_mut().find(|c| c.type_ == "Programmed")
+    {
+        *programmed = status::build_condition("Programmed", false, reason, message, generation);
+    }
+
+    write_gateway_status(&ctx, &gw, &evaluated, &gateway_conditions, &listener_statuses, &provisioned.addresses).await?;
+
+    // Everything this status derives from re-runs the Gateway through the
+    // store's events (its class, routes and ListenerSets, data plane acks,
+    // Secrets/ConfigMaps/ReferenceGrants its TLS refs name, Namespace labels);
+    // see `triggers::gateways_for`. The one thing with no event is kube-proxy
+    // programming the ClusterIP: while the address is withheld pending the
+    // reachability probe, poll for it.
+    if let Some(e) = provisioned.error {
+        Err(e.into())
+    } else if provisioned.withheld {
+        Ok(Action::requeue(ADDRESS_PROBE_INTERVAL))
+    } else {
+        Ok(Action::await_change())
+    }
+}
+
+/// A Gateway as evaluated: what its status is built from.
+struct Evaluated {
+    generation: i64,
+    gc_accepted: bool,
+    gateway_tls: GatewayTlsState,
+    /// spec.tls.backend.clientCertificateRef → Gateway ResolvedRefs.
+    backend_resolved_refs: Option<(bool, &'static str, String)>,
+    per_listener_conditions: super::PerListenerConditions,
+}
+
+/// Evaluate the Gateway and store it; wake the compiler and the dependents
+/// (routes bound to it, its ListenerSets) only when something changed.
+fn evaluate_and_store(gw: &Gateway, namespace: &str, name: &str, store: &ConfigStore) -> Evaluated {
     // Kubernetes sets metadata.generation ≥ 1 on creation, but the informer
     // cache may deliver 0 or None for CRDs. Clamp to minimum 1 to avoid writing
     // observedGeneration:0 which conformance tests flag as stale.
@@ -1085,47 +1152,49 @@ pub async fn reconcile_gateway(
     // spec.tls (mTLS): frontend validation per port and the backend client
     // certificate reference, resolved once; the listener evaluation consumes
     // the outcomes and the Gateway-level ResolvedRefs condition the result.
-    let (gateway_tls, backend_resolved_refs) = resolve_gateway_tls(gw.spec.tls.as_ref(), namespace, &ctx.store);
-    let (state, per_listener_conditions, _gc_accepted) = evaluate_gateway(
+    let (gateway_tls, backend_resolved_refs) = resolve_gateway_tls(gw.spec.tls.as_ref(), namespace, store);
+    let (state, per_listener_conditions, gc_accepted) = evaluate_gateway(
         name,
         namespace,
         generation,
-        gateway_class_name,
+        &gw.spec.gateway_class_name,
         &gw.spec.listeners,
         &gateway_tls,
         allowed_listener_namespaces_from,
         allowed_listener_match_labels,
-        &ctx.store,
+        store,
     );
 
-    // Store the Gateway; wake the compiler and the dependents (routes bound to
-    // it, its ListenerSets) only when something actually changed.
     let key = NamespacedName {
         namespace: namespace.to_string(),
         name: name.to_string(),
     };
     let tls_changed = if gateway_tls == GatewayTlsState::default() {
-        ctx.store.gateway_tls.remove(&key).is_some()
+        store.gateway_tls.remove(&key).is_some()
     } else {
-        ctx.store.gateway_tls.insert(key.clone(), gateway_tls.clone()) != Some(gateway_tls.clone())
+        store.gateway_tls.insert(key.clone(), gateway_tls.clone()) != Some(gateway_tls.clone())
     };
-    let state_changed = ctx.store.insert_and_notify(&ctx.store.gateways, key.clone(), state);
+    let state_changed = store.insert_and_notify(&store.gateways, key.clone(), state);
     if tls_changed && !state_changed {
-        ctx.store.notify_change();
+        store.notify_change();
     }
     if state_changed || tls_changed {
-        ctx.store.publish(Event::Gateway(key));
+        store.publish(Event::Gateway(key));
     }
+    Evaluated { generation, gc_accepted, gateway_tls, backend_resolved_refs, per_listener_conditions }
+}
 
-    // Build status for each listener
-    let gateway_key = NamespacedName {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-    };
+/// `status.listeners`: each listener's attached routes, supported kinds and
+/// conditions.
+fn listener_statuses(
+    store: &ConfigStore,
+    gateway_key: &NamespacedName,
+    per_listener_conditions: &super::PerListenerConditions,
+) -> Vec<serde_json::Value> {
     // Look up the gateway state we just inserted to get listener details
-    let gateway_state_for_counting = ctx.store.gateways.get(&gateway_key).map(|g| g.clone());
+    let gateway_state_for_counting = store.gateways.get(gateway_key).map(|g| g.clone());
 
-    let listener_statuses: Vec<serde_json::Value> = per_listener_conditions
+    per_listener_conditions
         .iter()
         .map(|(listener_name, conditions, supported_kinds)| {
             // Find this listener's details (hostname, port, protocol, allowed_routes)
@@ -1134,7 +1203,7 @@ pub async fn reconcile_gateway(
             });
 
             let attached = listener_info.map_or(0, |li| {
-                attached_routes(&ctx.store, crate::store::ParentKind::Gateway, &gateway_key.namespace, &gateway_key.name, li)
+                attached_routes(store, crate::store::ParentKind::Gateway, &gateway_key.namespace, &gateway_key.name, li)
             });
 
             let kinds_json: Vec<serde_json::Value> = supported_kinds.iter()
@@ -1145,38 +1214,59 @@ pub async fn reconcile_gateway(
                 "name": listener_name,
                 "attachedRoutes": attached,
                 "supportedKinds": kinds_json,
-                "conditions": conditions.iter().map(|c| json!({
-                    "type": c.type_,
-                    "status": c.status,
-                    "reason": c.reason,
-                    "message": c.message,
-                    "observedGeneration": c.observed_generation,
-                    "lastTransitionTime": c.last_transition_time.0.to_string(),
-                })).collect::<Vec<_>>(),
+                "conditions": conditions_json(conditions),
             })
         })
-        .collect();
+        .collect()
+}
 
-    // Build overall gateway conditions.
-    let is_programmed = ctx.store.is_programmed_for(&gateway_key);
+fn conditions_json(conditions: &[Condition]) -> Vec<serde_json::Value> {
+    conditions
+        .iter()
+        .map(|c| {
+            json!({
+                "type": c.type_,
+                "status": c.status,
+                "reason": c.reason,
+                "message": c.message,
+                "observedGeneration": c.observed_generation,
+                "lastTransitionTime": c.last_transition_time.0.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Whether the Gateway is accepted, and its own conditions: Accepted,
+/// Programmed, and when they apply ResolvedRefs (backend client
+/// certificate) and InsecureFrontendValidationMode.
+fn gateway_conditions(
+    gw: &Gateway,
+    store: &ConfigStore,
+    evaluated: &Evaluated,
+    params: &Result<crate::policy_types::GatewayParametersSpec, String>,
+) -> (bool, Vec<Condition>) {
+    let generation = evaluated.generation;
+    let per_listener_conditions = &evaluated.per_listener_conditions;
+    let is_programmed = store.is_programmed_for(&NamespacedName {
+        namespace: gw.metadata.namespace.clone().unwrap_or_default(),
+        name: gw.metadata.name.clone().unwrap_or_default(),
+    });
     let accepted_listeners = per_listener_conditions
         .iter()
         .filter(|(_, conds, _)| conds.iter().any(|c| c.type_ == "Accepted" && c.status == "True"))
         .count();
-    let gc_reject_msg = format!("GatewayClass '{}' is not accepted", gateway_class_name);
-    let template = dataplane_template();
-    let params = super::gateway_parameters::resolve(&ctx.store, &gw, template);
+    let gc_reject_msg = format!("GatewayClass '{}' is not accepted", gw.spec.gateway_class_name);
     let (gw_accepted, gw_reason, gw_message): (bool, &str, String) =
         gateway_accepted_condition(
-            _gc_accepted,
+            evaluated.gc_accepted,
             &gc_reject_msg,
             params.as_ref().err().map(String::as_str),
             &gw.spec.addresses,
             per_listener_conditions.len(),
             accepted_listeners,
         );
-    let gw_message = match &params {
-        Ok(p) if gw_accepted => with_dropped_annotations(gw_message, &gw, p),
+    let gw_message = match params {
+        Ok(p) if gw_accepted => with_dropped_annotations(gw_message, gw, p),
         _ => gw_message,
     };
     let mut gateway_conditions = vec![status::build_condition(
@@ -1198,7 +1288,7 @@ pub async fn reconcile_gateway(
             generation,
         )];
     // spec.tls.backend.clientCertificateRef → Gateway ResolvedRefs.
-    if let Some((ok, reason, message)) = backend_resolved_refs.as_ref() {
+    if let Some((ok, reason, message)) = evaluated.backend_resolved_refs.as_ref() {
         gateway_conditions.push(status::build_condition(
             "ResolvedRefs",
             *ok,
@@ -1209,7 +1299,7 @@ pub async fn reconcile_gateway(
     }
     // Any AllowInsecureFallback frontend validation is surfaced on the Gateway;
     // the condition disappears (server-side apply) once every mode is strict.
-    if gateway_tls.has_insecure_fallback() {
+    if evaluated.gateway_tls.has_insecure_fallback() {
         gateway_conditions.push(status::build_condition(
             "InsecureFrontendValidationMode",
             true,
@@ -1218,126 +1308,144 @@ pub async fn reconcile_gateway(
             generation,
         ));
     }
+    (gw_accepted, gateway_conditions)
+}
 
-    // Gateway addresses: the provisioner owns a Deployment, Service and PDB
-    // per Gateway and the Service's address is reported.
-    let allow_static = params.as_ref().is_ok_and(|p| p.allow_static_addresses == Some(true));
-    // Programmed: False with this (reason, message) when a static address
-    // cannot be (or is not yet) honoured, or the dataplane objects could not
-    // be written.
-    let (load_balancer_ip, mut address_problem) = honoured_static_address(&gw.spec.addresses, allow_static);
-    // An apply error, returned (for a retry) once status says so.
-    let mut provision_error = None;
-    // Set when a Gateway's address is being held back until its dataplane is
-    // reachable; drives a fast requeue.
-    let mut addresses_withheld = false;
-    let addresses: Vec<serde_json::Value> = if gw_accepted {
-        use super::provisioner::{L4Protocol, ListenerPort};
-        let mut ports: Vec<ListenerPort> = gw
-            .spec
-            .listeners
+/// What provisioning an accepted Gateway's dataplane gave its status.
+#[derive(Default)]
+struct Provisioned {
+    addresses: Vec<serde_json::Value>,
+    /// Programmed: False with this (reason, message).
+    problem: Option<(&'static str, String)>,
+    /// An apply error, returned (for a retry) once status says so.
+    error: Option<super::provisioner::ProvisionError>,
+    /// The address is held back until the dataplane is reachable; drives a
+    /// fast requeue.
+    withheld: bool,
+}
+
+/// Write the Gateway's dataplane objects and say which addresses its status
+/// reports.
+async fn provision(
+    ctx: &ReconcileContext,
+    gw: &Gateway,
+    params: &Result<crate::policy_types::GatewayParametersSpec, String>,
+    load_balancer_ip: Option<String>,
+    template: &super::provisioner::DataplaneTemplate,
+) -> Provisioned {
+    use super::provisioner::{L4Protocol, ListenerPort};
+    let namespace = gw.metadata.namespace.as_deref().unwrap_or_default();
+    let name = gw.metadata.name.as_deref().unwrap_or_default();
+    let mut ports: Vec<ListenerPort> = gw
+        .spec
+        .listeners
+        .iter()
+        .map(|l| ListenerPort { port: l.port, protocol: L4Protocol::of_listener(&l.protocol) })
+        .collect();
+    ports.extend(
+        ctx.store
+            .listener_sets
             .iter()
-            .map(|l| ListenerPort { port: l.port, protocol: L4Protocol::of_listener(&l.protocol) })
-            .collect();
-        ports.extend(
-            ctx.store
-                .listener_sets
-                .iter()
-                .filter(|e| {
-                    let ls = e.value();
-                    ls.accepted && ls.parent_gateway.namespace == namespace && ls.parent_gateway.name == name
-                })
-                .flat_map(|e| {
-                    e.value()
-                        .listeners
-                        .iter()
-                        .map(|l| ListenerPort { port: l.port, protocol: L4Protocol::of_listener(&l.protocol) })
-                        .collect::<Vec<_>>()
-                }),
-        );
-        let params = params.clone().unwrap_or_default();
-        match super::provisioner::gateway_ref(&gw, ports, params, load_balancer_ip.clone()) {
-            Some(gw_ref) => match super::provisioner::apply(&ctx.client, &gw_ref, template).await {
-                Ok(svc) => {
-                    // Publishing the ClusterIP before the node can route to it
-                    // makes clients that dial at once hang on a never-DNAT'd
-                    // conntrack entry. A ready endpoint is necessary (the
-                    // EndpointSlice watch re-runs this reconcile) but not
-                    // sufficient: kube-proxy programs the Service later still,
-                    // so the controller also connects to the ClusterIP itself
-                    // before it advertises it. Only done while unpublished.
-                    let already_published = gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty());
-                    let reachable = if !super::provisioner::service_has_ready_endpoints(&ctx.store, &svc) {
-                        log::info!(
-                            "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
-                            namespace, name
-                        );
-                        false
-                    } else if already_published {
-                        true
-                    } else {
-                        match super::provisioner::probe_target(&svc) {
-                            Some(target) => {
-                                let ok = super::provisioner::tcp_reachable(target, Duration::from_millis(1500)).await;
-                                if !ok {
-                                    log::info!(
-                                        "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
-                                        namespace, name, target
-                                    );
-                                }
-                                ok
-                            }
-                            None => true,
-                        }
-                    };
-                    if !reachable {
-                        addresses_withheld = true;
-                        Vec::new()
-                    } else if let Some(ip) = &load_balancer_ip {
-                        match static_address_outcome(ip, &svc) {
-                            Ok(()) => vec![json!({"type": "IPAddress", "value": ip})],
-                            Err(problem) => {
-                                address_problem = Some(problem);
-                                Vec::new()
-                            }
-                        }
-                    } else {
-                        if super::provisioner::load_balancer_pending(&svc) {
-                            log::info!(
-                                "Gateway {}/{}: LoadBalancer address pending; reporting ClusterIP meanwhile",
-                                namespace, name
-                            );
-                        }
-                        super::provisioner::addresses_from_service(&svc)
-                            .into_iter()
-                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
-                            .collect()
-                    }
-                }
-                Err(e) => {
-                    log::error!("Gateway {}/{}: provisioning failed: {}", namespace, name, e);
-                    address_problem = Some(("Invalid", format!("writing the dataplane objects failed: {}", provision_failure(&e))));
-                    provision_error = Some(e);
-                    current_addresses(&gw)
-                }
-            },
-            None => Vec::new(),
-        }
-    } else if params.is_err() {
-        // Parameters that stopped resolving leave the dataplane as last
-        // provisioned, serving, so its address stays.
-        current_addresses(&gw)
-    } else {
-        // A Gateway that is not accepted gets no dataplane and therefore no address.
-        Vec::new()
+            .filter(|e| {
+                let ls = e.value();
+                ls.accepted && ls.parent_gateway.namespace == namespace && ls.parent_gateway.name == name
+            })
+            .flat_map(|e| {
+                e.value()
+                    .listeners
+                    .iter()
+                    .map(|l| ListenerPort { port: l.port, protocol: L4Protocol::of_listener(&l.protocol) })
+                    .collect::<Vec<_>>()
+            }),
+    );
+    let params = params.clone().unwrap_or_default();
+    let Some(gw_ref) = super::provisioner::gateway_ref(gw, ports, params, load_balancer_ip.clone()) else {
+        return Provisioned::default();
     };
-
-    if let Some((reason, message)) = &address_problem
-        && let Some(programmed) = gateway_conditions.iter_mut().find(|c| c.type_ == "Programmed")
-    {
-        *programmed = status::build_condition("Programmed", false, reason, message, generation);
+    let svc = match super::provisioner::apply(&ctx.client, &gw_ref, template).await {
+        Ok(svc) => svc,
+        Err(e) => {
+            log::error!("Gateway {}/{}: provisioning failed: {}", namespace, name, e);
+            return Provisioned {
+                addresses: current_addresses(gw),
+                problem: Some(("Invalid", format!("writing the dataplane objects failed: {}", provision_failure(&e)))),
+                error: Some(e),
+                withheld: false,
+            };
+        }
+    };
+    if !dataplane_reachable(&ctx.store, gw, &svc).await {
+        return Provisioned { withheld: true, ..Default::default() };
     }
+    if let Some(ip) = &load_balancer_ip {
+        return match static_address_outcome(ip, &svc) {
+            Ok(()) => Provisioned { addresses: vec![json!({"type": "IPAddress", "value": ip})], ..Default::default() },
+            Err(problem) => Provisioned { problem: Some(problem), ..Default::default() },
+        };
+    }
+    if super::provisioner::load_balancer_pending(&svc) {
+        log::info!(
+            "Gateway {}/{}: LoadBalancer address pending; reporting ClusterIP meanwhile",
+            namespace, name
+        );
+    }
+    let addresses = super::provisioner::addresses_from_service(&svc)
+        .into_iter()
+        .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
+        .collect();
+    Provisioned { addresses, ..Default::default() }
+}
 
+/// Whether the Gateway's dataplane Service may be published.
+///
+/// Publishing the ClusterIP before the node can route to it makes clients
+/// that dial at once hang on a never-DNAT'd conntrack entry. A ready
+/// endpoint is necessary (the EndpointSlice watch re-runs this reconcile)
+/// but not sufficient: kube-proxy programs the Service later still, so the
+/// controller also connects to the ClusterIP itself before it advertises it.
+/// Only done while unpublished.
+async fn dataplane_reachable(store: &ConfigStore, gw: &Gateway, svc: &k8s_openapi::api::core::v1::Service) -> bool {
+    let namespace = gw.metadata.namespace.as_deref().unwrap_or_default();
+    let name = gw.metadata.name.as_deref().unwrap_or_default();
+    let already_published = gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty());
+    if !super::provisioner::service_has_ready_endpoints(store, svc) {
+        log::info!(
+            "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
+            namespace, name
+        );
+        return false;
+    }
+    if already_published {
+        return true;
+    }
+    match super::provisioner::probe_target(svc) {
+        Some(target) => {
+            let ok = super::provisioner::tcp_reachable(target, Duration::from_millis(1500)).await;
+            if !ok {
+                log::info!(
+                    "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
+                    namespace, name, target
+                );
+            }
+            ok
+        }
+        None => true,
+    }
+}
+
+/// Patch the Gateway's status when its conditions, attached routes or
+/// ListenerSets, or addresses changed.
+async fn write_gateway_status(
+    ctx: &ReconcileContext,
+    gw: &Gateway,
+    evaluated: &Evaluated,
+    gateway_conditions: &[Condition],
+    listener_statuses: &[serde_json::Value],
+    addresses: &[serde_json::Value],
+) -> Result<(), ReconcileError> {
+    let namespace = gw.metadata.namespace.as_deref().unwrap_or_default();
+    let name = gw.metadata.name.as_deref().unwrap_or_default();
+    let per_listener_conditions = &evaluated.per_listener_conditions;
     // Count accepted ListenerSets whose parent Gateway is this one. The
     // count is reported as `attachedListenerSets` in status per Gateway API
     // ListenerSet spec (used by conformance GatewayMustHaveAttachedListeners).
@@ -1362,14 +1470,7 @@ pub async fn reconcile_gateway(
         },
         "status": {
             "addresses": addresses,
-            "conditions": gateway_conditions.iter().map(|c| json!({
-                "type": c.type_,
-                "status": c.status,
-                "reason": c.reason,
-                "message": c.message,
-                "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
-            })).collect::<Vec<_>>(),
+            "conditions": conditions_json(gateway_conditions),
             "listeners": listener_statuses,
             "attachedListenerSets": attached_listener_sets,
         }
@@ -1422,7 +1523,7 @@ pub async fn reconcile_gateway(
     let addresses_changed = super::provisioner::addresses_changed(&current_addresses, &desired_addresses);
     log::info!(
         "Gateway {}/{}: gen={}, gc_accepted={}, listeners={}, attached_routes_changed={}, conditions_changed={}, addresses_changed={}, current_status={}",
-        namespace, name, generation, _gc_accepted,
+        namespace, name, evaluated.generation, evaluated.gc_accepted,
         per_listener_conditions.len(), attached_routes_changed, conditions_changed, addresses_changed,
         if gw.status.is_some() { "present" } else { "none" }
     );
@@ -1461,20 +1562,7 @@ pub async fn reconcile_gateway(
     } else {
         log::debug!("Gateway {}/{}: status unchanged, skipping patch", namespace, name);
     }
-
-    // Everything this status derives from re-runs the Gateway through the
-    // store's events (its class, routes and ListenerSets, data plane acks,
-    // Secrets/ConfigMaps/ReferenceGrants its TLS refs name, Namespace labels);
-    // see `triggers::gateways_for`. The one thing with no event is kube-proxy
-    // programming the ClusterIP: while the address is withheld pending the
-    // reachability probe, poll for it.
-    if let Some(e) = provision_error {
-        Err(e.into())
-    } else if addresses_withheld {
-        Ok(Action::requeue(ADDRESS_PROBE_INTERVAL))
-    } else {
-        Ok(Action::await_change())
-    }
+    Ok(())
 }
 
 #[cfg(test)]
