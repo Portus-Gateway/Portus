@@ -375,9 +375,9 @@ pub struct HostRoutes {
 /// A host's prefix and regex rules are indexed once it has this many of
 /// them, or `INDEX_MIN_REGEXES` regexes the index can key; below both a scan
 /// is cheaper. Measured crossover (`benches/route_match.rs`, matching rule
-/// last, 2026-12-19): prefix rules index 13.2 ns at any count, scan 10.2 ns
-/// at 8 and 14.7 ns at 16; regexes index 40.4 ns, scan 41.1 ns at 4 and
-/// 51.9 ns at 8.
+/// last, 2026-12-19): prefix rules index 13.1 ns at any count, scan 9.8 ns
+/// at 8 and 14.7-16.4 ns at 16; regexes index 40.3 ns, scan 41.2 ns at 4
+/// and 51-57 ns at 8.
 const INDEX_MIN_RULES: usize = 16;
 const INDEX_MIN_REGEXES: usize = 4;
 
@@ -455,7 +455,7 @@ impl RuleIndex {
     /// regexes. Prefix rules are matched by key alone, so never come here.
     /// Kept apart from `path_matches` so that has one caller, the scan, which
     /// is then compiled tighter: shared, a scan of 8 prefix rules took
-    /// 16.6 ns instead of 10.2.
+    /// 16.6 ns instead of 9.8.
     fn matches_unkeyed(rule: &PathRoute, path: &str) -> bool {
         match &rule.match_type {
             PathMatchType::RegularExpression(re) => re.is_match(path),
