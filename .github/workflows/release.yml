@@ -69,7 +69,11 @@ jobs:
           # Each runner starts empty; the per-checkout cache key only matters on a laptop.
           build-args: WORKTREE=ci
           platforms: linux/${{ matrix.arch }}
-          # Attestations ride in the image index as unknown/unknown entries.
+          # R-19 reverses 0.2.0's `provenance: false`: buildx stores the SBOM and
+          # provenance as attestation manifests inside the image index, each listed
+          # as platform unknown/unknown (annotated vnd.docker.reference.type=
+          # attestation-manifest). Runtimes pick a manifest by platform and never pull
+          # those; only `imagetools inspect` and the GHCR page show the extra rows.
           provenance: mode=max
           sbom: true
           outputs: type=image,name=${{ env.IMAGE_NS }}/${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true

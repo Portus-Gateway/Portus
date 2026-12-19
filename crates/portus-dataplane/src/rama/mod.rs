@@ -12,13 +12,18 @@ mod serve;
 mod tls;
 
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use bytes::Bytes;
 use log::{error, info};
+use rama::error::BoxError;
+use rama::http::body::{Frame, SizeHint};
 use rama::http::core::server::conn::auto::Builder as AutoBuilder;
 use rama::http::server::service::HttpService;
 use rama::http::server::HttpServer;
-use rama::http::{Body, Request, Response, StatusCode};
+use rama::http::{Body, Request, Response, StatusCode, StreamingBody};
 use rama::rt::Executor;
 use rama::tcp::server::TcpListener;
 use rama::Service;
@@ -41,7 +46,7 @@ const H1_MAX_BUF_SIZE: usize = 64 * 1024;
 
 /// The proxy as an HTTP/1.1 + HTTP/2 (prior knowledge or ALPN) server with
 /// the windows every stack advertises; a request whose handler panics is
-/// answered 500.
+/// answered 500, and a response whose body panics ends with an error.
 fn proxy_server<S: Clone>(exec: Executor, proxy: S) -> HttpService<AutoBuilder, CatchPanics<S>> {
     let mut server = HttpServer::auto(exec);
     let h2 = server.h2_mut();
@@ -59,8 +64,9 @@ fn proxy_server<S: Clone>(exec: Executor, proxy: S) -> HttpService<AutoBuilder, 
     server.service(CatchPanics(proxy))
 }
 
-/// Answers 500 for a request whose handler panicked; the connection and
-/// every other request carry on. The one place a data plane catches a panic
+/// Answers 500 for a request whose handler panicked, and ends with an error a
+/// response whose body panics while it streams; the connection (h2) or the
+/// data plane (h1) carries on. The one place a data plane catches a panic
 /// (see [`portus_types::panic`]).
 #[derive(Clone)]
 struct CatchPanics<S>(S);
@@ -74,7 +80,8 @@ where
 
     async fn serve(&self, req: Request) -> Result<Response, Infallible> {
         match portus_types::panic::catch_future(self.0.serve(req)).await {
-            Ok(answer) => answer,
+            Ok(Ok(response)) => Ok(response.map(|body| Body::new(CatchBody(Some(body))))),
+            Ok(Err(never)) => match never {},
             Err(e) => {
                 error!("rama: request handler panicked ({}); answered 500", portus_types::panic::message(&*e));
                 let mut response = Response::new(Body::from("internal error"));
@@ -82,6 +89,51 @@ where
                 Ok(response)
             }
         }
+    }
+}
+
+/// A response body polled and dropped in a catch scope: the server polls it
+/// after the handler returned, so usage metering and other body wrappers run
+/// outside [`CatchPanics::serve`].
+struct CatchBody(Option<Body>);
+
+impl StreamingBody for CatchBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let Some(body) = self.0.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match portus_types::panic::catch(|| Pin::new(body).poll_frame(cx)) {
+            Ok(polled) => polled,
+            Err(e) => {
+                error!("rama: response body panicked ({}); the response ends with an error", portus_types::panic::message(&*e));
+                drop_caught(self.0.take());
+                Poll::Ready(Some(Err("response body panicked".into())))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.as_ref().map_or_else(|| SizeHint::with_exact(0), Body::size_hint)
+    }
+}
+
+impl Drop for CatchBody {
+    fn drop(&mut self) {
+        drop_caught(self.0.take());
+    }
+}
+
+/// Drop a body whose own `Drop` (usage metering settles on drop) may panic.
+fn drop_caught(body: Option<Body>) {
+    if let Err(e) = portus_types::panic::catch(move || drop(body)) {
+        error!("rama: dropping a response body panicked ({})", portus_types::panic::message(&*e));
     }
 }
 

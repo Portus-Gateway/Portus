@@ -8,11 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - CI (`.github/workflows/ci.yml`): `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every pull request and push to `main`. A release tag builds no image until it passes.
-- Released images carry an SBOM and a provenance attestation, and each image's manifest list is signed with cosign (keyless, the release workflow's GitHub OIDC identity); `release.yml` shows the `cosign verify` command.
+- Released images carry an SBOM and a provenance attestation, and each image's manifest list is signed with cosign (keyless, the release workflow's GitHub OIDC identity); `release.yml` shows the `cosign verify` command. The attestations sit in each image index as extra `unknown/unknown` platform entries (the way buildx stores them); container runtimes skip them, and they show in `docker buildx imagetools inspect` and on the GHCR package page.
 - `portus_controller_compile_panics_total` on the controller's `/metrics`.
 
 ### Changed
-- Release builds unwind on panic instead of aborting. A panic while compiling the config is logged and counted, and the data planes keep the last config; a panic while serving a request answers 500, and the data plane keeps serving. Any other panic still aborts the process (controller, data plane, ledger, portus-idp), so the pod restarts rather than run on without the thread or task that panicked.
+- Release builds unwind on panic instead of aborting. A panic while compiling the config is logged and counted, and the data planes keep the last config; a panic while serving a request answers 500, a panic while its response body streams ends that response with an error, and the data plane keeps serving. Any other panic still aborts the process (controller, data plane, ledger, portus-idp), so the pod restarts rather than run on without the thread or task that panicked.
 - Workflow actions are pinned by commit SHA, base images and the Dockerfile frontend by digest, and release builds use `cargo build --locked`.
 - The data plane links one crypto provider, aws-lc-rs (ring is gone).
 - `make build` builds all four images; `build-proxy` and `build-proxy-linux` are gone.

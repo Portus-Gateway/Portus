@@ -58,8 +58,9 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         Box::new(agent_tokens.clone()),
         Box::new(backchannel_logouts.clone()),
     ] {
+        let name = c.desc().iter().map(|d| d.fq_name.as_str()).collect::<Vec<_>>().join(",");
         if let Err(e) = r.register(c) {
-            log::error!("metrics: registering a counter failed: {e}");
+            log::error!("metrics: registering {name} failed: {e}");
         }
     }
     Metrics { logins, tokens, code_replays, denials, refreshes, logouts, revocations, consents, agent_tokens, backchannel_logouts }

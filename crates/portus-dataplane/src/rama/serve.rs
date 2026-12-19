@@ -69,6 +69,7 @@ mod tests {
     use rama::http::server::HttpServer;
     use rama::http::{Request, Response};
     use std::time::Duration;
+    use rama::http::body::util::BodyExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Answers every request with `200` after `delay`, on a server whose
@@ -92,12 +93,17 @@ mod tests {
     }
 
     async fn read_response(client: &mut tokio::net::TcpStream) -> String {
+        read_until(client, "ok").await
+    }
+
+    /// Read until the response ends with `end` or the connection closes.
+    async fn read_until(client: &mut tokio::net::TcpStream, end: &str) -> String {
         let mut buf = vec![0u8; 4096];
         let mut out = String::new();
         loop {
             let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await.expect("response in time").expect("read");
             out.push_str(&String::from_utf8_lossy(&buf[..n]));
-            if n == 0 || out.ends_with("ok") {
+            if n == 0 || out.ends_with(end) {
                 return out;
             }
         }
@@ -143,32 +149,91 @@ mod tests {
         assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"));
     }
 
-    #[tokio::test]
-    async fn a_panicking_request_answers_500_and_the_next_request_is_served() {
-        let (_fire, signal) = tokio::sync::oneshot::channel::<()>();
-        let shutdown = Shutdown::new(async move { let _ = signal.await; });
-        let exec = Executor::graceful(shutdown.guard());
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let handler = rama::service::service_fn(move |_req: Request| {
-            let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            async move {
-                assert_ne!(n, 0, "injected request panic");
-                Ok::<_, std::convert::Infallible>(Response::new(rama::http::Body::from("ok")))
+    const PANIC_CHILD: &str = "PORTUS_SERVE_PANIC_CHILD";
+
+    /// `/handler-panic` panics in the handler, `/body-panic` sends one body
+    /// frame and then panics, anything else answers `ok`.
+    fn panicky() -> impl Service<Request, Output = Response, Error = std::convert::Infallible> + Clone {
+        rama::service::service_fn(|req: Request| async move {
+            match req.uri().path().map(|p| p.as_encoded_str().into_owned()).as_deref() {
+                Some("/handler-panic") => panic!("injected handler panic"),
+                Some("/body-panic") => Ok(Response::new(rama::http::Body::from_stream(futures::stream::unfold(false, |sent| async move {
+                    assert!(!sent, "injected body panic");
+                    Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"partial")), true))
+                })))),
+                _ => Ok(Response::new(rama::http::Body::from("ok"))),
             }
+        })
+    }
+
+    /// The child side: the panic hook installed as in `main`, the server
+    /// built as `run` builds it; any failed assertion aborts the child.
+    fn panic_child() {
+        portus_types::panic::abort_on_uncaught_panic();
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime").block_on(async {
+            let (_fire, signal) = tokio::sync::oneshot::channel::<()>();
+            let shutdown = Shutdown::new(async move { let _ = signal.await; });
+            let exec = Executor::graceful(shutdown.guard());
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            exec.spawn_task(handoff_loop(rx, crate::rama::proxy_server(exec.clone(), panicky()), exec.clone(), shutdown.guard()));
+
+            // HTTP/1.1: a handler panic is a 500 and the same connection serves the next request.
+            let mut client = connected(&tx).await;
+            client.write_all(b"GET /handler-panic HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
+            let first = read_until(&mut client, "internal error").await;
+            assert!(first.starts_with("HTTP/1.1 500"), "{first}");
+            client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
+            assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"));
+
+            // HTTP/1.1: a body panic cuts the chunked body short and closes the connection.
+            let mut client = connected(&tx).await;
+            client.write_all(b"GET /body-panic HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
+            let mut cut = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut cut)).await.expect("closed in time").expect("read");
+            let cut = String::from_utf8_lossy(&cut);
+            assert!(cut.starts_with("HTTP/1.1 200") && cut.contains("partial"), "{cut}");
+            assert!(!cut.ends_with("0\r\n\r\n"), "the body must not look complete: {cut}");
+            let mut client = connected(&tx).await;
+            client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
+            assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"));
+
+            // HTTP/2: both panics stay on their stream; the connection serves the next request.
+            let io = TcpStream::new(connected(&tx).await);
+            let (mut h2, conn) = rama::http::core::client::conn::http2::Builder::new(exec.clone()).handshake(io).await.expect("h2 handshake");
+            exec.spawn_task(async move {
+                if let Err(e) = conn.await {
+                    debug!("test h2 client connection ended: {e}");
+                }
+            });
+            let get = |path: &str| Request::builder().uri(format!("http://x{path}")).body(rama::http::Body::empty()).expect("request");
+            let answer = h2.send_request(get("/handler-panic")).await.expect("h2 answer");
+            assert_eq!(answer.status(), 500);
+            // The reset can arrive with the headers or after them.
+            let reset = match h2.send_request(get("/body-panic")).await {
+                Err(e) => e.to_string(),
+                Ok(answer) => answer.into_body().collect().await.err().map(|e| e.to_string()).unwrap_or_default(),
+            };
+            assert!(!reset.is_empty(), "the stream must end with an error");
+            let answer = h2.send_request(get("/")).await.expect("h2 answer on the same connection");
+            assert_eq!(answer.into_body().collect().await.expect("body").to_bytes(), "ok");
         });
-        let server = crate::rama::proxy_server(exec.clone(), handler);
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        exec.spawn_task(handoff_loop(rx, server, exec.clone(), shutdown.guard()));
+    }
 
-        let mut client = connected(&tx).await;
-        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
-        let mut buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await.expect("answer in time").expect("read");
-        let first = String::from_utf8_lossy(&buf[..n]).to_string();
-        assert!(first.starts_with("HTTP/1.1 500"), "{first}");
-
-        let mut client = connected(&tx).await;
-        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
-        assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"));
+    #[test]
+    fn panics_in_a_handler_or_a_response_body_spare_the_data_plane() {
+        if std::env::var_os(PANIC_CHILD).is_some() {
+            return panic_child();
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["rama::serve::tests::panics_in_a_handler_or_a_response_body_spare_the_data_plane", "--exact", "--test-threads=1", "--nocapture"])
+            .env(PANIC_CHILD, "1")
+            .output()
+            .expect("run the child");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{:?}\n{stderr}", out.status);
+        // Each injected panic went through the hook (reported) and was caught.
+        for injected in ["injected handler panic", "injected body panic"] {
+            assert!(stderr.matches(injected).count() >= 2, "{injected} once per protocol:\n{stderr}");
+        }
     }
 }

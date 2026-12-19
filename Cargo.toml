@@ -58,8 +58,9 @@ hashbrown = "0.17"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-# Unwind, so a panic in the controller's compile loop or in one request is
-# caught (catch_unwind, CatchPanic) instead of taking the process down.
+# Unwind, so the controller's compile loop (portus_types::panic::catch) and the
+# data plane's CatchPanics (one request, or its response body) survive a panic.
+# Every other panic still aborts the process: portus_types::panic::abort_on_uncaught_panic.
 panic = "unwind"
 strip = true
 
