@@ -11,7 +11,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
 use crate::store::{
     ConfigStore, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState,
-    NamespacedName, ParentRefState, PolicyTargetKey, ServiceKey, L4RouteState, TLSRouteState,
+    NamespacedName, PolicyTargetKey, ServiceKey, L4RouteState, TLSRouteState,
 };
 
 /// Compile all ConfigStore state into a CompiledConfig proto message.
@@ -1436,7 +1436,7 @@ fn compile_l4_routes(
 /// Shared helper: collect listener hostnames from parent refs, filtered by protocol.
 #[cfg(test)]
 fn collect_listener_hostnames(
-    parent_refs: &[ParentRefState],
+    parent_refs: &[crate::store::ParentRefState],
     gw_map: &HashMap<NamespacedName, GatewayState>,
     protocol_filter: &[&str],
 ) -> Vec<Option<String>> {
