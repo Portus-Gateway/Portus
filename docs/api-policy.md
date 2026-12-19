@@ -17,8 +17,9 @@ kinds follow the Gateway API project's own rules.
   upgrade still refuses it after, unless you change the route.
 
 **0.10.0 is the last release that breaks beta kinds without conversion.** It renames
-`AIProvider.spec.kind` to `spec.type` with no conversion: re-apply every AIProvider with
-`spec.type` (see the CHANGELOG's Migration section). From the release after 0.10.0, every beta
+`AIProvider.spec.kind` to `spec.type` with no conversion. Upgrade in this order: apply the new
+AIProvider CRD, re-apply every AIProvider with `spec.type`, then `helm upgrade` (commands in the
+CHANGELOG's Migration section). From the release after 0.10.0, every beta
 change follows the rules above.
 
 ## Which kinds are at which level

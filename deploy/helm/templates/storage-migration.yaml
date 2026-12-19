@@ -30,7 +30,11 @@ metadata:
 rules:
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
-    verbs: ["list"]
+    resourceNames:
+      {{- range $resources }}
+      - {{ . }}.portus-gateway.dev
+      {{- end }}
+    verbs: ["get"]
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions/status"]
     resourceNames:
@@ -76,7 +80,9 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation
 spec:
   backoffLimit: 2
-  activeDeadlineSeconds: 600
+  # Below Helm's default 5 min --timeout, so a stuck Job fails the upgrade
+  # instead of Helm giving up first.
+  activeDeadlineSeconds: 240
   template:
     metadata:
       labels:
@@ -91,7 +97,8 @@ spec:
         - name: migrate-storage
           image: {{ include "portus-gateway.controllerImage" . | quote }}
           imagePullPolicy: {{ .Values.controller.image.pullPolicy }}
-          args: ["migrate-storage"]
+          # The same list as the RBAC above: the Job migrates exactly what it may touch.
+          args: ["migrate-storage"{{ range $resources }}, {{ . | quote }}{{ end }}]
           env:
             - name: RUST_LOG
               value: {{ .Values.controller.logLevel }}

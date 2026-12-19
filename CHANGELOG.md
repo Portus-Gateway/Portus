@@ -16,7 +16,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `controller.grpcPort` sets the port the controller listens on for the config stream (`PORTUS_GRPC_PORT`). Before, the controller always listened on 50051, so any other value broke the stream.
 
 ### Migration
-- **AIProvider:** after `helm upgrade`, re-apply every AIProvider with `type:` in place of `kind:` under `spec` (`kubectl get aiproviders -A` lists them). Until then the new CRD drops `spec.kind` from every read, so the provider is `Accepted: False` (`type must be one of …`) and its AIRoutes have no backend. Update the source manifests too (Git, Helm values, anything that re-applies AIProviders).
+- **AIProvider:** `spec.kind` is `spec.type`. The new CRD drops `spec.kind` from every read and the 0.9.0 CRD drops `spec.type`, so neither field can be set ahead. Upgrade in this order: apply the new AIProvider CRD, re-apply every AIProvider with `spec.type`, then `helm upgrade`. Release `portus` in namespace `portus`, `<new>` the chart version:
+  ```bash
+  CHART=oci://ghcr.io/portus-gateway/charts/portus-gateway
+  # 1. Record each AIProvider's kind (gone once the new CRD is in place), then apply the new AIProvider CRD.
+  kubectl get aiproviders -A -o jsonpath='{range .items[*]}{.metadata.namespace} {.metadata.name} {.spec.kind}{"\n"}{end}' > provider-types.txt
+  helm template portus $CHART --version <new> --show-only templates/crds/aiprovider.yaml | kubectl apply --server-side --force-conflicts -f -
+  # 2. Re-apply every AIProvider with spec.type.
+  while read -r ns name type; do
+    kubectl patch aiprovider -n "$ns" "$name" --type merge -p "{\"spec\":{\"type\":\"$type\"}}"
+  done < provider-types.txt
+  # 3. Upgrade.
+  helm upgrade portus $CHART --version <new> -n portus -f my-values.yaml
+  ```
+  Between steps 1 and 3 the provider's AIRoutes may have no backend. An AIProvider without `spec.type` is `Accepted: False` (`spec.type is not set: set it to one of …`). On a cluster whose `aiproviders` CRD still lists `v1alpha1` in `status.storedVersions`, the post-upgrade `migrate-storage` Job fails on every such AIProvider and names it: re-apply each with `spec.type`, then run `helm upgrade` again. Update the source manifests too (Git, Helm values, anything that re-applies AIProviders).
 
 ## [0.9.0] - 2026-12-19
 

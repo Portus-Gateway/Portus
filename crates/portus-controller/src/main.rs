@@ -85,7 +85,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = kube::Client::try_from(kube_config)?;
 
     if std::env::args().nth(1).as_deref() == Some("migrate-storage") {
-        if let Err(e) = storage_migration::run(client).await {
+        // The chart passes the plurals of its multi-version CRDs, the same list its RBAC grants.
+        let plurals: Vec<String> = std::env::args().skip(2).collect();
+        if plurals.is_empty() {
+            log::error!("migrate-storage needs the plurals of the CRDs to migrate, e.g. `migrate-storage airoutes agents`");
+            std::process::exit(2);
+        }
+        if let Err(e) = storage_migration::run(client, &plurals).await {
             log::error!("{e}");
             std::process::exit(1);
         }
