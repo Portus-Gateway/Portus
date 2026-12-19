@@ -1,22 +1,9 @@
-pub mod ai_types;
-pub mod compiler;
-pub mod dataplane_identity;
-#[cfg(test)]
-mod conformance_tests;
-pub mod gateway_types;
-mod health;
-pub mod idp_types;
+// The binary is the library's modules plus the gRPC server.
+use portus_controller::{
+    ai_types, compiler, dataplane_identity, gateway_types, health, idp_types, leader_election, policy_types, reconcilers,
+    registry, storage_migration, store, triggers,
+};
 mod grpc_server;
-mod triggers;
-pub mod leader_election;
-pub mod policy_types;
-pub mod reconcilers;
-pub mod status;
-pub mod registry;
-pub mod storage_migration;
-pub mod store;
-#[cfg(test)]
-mod test_support;
 
 use std::sync::Arc;
 

@@ -406,8 +406,8 @@ pub struct Watched<K: Cached> {
 }
 
 impl<K: Cached> Watched<K> {
-    /// A watch whose name store is empty and never written, for tests.
-    #[cfg(test)]
+    /// A watch whose name store is empty and never written, for tests
+    /// (the binary's among them, so not `cfg(test)`).
     pub fn unwatched(refs: References) -> Self {
         Self { names: reflector::store().0, refs }
     }
