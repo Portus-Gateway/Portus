@@ -1605,7 +1605,7 @@ mod tests {
     #[test]
     fn an_indexed_host_matches_exactly_as_a_scan_does() {
         let prefixes = ["", "/", "/a", "/a/", "/a/b", "/a/b/", "/ab", "/a/bc", "/x/y/z", "/v1", "/v1/messages", "/v1/messages/", "/caf\u{e9}", "/caf\u{e9}/menu"];
-        let regexes = ["^/a/[0-9]+$", "^/v1/.*", "/b", "^/caf.*", "^/ab?c", "^/(v1|v2)/x", "^/v1\\.0/.*", "^/a|^/zz"];
+        let regexes = ["^/a/[0-9]+$", "^/v1/.*", "/b", "^/caf.*", "^/xb?c", "^/(v1|v2)/x", "^/v1\\.0/.*", "^/a|^/zz"];
         // PathRoute is not Clone: each host gets its own copy.
         let build = || {
             let mut rules: Vec<PathRoute> = regexes.iter().map(|r| make_path_route(r, PathMatchType::RegularExpression(regex::Regex::new(r).unwrap()))).collect();
@@ -1630,7 +1630,7 @@ mod tests {
 
         let mut canary_headers = http::HeaderMap::new();
         canary_headers.insert("x-env", http::HeaderValue::from_static("canary"));
-        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/a/x", "/ac", "/abc/d", "/v2/x", "/v1.0/a", "/zz", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b"];
+        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/a/x", "/xc", "/xbc/d", "/v2/x", "/v1.0/a", "/zz", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b"];
         for path in paths {
             for method in ["GET", "POST"] {
                 for headers in [&http::HeaderMap::new(), &canary_headers] {
