@@ -23,8 +23,10 @@ struct RouteSource {
     kind: String,
     namespace: String,
     name: String,
-    /// (gateway_namespace, gateway_name, section_name) per parent ref
-    gateway_refs: Vec<(String, String, Option<String>)>,
+    /// The Gateway this config was compiled onto (a ListenerSet's parent
+    /// Gateway for a ListenerSet), with the Gateway listener it is on; `None`
+    /// for a ListenerSet's listener, which no Gateway `sectionName` names.
+    gateway: (String, String, Option<String>),
 }
 
 /// The name a backend goes by in the compiled config and on the data plane:
@@ -370,13 +372,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // by resolve_backend_refs, so the data plane returns HTTP 500 naturally
     // when no endpoints exist.
     for (route_key, hr) in &http_routes {
-        // Collect gateway refs for Gateway-targeted policy matching. Computed
-        // once per HTTPRoute (invariant across listeners).
-        let gateway_refs: Vec<(String, String, Option<String>)> = hr
-            .parent_refs
-            .iter()
-            .map(|pr| (pr.gateway_namespace.clone(), pr.gateway_name.clone(), pr.section_name.clone()))
-            .collect();
 
         // Track backend keys and cross-namespace namespace mapping ONCE per
         // HTTPRoute, regardless of how many listeners it binds to. Otherwise
@@ -481,6 +476,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     &parent_ref.gateway_name,
                     &ls_map,
                 );
+                let policy_gateway = (
+                    owner_ns.clone(),
+                    owner_name.clone(),
+                    matches!(parent_ref.parent_kind, crate::store::ParentKind::Gateway).then(|| listener.name.clone()),
+                );
 
                 // Effective hosts for THIS listener only (intersect route
                 // hostnames with listener hostname, or default to listener
@@ -563,7 +563,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                 kind: kind.to_string(),
                                 namespace: route_key.namespace.clone(),
                                 name,
-                                gateway_refs: gateway_refs.clone(),
+                                gateway: policy_gateway.clone(),
                             });
                             routes.push(route);
                         }
@@ -576,12 +576,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // Compile Routes from gRPC routes. Same per-(parent_ref, listener) model
     // as HTTP so each compiled RouteConfig carries its listener's hostname.
     for (route_key, gr) in &grpc_routes {
-        // Collect gateway refs once per GRPCRoute
-        let gateway_refs: Vec<(String, String, Option<String>)> = gr
-            .parent_refs
-            .iter()
-            .map(|pr| (pr.gateway_namespace.clone(), pr.gateway_name.clone(), pr.section_name.clone()))
-            .collect();
 
         // Track backend keys ONCE per GRPCRoute
         for rule in &gr.rules {
@@ -675,6 +669,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     &parent_ref.gateway_namespace,
                     &parent_ref.gateway_name,
                     &ls_map,
+                );
+                let policy_gateway = (
+                    owner_ns.clone(),
+                    owner_name.clone(),
+                    matches!(parent_ref.parent_kind, crate::store::ParentKind::Gateway).then(|| listener.name.clone()),
                 );
 
                 let effective_hosts = compute_effective_hostnames_inner(
@@ -771,7 +770,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             kind: "GRPCRoute".to_string(),
                             namespace: route_key.namespace.clone(),
                             name: route_key.name.clone(),
-                            gateway_refs: gateway_refs.clone(),
+                            gateway: policy_gateway.clone(),
                         });
                     } else if rule.backend_refs.is_empty() {
                         // No backends — emit route for matching only
@@ -794,7 +793,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             kind: "GRPCRoute".to_string(),
                             namespace: route_key.namespace.clone(),
                             name: route_key.name.clone(),
-                            gateway_refs: gateway_refs.clone(),
+                            gateway: policy_gateway.clone(),
                         });
                     } else {
                         // Single backend
@@ -834,7 +833,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             kind: "GRPCRoute".to_string(),
                             namespace: route_key.namespace.clone(),
                             name: route_key.name.clone(),
-                            gateway_refs: gateway_refs.clone(),
+                            gateway: policy_gateway.clone(),
                         });
                     }
                         }
@@ -1597,6 +1596,23 @@ fn pick_oldest<'a>(
     }
 }
 
+/// The auth policies Kubernetes has, by kind (the controllers' reflectors).
+#[derive(Debug, Default)]
+pub struct AuthPolicyKeys {
+    pub basic: Vec<NamespacedName>,
+    pub api_key: Vec<NamespacedName>,
+    pub jwt: Vec<NamespacedName>,
+    pub ext: Vec<NamespacedName>,
+}
+
+/// Whether every listed auth policy has a ConfigStore entry.
+pub fn auth_policies_stored(store: &ConfigStore, listed: &AuthPolicyKeys) -> bool {
+    listed.basic.iter().all(|k| store.basic_auth_policies.contains_key(k))
+        && listed.api_key.iter().all(|k| store.api_key_auth_policies.contains_key(k))
+        && listed.jwt.iter().all(|k| store.jwt_auth_policies.contains_key(k))
+        && listed.ext.iter().all(|k| store.ext_auth_policies.contains_key(k))
+}
+
 /// Find the first policy (by index) that matches a route source.
 /// Uses pre-built index for O(1) direct-target lookup, then falls back to
 /// linear scan for gateway-targeted policies only.
@@ -1618,14 +1634,13 @@ fn find_matching_policy<T>(
     let mut whole_gateway = None;
     for &idx in gateway_policies {
         let target = get_target(&policies[idx]);
-        for (gw_ns, gw_name, section) in &source.gateway_refs {
-            if target.namespace == *gw_ns && target.name == *gw_name {
-                match target.section_name.as_deref() {
-                    Some(listener) if section.as_deref() == Some(listener) => return Some(idx),
-                    Some(_) => {}
-                    None => {
-                        whole_gateway.get_or_insert(idx);
-                    }
+        let (gw_ns, gw_name, listener) = &source.gateway;
+        if target.namespace == *gw_ns && target.name == *gw_name {
+            match target.section_name.as_deref() {
+                Some(section) if listener.as_deref() == Some(section) => return Some(idx),
+                Some(_) => {}
+                None => {
+                    whole_gateway.get_or_insert(idx);
                 }
             }
         }
@@ -1763,54 +1778,35 @@ fn apply_policies(
             route.max_connections = Some(connections[idx].max_connections);
         }
 
-        // BasicAuth policies -- resolve Secret for credentials
+        // BasicAuth and APIKeyAuth: a Secret that is missing or not granted
+        // compiles to no credentials, so the route refuses every request.
+        let secret_of = |kind: &str, ns: &str, secret_ns: &str, secret_name: &str| {
+            crate::reconcilers::policy_common::auth_secret(store, kind, ns, secret_ns, secret_name).unwrap_or_default()
+        };
         if let Some(idx) = find_matching_policy(&basic_auths, &ba_ri, &ba_gi, source, |p| &p.target) {
-            let policy = &basic_auths[idx];
-            let secret_key = NamespacedName {
-                namespace: policy.secret_namespace.clone(),
-                name: policy.secret_name.clone(),
-            };
-            if let Some(secret) = store.secrets.get(&secret_key) {
-                route.auth = Some(AuthConfig {
-                    auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
-                        credentials: secret.data.clone(),
-                        realm: policy.realm.clone(),
-                    })),
-                });
-            } else {
-                route.auth = Some(AuthConfig {
-                    auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
-                        credentials: HashMap::new(),
-                        realm: policy.realm.clone(),
-                    })),
-                });
-            }
+            let p = &basic_auths[idx];
+            route.auth = Some(AuthConfig {
+                auth_type: Some(auth_config::AuthType::BasicAuth(BasicAuthConfig {
+                    credentials: secret_of("BasicAuthPolicy", &p.target.namespace, &p.secret_namespace, &p.secret_name),
+                    realm: p.realm.clone(),
+                })),
+            });
         }
 
-        // APIKeyAuth policies -- resolve Secret for valid keys
         if route.auth.is_none()
-            && let Some(idx) = find_matching_policy(&api_key_auths, &ak_ri, &ak_gi, source, |p| &p.target) {
-                let policy = &api_key_auths[idx];
-                let secret_key = NamespacedName {
-                    namespace: policy.secret_namespace.clone(),
-                    name: policy.secret_name.clone(),
-                };
-                if let Some(secret) = store.secrets.get(&secret_key) {
-                    route.auth = Some(AuthConfig {
-                        auth_type: Some(auth_config::AuthType::ApiKey(ApiKeyAuthConfig {
-                            valid_keys: secret.data.values().cloned().collect(),
-                            header_name: policy.header_name.clone(),
-                        })),
-                    });
-                } else {
-                    route.auth = Some(AuthConfig {
-                        auth_type: Some(auth_config::AuthType::ApiKey(ApiKeyAuthConfig {
-                            valid_keys: vec![],
-                            header_name: policy.header_name.clone(),
-                        })),
-                    });
-                }
-            }
+            && let Some(idx) = find_matching_policy(&api_key_auths, &ak_ri, &ak_gi, source, |p| &p.target)
+        {
+            let p = &api_key_auths[idx];
+            route.auth = Some(AuthConfig {
+                auth_type: Some(auth_config::AuthType::ApiKey(ApiKeyAuthConfig {
+                    valid_keys: secret_of("APIKeyAuthPolicy", &p.target.namespace, &p.secret_namespace, &p.secret_name)
+                        .into_values()
+                        .filter(|key| !key.is_empty())
+                        .collect(),
+                    header_name: p.header_name.clone(),
+                })),
+            });
+        }
 
         // JWTAuthPolicy: keys travel once per issuer in `issuer_keys`.
         if route.auth.is_none()
@@ -1823,12 +1819,14 @@ fn apply_policies(
             });
         }
 
-        // ExtAuthPolicy: runs after the route's own authentication. A Service
-        // the policy may not reference compiles to an empty name, which
-        // refuses every request rather than leaving the route open.
+        // ExtAuthPolicy: runs after the route's own authentication. An invalid
+        // policy (no Service) or a Service it may not reference compiles to an
+        // empty name, which refuses every request rather than leaving the
+        // route open.
         if let Some(idx) = find_matching_policy(&ext_auths, &ea_ri, &ea_gi, source, |p| &p.target) {
             let p = &ext_auths[idx];
-            let permitted = crate::reconcilers::ext_auth_policy::reference_permitted(store, &p.target.namespace, p);
+            let permitted = !p.service_name.is_empty()
+                && crate::reconcilers::ext_auth_policy::reference_permitted(store, &p.target.namespace, p);
             route.ext_auth = Some(ExtAuthConfig {
                 service_name: if permitted { backend_id(&p.service_namespace, &p.service_name) } else { String::new() },
                 service_namespace: p.service_namespace.clone(),
@@ -2418,7 +2416,11 @@ pub const COMPILE_DEBOUNCE: Duration = Duration::from_millis(100);
 /// parked, so a notification sent between two iterations is never lost; there
 /// is no timer. A panic inside compile_config is logged and counted in
 /// [`COMPILE_PANICS`]; the data planes keep the last config and the loop goes on.
-pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>) {
+///
+/// Nothing compiles before `first_compile` resolves: after a restart a route
+/// compiled before its auth policy is in the store would be served open.
+pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>, first_compile: impl std::future::Future<Output = ()>) {
+    first_compile.await;
     run_compilation_loop(store, tx, compile_config).await
 }
 
@@ -4391,7 +4393,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, std::future::ready(())).await;
         });
 
         // Signal a change
@@ -4440,6 +4442,23 @@ mod tests {
         }
     }
 
+    /// Nothing is sent before the first-compile gate opens (auth policies
+    /// stored), and the writes made meanwhile compile as soon as it does.
+    #[tokio::test]
+    async fn compilation_loop_sends_nothing_before_its_gate_opens() {
+        let store = Arc::new(ConfigStore::new());
+        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let (open, gate) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, async move { gate.await.unwrap() }));
+        let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.insert_and_notify(&store.gateways, gw_key, bench_gateway(&[80]));
+        assert!(tokio::time::timeout(COMPILE_DEBOUNCE * 2, rx.changed()).await.is_err(), "compiled before the gate opened");
+        open.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("compiles once open").unwrap();
+        assert_eq!(rx.borrow().listeners.len(), 1);
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn compilation_loop_compiles_after_a_short_quiet_period_and_batches_a_burst() {
         // PERF-CP-2: a single write compiles after COMPILE_QUIET, not after the
@@ -4447,7 +4466,7 @@ mod tests {
         // compile; back-to-back single writes each propagate quickly.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, std::future::ready(())));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
 
@@ -4486,7 +4505,7 @@ mod tests {
         // stretched the churn past the receive timeout and made this flaky.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, std::future::ready(())));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
         let churn = tokio::spawn({
@@ -4555,7 +4574,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, std::future::ready(())).await;
         });
 
         // Step 1: Add an HTTPRoute
@@ -4636,7 +4655,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, std::future::ready(())).await;
         });
 
         // First notify: empty store → version 1
@@ -7533,7 +7552,7 @@ mod tests {
         let comp_tx = tx.clone();
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, comp_tx).await;
+            compilation_loop(store_clone, comp_tx, std::future::ready(())).await;
         });
 
         // Simulate what reconcilers do: add gateway + TLS route + endpoints
@@ -8463,79 +8482,316 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_basic_auth_missing_secret_denies_all() {
-        let store = empty_store();
-        let parent = setup_default_gateway(&store);
-        let route_key = NamespacedName {
-            namespace: "default".to_string(),
-            name: "protected-route".to_string(),
-        };
-        store.http_routes.insert(
-            route_key,
-            HTTPRouteState {
-                namespace: "default".to_string(),
-                hostnames: vec!["api.example.com".to_string()],
-                parent_refs: vec![parent],
-                rules: vec![HTTPRouteRuleState {
-                    matches: vec![HTTPRouteMatchState {
-                        path: Some(("/".to_string(), "Prefix".to_string())),
-                        headers: vec![],
-                        method: None,
-                        query_params: vec![],
-                    }],
-                    filters: vec![],
-                    backend_refs: vec![BackendRefState {
-                        namespace: "default".to_string(),
-                        name: "backend-svc".to_string(),
-                        port: 8080,
-                        weight: 1,
-                        filters: vec![],
-                    }],
-                    request_timeout_ms: None,
-                    backend_request_timeout_ms: None,
-                    retry: None,
-                }],
-                generation: 1,
-            },
-        );
+    /// How many credentials (Basic users, API keys or JWT issuers) a route
+    /// accepts, or for ExtAuth 1 when it may call its service and 0 when it
+    /// refuses everything; `None` when it has no auth at all.
+    fn accepted_credentials(route: &RouteConfig) -> Option<usize> {
+        if let Some(ext) = &route.ext_auth {
+            return Some(usize::from(!ext.service_name.is_empty()));
+        }
+        Some(match route.auth.as_ref()?.auth_type.as_ref()? {
+            auth_config::AuthType::BasicAuth(b) => b.credentials.len(),
+            auth_config::AuthType::ApiKey(k) => k.valid_keys.len(),
+            auth_config::AuthType::Jwt(j) => j.providers.len(),
+        })
+    }
 
-        // BasicAuthPolicy targeting the route, but NO secret in the store
-        store.basic_auth_policies.insert(
-            NamespacedName {
-                namespace: "default".to_string(),
-                name: "ba-policy".to_string(),
-            },
-            BasicAuthPolicyState {
-                target: PolicyTargetKey {
-                    group: "gateway.networking.k8s.io".to_string(),
-                    kind: "HTTPRoute".to_string(),
-                    namespace: "default".to_string(),
-                    name: "protected-route".to_string(),
-                    section_name: None,
+    /// R-4, R-5: an auth policy whose Secret is missing, whose cross-namespace
+    /// Secret has no ReferenceGrant, or whose spec is invalid stays on its
+    /// route and accepts no credential (every request gets 401). Runs the
+    /// real reconcilers into the store, then compiles.
+    #[test]
+    fn test_unresolved_auth_policy_keeps_its_route_closed() {
+        use crate::policy_types::*;
+        use crate::store::{ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
+
+        let target = PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None };
+        let meta = || ObjectMeta { name: Some("auth".into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() };
+        let secret_ref = |ns: Option<&str>| SecretRef { name: "creds".into(), namespace: ns.map(str::to_string) };
+        let basic = |ns: Option<&str>| {
+            let p = BasicAuthPolicy { metadata: meta(), spec: BasicAuthPolicySpec { target_ref: target.clone(), basic_auth: BasicAuthSpec { secret_ref: secret_ref(ns), realm: None } }, status: None };
+            move |s: &ConfigStore| crate::reconcilers::basic_auth_policy::reconcile_inner(&p, s).unwrap()
+        };
+        let api_key = |ns: Option<&str>| {
+            let p = APIKeyAuthPolicy { metadata: meta(), spec: APIKeyAuthPolicySpec { target_ref: target.clone(), api_key: ApiKeySpec { secret_ref: secret_ref(ns), header_name: None } }, status: None };
+            move |s: &ConfigStore| crate::reconcilers::api_key_auth_policy::reconcile_inner(&p, s).unwrap()
+        };
+        let secret = |s: &ConfigStore, ns: &str| {
+            let data = HashMap::from([("alice".to_string(), "value".to_string())]);
+            s.secrets.insert(NamespacedName { namespace: ns.into(), name: "creds".into() }, SecretState { data });
+        };
+        let grant = |s: &ConfigStore, kind: &str| {
+            s.reference_grants.insert(
+                NamespacedName { namespace: "vault".into(), name: "allow".into() },
+                ReferenceGrantState {
+                    namespace: "vault".into(),
+                    from: vec![ReferenceGrantFrom { group: "portus-gateway.dev".into(), kind: kind.into(), namespace: "default".into() }],
+                    to: vec![ReferenceGrantTo { group: String::new(), kind: "Secret".into(), name: None }],
                 },
-                secret_namespace: "default".to_string(),
-                secret_name: "missing-secret".to_string(),
-                realm: "Restricted".to_string(),
+            );
+        };
+        let jwt_target = target.clone();
+        let ext_target = target.clone();
+        let ext = move |ns: Option<&str>, path: &str| {
+            let backend_ref = ServiceBackendRef { name: "oauth2-proxy".into(), namespace: ns.map(str::to_string), port: 4180 };
+            let spec = ExtAuthPolicySpec { target_ref: ext_target.clone(), ext_auth: ExtAuthSpec { backend_ref, path: Some(path.into()), ..Default::default() } };
+            let p = ExtAuthPolicy { metadata: meta(), spec, status: None };
+            move |s: &ConfigStore| crate::reconcilers::ext_auth_policy::reconcile_inner(&p, s).unwrap()
+        };
+        let service_grant = |s: &ConfigStore| {
+            s.reference_grants.insert(
+                NamespacedName { namespace: "vault".into(), name: "allow".into() },
+                ReferenceGrantState {
+                    namespace: "vault".into(),
+                    from: vec![ReferenceGrantFrom { group: "portus-gateway.dev".into(), kind: "ExtAuthPolicy".into(), namespace: "default".into() }],
+                    to: vec![ReferenceGrantTo { group: String::new(), kind: "Service".into(), name: None }],
+                },
+            );
+        };
+        let no_grant = |s: &ConfigStore| {
+            s.reference_grants.clear();
+        };
+        type Step = Box<dyn Fn(&ConfigStore)>;
+        type Reconcile = Box<dyn Fn(&ConfigStore) -> Vec<Condition>>;
+        // (case, store before reconcile, reconcile, store after reconcile, credentials compiled, condition reported)
+        type Case = (&'static str, Step, Reconcile, Step, usize, (&'static str, &'static str, &'static str));
+        let cases: Vec<Case> = vec![
+            ("basic: Secret missing", Box::new(|_| {}), Box::new(basic(None)), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "InvalidSecret")),
+            ("basic: Secret created after the policy", Box::new(|_| {}), Box::new(basic(None)), Box::new(move |s| secret(s, "default")), 1, ("ResolvedRefs", "False", "InvalidSecret")),
+            ("basic: no ReferenceGrant", Box::new(move |s| secret(s, "vault")), Box::new(basic(Some("vault"))), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "RefNotPermitted")),
+            ("basic: granted", Box::new(move |s| { secret(s, "vault"); grant(s, "BasicAuthPolicy") }), Box::new(basic(Some("vault"))), Box::new(|_| {}), 1, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("basic: grant deleted", Box::new(move |s| { secret(s, "vault"); grant(s, "BasicAuthPolicy") }), Box::new(basic(Some("vault"))), Box::new(no_grant), 0, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("api key: Secret missing", Box::new(|_| {}), Box::new(api_key(None)), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "InvalidSecret")),
+            ("api key: no ReferenceGrant", Box::new(move |s| secret(s, "vault")), Box::new(api_key(Some("vault"))), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "RefNotPermitted")),
+            ("api key: granted", Box::new(move |s| { secret(s, "vault"); grant(s, "APIKeyAuthPolicy") }), Box::new(api_key(Some("vault"))), Box::new(|_| {}), 1, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("api key: grant deleted", Box::new(move |s| { secret(s, "vault"); grant(s, "APIKeyAuthPolicy") }), Box::new(api_key(Some("vault"))), Box::new(no_grant), 0, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("ext auth: invalid spec", Box::new(|_| {}), Box::new(ext(None, "check")), Box::new(|_| {}), 0, ("Accepted", "False", "Invalid")),
+            ("ext auth: no ReferenceGrant", Box::new(|_| {}), Box::new(ext(Some("vault"), "/check")), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "RefNotPermitted")),
+            ("ext auth: granted", Box::new(service_grant), Box::new(ext(Some("vault"), "/check")), Box::new(|_| {}), 1, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("ext auth: grant deleted", Box::new(service_grant), Box::new(ext(Some("vault"), "/check")), Box::new(no_grant), 0, ("ResolvedRefs", "True", "ResolvedRefs")),
+            (
+                "jwt: invalid spec",
+                Box::new(|_| {}),
+                Box::new(move |s| {
+                    let spec = JWTAuthPolicySpec { target_ref: jwt_target.clone(), jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "not a url".into(), ..Default::default() }] } };
+                    crate::reconcilers::jwt_auth_policy::reconcile_inner(&JWTAuthPolicy { metadata: meta(), spec, status: None }, s).unwrap()
+                }),
+                Box::new(|_| {}),
+                0,
+                ("Accepted", "False", "Invalid"),
+            ),
+        ];
+        for (case, before, reconcile, after, credentials, (type_, status, reason)) in cases {
+            let store = empty_store();
+            let parent = setup_default_gateway(&store);
+            insert_prefix_route(&store, &parent, "api", "api.example.com");
+            before(&store);
+            let conditions = reconcile(&store);
+            after(&store);
+            let c = conditions.iter().find(|c| c.type_ == type_).unwrap_or_else(|| panic!("{case}: no {type_} in {conditions:?}"));
+            assert_eq!((c.status.as_str(), c.reason.as_str()), (status, reason), "{case}: {}", c.message);
+            let config = compile_config(&store);
+            assert_eq!(accepted_credentials(&config.routes[0]), Some(credentials), "{case}");
+        }
+    }
+
+    fn basic_auth_on(store: &ConfigStore, name: &str, kind: &str, target: &str, section: Option<&str>) {
+        store.secrets.insert(NamespacedName { namespace: "default".into(), name: "creds".into() }, SecretState { data: HashMap::from([("alice".into(), "hash".into())]) });
+        store.basic_auth_policies.insert(
+            NamespacedName { namespace: "default".into(), name: name.into() },
+            BasicAuthPolicyState {
+                target: PolicyTargetKey { group: "gateway.networking.k8s.io".into(), kind: kind.into(), namespace: "default".into(), name: target.into(), section_name: section.map(str::to_string) },
+                secret_namespace: "default".into(),
+                secret_name: "creds".into(),
+                realm: "Restricted".into(),
                 generation: 1,
                 creation_timestamp: None,
                 accepted: true,
             },
         );
+    }
+
+    /// The first compile waits until every auth policy Kubernetes has is in
+    /// the store, so no route compiles before the policy that protects it.
+    #[test]
+    fn test_auth_policies_stored_needs_every_listed_policy() {
+        let store = empty_store();
+        let key = |name: &str| NamespacedName { namespace: "default".into(), name: name.into() };
+        let listed = AuthPolicyKeys { basic: vec![key("basic")], api_key: vec![], jwt: vec![key("jwt")], ext: vec![] };
+        assert!(auth_policies_stored(&store, &AuthPolicyKeys::default()), "nothing listed, nothing to wait for");
+        assert!(!auth_policies_stored(&store, &listed));
+        basic_auth_on(&store, "basic", "HTTPRoute", "api", None);
+        assert!(!auth_policies_stored(&store, &listed), "the JWTAuthPolicy is not stored yet");
+        store.jwt_auth_policies.insert(key("jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]));
+        assert!(auth_policies_stored(&store, &listed));
+        let listed = AuthPolicyKeys { ext: vec![key("ext")], ..listed };
+        assert!(!auth_policies_stored(&store, &listed), "each kind is checked in its own map");
+    }
+
+    /// A route has one authentication policy (Basic, then API key, then
+    /// JWT). One left out because another kind on the same target takes
+    /// precedence says so, even when the winner refuses everything.
+    #[test]
+    fn test_a_shadowed_auth_policy_says_which_policy_wins() {
+        use crate::policy_types::*;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta};
+        let target = PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None };
+        let meta = |name: &str| ObjectMeta { name: Some(name.into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() };
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        insert_prefix_route(&store, &parent, "api", "api.example.com");
+        let api_key = APIKeyAuthPolicy {
+            metadata: meta("keys"),
+            spec: APIKeyAuthPolicySpec { target_ref: target.clone(), api_key: ApiKeySpec { secret_ref: SecretRef { name: "keys".into(), namespace: None }, header_name: None } },
+            status: None,
+        };
+        let jwt = JWTAuthPolicy {
+            metadata: meta("jwt"),
+            spec: JWTAuthPolicySpec { target_ref: target.clone(), jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "https://dex.example.com".into(), ..Default::default() }] } },
+            status: None,
+        };
+        let accepted = |c: Vec<Condition>| {
+            let a = c.into_iter().find(|c| c.type_ == "Accepted").unwrap();
+            (a.status, a.reason, a.message)
+        };
+        let (status, _, _) = accepted(crate::reconcilers::jwt_auth_policy::reconcile_inner(&jwt, &store).unwrap());
+        assert_eq!(status, "True", "alone on its target");
+
+        crate::reconcilers::api_key_auth_policy::reconcile_inner(&api_key, &store).unwrap();
+        let (status, reason, message) = accepted(crate::reconcilers::jwt_auth_policy::reconcile_inner(&jwt, &store).unwrap());
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "Conflicted"));
+        assert!(message.contains("APIKeyAuthPolicy default/keys"), "{message}");
+
+        // An unresolved BasicAuthPolicy (no Secret) still wins: the route stays closed.
+        let basic = BasicAuthPolicy {
+            metadata: meta("basic"),
+            spec: BasicAuthPolicySpec { target_ref: target.clone(), basic_auth: BasicAuthSpec { secret_ref: SecretRef { name: "missing".into(), namespace: None }, realm: None } },
+            status: None,
+        };
+        crate::reconcilers::basic_auth_policy::reconcile_inner(&basic, &store).unwrap();
+        let (status, reason, message) = accepted(crate::reconcilers::api_key_auth_policy::reconcile_inner(&api_key, &store).unwrap());
+        assert_eq!((status.as_str(), reason.as_str()), ("False", "Conflicted"));
+        assert!(message.contains("BasicAuthPolicy default/basic"), "{message}");
+        assert!(matches!(compile_config(&store).routes[0].auth.as_ref().and_then(|a| a.auth_type.as_ref()), Some(auth_config::AuthType::BasicAuth(b)) if b.credentials.is_empty()));
+    }
+
+    /// A Gateway-level BasicAuthPolicy beats a route-level JWTAuthPolicy on
+    /// the routes it covers (Basic is applied first): the route policy says so.
+    #[test]
+    fn test_a_gateway_auth_policy_shadowing_a_route_policy_is_reported() {
+        use crate::policy_types::*;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        let jwt = JWTAuthPolicy {
+            metadata: ObjectMeta { name: Some("jwt".into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() },
+            spec: JWTAuthPolicySpec {
+                target_ref: PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None },
+                jwt: JwtSpec { providers: vec![JwtProviderSpec { issuer: "https://dex.example.com".into(), ..Default::default() }] },
+            },
+            status: None,
+        };
+        // (Gateway policy's sectionName, shadowed?): the route is served on listener "http".
+        for (section, shadowed) in [(None, true), (Some("http"), true), (Some("admin"), false)] {
+            let store = empty_store();
+            let parent = setup_default_gateway(&store);
+            insert_prefix_route(&store, &parent, "api", "api.example.com");
+            basic_auth_on(&store, "gw-basic", "Gateway", "test-gw", section);
+            let conditions = crate::reconcilers::jwt_auth_policy::reconcile_inner(&jwt, &store).unwrap();
+            let accepted = conditions.iter().find(|c| c.type_ == "Accepted").unwrap();
+            let route_auth = compile_config(&store).routes[0].auth.clone().and_then(|a| a.auth_type);
+            if shadowed {
+                assert_eq!((accepted.status.as_str(), accepted.reason.as_str()), ("False", "Conflicted"), "section {section:?}");
+                assert!(accepted.message.contains("BasicAuthPolicy default/gw-basic"), "{}", accepted.message);
+                assert!(matches!(route_auth, Some(auth_config::AuthType::BasicAuth(_))), "section {section:?}");
+            } else {
+                assert_eq!(accepted.status, "True", "section {section:?}: {}", accepted.message);
+                assert!(matches!(route_auth, Some(auth_config::AuthType::Jwt(_))), "section {section:?}");
+            }
+        }
+    }
+
+    /// An empty value in an API key Secret is never a key; the policy's
+    /// status names the skipped entry by its data key, never its value.
+    #[test]
+    fn test_empty_api_key_values_are_skipped_and_reported() {
+        use crate::policy_types::{APIKeyAuthPolicy, APIKeyAuthPolicySpec, ApiKeySpec, PolicyTargetRef, SecretRef};
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        insert_prefix_route(&store, &parent, "api", "api.example.com");
+        let data = HashMap::from([("alice".to_string(), "sk-alice".to_string()), ("blank".to_string(), String::new())]);
+        store.secrets.insert(NamespacedName { namespace: "default".into(), name: "keys".into() }, SecretState { data });
+        let policy = APIKeyAuthPolicy {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta { name: Some("ak".into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() },
+            spec: APIKeyAuthPolicySpec {
+                target_ref: PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None },
+                api_key: ApiKeySpec { secret_ref: SecretRef { name: "keys".into(), namespace: None }, header_name: None },
+            },
+            status: None,
+        };
+        let conditions = crate::reconcilers::api_key_auth_policy::reconcile_inner(&policy, &store).unwrap();
+        let refs = conditions.iter().find(|c| c.type_ == "ResolvedRefs").unwrap();
+        assert_eq!(refs.status, "True");
+        assert!(refs.message.contains("blank"), "names the skipped entry: {}", refs.message);
+        assert!(!refs.message.contains("sk-alice"), "never a key value: {}", refs.message);
 
         let config = compile_config(&store);
-        let route = &config.routes[0];
-        let auth = route.auth.as_ref().expect("route should have auth even when secret is missing (deny-all)");
-        match auth.auth_type.as_ref().unwrap() {
-            auth_config::AuthType::BasicAuth(ba) => {
-                assert!(
-                    ba.credentials.is_empty(),
-                    "credentials should be empty (deny-all) when secret is missing, got: {:?}",
-                    ba.credentials
-                );
-            }
-            other => panic!("expected BasicAuth auth, got {:?}", other),
+        match config.routes[0].auth.as_ref().and_then(|a| a.auth_type.as_ref()) {
+            Some(auth_config::AuthType::ApiKey(ak)) => assert_eq!(ak.valid_keys, vec!["sk-alice".to_string()]),
+            other => panic!("expected API key auth, got {other:?}"),
         }
+    }
+
+    /// A Gateway policy naming a listener covers a route attached to the
+    /// whole Gateway on that listener, and only there.
+    #[test]
+    fn test_gateway_policy_with_section_covers_routes_attached_without_one() {
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        store.gateways.alter(&NamespacedName { namespace: "default".into(), name: "test-gw".into() }, |_, mut gw| {
+            let mut admin = gw.listeners[0].clone();
+            admin.name = "admin".into();
+            admin.port = 8080;
+            gw.listeners.push(admin);
+            gw
+        });
+        insert_prefix_route(&store, &parent, "api", "api.example.com");
+        basic_auth_on(&store, "admin-auth", "Gateway", "test-gw", Some("admin"));
+
+        let config = compile_config(&store);
+        let on = |listener: &str| config.routes.iter().find(|r| r.listener_name == listener).unwrap_or_else(|| panic!("no route on {listener}"));
+        assert!(on("admin").auth.is_some(), "the admin listener is protected");
+        assert!(on("http").auth.is_none(), "the policy names only the admin listener");
+    }
+
+    /// A Gateway policy covers routes attached through a ListenerSet of that
+    /// Gateway.
+    #[test]
+    fn test_gateway_policy_covers_routes_attached_through_a_listener_set() {
+        let store = empty_store();
+        let gw_parent = setup_default_gateway(&store);
+        let mut listener = store.gateways.iter().next().unwrap().listeners[0].clone();
+        listener.name = "extra".into();
+        listener.port = 8081;
+        store.listener_sets.insert(
+            NamespacedName { namespace: "default".into(), name: "ls".into() },
+            ListenerSetState {
+                name: "ls".into(),
+                namespace: "default".into(),
+                parent_gateway: NamespacedName { namespace: "default".into(), name: "test-gw".into() },
+                listeners: vec![listener],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        let ls_parent = ParentRefState { parent_kind: ParentKind::ListenerSet, gateway_name: "ls".into(), ..gw_parent };
+        insert_prefix_route(&store, &ls_parent, "api", "api.example.com");
+        basic_auth_on(&store, "gw-auth", "Gateway", "test-gw", None);
+
+        let config = compile_config(&store);
+        let route = config.routes.iter().find(|r| r.listener_name == "extra").expect("route on the ListenerSet's listener");
+        assert!(route.auth.is_some(), "the Gateway's policy covers its ListenerSet's routes");
     }
 
     // ---- JWTAuthPolicy -------------------------------------------------------

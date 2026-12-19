@@ -57,13 +57,13 @@ use crate::reconcilers::ip_allowlist_policy::reconcile_ip_allowlist_policy;
 use crate::reconcilers::traffic_policy::reconcile_traffic_policy;
 use crate::reconcilers::reference_grant::reconcile_reference_grant;
 use crate::reconcilers::request_body_size_limit_policy::reconcile_request_body_size_limit_policy;
-use crate::reconcilers::secret::{reconcile_inner as reconcile_secret_inner, reconcile_secret};
+use crate::reconcilers::secret::reconcile_secret;
 use crate::reconcilers::service::reconcile_service;
 use crate::reconcilers::l4_route::reconcile_l4_route;
 use crate::reconcilers::tls_route::reconcile_tls_route;
 use crate::reconcilers::ReconcileContext;
 use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
-use crate::registry::{cache_then, controller, gone_map, spawn, spec_controller};
+use crate::registry::{cache_then, controller, spawn, spec_controller};
 use crate::store::{ConfigStore, Event, RouteKind};
 use crate::triggers::{ai_providers_for, backend_tls_policies_for, gateways_for, listener_sets_for, on_events, policies_for, routes_for, traffic_policies_for, PolicyRefs, RouteRefs};
 
@@ -120,6 +120,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the main runtime's worker threads during heavy resource churn.
     let comp_store = Arc::clone(&store);
     let comp_tx = tx.clone();
+    // Opened once every auth policy Kubernetes has is in the store (spawned
+    // below, after the controllers). A dropped sender keeps it shut.
+    let (auth_synced_tx, auth_synced_rx) = tokio::sync::oneshot::channel::<()>();
+    let first_compile = async move {
+        if auth_synced_rx.await.is_err() {
+            log::error!("auth policy sync never finished; no config will be sent to data planes");
+            std::future::pending::<()>().await;
+        }
+    };
     std::thread::Builder::new()
         .name("compilation-loop".to_string())
         .spawn(move || {
@@ -128,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("failed to build compilation runtime");
             rt.block_on(async move {
-                compiler::compilation_loop(comp_store, comp_tx).await;
+                compiler::compilation_loop(comp_store, comp_tx, first_compile).await;
                 log::error!("BUG: compilation_loop exited — no more configs will be sent to data planes");
             });
         })
@@ -142,7 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // after writing it, and the controllers deriving status from that state
     // map the event to their objects. Kubernetes `watches` remain only where
     // the dependency is a Kubernetes object we do not otherwise reconcile in
-    // order (ConfigMap, Secret, the dataplane's EndpointSlice), wrapped in
+    // order (ConfigMap, the dataplane's EndpointSlice), wrapped in
     // `cache_then` so the cache is written before the dependent runs.
     let gc_reader = spawn(
         "GatewayClass",
@@ -153,15 +162,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Gateway: owns its provisioned Service/Deployment; re-run on the
-    // ConfigMaps/Secrets its spec.tls names and on the EndpointSlice of its
-    // dataplane Service (address publication); everything else (class, routes,
-    // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels) arrives
-    // as store events.
+    // ConfigMaps its spec.tls names and on the EndpointSlice of its dataplane
+    // Service (address publication); everything else (class, routes,
+    // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels,
+    // Secrets) arrives as store events.
     let gw_ctrl = spec_controller::<Gateway>(&client)
         .owns(Api::<Service>::all(client.clone()), Default::default())
         .owns(Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()), Default::default());
     let gw_reader_for_cm = gw_ctrl.store();
-    let gw_reader_for_secret = gw_ctrl.store();
     let gw_reader_for_events = gw_ctrl.store();
     let gw_reader_for_eps = gw_ctrl.store();
     let gw_event_store = ctx.store.clone();
@@ -174,20 +182,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .state()
                 .iter()
                 .filter(|gw| gateway_references_ca_config_map(gw, ns, name))
-                .map(|gw| ObjectRef::from_obj(gw.as_ref()))
-                .collect::<Vec<_>>()
-        }))
-        .watches(Api::<Secret>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_secret_inner, move |secret| {
-            let (Some(ns), Some(name)) = (secret.metadata.namespace.as_deref(), secret.metadata.name.as_deref()) else {
-                return Vec::new();
-            };
-            // The gRPC TLS material is copied into every Gateway's namespace, so
-            // rotating it re-provisions them all.
-            let tls_source = reconcilers::gateway::dataplane_template().is_grpc_tls_source(ns, name);
-            gw_reader_for_secret
-                .state()
-                .iter()
-                .filter(|gw| tls_source || gateway_references_client_cert_secret(gw, ns, name))
                 .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                 .collect::<Vec<_>>()
         }))
@@ -435,7 +429,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             removed
         })),
     );
-    let secret_reader = spawn("Secret", controller::<Secret>(&client), reconcile_secret, ctx.clone(), Some(gone_map(|s| &s.secrets)));
+    let secret_reader = spawn("Secret", controller::<Secret>(&client), reconcile_secret, ctx.clone(), Some(Arc::new(reconcilers::secret::gone)));
+
+    {
+        let (store, basic, api_key, jwt, ext) = (Arc::clone(&store), bap_reader.clone(), akp_reader.clone(), jwt_reader.clone(), eap_reader.clone());
+        tokio::spawn(async move {
+            match auth_policies_synced(&store, &basic, &api_key, &jwt, &ext).await {
+                Ok(()) => {
+                    log::info!("auth policies synced; compiling");
+                    let _ = auth_synced_tx.send(());
+                }
+                Err(e) => log::error!("auth policy reflector closed before ready ({e}); config stays unsent"),
+            }
+        });
+    }
 
     // Periodic store pruning. kube-rs doesn't always emit ObjectNotFound for
     // deleted objects (e.g. deleted with no requeue pending), so every two
@@ -676,6 +683,57 @@ where
         .collect()
 }
 
+/// Resolves once the four auth-policy reflectors have listed and every policy
+/// they hold has a ConfigStore entry. Waits as long as that takes: compiling
+/// earlier could serve a protected route without its policy.
+async fn auth_policies_synced(
+    store: &ConfigStore,
+    basic: &kube::runtime::reflector::Store<BasicAuthPolicy>,
+    api_key: &kube::runtime::reflector::Store<APIKeyAuthPolicy>,
+    jwt: &kube::runtime::reflector::Store<JWTAuthPolicy>,
+    ext: &kube::runtime::reflector::Store<ExtAuthPolicy>,
+) -> Result<(), kube::runtime::reflector::store::WriterDropped> {
+    let warn = |m: String| log::warn!("{m}");
+    tokio::try_join!(
+        ready_or_warn("BasicAuthPolicy", basic.wait_until_ready(), warn),
+        ready_or_warn("APIKeyAuthPolicy", api_key.wait_until_ready(), warn),
+        ready_or_warn("JWTAuthPolicy", jwt.wait_until_ready(), warn),
+        ready_or_warn("ExtAuthPolicy", ext.wait_until_ready(), warn),
+    )?;
+    fn keys<K: kube::Resource<DynamicType = ()> + Clone + 'static>(r: &kube::runtime::reflector::Store<K>) -> Vec<crate::store::NamespacedName> {
+        live_names(r).into_iter().map(|(namespace, name)| crate::store::NamespacedName { namespace, name }).collect()
+    }
+    let mut polls: u64 = 0;
+    loop {
+        polls += 1;
+        let listed = compiler::AuthPolicyKeys { basic: keys(basic), api_key: keys(api_key), jwt: keys(jwt), ext: keys(ext) };
+        if compiler::auth_policies_stored(store, &listed) {
+            return Ok(());
+        }
+        if polls.is_multiple_of(300) {
+            log::warn!("first compile still waiting for auth policies to reach the store ({}s)", polls / 10);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits for `kind`'s reflector to finish its initial list, calling `warn`
+/// every 30 s until it has, so a gate that never opens is never silent.
+async fn ready_or_warn<F>(kind: &str, ready: F, mut warn: impl FnMut(String)) -> Result<(), kube::runtime::reflector::store::WriterDropped>
+where
+    F: std::future::Future<Output = Result<(), kube::runtime::reflector::store::WriterDropped>>,
+{
+    tokio::pin!(ready);
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), &mut ready).await {
+            Ok(result) => return result,
+            Err(_) => warn(format!(
+                "first compile waiting: {kind} has not finished its initial list; check that its CRD is installed and that the controller's RBAC allows list and watch on it"
+            )),
+        }
+    }
+}
+
 /// Remove entries from `map` whose (namespace, name) is no longer in the live set.
 fn prune_map<V>(
     map: &dashmap::DashMap<crate::store::NamespacedName, V>,
@@ -795,7 +853,7 @@ impl PruneReaders {
         pruned += prune_map(&store.ai_routes, &live_names(&self.ai_routes), "AIRoute");
         pruned += prune_map(&store.ai_usage_policies, &live_names(&self.ai_usage_policies), "AIUsagePolicy");
         // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory.
-        pruned += prune_map(&store.secrets, &live_names(&self.secrets), "Secret");
+        pruned += reconcilers::secret::prune(store, &live_names(&self.secrets));
         pruned += prune_map(&store.config_maps, &live_names(&self.config_maps), "ConfigMap");
         pruned += prune_endpoint_slices(store, &live_names(&self.endpoint_slices));
 
@@ -836,24 +894,6 @@ fn gateway_references_ca_config_map(gw: &Gateway, ns: &str, name: &str) -> bool 
                 && (r.kind.is_empty() || r.kind == "ConfigMap")
                 && r.namespace.as_deref().unwrap_or(gw_ns) == ns
         })
-}
-
-/// True when `gw.spec.tls.backend.clientCertificateRef` names Secret `ns/name`.
-fn gateway_references_client_cert_secret(gw: &Gateway, ns: &str, name: &str) -> bool {
-    let Some(r) = gw
-        .spec
-        .tls
-        .as_ref()
-        .and_then(|t| t.backend.as_ref())
-        .and_then(|b| b.client_certificate_ref.as_ref())
-    else {
-        return false;
-    };
-    let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
-    r.name == name
-        && r.group.as_deref().unwrap_or("").is_empty()
-        && r.kind.as_deref().unwrap_or("Secret") == "Secret"
-        && r.namespace.as_deref().unwrap_or(gw_ns) == ns
 }
 
 /// The controller shape shared by every route kind: its own watch plus the
@@ -930,6 +970,8 @@ mod health_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn the_grpc_listen_port_comes_from_portus_grpc_port() {
         for (port, want) in [(None, Ok("[::]:50051")), (Some("6000"), Ok("[::]:6000")), (Some("0"), Err(())), (Some("70000"), Err(())), (Some("grpc"), Err(()))] {
@@ -939,5 +981,21 @@ mod tests {
                 Err(()) => assert!(got.unwrap_err().contains("PORTUS_GRPC_PORT"), "{port:?}"),
             }
         }
+    }
+
+    /// The first-compile gate names the kind it waits for while it waits,
+    /// not only once it is ready.
+    #[tokio::test(start_paused = true)]
+    async fn the_auth_gate_warns_while_a_kind_has_not_listed() {
+        let warned = std::cell::RefCell::new(Vec::new());
+        let (listed, ready) = tokio::sync::oneshot::channel::<()>();
+        let wait = ready_or_warn("JWTAuthPolicy", async move { ready.await.map_err(|_| unreachable!("sender kept")) }, |m| warned.borrow_mut().push(m));
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(61), &mut wait).await.is_err(), "not listed yet");
+        assert_eq!(warned.borrow().len(), 2, "one warning per 30 s");
+        assert!(warned.borrow()[0].contains("JWTAuthPolicy") && warned.borrow()[0].contains("CRD"), "{:?}", warned.borrow());
+        listed.send(()).unwrap();
+        assert!(wait.await.is_ok());
+        assert_eq!(warned.borrow().len(), 2, "no warning once listed");
     }
 }

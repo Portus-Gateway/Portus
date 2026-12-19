@@ -10,11 +10,14 @@ Common rules:
 - TrafficPolicy names its targets in `targetRefs`, a list; the other kinds name one in
   `targetRef`. A target is `{group, kind, name, sectionName}` in the policy's own
   namespace. The kinds each policy accepts are listed below. A policy on a `Gateway`
-  applies to every route attached to it, and `sectionName` narrows it to one listener; a
-  policy on a listener beats one on the whole Gateway.
+  applies to every route attached to it, including through its ListenerSets, and
+  `sectionName` narrows it to the routes served on that listener (attached to the whole
+  Gateway or to that section); a policy on a listener beats one on the whole Gateway.
 - Two policies of one kind on the same target conflict: the oldest (by
   `creationTimestamp`) applies there and the other reports `Accepted: False`, reason
-  `Conflicted`. A TrafficPolicy with several targets can win on one and lose on another.
+  `Conflicted`; that is the only way a BasicAuthPolicy, ApiKeyAuthPolicy, JWTAuthPolicy
+  or ExtAuthPolicy stops applying to its target. A TrafficPolicy with several targets can win on one and
+  lose on another.
 - A route-level policy overrides a Gateway-level one of the same kind for that route.
   TrafficPolicy goes member by member: a route takes each of `timeouts`, `retry`, `cors`
   and `rateLimit` from its own policy and, where that leaves one out, from its Gateway's.
@@ -173,7 +176,12 @@ spec:
 The Secret's data is `username: bcrypt-hash`, one entry per user (cost ≥ 10; hashes
 with a lower cost are rejected). A Secret in another namespace needs a ReferenceGrant there
 with `from: {group: portus-gateway.dev, kind: BasicAuthPolicy, namespace: <policy's>}`
-and `to: {group: "", kind: Secret}`; the same holds for APIKeyAuthPolicy. A missing or wrong credential gets `401` with
+and `to: {group: "", kind: Secret}`; the same holds for APIKeyAuthPolicy. A Secret that is
+missing, or in another namespace without that grant, does not detach the policy: the
+route refuses every request with `401` until it resolves, and the policy reports
+`ResolvedRefs: False`, reason `InvalidSecret` or `RefNotPermitted`. The grant is checked on
+every compile, so deleting it closes the route; the status follows the Secret and the
+grants in its namespace as they change. A missing or wrong credential gets `401` with
 `WWW-Authenticate: Basic realm="…"`. Verification is constant-time and bounded to half
 the CPUs so a flood of bad passwords cannot starve the proxy.
 
@@ -187,8 +195,9 @@ spec:
     headerName: X-API-Key            # default
 ```
 
-Every value in the Secret's data is a valid key (the data keys are labels). A missing or
-unknown key gets `401`. This is the plain header check for ordinary routes; AI routes
+Every non-empty value in the Secret's data is a valid key (the data keys are labels). An
+empty value is never a key: the policy's `ResolvedRefs` message names its label as
+skipped. A missing or unknown key gets `401`. This is the plain header check for ordinary routes; AI routes
 use the ledger-issued keys described in [ai-gateway.md](ai-gateway.md#keys).
 
 ## JWTAuthPolicy
@@ -212,6 +221,11 @@ leeway), not be before its `nbf`, and carry one of `audiences` when set. A missi
 gets `401` with `WWW-Authenticate: Bearer realm="portus"`; a rejected one adds
 `error="invalid_token"`. The token is forwarded to the backend unchanged.
 
+A JWTAuthPolicy whose spec is invalid (no providers, an issuer or `jwksUri` that is not an
+http(s) URL, a bad `claimToHeaders` entry) reports `Accepted: False`, reason `Invalid`, with
+what to fix, and stays on its target: the route refuses every request with `401` until the
+spec is fixed.
+
 `claimToHeaders` copies verified claims into request headers. Any copy of those headers
 the client sent is removed first, so a backend can trust them. Strings are copied as
 they are, numbers and booleans as text, arrays of those comma-joined; objects are skipped.
@@ -225,7 +239,10 @@ fetched, every token from it is refused (the route stays closed) and the policy 
 the keys already fetched. The controller therefore needs network access to each issuer.
 
 A route has one authentication policy: when several target it, BasicAuthPolicy wins over
-ApiKeyAuthPolicy, which wins over JWTAuthPolicy. AIRoutes take OAuth tokens through their
+ApiKeyAuthPolicy, which wins over JWTAuthPolicy, even when the winner does not resolve
+and refuses everything, and whatever level each targets: a BasicAuthPolicy on a Gateway
+beats a JWTAuthPolicy on a route served there. A policy left out this way reports
+`Accepted: False`, reason `Conflicted`, naming the policy that wins. AIRoutes take OAuth tokens through their
 own `auth.jwt` ([ai-gateway.md](ai-gateway.md)).
 
 ## ExtAuthPolicy
@@ -261,7 +278,9 @@ route can require a JWT and also ask a service. A Service in another namespace n
 ReferenceGrant in that namespace with `from: {group: portus-gateway.dev, kind:
 ExtAuthPolicy, namespace: <policy namespace>}` and `to: {group: "", kind: Service}`.
 Without one the route refuses every request with `500` (it is never left open) and the
-policy reports `ResolvedRefs: False`, reason `RefNotPermitted`. Connections to the service
+policy reports `ResolvedRefs: False`, reason `RefNotPermitted`. An invalid spec (for example
+a `path` that does not start with `/`) reports `Accepted: False`, reason `Invalid`, and
+also refuses every request with `500` until it is fixed. Connections to the service
 are plain HTTP and kept alive.
 
 To ask a service for every request a Gateway listener accepts, before route matching, use
