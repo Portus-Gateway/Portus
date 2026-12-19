@@ -1,6 +1,6 @@
 # Portus Architecture
 
-Portus is a Kubernetes Gateway API implementation in Rust; its data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It ships as two binaries — a controller that watches Gateway API CRDs and compiles them into a protobuf config, and a dataplane that receives that config over gRPC and routes live traffic.
+Portus is a Kubernetes Gateway API implementation in Rust; its data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It ships as four binaries: a controller that watches Gateway API and Portus CRDs and compiles them into a protobuf config; a dataplane, one Deployment per Gateway, that receives its Gateway's slice of that config over mutual-TLS gRPC and routes live traffic; the ledger, which holds the AI gateway's keys, budgets and usage (deployed with `aiGateway.enabled`); and portus-idp, the OpenID provider behind `IdentityProvider` objects (deployed with `idp.enabled`). This page covers the controller and the dataplane.
 
 ## System Overview
 
@@ -159,6 +159,14 @@ The controller runs three OS threads, each with its own single-threaded tokio ru
 
 **gRPC server thread** (`std::thread::spawn` with `tokio::runtime::Builder::new_multi_thread` and 2 worker threads): Runs the tonic gRPC server. Isolated so that a slow dataplane or network issue can't block reconcilers or compilation.
 
+### Replicas and leadership
+
+The chart runs two controller replicas. Both start their health server (`:8082`: `/healthz`, `/readyz`, `/metrics`) at once, before leader election. The one that wins the Lease labels its own pod `portus-gateway.dev/controller-leader=true`, which the controller Service selects, so the dataplanes' config streams and metric scrapes reach only the leader; every replica removes the label from itself at start. Only the leader watches, compiles and serves gRPC. A replica that has not renewed the Lease for 10 s, or finds another holder, exits, dropping its streams, and the dataplanes reconnect to the new leader (backoff capped at 2 s). The leader's `/readyz` is 503 until every watched kind has listed and the first config is compiled; a standby is Ready.
+
+### Transport identity
+
+The chart generates a CA and a server certificate for the controller and ledger Services. For each Gateway the controller signs a client certificate (URI SAN `spiffe://portus/ns/<namespace>/gateway/<name>`) and writes it, its key and the CA bundle into a Gateway-owned Secret beside the dataplane; the CA key and the server key never leave the release namespace. `StreamConfig` and `ReportApplied` for any Gateway but the one the peer certificate names are refused with `PermissionDenied`. With each config the controller sends a grant, signed with its server key, listing the namespaces of the AIRoutes attached to the Gateway; the ledger accepts a dataplane's budget and usage calls only for its own namespace and those. Certificates are renewed with a third of their validity left and every component re-reads its files every 10 s. Details and CA rotation: [deployment.md](deployment.md#mtls-on-the-config-stream).
+
 ### ConfigStore and DashMap
 
 The `ConfigStore` (`crates/portus-controller/src/store.rs`) is the central shared state between reconcilers and the compiler. Every resource type gets its own `DashMap` — `gateway_classes`, `gateways`, `http_routes`, `grpc_routes`, `tls_routes`, `tcp_routes`, `reference_grants`, `endpoints`, `secrets`, and several policy types.
@@ -190,7 +198,9 @@ The pruning covers HTTPRoutes, Gateways, ReferenceGrants, GRPCRoutes, TLSRoutes,
 
 ### Startup Sequence
 
-The dataplane `main()` starts by spawning the config receiver thread, then blocks the main thread waiting for the first config with a 60-second deadline. This ensures the proxy doesn't start accepting connections until routes are loaded. If the controller is unreachable for 60 seconds, the process exits (the pod restarts via Kubernetes).
+The dataplane `main()` starts by spawning the config receiver thread, then blocks the main thread waiting for the first config with a 60-second deadline. This ensures the proxy doesn't start accepting connections until routes are loaded. A container restarted inside a running pod (after an OOM kill, say) also has the last config it applied in `PORTUS_CONFIG_CACHE`, a memory-backed emptyDir: when the controller cannot be reached, or sends no config for 10 s, it serves that. A new pod has no cache; if the controller is unreachable for 60 seconds, the process exits (the pod restarts via Kubernetes). A dataplane the controller refuses (`PermissionDenied`, `Unauthenticated`) never serves the cache.
+
+Once it holds a config, a dataplane stays Ready however long the controller stream is down; it is unready only before its first config and while draining. A config that fails critical validation, or carries another schema major, is refused: the dataplane keeps the last good one and reports the refusal to the controller.
 
 Once the first config arrives:
 
@@ -330,13 +340,7 @@ The tradeoff is that wrapping-add has a theoretical collision risk: two differen
 
 ## Performance Characteristics
 
-Measured with the howardjohn/gateway-api-bench method on one 10-CPU k3d node, back to back with agentgateway
-v1.5.0 (see `benchmarks/`): peak 119k QPS at 256 connections (agentgateway 76k), p99 0.62 ms at a fixed
-30k QPS (1.90 ms), 3.2 cores for the three dataplane pods at 30k QPS (3.8). Control plane: 200 routes
-propagate at ~0.4 ms each with the controller at 64 m CPU; 500 pods and routes churning for ten minutes
-hold it at 50 m mean. A single blackholed endpoint out of four costs 0.03 % of requests with no policy
-(passive outlier ejection) and none with a Gateway retry policy. Absolute numbers depend on the machine;
-the method reproduces with `make bench-*`.
+Measured numbers, their method and their dates are in the README's Performance section and in [`benchmarks/`](../benchmarks/); `make bench-*` reproduces them. Absolute numbers depend on the machine.
 
 ## Key Design Decisions
 
@@ -351,7 +355,7 @@ For config distribution, the latest-wins semantic of watch is correct by definit
 Each isolated component (compilation loop, gRPC server, config receiver, SNI mux, L4 proxy) gets its own `std::thread::spawn` with a `new_current_thread` tokio runtime. We could have used `tokio::spawn` on a shared multi-threaded runtime, but:
 
 - **No starvation**: During initial cluster sync, the main runtime may have hundreds of reconciler tasks queued. A compilation loop running as just another task on that runtime could be delayed by seconds. On its own thread, it runs immediately.
-- **Panic isolation**: `catch_unwind` in the compilation loop catches panics without affecting reconcilers. On a shared runtime, a panic in one task can poison the runtime.
+- **Panic isolation**: release builds unwind, and `catch_unwind` around `compile_config` turns a panic into a logged, counted error (`portus_controller_compile_panics_total`) with the last good config kept. The dataplane does the same per request (a 500). Any other panic aborts the process, so a pod never runs on without the thread that panicked.
 - **Predictable scheduling**: The compilation thread does one thing — wake, compile (after the rest of the debounce window if one is running), fingerprint, maybe send. No competing work.
 
 The cost is a few extra OS threads, which is negligible.

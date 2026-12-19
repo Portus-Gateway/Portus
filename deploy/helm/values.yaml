@@ -1,5 +1,6 @@
-# Global
+# Replaces the chart name (portus-gateway) in the names of the objects the chart creates.
 nameOverride: ""
+# Replaces the whole <release>-portus-gateway prefix of those names.
 fullnameOverride: ""
 # Log format of every Portus binary (controller, dataplanes, ledger, idp):
 # json (one JSON object per line: timestamp, level, target, message) or text.
@@ -11,45 +12,64 @@ monitoring:
   # A ServiceMonitor for the controller (and the ledger and portus-idp when
   # enabled) and a PodMonitor for the dataplane pods of every Gateway.
   serviceMonitor:
+    # Install the ServiceMonitors and the PodMonitor.
     enabled: false
+    # How often Prometheus scrapes each target.
     interval: 30s
-    labels: {}  # e.g. release: kube-prometheus-stack, to match your Prometheus
+    # Labels on the ServiceMonitors and PodMonitor, to match your Prometheus's
+    # selector (e.g. release: kube-prometheus-stack).
+    labels: {}
   # Alerts: dataplane config stream down, dataplane behind its Gateway's
   # config, ledger records dropped, IdP refresh-token reuse, certificate
   # expiring within 7 days.
   prometheusRule:
+    # Install the PrometheusRule with these alerts.
     enabled: false
+    # Labels on the PrometheusRule, to match your Prometheus's ruleSelector.
     labels: {}
 
+# The controller: watches Gateway API and Portus objects, compiles them and
+# streams each Gateway's dataplanes their config over mutual TLS.
 controller:
   image:
+    # Controller image.
     repository: ghcr.io/portus-gateway/controller
-    tag: ""  # defaults to the chart's appVersion
+    tag: ""  # Image tag; empty is the chart's appVersion.
+    # Image pull policy; Never for images imported into a local cluster.
     pullPolicy: IfNotPresent
   # One leader serves and carries the label the controller Service selects;
   # the others are warm standbys (Running, Ready) that take over within the
   # 15 s Lease when it goes. Two or more spread across nodes (preferred) and
   # get a PodDisruptionBudget.
   replicas: 2
+  # Pod security context of the controller.
   securityContext:
     runAsNonRoot: true
     runAsUser: 1000
     fsGroup: 1000
+  # Container security context of the controller.
   containerSecurityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
     capabilities:
       drop:
         - ALL
+  # Controller resources. No CPU limit, so a compile burst is not throttled.
   resources:
     requests:
       cpu: 100m
       memory: 256Mi
     limits:
       memory: 512Mi
+  # Port the controller serves the config stream on (gRPC, mutual TLS); the
+  # controller Service and the address the dataplanes dial follow it.
   grpcPort: 50051
+  # RUST_LOG of the controller and of portus-idp (env_logger syntax, e.g.
+  # info,portus_controller=debug).
   logLevel: info
+  # The GatewayClass the chart creates and the controller serves.
   gatewayClassName: portus-gateway
+  # The GatewayClass's controllerName.
   controllerName: "github.com/Portus-Gateway/Portus"
 
 # The controller provisions a dedicated dataplane Deployment, Service and
@@ -61,6 +81,8 @@ controller:
 # Gateway, and its service annotations never override these. See
 # docs/deployment.md (Sizing and exposing each Gateway).
 dataplane:
+  # Pods per Gateway. With 2 or more they prefer different nodes and spread
+  # across zones, and the PodDisruptionBudget keeps one available.
   replicasPerGateway: 2
   # Seconds a dataplane pod keeps accepting connections after SIGTERM while
   # reporting unready, so load balancers and kube-proxy stop sending to it
@@ -68,15 +90,20 @@ dataplane:
   # drain requests and TCP sessions, 5 s to exit). 0 to 300.
   drainDelaySeconds: 5
   image:
+    # Dataplane image the controller provisions.
     repository: ghcr.io/portus-gateway/dataplane
-    tag: ""  # defaults to the chart's appVersion
+    tag: ""  # Image tag; empty is the chart's appVersion.
+    # Image pull policy of the dataplane pods.
     pullPolicy: IfNotPresent
+  # Resources of each dataplane pod. No CPU limit by default. The config cache
+  # (a memory-backed emptyDir of up to 20 MiB) counts against the memory limit.
   resources:
     requests:
       cpu: 250m
       memory: 256Mi
     limits:
       memory: 512Mi
+  # RUST_LOG of the dataplanes.
   logLevel: info
   # Per-request access log (one line per request on stderr). Off by default:
   # at 100k+ requests/s it costs measurable CPU and floods the log pipeline.
@@ -89,25 +116,33 @@ dataplane:
   # OTLP/gRPC. Off while endpoint is empty. The span continues the client's W3C
   # traceparent and the backend receives one naming it as parent.
   tracing:
-    endpoint: ""  # e.g. http://otel-collector.observability:4317
+    # OTLP/gRPC collector, http:// or https:// (e.g.
+    # http://otel-collector.observability:4317). Empty: no tracing.
+    endpoint: ""
     # Any OTEL_TRACES_SAMPLER value; empty is parentbased_always_on.
     sampler: ""
-    samplerArg: ""  # ratio for the *traceidratio samplers, 0 to 1
-  controllerUrl: ""  # gRPC config stream; auto-generated from the controller Service if empty
+    # Ratio for the *traceidratio samplers, 0 to 1.
+    samplerArg: ""
+  # host:port the dataplanes dial for the config stream. Empty: the controller
+  # Service, <release>-portus-gateway-controller.<namespace>:<grpcPort>.
+  controllerUrl: ""
   service:
+    # Type of every Gateway's Service: LoadBalancer, NodePort or ClusterIP.
+    # ClusterIP for in-cluster clients only (and kubectl port-forward).
     type: LoadBalancer
+    # Annotations on every Gateway's Service, such as a cloud load balancer's
+    # type or scheme. A GatewayParameters adds to them and cannot override them.
     annotations: {}
 
-# mTLS on the controller -> dataplane config stream and the dataplane -> ledger
-# calls. The stream carries the compiled routing config, Gateway TLS private
-# keys and auth credentials, so it is on by default: the chart generates a CA
-# and a server certificate for the controller and ledger Services on first
-# install and keeps them across upgrades. The CA key and the server key stay in
-# the release namespace: the controller issues each Gateway's dataplane its own
-# client certificate (identity: the Gateway's namespace/name) into a Secret in
-# the Gateway's namespace, renews it with a third of its validity left, and
-# serves each dataplane only its own Gateway's config.
-# The controller, the ledger and the dataplanes always talk mutual TLS.
+# Mutual TLS between the controller, the dataplanes and the ledger, always on.
+# The config stream carries Gateway TLS private keys and auth credentials. The
+# chart generates a CA and a server certificate for the controller and ledger
+# Services on first install and keeps them across upgrades; the CA key and the
+# server key stay in the release namespace. The controller issues each
+# Gateway's dataplane its own client certificate (identity: the Gateway's
+# namespace/name) into a Secret in the Gateway's namespace, renews it with a
+# third of its validity left, and serves each dataplane only its own Gateway's
+# config.
 grpcTls:
   # Bring your own Secret instead of the generated one: ca.crt (the CA bundle;
   # two CAs during a rotation), ca.key (the key of the CA in the bundle that
@@ -122,52 +157,66 @@ grpcTls:
   # raise it when many dataplanes reach the controller through one address.
   maxHandshakesPerAddress: 16
 
-# Portus's own CRDs (policies, AI gateway). The chart installs and upgrades
-# them; they are kept on `helm uninstall`, since deleting a CRD deletes every
-# object of its kind. false: manage them yourself (apply
-# deploy/helm/templates/crds/ with the guard lines removed).
+# Portus's own CRDs (policies, GatewayParameters, AI gateway, identity
+# provider). The chart installs and upgrades them; they are kept on `helm
+# uninstall`, since deleting a CRD deletes every object of its kind. false:
+# manage them yourself (apply deploy/helm/templates/crds/ with the guard lines
+# removed).
 crds:
   install: true
 
 serviceAccount:
+  # Create the controller's ServiceAccount.
   create: true
+  # Its name. Empty: <release>-portus-gateway. With create false, an existing
+  # ServiceAccount (empty: default).
   name: ""
+  # Annotations on it, for clusters that want an identity on every pod. The
+  # controller talks only to the Kubernetes API.
   annotations: {}
 
-# AI gateway. Off by default. When enabled the chart deploys the ledger, the
-# companion service that receives usage records from the data planes (and,
-# in later releases, issues API keys and holds budgets). The data planes
-# report to it over the same mTLS CA as the config stream; on a fresh install
-# the generated certificate also names the ledger Service. An existing
-# install first created before 0.2.6 must delete the generated grpc-tls
-# Secret once so it is regenerated with the ledger's names (from 0.2.6 the
-# names are always in it). Pass your values with -f on every upgrade rather
-# than --reuse-values: the reuse flags ignore new chart defaults, and after a
-# failed revision they can drop values you set, which turns this off again.
+# AI and MCP gateway (AIProvider, AIRoute, AIUsagePolicy). Off by default.
+# When enabled the chart deploys the ledger: it issues and imports API keys
+# through its REST API (keys are not Kubernetes objects, so key material stays
+# out of etcd and Git), holds budgets as a counter the dataplanes sync every
+# second, and stores usage. The dataplanes reach it over the same mutual TLS
+# as the config stream. Pass your values with -f on every upgrade rather than
+# --reuse-values: after a failed revision the reuse flags can drop values you
+# set, which turns this off again.
 aiGateway:
+  # Deploy the ledger and serve AIRoutes.
   enabled: false
   ledger:
     image:
+      # Ledger image.
       repository: ghcr.io/portus-gateway/ledger
-      tag: ""  # defaults to the chart's appVersion
+      tag: ""  # Image tag; empty is the chart's appVersion.
+      # Image pull policy of the ledger.
       pullPolicy: IfNotPresent
+    # Port the dataplanes call (gRPC, mutual TLS).
     grpcPort: 9444
+    # Port of the REST API: keys (/v1/keys) and usage reads (/v1/summary,
+    # /v1/series, /v1/limits, /export.jsonl).
     httpPort: 8083
+    # RUST_LOG of the ledger.
     logLevel: info
     # Bring your own Secret (key `token`) for the key admin API; empty
     # generates one on first install.
     adminTokenSecretName: ""
-    # Serve /export.jsonl and /v1/summary without the admin token. Usage rows
+    # Serve /export.jsonl, /v1/summary, /v1/series and /v1/limits without the
+    # admin token. Usage rows
     # name keys, tenants and subjects; leave this off unless nothing but
     # operators can reach the ledger's port.
     openReads: false
     # Budget and refusal events POSTed to a webhook (JSON, one event per
     # request, at least once: deduplicate on the event's "id"). Empty url: off.
     webhook:
+      # Where events are POSTed. Empty: no events.
       url: ""
       # Secret (key secretKey) with the HMAC key; each request carries
       # x-portus-signature: sha256=<hex HMAC-SHA256 of the body>.
       secretName: ""
+      # Key in secretName that holds the HMAC key.
       secretKey: secret
       # Percent of a subject's limit; each fires once per subject and window.
       thresholds: [80, 100]
@@ -181,12 +230,15 @@ aiGateway:
     # writer. With 2 or more, a PodDisruptionBudget keeps one of them up and
     # they prefer different nodes.
     replicas: 1
-    # Keys, budgets and usage. Without postgres.url, SQLite on a volume of
-    # `size` (empty storageClassName uses the cluster default), kept when the
-    # release is uninstalled (helm.sh/resource-policy: keep).
+    # Where keys, budgets and usage are kept: SQLite on a volume, or
+    # Postgres when postgres.url is set.
     storage:
+      # Size of the SQLite volume, which `helm uninstall` keeps
+      # (helm.sh/resource-policy: keep). Unused with postgres.url.
       size: 1Gi
+      # Storage class of the SQLite volume; empty uses the cluster default.
       storageClassName: ""
+      # Postgres shared by every replica; needed for replicas above 1.
       postgres:
         # postgres://USER@HOST:5432/DATABASE, without the password. The
         # ledger creates its tables on start.
@@ -203,6 +255,7 @@ aiGateway:
             name: ""
             key: ca.crt
           plaintext: false
+    # Resources of the ledger pod.
     resources:
       requests:
         cpu: 50m
@@ -216,12 +269,17 @@ aiGateway:
 # and hands each login to the IdentityProvider's upstream OpenID provider.
 # IdentityProviders must be created in the release namespace.
 idp:
+  # Deploy portus-idp.
   enabled: false
   image:
+    # portus-idp image.
     repository: ghcr.io/portus-gateway/idp
-    tag: ""  # defaults to the chart's appVersion
+    tag: ""  # Image tag; empty is the chart's appVersion.
+    # Image pull policy of portus-idp.
     pullPolicy: IfNotPresent
+  # Port of the OpenID endpoints, behind each IdentityProvider's HTTPRoute.
   httpPort: 8080
+  # Port of /healthz, /readyz and /metrics.
   opsPort: 8081
   # One replica keeps its state in SQLite on a volume. Two or more share it
   # in Postgres (idp.storage.postgres, required), and a PodDisruptionBudget
@@ -231,7 +289,9 @@ idp:
   # SQLite on a volume of `size` (empty storageClassName uses the cluster
   # default).
   storage:
+    # Size of the SQLite volume (one replica only).
     size: 1Gi
+    # Storage class of that volume; empty uses the cluster default.
     storageClassName: ""
     postgres:
       # postgres://USER@HOST:5432/DATABASE, without the password. portus-idp
@@ -259,6 +319,7 @@ idp:
   # Service (*.svc, *.svc.cluster.local).
   backchannelLogout:
     caSecret: ""
+  # Resources of each portus-idp pod.
   resources:
     requests:
       cpu: 50m
