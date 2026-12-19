@@ -193,6 +193,7 @@ mod tests {
                 allowed_routes: AllowedRoutesState {
                     namespaces_from: "Same".to_string(),
                     namespace_selector: None,
+                    kinds: None,
                 },
                 tls_cert_refs: vec![(cert_ns.to_string(), cert_name.to_string())],
                 tls_mode: Some("Terminate".to_string()),

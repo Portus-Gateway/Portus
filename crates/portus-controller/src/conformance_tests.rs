@@ -297,6 +297,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "Same".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
@@ -346,6 +347,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "Same".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
@@ -397,6 +399,7 @@ mod tests {
                 allowed_routes: AllowedRoutesState {
                     namespaces_from: "All".to_string(),
                     namespace_selector: None,
+                    kinds: None,
                 },
                 tls_cert_refs: vec![],
                 tls_mode: None,
@@ -1834,6 +1837,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -1850,6 +1854,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2120,6 +2125,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "Same".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
@@ -2223,6 +2229,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2239,6 +2246,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2255,6 +2263,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2271,6 +2280,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2287,6 +2297,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2508,6 +2519,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2524,6 +2536,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2540,6 +2553,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -2556,6 +2570,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -3048,6 +3063,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -3064,6 +3080,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -3080,6 +3097,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -3096,6 +3114,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
@@ -5587,7 +5606,7 @@ mod tests {
             },
         );
         let mut same_listener = make_http_listener("listener-set-listener-allowed-routes-cross-ns-same", 80, Some(host));
-        same_listener.allowed_routes = AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None };
+        same_listener.allowed_routes = AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None, kinds: None };
         store.listener_sets.insert(
             NamespacedName { namespace: ls_ns.into(), name: ls.into() },
             crate::store::ListenerSetState {
@@ -5826,6 +5845,7 @@ mod tests {
                 allowed_routes: AllowedRoutesState {
                     namespaces_from: "Same".to_string(),
                     namespace_selector: None,
+                    kinds: None,
                 },
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
@@ -5842,6 +5862,7 @@ mod tests {
                 allowed_routes: AllowedRoutesState {
                     namespaces_from: "Same".to_string(),
                     namespace_selector: None,
+                    kinds: None,
                 },
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
@@ -5858,6 +5879,7 @@ mod tests {
                 allowed_routes: AllowedRoutesState {
                     namespaces_from: "Same".to_string(),
                     namespace_selector: None,
+                    kinds: None,
                 },
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
@@ -5874,6 +5896,7 @@ mod tests {
                 allowed_routes: AllowedRoutesState {
                     namespaces_from: "Same".to_string(),
                     namespace_selector: None,
+                    kinds: None,
                 },
                 tls_cert_refs: cert_ref,
                 tls_mode: Some("Terminate".to_string()),
@@ -6013,6 +6036,7 @@ fn make_http_listener(name: &str, port: u16, hostname: Option<&str>) -> crate::s
         allowed_routes: crate::store::AllowedRoutesState {
             namespaces_from: "All".to_string(),
             namespace_selector: None,
+            kinds: None,
         },
         tls_cert_refs: vec![],
         tls_mode: None,
@@ -6120,6 +6144,7 @@ fn insert_http_route_multi_parent(
             allowed_routes: AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: cert_ref.clone(),
             tls_mode: Some("Terminate".to_string()),

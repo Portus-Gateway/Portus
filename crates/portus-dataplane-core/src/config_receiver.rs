@@ -1232,10 +1232,16 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
     let mut listeners_map: HashMap<(String, u16), ListenerBuild> = HashMap::new();
 
     for tls_route in &config.tls_passthrough_routes {
-        let backend = (
-            tls_route.backend_service.clone(),
-            tls_route.backend_port as u16,
-        );
+        // Port 0 has no backend, so an out-of-range port serves nothing
+        // rather than wrapping onto another port.
+        let backend_port = u16::try_from(tls_route.backend_port).unwrap_or_else(|_| {
+            warn!(
+                "TLS route for {:?} names backend {} on invalid port {}; it serves nothing",
+                tls_route.sni_hostnames, tls_route.backend_service, tls_route.backend_port
+            );
+            0
+        });
+        let backend = (tls_route.backend_service.clone(), backend_port);
         let Some(port) = tls_listener_port(&tls_route.listener_hostname, tls_route.listener_port) else { continue };
         let listener_key = (tls_route.listener_hostname.clone(), port);
 
@@ -6384,6 +6390,28 @@ mod tests {
         let l4 = build_l4_config_from_proto(&config);
         let ports: Vec<u16> = l4.tls_listeners.iter().map(|l| l.listener_port).collect();
         assert!(ports.is_empty(), "got listeners on {ports:?}");
+    }
+
+    /// A TLS route whose backend port does not fit in u16 keeps its SNI
+    /// claimed but points at port 0, which no backend serves, instead of
+    /// wrapping onto another port.
+    #[test]
+    fn test_build_l4_config_tls_backend_port_out_of_range_serves_nothing() {
+        let config = portus_types::CompiledConfig {
+            tls_passthrough_routes: vec![portus_types::TlsPassthroughRoute {
+                sni_hostnames: vec!["echo.example.com".to_string()],
+                backend_service: "s1/echo".to_string(),
+                backend_port: 65536 + 443,
+                listener_hostname: "echo.example.com".to_string(),
+                tls_mode: "Passthrough".to_string(),
+                listener_port: 8443,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let l4 = build_l4_config_from_proto(&config);
+        assert_eq!(l4.tls_listeners.len(), 1);
+        assert_eq!(l4.tls_listeners[0].routes.get("echo.example.com"), Some(&("s1/echo".to_string(), 0)));
     }
 
     /// Feed build_l4_config_from_proto with 2 TLS routes (one Terminate, one

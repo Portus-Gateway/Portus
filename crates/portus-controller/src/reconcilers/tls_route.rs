@@ -7,7 +7,7 @@
 
 use super::{hostname_matches, is_reference_allowed, ReconcileContext, ReconcileError, CONTROLLER_NAME};
 use crate::gateway_types::{TLSRoute, ParentReference};
-use crate::reconcilers::http_route::namespace_allowed;
+use crate::reconcilers::http_route::allowed_routes_admit;
 use crate::status;
 use crate::store::{RouteKind, ParentKind,
     BackendRefState, ConfigStore, ListenerState, NamespacedName, ParentRefState, TLSRouteState,
@@ -122,8 +122,9 @@ fn bind_to_parents_tls(
             // AllowedRoutes namespace check. TLSRoute does not currently
             // evaluate Selector mode — pass empty labels (Same/All unaffected).
             let empty_labels = std::collections::BTreeMap::new();
-            if !namespace_allowed(
+            if !allowed_routes_admit(
                 &l.allowed_routes,
+                "TLSRoute",
                 route_namespace,
                 &listeners_namespace,
                 &empty_labels,
@@ -444,6 +445,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: "All".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -668,6 +670,23 @@ mod tests {
 
     /// A parentRef binds through a ListenerSet's listeners, and a parentRef
     /// `port` only to a listener on that port.
+    /// A listener's `allowedRoutes.kinds` is checked when a TLSRoute attaches.
+    #[test]
+    fn test_tls_route_bind_honours_allowed_route_kinds() {
+        for (kinds, want) in [(None, true), (Some(vec!["TLSRoute".to_string()]), true), (Some(vec![]), false)] {
+            let store = ConfigStore::new();
+            let mut listener = make_listener("tls", "TLS", 8443, None, true);
+            listener.allowed_routes.kinds = kinds.clone();
+            store.gateways.insert(
+                NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() },
+                make_gateway("my-gw", "default", vec![listener]),
+            );
+            let parent = ParentReference { name: "my-gw".to_string(), ..Default::default() };
+            let parents = bind_to_parents_tls(&[parent], "default", &["secure.example.com".to_string()], &store);
+            assert_eq!(parents[0].accepted, want, "kinds {kinds:?}");
+        }
+    }
+
     #[test]
     fn test_tls_route_binds_listener_set_parents_and_honours_port() {
         let store = ConfigStore::new();

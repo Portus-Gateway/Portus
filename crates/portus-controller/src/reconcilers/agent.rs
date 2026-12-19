@@ -532,7 +532,7 @@ mod tests {
             accepted: true,
             conflicted: false,
             resolved_refs: true,
-            allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
+            allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None, kinds: None },
             tls_cert_refs: Vec::new(),
             tls_mode: None,
         };

@@ -42,8 +42,12 @@ use std::sync::Arc;
 /// - Listener protocol accepts HTTPRoute (HTTP or HTTPS)
 /// - Route namespace is allowed by listener's allowedRoutes
 /// - Route hostnames are compatible with listener hostname
+///
+/// `route_kind` is the route's kind (HTTPRoute or AIRoute), checked against
+/// each listener's `allowedRoutes.kinds`.
 pub(crate) fn bind_to_parents(
     parent_refs: &[ParentReference],
+    route_kind: &str,
     route_namespace: &str,
     route_ns_labels: &std::collections::BTreeMap<String, String>,
     route_hostnames: &[String],
@@ -206,9 +210,10 @@ pub(crate) fn bind_to_parents(
             }
             has_hostname_match = true;
 
-            // AllowedRoutes namespace check
-            if !namespace_allowed(
+            // AllowedRoutes kinds and namespaces
+            if !allowed_routes_admit(
                 &listener.allowed_routes,
+                route_kind,
                 route_namespace,
                 &gw.namespace,
                 route_ns_labels,
@@ -265,32 +270,59 @@ pub(crate) fn hostnames_compatible(listener_hostname: &Option<String>, route_hos
     false
 }
 
-/// Check if route namespace is allowed by listener's allowedRoutes policy.
+/// Whether a listener's `allowedRoutes` admits a route of `kind` from
+/// `route_namespace`: the kind must be in `allowedRoutes.kinds` (when set) and
+/// the namespace must pass `allowedRoutes.namespaces`.
 ///
 /// `route_ns_labels` is the label map of the route's own namespace (needed for
 /// `Selector` mode). Callers that don't know labels should pass an empty map —
 /// this correctly rejects cross-namespace routes under `Selector` while leaving
 /// `Same`/`All` unaffected.
-pub(crate) fn namespace_allowed(
+pub(crate) fn allowed_routes_admit(
     allowed: &crate::store::AllowedRoutesState,
+    kind: &str,
     route_namespace: &str,
     gateway_namespace: &str,
     route_ns_labels: &std::collections::BTreeMap<String, String>,
 ) -> bool {
+    if !allowed.admits_kind(kind) {
+        return false;
+    }
     match allowed.namespaces_from.as_str() {
         "Same" => route_namespace == gateway_namespace,
         "All" => true,
-        "Selector" => match &allowed.namespace_selector {
-            // No selector configured under Selector mode — reject (safe default).
-            None => false,
-            // Empty matchLabels = match all (K8s LabelSelector semantics).
-            Some(labels) if labels.is_empty() => true,
-            Some(labels) => labels
-                .iter()
-                .all(|(k, v)| route_ns_labels.get(k).is_some_and(|rv| rv == v)),
-        },
+        "Selector" => allowed
+            .namespace_selector
+            .as_ref()
+            .is_some_and(|sel| selector_matches(sel, route_ns_labels)),
         _ => false,
     }
+}
+
+/// K8s LabelSelector semantics: every `matchLabels` pair and every
+/// `matchExpressions` requirement must hold; an empty selector matches
+/// everything. An unknown operator matches nothing.
+fn selector_matches(
+    sel: &k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let labels_hold = sel
+        .match_labels
+        .iter()
+        .flatten()
+        .all(|(k, v)| labels.get(k) == Some(v));
+    let expressions_hold = sel.match_expressions.iter().flatten().all(|req| {
+        let value = labels.get(&req.key);
+        let in_values = || value.is_some_and(|v| req.values.iter().flatten().any(|x| x == v));
+        match req.operator.as_str() {
+            "In" => in_values(),
+            "NotIn" => !in_values(),
+            "Exists" => value.is_some(),
+            "DoesNotExist" => value.is_none(),
+            _ => false,
+        }
+    });
+    labels_hold && expressions_hold
 }
 
 /// Convert CRD-level matches to internal HTTPRouteMatchState.
@@ -672,7 +704,7 @@ pub async fn reconcile_http_route(
 
     // Validate parentRef bindings
     let mut parent_refs =
-        bind_to_parents(&route.spec.parent_refs, namespace, &route_ns_labels, &hostnames, store);
+        bind_to_parents(&route.spec.parent_refs, "HTTPRoute", namespace, &route_ns_labels, &hostnames, store);
 
     // Process rules
     let mut rules = Vec::new();
@@ -946,6 +978,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: namespaces_from.to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -983,6 +1016,73 @@ mod tests {
         }
     }
 
+    /// `namespaces.from: Selector` with matchLabels, matchExpressions or both,
+    /// as K8s evaluates a LabelSelector. An unknown operator matches nothing.
+    #[test]
+    fn test_allowed_routes_selector_evaluates_match_expressions() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, LabelSelectorRequirement};
+        let req = |key: &str, operator: &str, values: &[&str]| LabelSelectorRequirement {
+            key: key.into(),
+            operator: operator.into(),
+            values: (!values.is_empty()).then(|| values.iter().map(|v| v.to_string()).collect()),
+        };
+        let exprs = |reqs: Vec<LabelSelectorRequirement>| LabelSelector { match_expressions: Some(reqs), match_labels: None };
+        let prod: std::collections::BTreeMap<String, String> = [("env".to_string(), "prod".to_string())].into();
+        let dev: std::collections::BTreeMap<String, String> = [("env".to_string(), "dev".to_string())].into();
+        let none = std::collections::BTreeMap::new();
+        let cases: Vec<(&str, Option<LabelSelector>, &std::collections::BTreeMap<String, String>, bool)> = vec![
+            ("In match", Some(exprs(vec![req("env", "In", &["prod", "stage"])])), &prod, true),
+            ("In miss", Some(exprs(vec![req("env", "In", &["prod"])])), &dev, false),
+            ("In absent", Some(exprs(vec![req("env", "In", &["prod"])])), &none, false),
+            ("NotIn match", Some(exprs(vec![req("env", "NotIn", &["prod"])])), &dev, true),
+            ("NotIn absent", Some(exprs(vec![req("env", "NotIn", &["prod"])])), &none, true),
+            ("NotIn miss", Some(exprs(vec![req("env", "NotIn", &["prod"])])), &prod, false),
+            ("Exists", Some(exprs(vec![req("env", "Exists", &[])])), &dev, true),
+            ("Exists absent", Some(exprs(vec![req("env", "Exists", &[])])), &none, false),
+            ("DoesNotExist", Some(exprs(vec![req("env", "DoesNotExist", &[])])), &none, true),
+            ("DoesNotExist present", Some(exprs(vec![req("env", "DoesNotExist", &[])])), &prod, false),
+            ("unknown operator", Some(exprs(vec![req("env", "Gt", &["1"])])), &prod, false),
+            (
+                "labels and expressions both hold",
+                Some(LabelSelector {
+                    match_labels: Some([("env".to_string(), "prod".to_string())].into()),
+                    match_expressions: Some(vec![req("team", "Exists", &[])]),
+                }),
+                &prod,
+                false,
+            ),
+            ("matchLabels", Some(LabelSelector { match_labels: Some(prod.clone()), match_expressions: None }), &prod, true),
+            ("matchLabels miss", Some(LabelSelector { match_labels: Some(prod.clone()), match_expressions: None }), &dev, false),
+            ("empty selector matches all", Some(LabelSelector::default()), &none, true),
+            ("no selector matches none", None, &prod, false),
+        ];
+        for (name, selector, labels, want) in cases {
+            let allowed = AllowedRoutesState { namespaces_from: "Selector".into(), namespace_selector: selector, kinds: None };
+            assert_eq!(allowed_routes_admit(&allowed, "HTTPRoute", "app", "infra", labels), want, "{name}");
+        }
+    }
+
+    /// A listener's `allowedRoutes.kinds` is checked when an HTTPRoute (or an
+    /// AIRoute, which binds the same way) attaches.
+    #[test]
+    fn test_httproute_bind_honours_allowed_route_kinds() {
+        let cases: [(&str, Option<Vec<String>>, bool); 4] = [
+            ("HTTPRoute", None, true),
+            ("HTTPRoute", Some(vec!["HTTPRoute".into()]), true),
+            ("HTTPRoute", Some(vec!["GRPCRoute".into()]), false),
+            ("AIRoute", Some(vec![]), false),
+        ];
+        for (kind, kinds, want) in cases {
+            let store = ConfigStore::new();
+            let mut listener = make_listener("http", 80, "HTTP", None, "Same");
+            listener.allowed_routes.kinds = kinds.clone();
+            let (key, gw) = make_gateway("my-gw", "default", vec![listener]);
+            store.gateways.insert(key, gw);
+            let result = bind_to_parents(&[make_parent_ref("my-gw", None, None)], kind, "default", &Default::default(), &[], &store);
+            assert_eq!(result[0].accepted, want, "{kind} on kinds {kinds:?}");
+        }
+    }
+
     // --- bind_to_parents tests ---
 
     #[test]
@@ -996,7 +1096,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -1014,7 +1114,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", Some("infra"), None)];
-        let result = bind_to_parents(&refs, "app-ns", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "app-ns", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1037,7 +1137,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, Some("https"))];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -1055,7 +1155,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, Some("nonexistent"))];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1069,7 +1169,7 @@ mod tests {
         let store = ConfigStore::new();
 
         let refs = vec![make_parent_ref("missing-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(!result[0].accepted);
@@ -1086,7 +1186,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", Some("infra"), None)];
-        let result = bind_to_parents(&refs, "other-ns", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "other-ns", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1106,7 +1206,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("tcp-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -2525,7 +2625,7 @@ mod tests {
             section_name: None,
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-web-backend", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-web-backend", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -2571,7 +2671,7 @@ mod tests {
             section_name: Some("http1".to_string()), // doesn't match "http"
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -2608,7 +2708,7 @@ mod tests {
             None,
             Some(81),
         )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(!result[0].accepted, "port 81 should not match listener on port 80");
@@ -2643,7 +2743,7 @@ mod tests {
             section_name: None,
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(!result[0].accepted, "HTTPRoute should not bind to TLS-only listener");
@@ -3483,7 +3583,7 @@ mod tests {
             None,
             Some(81), // mismatched port
         )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3515,7 +3615,7 @@ mod tests {
             None,
             Some(80), // matching port
         )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3545,7 +3645,7 @@ mod tests {
             None,
             Some(443),
         )];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -3572,7 +3672,7 @@ mod tests {
             None,
             None, // no port filter
         )];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(

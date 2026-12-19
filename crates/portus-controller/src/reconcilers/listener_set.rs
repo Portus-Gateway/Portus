@@ -168,8 +168,8 @@ pub fn evaluate_listener_set(
             protocol_claims.entry(l.port).or_insert(l.protocol.clone());
         }
 
-        // Parse allowedRoutes. `namespaces.selector.matchLabels` populates
-        // namespace_selector so route reconcilers can filter by ns labels.
+        // Parse allowedRoutes: the selector (for `Selector` mode) here, the
+        // supported kinds once they are known below.
         let allowed_routes = l
             .allowed_routes
             .as_ref()
@@ -182,21 +182,17 @@ pub fn evaluate_listener_set(
                 let namespace_selector = ar
                     .namespaces
                     .as_ref()
-                    .and_then(|ns| ns.selector.as_ref())
-                    .map(|sel| {
-                        sel.match_labels
-                            .as_ref()
-                            .map(|ml| ml.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                            .unwrap_or_default()
-                    });
+                    .and_then(|ns| ns.selector.clone());
                 AllowedRoutesState {
                     namespaces_from: from,
                     namespace_selector,
+                    kinds: None,
                 }
             })
             .unwrap_or(AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             });
 
         // Supported route kinds for this listener based on protocol. If
@@ -246,6 +242,11 @@ pub fn evaluate_listener_set(
                     .map(|(g, k)| (g.to_string(), k.to_string()))
                     .collect()
             };
+        let kinds_set = l.allowed_routes.as_ref().is_some_and(|ar| !ar.kinds.is_empty());
+        let allowed_routes = AllowedRoutesState {
+            kinds: kinds_set.then(|| supported_kinds.iter().map(|(_, k)| k.clone()).collect()),
+            ..allowed_routes
+        };
 
         let tls_mode = if l.protocol == "TLS" {
             Some(
@@ -580,104 +581,15 @@ pub async fn reconcile_listener_set(
         .map(|s| s.conditions.as_slice())
         .unwrap_or(&[]);
 
-    // Count HTTPRoutes (+ GRPCRoutes) attached to each ListenerSet listener.
-    // A route is attached when:
-    //   * pref.parent_kind == ListenerSet AND gateway_name/ns match this LS
-    //   * pref.accepted
-    //   * (section_name is None OR matches listener name)
-    //   * (pref.port if set matches listener port)
-    //   * listener's protocol accepts HTTPRoute/GRPCRoute
-    //   * listener hostname is compatible with route hostnames
-    //   * listener's allowedRoutes.namespaces permits the route's namespace
-    //     (Selector mode uses the route-ns labels cache)
-    let ls_namespace = namespace.clone();
-    let ls_name = name.clone();
-    let listener_by_name: std::collections::HashMap<String, &crate::store::ListenerState> =
-        state_listeners.iter().map(|l| (l.name.clone(), l)).collect();
-    let count_attached = |listener_name: &str, listener_port: u16| -> i64 {
-        let listener = match listener_by_name.get(listener_name) {
-            Some(l) => l,
-            None => return 0,
-        };
-        let accepts_http = matches!(listener.protocol.as_str(), "HTTP" | "HTTPS");
-        let matches_pref = |pref: &crate::store::ParentRefState| -> bool {
-            if pref.parent_kind != crate::store::ParentKind::ListenerSet {
-                return false;
-            }
-            if !pref.accepted {
-                return false;
-            }
-            if pref.gateway_namespace != ls_namespace
-                || pref.gateway_name != ls_name
-            {
-                return false;
-            }
-            if let Some(ref sn) = pref.section_name
-                && sn != listener_name {
-                    return false;
-                }
-            if let Some(p) = pref.port
-                && p != listener_port {
-                    return false;
-                }
-            true
-        };
-        let passes_listener_filters =
-            |route_ns: &str, route_hostnames: &[String]| -> bool {
-                if !accepts_http {
-                    return false;
-                }
-                if !crate::reconcilers::http_route::hostnames_compatible(
-                    &listener.hostname,
-                    route_hostnames,
-                ) {
-                    return false;
-                }
-                let route_ns_labels = ctx
-                    .store
-                    .namespace_labels
-                    .get(route_ns)
-                    .map(|v| v.value().clone())
-                    .unwrap_or_default();
-                crate::reconcilers::http_route::namespace_allowed(
-                    &listener.allowed_routes,
-                    route_ns,
-                    &ls_namespace,
-                    &route_ns_labels,
-                )
-            };
-        let mut count = 0i64;
-        for entry in ctx.store.http_routes.iter() {
-            let route = entry.value();
-            if route.parent_refs.iter().any(matches_pref)
-                && passes_listener_filters(&route.namespace, &route.hostnames)
-            {
-                count += 1;
-            }
-        }
-        for entry in ctx.store.grpc_routes.iter() {
-            let route = entry.value();
-            if route.parent_refs.iter().any(matches_pref)
-                && passes_listener_filters(&route.namespace, &route.hostnames)
-            {
-                count += 1;
-            }
-        }
-        count
-    };
-
-    let listener_port_by_name: std::collections::HashMap<String, u16> = ls
-        .spec
-        .listeners
-        .iter()
-        .map(|l| (l.name.clone(), l.port))
-        .collect();
+    let listener_by_name: std::collections::HashMap<&str, &crate::store::ListenerState> =
+        state_listeners.iter().map(|l| (l.name.as_str(), l)).collect();
 
     let listener_statuses: Vec<serde_json::Value> = per_listener
         .iter()
         .map(|(lname, conds, supported_kinds)| {
-            let port = listener_port_by_name.get(lname).copied().unwrap_or(0);
-            let attached = count_attached(lname, port);
+            let attached = listener_by_name.get(lname.as_str()).map_or(0, |l| {
+                super::gateway::attached_routes(&ctx.store, crate::store::ParentKind::ListenerSet, &namespace, &name, l)
+            });
             json!({
                 "name": lname,
                 "attachedRoutes": attached,
@@ -1051,45 +963,5 @@ mod tests {
         let (_, conds, _) = &per_listener[0];
         let resolved = conds.iter().find(|c| c.type_ == "ResolvedRefs").unwrap();
         assert_eq!(resolved.status, "True");
-    }
-
-    #[test]
-    fn namespace_allowed_selector_matches_labels() {
-        use crate::reconcilers::http_route::namespace_allowed;
-        use crate::store::AllowedRoutesState;
-        let allowed = AllowedRoutesState {
-            namespaces_from: "Selector".to_string(),
-            namespace_selector: Some(vec![("allowed".to_string(), "ns".to_string())]),
-        };
-        let mut labels = BTreeMap::new();
-        labels.insert("allowed".to_string(), "ns".to_string());
-        assert!(namespace_allowed(&allowed, "other-ns", "gw-ns", &labels));
-
-        let wrong = BTreeMap::new();
-        assert!(!namespace_allowed(&allowed, "other-ns", "gw-ns", &wrong));
-    }
-
-    #[test]
-    fn namespace_allowed_selector_empty_labels_match_all() {
-        use crate::reconcilers::http_route::namespace_allowed;
-        use crate::store::AllowedRoutesState;
-        let allowed = AllowedRoutesState {
-            namespaces_from: "Selector".to_string(),
-            namespace_selector: Some(Vec::new()),
-        };
-        let labels = BTreeMap::new();
-        assert!(namespace_allowed(&allowed, "any-ns", "gw-ns", &labels));
-    }
-
-    #[test]
-    fn namespace_allowed_selector_no_selector_rejects() {
-        use crate::reconcilers::http_route::namespace_allowed;
-        use crate::store::AllowedRoutesState;
-        let allowed = AllowedRoutesState {
-            namespaces_from: "Selector".to_string(),
-            namespace_selector: None,
-        };
-        let labels = BTreeMap::new();
-        assert!(!namespace_allowed(&allowed, "any-ns", "gw-ns", &labels));
     }
 }
