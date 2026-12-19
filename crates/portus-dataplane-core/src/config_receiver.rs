@@ -203,7 +203,6 @@ fn parse_header_mutations_from_proto(
 ///
 /// Rate limiter state is preserved from `existing_by_port` / `existing_any_port`
 /// when a matching (port, listener_hostname, route_host) entry exists.
-#[allow(deprecated)] // reads mirror_backend (field 21) from older controllers
 pub fn build_listener_buckets_from_proto(
     routes: &[portus_types::RouteConfig],
     existing_by_port: &HashMap<u16, Vec<ListenerBucket>>,
@@ -256,425 +255,8 @@ pub fn build_listener_buckets_from_proto(
     let mut buckets_by_key: HashMap<(u16, String), ListenerBucket> = HashMap::new();
 
     for ((port, lh, host), specs) in by_group {
-        let mut exact_rules: Vec<PathRoute> = Vec::new();
-        let mut prefix_rules: Vec<PathRoute> = Vec::new();
-        let catch_all: Option<PathRoute> = None;
-
         let old_host = find_old_host(port, &lh, &host);
-
-        for spec in specs {
-            let upstream_tls = spec
-                .upstream_tls
-                .as_ref()
-                .is_some_and(|t| t.enabled);
-            let upstream_sni: Arc<str> = spec
-                .upstream_tls
-                .as_ref()
-                .and_then(|t| {
-                    if t.sni.is_empty() {
-                        None
-                    } else {
-                        Some(t.sni.as_str())
-                    }
-                })
-                .unwrap_or(&spec.service_name)
-                .into();
-            let upstream_verify = spec
-                .upstream_tls
-                .as_ref()
-                .is_none_or(|t| t.verify_cert);
-
-            let (req_add, req_set, req_remove) =
-                parse_header_mutations_from_proto(&spec.request_headers);
-            let (resp_add, resp_set, resp_remove) =
-                parse_header_mutations_from_proto(&spec.response_headers);
-
-            let port = spec.port as u16;
-            let protocol = parse_protocol(&spec.protocol);
-
-            // Parse header matches from proto
-            let header_matches: Vec<HeaderMatchEntry> = spec
-                .header_matches
-                .iter()
-                .filter_map(|hm| {
-                    let name = match HeaderName::from_bytes(hm.name.as_bytes()) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            warn!("invalid header match name '{}': {}, skipping", hm.name, e);
-                            return None;
-                        }
-                    };
-                    let match_type = match hm.match_type.as_str() {
-                        "RegularExpression" => match regex::RegexBuilder::new(&hm.value)
-                            .size_limit(64 * 1024)
-                            .build()
-                        {
-                            Ok(re) => HeaderMatchType::RegularExpression(re),
-                            Err(e) => {
-                                warn!("invalid regex header '{}': {}, using exact", hm.value, e);
-                                HeaderMatchType::Exact
-                            }
-                        },
-                        _ => HeaderMatchType::Exact,
-                    };
-                    Some(HeaderMatchEntry {
-                        name,
-                        value: hm.value.clone(),
-                        match_type,
-                    })
-                })
-                .collect();
-
-            // Parse method match from proto
-            let method_match = if spec.method_match.is_empty() {
-                None
-            } else {
-                match http::Method::from_bytes(spec.method_match.as_bytes()) {
-                    Ok(m) => Some(m),
-                    Err(e) => {
-                        warn!("invalid method_match '{}': {}, ignoring", spec.method_match, e);
-                        None
-                    }
-                }
-            };
-
-            // Parse query param matches from proto (pre-compile regex at config time)
-            let query_param_matches: Vec<QueryParamMatchEntry> = spec
-                .query_param_matches
-                .iter()
-                .filter_map(|qm| {
-                    let match_type = match qm.match_type.as_str() {
-                        "RegularExpression" => {
-                            match regex::RegexBuilder::new(&qm.value)
-                                .size_limit(64 * 1024)
-                                .build()
-                            {
-                                Ok(re) => QueryParamMatchType::RegularExpression(re),
-                                Err(e) => {
-                                    warn!(
-                                        "invalid regex query param '{}': {}, skipping",
-                                        qm.value, e
-                                    );
-                                    return None;
-                                }
-                            }
-                        }
-                        _ => QueryParamMatchType::Exact,
-                    };
-                    Some(QueryParamMatchEntry {
-                        name: qm.name.clone(),
-                        value: qm.value.clone(),
-                        match_type,
-                    })
-                })
-                .collect();
-
-            // Parse redirect from proto
-            let redirect = spec.redirect.as_ref().map(|r| RedirectConfig {
-                scheme: if r.scheme.is_empty() { None } else { Some(r.scheme.clone()) },
-                hostname: if r.hostname.is_empty() { None } else { Some(r.hostname.clone()) },
-                port: if r.port == 0 { None } else { Some(r.port as u16) },
-                path: if r.path.is_empty() { None } else { Some(r.path.clone()) },
-                path_type: r.path_type.clone(),
-                status_code: if r.status_code == 0 { 302 } else { r.status_code as u16 },
-            });
-
-            // Parse url_rewrite from proto
-            let url_rewrite = spec.url_rewrite.as_ref().map(|rw| UrlRewriteConfig {
-                hostname: if rw.hostname.is_empty() { None } else { Some(Arc::from(rw.hostname.as_str())) },
-                path: if rw.path.is_empty() { None } else { Some(rw.path.clone()) },
-                path_type: rw.path_type.clone(),
-            });
-
-            let listener_name: Arc<str> = Arc::from(spec.listener_name.as_str());
-
-            // Parse auth config from proto
-            let auth_config = spec.auth.as_ref().and_then(|auth| {
-                auth.auth_type.as_ref().map(|at| match at {
-                    portus_types::proto::portus::config::v1::auth_config::AuthType::BasicAuth(ba) => {
-                        crate::types::AuthConfig::BasicAuth {
-                            credentials: ba.credentials.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                            realm: if ba.realm.is_empty() {
-                                "Restricted".to_string()
-                            } else {
-                                ba.realm.clone()
-                            },
-                        }
-                    }
-                    portus_types::proto::portus::config::v1::auth_config::AuthType::ApiKey(ak) => {
-                        // RT-1: Reject API keys longer than 256 bytes.
-                        // The constant-time comparison in validate_api_key pads keys
-                        // to 256 bytes; keys exceeding this would be silently truncated,
-                        // causing two keys sharing a 256-byte prefix to both match.
-                        const MAX_API_KEY_LEN: usize = 256;
-                        let valid_keys = ak.valid_keys.iter()
-                            .filter(|k| {
-                                if k.len() > MAX_API_KEY_LEN {
-                                    log::warn!(
-                                        "ApiKey auth: skipping key of {} bytes (max {})",
-                                        k.len(),
-                                        MAX_API_KEY_LEN,
-                                    );
-                                    false
-                                } else {
-                                    true
-                                }
-                            })
-                            .cloned()
-                            .collect();
-                        crate::types::AuthConfig::ApiKey {
-                            valid_keys,
-                            header_name: if ak.header_name.is_empty() {
-                                "X-API-Key".to_string()
-                            } else {
-                                ak.header_name.clone()
-                            },
-                        }
-                    }
-                    portus_types::proto::portus::config::v1::auth_config::AuthType::Jwt(jwt) => {
-                        crate::types::AuthConfig::Jwt(Arc::new(jwt_auth_from_proto(jwt)))
-                    }
-                })
-            });
-
-            let ext_auth = spec.ext_auth.as_ref().map(|e| Arc::new(ext_auth_from_proto(e)));
-
-            // Parse CORS config from proto
-            let cors_config = spec.cors.as_ref().map(|c| Arc::new(CorsConfig {
-                allow_methods_joined: Arc::from(c.allow_methods.join(", ")),
-                allow_headers_joined: Arc::from(c.allow_headers.join(", ")),
-                expose_headers_joined: Arc::from(c.expose_headers.join(", ")),
-                allow_origins: c.allow_origins.clone(),
-                allow_methods: c.allow_methods.clone(),
-                allow_headers: c.allow_headers.clone(),
-                expose_headers: c.expose_headers.clone(),
-                allow_credentials: c.allow_credentials,
-                max_age: c.max_age,
-                max_age_str: Arc::from(c.max_age.to_string().as_str()),
-            }));
-
-            let make_route = |path: Arc<str>, match_type: PathMatchType| {
-                // Preserve rate limiter if same path+type+rps
-                let rate_limiter = spec.rate_limit.as_ref().map(|rl| {
-                    use crate::rate_limiter::{RateLimiterMode, PerIpRateLimiter};
-                    let rps = rl.requests_per_second;
-                    let per_client = rl.per_client;
-                    if let Some(old_hr) = old_host
-                        && let Some(existing_rl) =
-                            old_hr.find_rate_limiter(path.as_ref(), &match_type, rps, per_client)
-                        {
-                            return existing_rl;
-                        }
-                    if per_client {
-                        RateLimiterMode::PerIp(Arc::new(PerIpRateLimiter::new(rps)))
-                    } else {
-                        RateLimiterMode::Shared(Arc::new(AtomicTokenBucket::new(rps)))
-                    }
-                });
-
-                PathRoute {
-                    path,
-                    match_type,
-                    service_name: Arc::from(spec.service_name.as_str()),
-                    port,
-                    connect_timeout: spec
-                        .timeouts
-                        .as_ref()
-                        .and_then(|t| {
-                            if t.connect_timeout_ms > 0 {
-                                Some(Duration::from_millis(t.connect_timeout_ms))
-                            } else {
-                                None
-                            }
-                        }),
-                    read_timeout: spec
-                        .timeouts
-                        .as_ref()
-                        .and_then(|t| {
-                            if t.read_timeout_ms > 0 {
-                                Some(Duration::from_millis(t.read_timeout_ms))
-                            } else {
-                                None
-                            }
-                        }),
-                    write_timeout: spec
-                        .timeouts
-                        .as_ref()
-                        .and_then(|t| {
-                            if t.write_timeout_ms > 0 {
-                                Some(Duration::from_millis(t.write_timeout_ms))
-                            } else {
-                                None
-                            }
-                        }),
-                    rate_limiter,
-                    max_retries: spec.max_retries,
-                    upstream_tls,
-                    upstream_sni: Arc::clone(&upstream_sni),
-                    upstream_verify,
-                    protocol,
-                    request_headers_add: Arc::clone(&req_add),
-                    request_headers_set: Arc::clone(&req_set),
-                    request_headers_remove: Arc::clone(&req_remove),
-                    response_headers_add: Arc::clone(&resp_add),
-                    response_headers_set: Arc::clone(&resp_set),
-                    response_headers_remove: Arc::clone(&resp_remove),
-                    header_matches: header_matches.clone(),
-                    method_match: method_match.clone(),
-                    query_param_matches: query_param_matches.clone(),
-                    redirect: redirect.as_ref().map(|r| RedirectConfig {
-                        scheme: r.scheme.clone(),
-                        hostname: r.hostname.clone(),
-                        port: r.port,
-                        path: r.path.clone(),
-                        path_type: r.path_type.clone(),
-                        status_code: r.status_code,
-                    }),
-                    url_rewrite: url_rewrite.clone(),
-                    listener_name: Arc::clone(&listener_name),
-                    mirror_backends: if !spec.mirror_backends.is_empty() {
-                        spec.mirror_backends.iter().map(|mb| {
-                            (Arc::from(mb.service_name.as_str()) as Arc<str>, mb.port as u16, mb.percent)
-                        }).collect()
-                    } else if let Some(ref mb) = spec.mirror_backend {
-                        // Backward compat: single mirror_backend field
-                        vec![(Arc::from(mb.service_name.as_str()) as Arc<str>, mb.port as u16, mb.percent)]
-                    } else {
-                        Vec::new()
-                    },
-                    weighted_backends: spec
-                        .weighted_backends
-                        .iter()
-                        .map(|wb| {
-                            let (req_add, req_set, req_remove) =
-                                parse_header_mutations_from_proto(&wb.request_headers);
-                            crate::router::WeightedBackendEntry {
-                                service_name: Arc::from(wb.service_name.as_str()),
-                                port: wb.port as u16,
-                                weight: wb.weight,
-                                request_headers_add: req_add,
-                                request_headers_set: req_set,
-                                request_headers_remove: req_remove,
-                            }
-                        })
-                        .collect(),
-                    request_timeout: if spec.request_timeout_ms > 0 {
-                        Some(Duration::from_millis(spec.request_timeout_ms))
-                    } else {
-                        None
-                    },
-                    backend_request_timeout: if spec.backend_request_timeout_ms > 0 {
-                        Some(Duration::from_millis(spec.backend_request_timeout_ms))
-                    } else {
-                        None
-                    },
-                    auth_config: auth_config.clone(),
-                    ext_auth: ext_auth.clone(),
-                    cors: cors_config.clone(),
-                    ip_allow_cidrs: spec.ip_allowlist.as_ref().map(|ip| {
-                        ip.allow_cidrs.iter().filter_map(|c| c.parse().ok()).collect()
-                    }).unwrap_or_default(),
-                    ip_deny_cidrs: spec.ip_allowlist.as_ref().map(|ip| {
-                        ip.deny_cidrs.iter().filter_map(|c| c.parse().ok()).collect()
-                    }).unwrap_or_default(),
-                    ip_trusted_proxy_cidrs: spec.ip_allowlist.as_ref().map(|ip| {
-                        ip.trusted_proxy_cidrs.iter().filter_map(|c| c.parse().ok()).collect()
-                    }).unwrap_or_default(),
-                    max_request_body_bytes: spec.max_request_body_bytes,
-                    retry_on: Arc::new(spec.retry_on.clone()),
-                    retry_codes: Arc::new(spec.retry_codes.iter().filter_map(|c| u16::try_from(*c).ok()).collect()),
-                    // PERF-8: Embed CB/CL directly — looked up once at config-build time
-                    circuit_breaker: {
-                        let key = (Arc::from(spec.service_name.as_str()) as Arc<str>, port);
-                        cb_map.get(&key).cloned()
-                    },
-                    connection_limiter: {
-                        let key = (Arc::from(spec.service_name.as_str()) as Arc<str>, port);
-                        cl_map.get(&key).cloned()
-                    },
-                    // PERF-10: Pre-compute total weight to avoid per-request summation
-                    total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
-                    ai: crate::ai::usage::Dialect::parse(&spec.ai_dialect).map(|dialect| crate::router::AiBackend {
-                        dialect,
-                        provider: Arc::from(spec.ai_provider.as_str()),
-                        api_keys: spec.ai_api_keys,
-                        session_affinity: spec.ai_session_affinity,
-                        jwt: spec.ai_jwt.as_ref().map(|j| crate::ai::jwt::JwtPolicy {
-                            issuer: Arc::from(j.issuer.as_str()),
-                            key_set: Arc::from(j.key_set.as_str()),
-                            audience: Arc::from(j.audience.as_str()),
-                            tenant_claim: Arc::from(j.tenant_claim.as_str()),
-                            tools_claim: Some(j.tools_claim.as_str()).filter(|c| !c.is_empty()).map(Arc::from),
-                            tools_any: j.tools_any,
-                            scopes: Arc::from(j.scopes.as_str()),
-                            groups_claim: Arc::from(if j.groups_claim.is_empty() { "groups" } else { j.groups_claim.as_str() }),
-                            tools_by_group: Arc::from(j.tools_by_group.iter().map(|g| (g.group.clone(), g.tools.clone())).collect::<Vec<_>>()),
-                        }),
-                        federation: Some(spec.ai_federation.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
-                        upstream_unavailable: Some(spec.ai_upstream_unavailable.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
-                        upstream_client: Some(spec.ai_upstream_client.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
-                        on_behalf_of: spec.ai_on_behalf_of.as_ref().map(|o| crate::ai::keys::OnBehalfOf {
-                            header: Arc::from(if o.header.is_empty() { crate::ai::keys::ON_BEHALF_OF_HEADER } else { o.header.as_str() }.to_ascii_lowercase().as_str()),
-                            trusted_keys: Arc::from(o.trusted_keys.clone()),
-                        }),
-                        budget: spec.ai_budget.as_ref().and_then(budget_policy_from_proto),
-                    }),
-                }
-            };
-
-            let has_paths = !spec.paths.is_empty();
-            if !has_paths {
-                // No explicit path: treat as prefix "/" rule (not catch-all) so
-                // multiple header-only or method-only rules can coexist under the
-                // same host without overwriting each other.
-                prefix_rules.push(make_route(Arc::from("/"), PathMatchType::Prefix));
-            } else {
-                for pr in &spec.paths {
-                    let mt = match parse_match_type(&pr.match_type, &pr.path) {
-                        Some(mt) => mt,
-                        None => continue, // skip routes with invalid regex
-                    };
-                    let route = make_route(Arc::from(pr.path.as_str()), mt);
-                    match route.match_type {
-                        PathMatchType::Exact => exact_rules.push(route),
-                        PathMatchType::Prefix => prefix_rules.push(route),
-                        PathMatchType::RegularExpression(_) => prefix_rules.push(route),
-                    }
-                }
-            }
-        }
-
-        // Sort prefix rules: longest-first, then by specificity.
-        //
-        // Gateway API precedence (most to least specific):
-        //   1. Method match (has method > no method)
-        //   2. Header match count (more headers = more specific)
-        //   3. Query param match count (more params = more specific)
-        //
-        // Among routes with equal specificity, stable sort preserves the
-        // original rule order from the HTTPRoute YAML (earlier = higher priority).
-        let specificity_cmp = |a: &PathRoute, b: &PathRoute| -> std::cmp::Ordering {
-            let a_method = if a.method_match.is_some() { 1usize } else { 0 };
-            let b_method = if b.method_match.is_some() { 1usize } else { 0 };
-            b_method.cmp(&a_method)
-                .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
-                .then_with(|| b.query_param_matches.len().cmp(&a.query_param_matches.len()))
-        };
-        prefix_rules.sort_by(|a, b| {
-            b.path.len()
-                .cmp(&a.path.len())
-                .then_with(|| specificity_cmp(a, b))
-        });
-
-        // Build exact path HashMap for O(1) lookup.
-        // Sort by specificity first so each bucket is ordered correctly.
-        exact_rules.sort_by(|a, b| specificity_cmp(a, b));
-        let mut exact_map: HashMap<Arc<str>, Vec<PathRoute>> = HashMap::new();
-        for rule in exact_rules {
-            exact_map.entry(Arc::clone(&rule.path)).or_default().push(rule);
-        }
-
-        let host_routes = HostRoutes::new(exact_map, prefix_rules, catch_all);
+        let host_routes = host_routes_from_proto(&specs, old_host, cb_map, cl_map);
 
         // Place this HostRoutes into the right bucket slot based on the
         // route's host (not the listener's hostname).
@@ -723,6 +305,563 @@ pub fn build_listener_buckets_from_proto(
     any_port_listeners.sort_by(sort_by_specificity);
 
     (listeners_by_port, any_port_listeners)
+}
+
+/// The routes of one (listener port, listener hostname, route host) group,
+/// sorted for matching.
+fn host_routes_from_proto(
+    specs: &[&portus_types::RouteConfig],
+    old_host: Option<&HostRoutes>,
+    cb_map: &HashMap<(Arc<str>, u16), Arc<CircuitBreaker>>,
+    cl_map: &HashMap<(Arc<str>, u16), Arc<ConnectionLimiter>>,
+) -> HostRoutes {
+    let mut exact_rules: Vec<PathRoute> = Vec::new();
+    let mut prefix_rules: Vec<PathRoute> = Vec::new();
+    let catch_all: Option<PathRoute> = None;
+
+    for spec in specs {
+        let parts = RouteParts::from_proto(spec);
+        let make_route = |path: Arc<str>, match_type: PathMatchType| {
+            path_route(spec, &parts, path, match_type, old_host, cb_map, cl_map)
+        };
+
+        let has_paths = !spec.paths.is_empty();
+        if !has_paths {
+            // No explicit path: treat as prefix "/" rule (not catch-all) so
+            // multiple header-only or method-only rules can coexist under the
+            // same host without overwriting each other.
+            prefix_rules.push(make_route(Arc::from("/"), PathMatchType::Prefix));
+        } else {
+            for pr in &spec.paths {
+                let mt = match parse_match_type(&pr.match_type, &pr.path) {
+                    Some(mt) => mt,
+                    None => continue, // skip routes with invalid regex
+                };
+                let route = make_route(Arc::from(pr.path.as_str()), mt);
+                match route.match_type {
+                    PathMatchType::Exact => exact_rules.push(route),
+                    PathMatchType::Prefix => prefix_rules.push(route),
+                    PathMatchType::RegularExpression(_) => prefix_rules.push(route),
+                }
+            }
+        }
+    }
+
+    // Sort prefix rules: longest-first, then by specificity.
+    //
+    // Gateway API precedence (most to least specific):
+    //   1. Method match (has method > no method)
+    //   2. Header match count (more headers = more specific)
+    //   3. Query param match count (more params = more specific)
+    //
+    // Among routes with equal specificity, stable sort preserves the
+    // original rule order from the HTTPRoute YAML (earlier = higher priority).
+    let specificity_cmp = |a: &PathRoute, b: &PathRoute| -> std::cmp::Ordering {
+        let a_method = if a.method_match.is_some() { 1usize } else { 0 };
+        let b_method = if b.method_match.is_some() { 1usize } else { 0 };
+        b_method.cmp(&a_method)
+            .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
+            .then_with(|| b.query_param_matches.len().cmp(&a.query_param_matches.len()))
+    };
+    prefix_rules.sort_by(|a, b| {
+        b.path.len()
+            .cmp(&a.path.len())
+            .then_with(|| specificity_cmp(a, b))
+    });
+
+    // Build exact path HashMap for O(1) lookup.
+    // Sort by specificity first so each bucket is ordered correctly.
+    exact_rules.sort_by(|a, b| specificity_cmp(a, b));
+    let mut exact_map: HashMap<Arc<str>, Vec<PathRoute>> = HashMap::new();
+    for rule in exact_rules {
+        exact_map.entry(Arc::clone(&rule.path)).or_default().push(rule);
+    }
+
+    HostRoutes::new(exact_map, prefix_rules, catch_all)
+}
+
+/// What every PathRoute of one RouteConfig shares, parsed once.
+struct RouteParts {
+    upstream_tls: bool,
+    upstream_sni: Arc<str>,
+    upstream_verify: bool,
+    req_add: Arc<Vec<(HeaderName, HeaderValue)>>,
+    req_set: Arc<Vec<(HeaderName, HeaderValue)>>,
+    req_remove: Arc<Vec<HeaderName>>,
+    resp_add: Arc<Vec<(HeaderName, HeaderValue)>>,
+    resp_set: Arc<Vec<(HeaderName, HeaderValue)>>,
+    resp_remove: Arc<Vec<HeaderName>>,
+    /// Backend port.
+    port: u16,
+    protocol: BackendProtocol,
+    header_matches: Vec<HeaderMatchEntry>,
+    method_match: Option<http::Method>,
+    query_param_matches: Vec<QueryParamMatchEntry>,
+    redirect: Option<RedirectConfig>,
+    url_rewrite: Option<UrlRewriteConfig>,
+    listener_name: Arc<str>,
+    auth_config: Option<crate::types::AuthConfig>,
+    ext_auth: Option<Arc<crate::ext_auth::ExtAuth>>,
+    cors: Option<Arc<CorsConfig>>,
+}
+
+impl RouteParts {
+    fn from_proto(spec: &portus_types::RouteConfig) -> Self {
+        let upstream_tls = spec
+            .upstream_tls
+            .as_ref()
+            .is_some_and(|t| t.enabled);
+        let upstream_sni: Arc<str> = spec
+            .upstream_tls
+            .as_ref()
+            .and_then(|t| {
+                if t.sni.is_empty() {
+                    None
+                } else {
+                    Some(t.sni.as_str())
+                }
+            })
+            .unwrap_or(&spec.service_name)
+            .into();
+        let upstream_verify = spec
+            .upstream_tls
+            .as_ref()
+            .is_none_or(|t| t.verify_cert);
+
+        let (req_add, req_set, req_remove) =
+            parse_header_mutations_from_proto(&spec.request_headers);
+        let (resp_add, resp_set, resp_remove) =
+            parse_header_mutations_from_proto(&spec.response_headers);
+
+        let port = spec.port as u16;
+        let protocol = parse_protocol(&spec.protocol);
+
+        // Parse header matches from proto
+        let header_matches = header_matches_from_proto(spec);
+
+        // Parse method match from proto
+        let method_match = if spec.method_match.is_empty() {
+            None
+        } else {
+            match http::Method::from_bytes(spec.method_match.as_bytes()) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    warn!("invalid method_match '{}': {}, ignoring", spec.method_match, e);
+                    None
+                }
+            }
+        };
+
+        // Parse query param matches from proto (pre-compile regex at config time)
+        let query_param_matches = query_param_matches_from_proto(spec);
+
+        // Parse redirect from proto
+        let redirect = spec.redirect.as_ref().map(|r| RedirectConfig {
+            scheme: if r.scheme.is_empty() { None } else { Some(r.scheme.clone()) },
+            hostname: if r.hostname.is_empty() { None } else { Some(r.hostname.clone()) },
+            port: if r.port == 0 { None } else { Some(r.port as u16) },
+            path: if r.path.is_empty() { None } else { Some(r.path.clone()) },
+            path_type: r.path_type.clone(),
+            status_code: if r.status_code == 0 { 302 } else { r.status_code as u16 },
+        });
+
+        // Parse url_rewrite from proto
+        let url_rewrite = spec.url_rewrite.as_ref().map(|rw| UrlRewriteConfig {
+            hostname: if rw.hostname.is_empty() { None } else { Some(Arc::from(rw.hostname.as_str())) },
+            path: if rw.path.is_empty() { None } else { Some(rw.path.clone()) },
+            path_type: rw.path_type.clone(),
+        });
+
+        let listener_name: Arc<str> = Arc::from(spec.listener_name.as_str());
+
+        // Parse auth config from proto
+        let auth_config = auth_from_proto(spec);
+
+        let ext_auth = spec.ext_auth.as_ref().map(|e| Arc::new(ext_auth_from_proto(e)));
+
+        // Parse CORS config from proto
+        let cors = spec.cors.as_ref().map(|c| Arc::new(CorsConfig {
+            allow_methods_joined: Arc::from(c.allow_methods.join(", ")),
+            allow_headers_joined: Arc::from(c.allow_headers.join(", ")),
+            expose_headers_joined: Arc::from(c.expose_headers.join(", ")),
+            allow_origins: c.allow_origins.clone(),
+            allow_methods: c.allow_methods.clone(),
+            allow_headers: c.allow_headers.clone(),
+            expose_headers: c.expose_headers.clone(),
+            allow_credentials: c.allow_credentials,
+            max_age: c.max_age,
+            max_age_str: Arc::from(c.max_age.to_string().as_str()),
+        }));
+
+        RouteParts {
+            upstream_tls,
+            upstream_sni,
+            upstream_verify,
+            req_add,
+            req_set,
+            req_remove,
+            resp_add,
+            resp_set,
+            resp_remove,
+            port,
+            protocol,
+            header_matches,
+            method_match,
+            query_param_matches,
+            redirect,
+            url_rewrite,
+            listener_name,
+            auth_config,
+            ext_auth,
+            cors,
+        }
+    }
+}
+
+/// One PathRoute of a RouteConfig, for one of its paths.
+fn path_route(
+    spec: &portus_types::RouteConfig,
+    parts: &RouteParts,
+    path: Arc<str>,
+    match_type: PathMatchType,
+    old_host: Option<&HostRoutes>,
+    cb_map: &HashMap<(Arc<str>, u16), Arc<CircuitBreaker>>,
+    cl_map: &HashMap<(Arc<str>, u16), Arc<ConnectionLimiter>>,
+) -> PathRoute {
+    let RouteParts {
+        upstream_sni,
+        req_add,
+        req_set,
+        req_remove,
+        resp_add,
+        resp_set,
+        resp_remove,
+        header_matches,
+        method_match,
+        query_param_matches,
+        redirect,
+        url_rewrite,
+        listener_name,
+        auth_config,
+        ext_auth,
+        cors,
+        ..
+    } = parts;
+    let (upstream_tls, upstream_verify, port, protocol) =
+        (parts.upstream_tls, parts.upstream_verify, parts.port, parts.protocol);
+    let rate_limiter = rate_limiter(spec, &path, &match_type, old_host);
+
+    PathRoute {
+        path,
+        match_type,
+        service_name: Arc::from(spec.service_name.as_str()),
+        port,
+        connect_timeout: spec
+            .timeouts
+            .as_ref()
+            .and_then(|t| {
+                if t.connect_timeout_ms > 0 {
+                    Some(Duration::from_millis(t.connect_timeout_ms))
+                } else {
+                    None
+                }
+            }),
+        read_timeout: spec
+            .timeouts
+            .as_ref()
+            .and_then(|t| {
+                if t.read_timeout_ms > 0 {
+                    Some(Duration::from_millis(t.read_timeout_ms))
+                } else {
+                    None
+                }
+            }),
+        write_timeout: spec
+            .timeouts
+            .as_ref()
+            .and_then(|t| {
+                if t.write_timeout_ms > 0 {
+                    Some(Duration::from_millis(t.write_timeout_ms))
+                } else {
+                    None
+                }
+            }),
+        rate_limiter,
+        max_retries: spec.max_retries,
+        upstream_tls,
+        upstream_sni: Arc::clone(upstream_sni),
+        upstream_verify,
+        protocol,
+        request_headers_add: Arc::clone(req_add),
+        request_headers_set: Arc::clone(req_set),
+        request_headers_remove: Arc::clone(req_remove),
+        response_headers_add: Arc::clone(resp_add),
+        response_headers_set: Arc::clone(resp_set),
+        response_headers_remove: Arc::clone(resp_remove),
+        header_matches: header_matches.clone(),
+        method_match: method_match.clone(),
+        query_param_matches: query_param_matches.clone(),
+        redirect: redirect.as_ref().map(|r| RedirectConfig {
+            scheme: r.scheme.clone(),
+            hostname: r.hostname.clone(),
+            port: r.port,
+            path: r.path.clone(),
+            path_type: r.path_type.clone(),
+            status_code: r.status_code,
+        }),
+        url_rewrite: url_rewrite.clone(),
+        listener_name: Arc::clone(listener_name),
+        mirror_backends: mirror_backends_from_proto(spec),
+        weighted_backends: weighted_backends_from_proto(spec),
+        request_timeout: if spec.request_timeout_ms > 0 {
+            Some(Duration::from_millis(spec.request_timeout_ms))
+        } else {
+            None
+        },
+        backend_request_timeout: if spec.backend_request_timeout_ms > 0 {
+            Some(Duration::from_millis(spec.backend_request_timeout_ms))
+        } else {
+            None
+        },
+        auth_config: auth_config.clone(),
+        ext_auth: ext_auth.clone(),
+        cors: cors.clone(),
+        ip_allow_cidrs: spec.ip_allowlist.as_ref().map(|ip| {
+            ip.allow_cidrs.iter().filter_map(|c| c.parse().ok()).collect()
+        }).unwrap_or_default(),
+        ip_deny_cidrs: spec.ip_allowlist.as_ref().map(|ip| {
+            ip.deny_cidrs.iter().filter_map(|c| c.parse().ok()).collect()
+        }).unwrap_or_default(),
+        ip_trusted_proxy_cidrs: spec.ip_allowlist.as_ref().map(|ip| {
+            ip.trusted_proxy_cidrs.iter().filter_map(|c| c.parse().ok()).collect()
+        }).unwrap_or_default(),
+        max_request_body_bytes: spec.max_request_body_bytes,
+        retry_on: Arc::new(spec.retry_on.clone()),
+        retry_codes: Arc::new(spec.retry_codes.iter().filter_map(|c| u16::try_from(*c).ok()).collect()),
+        // PERF-8: Embed CB/CL directly — looked up once at config-build time
+        circuit_breaker: {
+            let key = (Arc::from(spec.service_name.as_str()) as Arc<str>, port);
+            cb_map.get(&key).cloned()
+        },
+        connection_limiter: {
+            let key = (Arc::from(spec.service_name.as_str()) as Arc<str>, port);
+            cl_map.get(&key).cloned()
+        },
+        // PERF-10: Pre-compute total weight to avoid per-request summation
+        total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
+        ai: ai_backend_from_proto(spec),
+    }
+}
+
+/// The backends requests are mirrored to, with the percentage of each.
+#[allow(deprecated)] // reads mirror_backend (field 21) from older controllers
+fn mirror_backends_from_proto(spec: &portus_types::RouteConfig) -> Vec<(Arc<str>, u16, u32)> {
+    if !spec.mirror_backends.is_empty() {
+        spec.mirror_backends.iter().map(|mb| {
+            (Arc::from(mb.service_name.as_str()) as Arc<str>, mb.port as u16, mb.percent)
+        }).collect()
+    } else if let Some(ref mb) = spec.mirror_backend {
+        // Backward compat: single mirror_backend field
+        vec![(Arc::from(mb.service_name.as_str()) as Arc<str>, mb.port as u16, mb.percent)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The weighted split, each backend with its own request header mutations.
+fn weighted_backends_from_proto(spec: &portus_types::RouteConfig) -> Vec<crate::router::WeightedBackendEntry> {
+    spec
+        .weighted_backends
+        .iter()
+        .map(|wb| {
+            let (req_add, req_set, req_remove) =
+                parse_header_mutations_from_proto(&wb.request_headers);
+            crate::router::WeightedBackendEntry {
+                service_name: Arc::from(wb.service_name.as_str()),
+                port: wb.port as u16,
+                weight: wb.weight,
+                request_headers_add: req_add,
+                request_headers_set: req_set,
+                request_headers_remove: req_remove,
+            }
+        })
+        .collect()
+}
+
+/// The route's rate limiter, kept from the previous snapshot when the same
+/// path, match type and rate were configured there.
+fn rate_limiter(
+    spec: &portus_types::RouteConfig,
+    path: &str,
+    match_type: &PathMatchType,
+    old_host: Option<&HostRoutes>,
+) -> Option<crate::rate_limiter::RateLimiterMode> {
+    spec.rate_limit.as_ref().map(|rl| {
+        use crate::rate_limiter::{RateLimiterMode, PerIpRateLimiter};
+        let rps = rl.requests_per_second;
+        let per_client = rl.per_client;
+        if let Some(old_hr) = old_host
+            && let Some(existing_rl) =
+                old_hr.find_rate_limiter(path, match_type, rps, per_client)
+            {
+                return existing_rl;
+            }
+        if per_client {
+            RateLimiterMode::PerIp(Arc::new(PerIpRateLimiter::new(rps)))
+        } else {
+            RateLimiterMode::Shared(Arc::new(AtomicTokenBucket::new(rps)))
+        }
+    })
+}
+
+/// The AI backend a route proxies to, when it names a dialect.
+fn ai_backend_from_proto(spec: &portus_types::RouteConfig) -> Option<crate::router::AiBackend> {
+    crate::ai::usage::Dialect::parse(&spec.ai_dialect).map(|dialect| crate::router::AiBackend {
+        dialect,
+        provider: Arc::from(spec.ai_provider.as_str()),
+        api_keys: spec.ai_api_keys,
+        session_affinity: spec.ai_session_affinity,
+        jwt: spec.ai_jwt.as_ref().map(|j| crate::ai::jwt::JwtPolicy {
+            issuer: Arc::from(j.issuer.as_str()),
+            key_set: Arc::from(j.key_set.as_str()),
+            audience: Arc::from(j.audience.as_str()),
+            tenant_claim: Arc::from(j.tenant_claim.as_str()),
+            tools_claim: Some(j.tools_claim.as_str()).filter(|c| !c.is_empty()).map(Arc::from),
+            tools_any: j.tools_any,
+            scopes: Arc::from(j.scopes.as_str()),
+            groups_claim: Arc::from(if j.groups_claim.is_empty() { "groups" } else { j.groups_claim.as_str() }),
+            tools_by_group: Arc::from(j.tools_by_group.iter().map(|g| (g.group.clone(), g.tools.clone())).collect::<Vec<_>>()),
+        }),
+        federation: Some(spec.ai_federation.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
+        upstream_unavailable: Some(spec.ai_upstream_unavailable.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
+        upstream_client: Some(spec.ai_upstream_client.as_str()).filter(|f| !f.is_empty()).map(Arc::from),
+        on_behalf_of: spec.ai_on_behalf_of.as_ref().map(|o| crate::ai::keys::OnBehalfOf {
+            header: Arc::from(if o.header.is_empty() { crate::ai::keys::ON_BEHALF_OF_HEADER } else { o.header.as_str() }.to_ascii_lowercase().as_str()),
+            trusted_keys: Arc::from(o.trusted_keys.clone()),
+        }),
+        budget: spec.ai_budget.as_ref().and_then(budget_policy_from_proto),
+    })
+}
+
+/// Header matches, with regexes compiled; an invalid name is skipped and
+/// an invalid regex matches exactly.
+fn header_matches_from_proto(spec: &portus_types::RouteConfig) -> Vec<HeaderMatchEntry> {
+    spec
+        .header_matches
+        .iter()
+        .filter_map(|hm| {
+            let name = match HeaderName::from_bytes(hm.name.as_bytes()) {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!("invalid header match name '{}': {}, skipping", hm.name, e);
+                    return None;
+                }
+            };
+            let match_type = match hm.match_type.as_str() {
+                "RegularExpression" => match regex::RegexBuilder::new(&hm.value)
+                    .size_limit(64 * 1024)
+                    .build()
+                {
+                    Ok(re) => HeaderMatchType::RegularExpression(re),
+                    Err(e) => {
+                        warn!("invalid regex header '{}': {}, using exact", hm.value, e);
+                        HeaderMatchType::Exact
+                    }
+                },
+                _ => HeaderMatchType::Exact,
+            };
+            Some(HeaderMatchEntry {
+                name,
+                value: hm.value.clone(),
+                match_type,
+            })
+        })
+        .collect()
+}
+
+/// Query parameter matches, with regexes compiled; an invalid regex skips
+/// its match.
+fn query_param_matches_from_proto(spec: &portus_types::RouteConfig) -> Vec<QueryParamMatchEntry> {
+    spec
+        .query_param_matches
+        .iter()
+        .filter_map(|qm| {
+            let match_type = match qm.match_type.as_str() {
+                "RegularExpression" => {
+                    match regex::RegexBuilder::new(&qm.value)
+                        .size_limit(64 * 1024)
+                        .build()
+                    {
+                        Ok(re) => QueryParamMatchType::RegularExpression(re),
+                        Err(e) => {
+                            warn!(
+                                "invalid regex query param '{}': {}, skipping",
+                                qm.value, e
+                            );
+                            return None;
+                        }
+                    }
+                }
+                _ => QueryParamMatchType::Exact,
+            };
+            Some(QueryParamMatchEntry {
+                name: qm.name.clone(),
+                value: qm.value.clone(),
+                match_type,
+            })
+        })
+        .collect()
+}
+
+/// The route's Basic, API key or JWT authentication.
+fn auth_from_proto(spec: &portus_types::RouteConfig) -> Option<crate::types::AuthConfig> {
+    spec.auth.as_ref().and_then(|auth| {
+        auth.auth_type.as_ref().map(|at| match at {
+            portus_types::proto::portus::config::v1::auth_config::AuthType::BasicAuth(ba) => {
+                crate::types::AuthConfig::BasicAuth {
+                    credentials: ba.credentials.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    realm: if ba.realm.is_empty() {
+                        "Restricted".to_string()
+                    } else {
+                        ba.realm.clone()
+                    },
+                }
+            }
+            portus_types::proto::portus::config::v1::auth_config::AuthType::ApiKey(ak) => {
+                // RT-1: Reject API keys longer than 256 bytes.
+                // The constant-time comparison in validate_api_key pads keys
+                // to 256 bytes; keys exceeding this would be silently truncated,
+                // causing two keys sharing a 256-byte prefix to both match.
+                const MAX_API_KEY_LEN: usize = 256;
+                let valid_keys = ak.valid_keys.iter()
+                    .filter(|k| {
+                        if k.len() > MAX_API_KEY_LEN {
+                            log::warn!(
+                                "ApiKey auth: skipping key of {} bytes (max {})",
+                                k.len(),
+                                MAX_API_KEY_LEN,
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                crate::types::AuthConfig::ApiKey {
+                    valid_keys,
+                    header_name: if ak.header_name.is_empty() {
+                        "X-API-Key".to_string()
+                    } else {
+                        ak.header_name.clone()
+                    },
+                }
+            }
+            portus_types::proto::portus::config::v1::auth_config::AuthType::Jwt(jwt) => {
+                crate::types::AuthConfig::Jwt(Arc::new(jwt_auth_from_proto(jwt)))
+            }
+        })
+    })
 }
 
 /// Build load balancer map from proto BackendGroup messages.
