@@ -46,6 +46,11 @@ pub const LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 pub(crate) const HEALTH_PORT: i32 = 8081;
 pub(crate) const METRICS_PORT: i32 = 9090;
 
+/// A listener on this port can't be served: the dataplane binds it itself.
+pub(crate) fn is_reserved_port(port: u16) -> bool {
+    [HEALTH_PORT, METRICS_PORT].contains(&i32::from(port))
+}
+
 /// Everything the provisioner needs to know that does not come from the
 /// Gateway itself. Populated from the controller's environment (rendered by
 /// the Helm chart) so a bare `GatewayClass` with no `parametersRef` works.

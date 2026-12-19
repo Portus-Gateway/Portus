@@ -450,7 +450,7 @@ fn evaluate_gateway(
                 }
             }
 
-            if accepted && [super::provisioner::HEALTH_PORT, super::provisioner::METRICS_PORT].contains(&i32::from(l.port)) {
+            if accepted && super::provisioner::is_reserved_port(l.port) {
                 accepted = false;
                 conditions.push(status::build_condition(
                     "Accepted",
@@ -654,11 +654,18 @@ fn evaluate_gateway(
             resolved_refs_message = message.as_str();
         }
 
-        // Programmed check: once the compiler has produced config, the listener is
-        // considered programmed. The data plane DaemonSet binds all configured ports
-        // at startup, so port availability is guaranteed by the Helm chart.
-        let programmed = is_programmed && resolved_refs;
-        if programmed {
+        // A data plane running this Gateway's current config serves every
+        // accepted listener with resolved refs; a refused one is never served.
+        let programmed = accepted && is_programmed && resolved_refs;
+        if !accepted {
+            conditions.push(status::build_condition(
+                "Programmed",
+                false,
+                "Invalid",
+                "Listener is not accepted, so it is not served; see its Accepted condition",
+                generation,
+            ));
+        } else if programmed {
             conditions.push(status::build_condition(
                 "Programmed",
                 true,
@@ -1878,20 +1885,31 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     }
 
     #[test]
-    fn a_listener_on_a_reserved_dataplane_port_is_port_unavailable() {
+    fn a_listener_on_a_reserved_dataplane_port_is_port_unavailable_and_not_programmed() {
         let store = make_store_with_class();
+        // A data plane runs this Gateway's current config, so the Gateway is programmed.
+        let gw = NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() };
+        store.compiled_fingerprint.store(0xf00d, Ordering::Release);
+        store.compiled_gateway_fingerprints.insert(gw.clone(), 0xf00d);
+        store.data_plane_applied.insert("node-1".to_string(), crate::store::AppliedState { gateway: gw, fingerprint: 0xf00d });
         let listeners = vec![
             make_listener_spec("health", 8081, "HTTP", None),
             make_listener_spec("metrics", 9090, "UDP", None),
+            make_listener_spec("weird", 8443, "SCTP", None),
             make_listener_spec("web", 8080, "HTTP", None),
         ];
         let (state, conditions, _) =
             evaluate_gateway("my-gw", "default", 1, "my-class", &listeners, &GatewayTlsState::default(), None, Vec::new(), &store);
-        for (i, (expect_accepted, expect_reason)) in [(false, "PortUnavailable"), (false, "PortUnavailable"), (true, "Accepted")].into_iter().enumerate() {
+        for (i, (accepted, reason, programmed)) in
+            [(false, "PortUnavailable", "False/Invalid"), (false, "PortUnavailable", "False/Invalid"), (false, "UnsupportedProtocol", "False/Invalid"), (true, "Accepted", "True/Programmed")]
+                .into_iter()
+                .enumerate()
+        {
             let (name, conds, kinds) = &conditions[i];
-            let c = conds.iter().find(|c| c.type_ == "Accepted").unwrap();
-            assert_eq!((state.listeners[i].accepted, c.reason.as_str()), (expect_accepted, expect_reason), "{name}");
-            assert_eq!(kinds.is_empty(), !expect_accepted, "{name}: a rejected listener supports no route kinds");
+            let c = |t: &str| conds.iter().find(|c| c.type_ == t).unwrap();
+            assert_eq!((state.listeners[i].accepted, c("Accepted").reason.as_str()), (accepted, reason), "{name}");
+            assert_eq!(format!("{}/{}", c("Programmed").status, c("Programmed").reason), programmed, "{name}");
+            assert_eq!(kinds.is_empty(), !accepted, "{name}: a rejected listener supports no route kinds");
         }
     }
 
