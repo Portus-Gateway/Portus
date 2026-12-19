@@ -160,6 +160,15 @@ fn honoured_static_address(
     }
 }
 
+/// What the API server said about a failed write, without the client's
+/// debug dump of its response.
+fn provision_failure(e: &super::provisioner::ProvisionError) -> String {
+    match e {
+        super::provisioner::ProvisionError::Kube(kube::Error::Api(status)) => status.message.clone(),
+        e => e.to_string(),
+    }
+}
+
 /// The addresses the Gateway reports now, to keep them unchanged.
 fn current_addresses(gw: &Gateway) -> Vec<serde_json::Value> {
     gw.status
@@ -1265,7 +1274,7 @@ pub async fn reconcile_gateway(
                 }
                 Err(e) => {
                     log::error!("Gateway {}/{}: provisioning failed: {}", namespace, name, e);
-                    address_problem = Some(("Invalid", format!("writing the dataplane objects failed: {e}")));
+                    address_problem = Some(("Invalid", format!("writing the dataplane objects failed: {}", provision_failure(&e))));
                     provision_error = Some(e);
                     current_addresses(&gw)
                 }
@@ -1512,6 +1521,14 @@ mod tests {
         assert!(message.contains("allowStaticAddresses"), "{message}");
         let assigned = [GatewayAddress { type_: Some("IPAddress".into()), value: String::new() }];
         assert_eq!(honoured_static_address(&assigned, false), (None, None), "an assigned address needs no permission");
+    }
+
+    #[test]
+    fn a_failed_write_reports_the_api_message() {
+        use super::super::provisioner::ProvisionError;
+        let msg = "Service \"x\" is invalid: spec.loadBalancerClass: may not change once set";
+        let e = ProvisionError::Kube(kube::Error::Api(Box::new(kube::core::Status::failure(msg, "Invalid"))));
+        assert_eq!(provision_failure(&e), msg);
     }
 
     #[test]
