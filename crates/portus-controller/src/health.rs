@@ -309,7 +309,7 @@ mod alert_rules {
             .flat_map(|expr| expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
             .filter(|token| token.contains('_') && !token.starts_with(|c: char| c.is_ascii_digit()))
             .collect();
-        assert_eq!(metrics.len(), 5, "{metrics:?}");
+        assert_eq!(metrics.len(), 6, "{metrics:?}");
 
         let mut source = String::new();
         let mut dirs = vec![root.join("crates")];

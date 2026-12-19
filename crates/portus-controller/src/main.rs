@@ -128,14 +128,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A kind whose CRD is not installed counts as listed and empty (logged
     // once by `registry::spawn`) instead of being waited for.
-    match kube::discovery::Discovery::new(client.clone()).filter(&registry::CRD_GROUPS).run().await {
-        Ok(discovery) => registry::set_served(
-            discovery
-                .groups()
-                .flat_map(|group| group.versions().flat_map(|v| group.versioned_resources(v)).collect::<Vec<_>>())
-                .map(|(ar, _)| (ar.group, ar.version, ar.kind))
-                .collect(),
-        ),
+    match registry::discover(&client).await {
+        Ok(served) => registry::set_served(served),
         Err(e) => log::error!("API discovery failed ({e}); waiting for every watched kind to list, installed or not"),
     }
 
@@ -608,6 +602,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Kubernetes stops pods with SIGTERM; SIGINT covers local runs.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut still_leader = true;
+    let mut restart_for: Option<Vec<String>> = None;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             log::info!("received SIGINT, exiting");
@@ -618,6 +613,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = leader_election::lost(leader_lost_rx) => {
             still_leader = false;
             log::error!("leadership lost, shutting down to allow new leader to take over");
+        }
+        // Simpler than starting watchers late: a restart rediscovers, and the
+        // standby takes the released Lease meanwhile.
+        kinds = registry::crds_installed_since_start(client.clone()) => {
+            log::error!("CRDs installed since start: {}; restarting to watch them", kinds.join(", "));
+            restart_for = Some(kinds);
         }
     }
     if !still_leader {
@@ -630,8 +631,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Err("leadership lost".into());
     }
+    // The label goes before the Lease, so two pods never carry it at once.
+    if restart_for.is_some()
+        && let Err(e) = leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, false).await
+    {
+        log::warn!("could not remove the leader label from pod {pod_namespace}/{pod_name}: {e}");
+    }
     // Hand the lease over now rather than making the successor wait for expiry.
     leader_election::release_lease(client.clone(), &leader_config).await;
+    if let Some(kinds) = restart_for {
+        return Err(format!("restarting to watch CRDs installed since start: {}", kinds.join(", ")).into());
+    }
     Ok(())
 }
 
