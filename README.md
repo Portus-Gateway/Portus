@@ -154,7 +154,7 @@ apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: anthropic, namespace: llm}
 spec:
-  kind: anthropic
+  type: anthropic
   url: https://api.anthropic.com
   credential: {secretRef: {name: anthropic-key}}
 ---
@@ -207,14 +207,14 @@ spec:
 
 ## MCP gateway
 
-An MCP server is a provider of `kind: mcp`; the transport is Streamable HTTP.
+An MCP server is a provider of `type: mcp`; the transport is Streamable HTTP.
 
 ```yaml
 apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: github-mcp, namespace: tools}
 spec:
-  kind: mcp
+  type: mcp
   url: http://github-mcp.tools.svc.cluster.local:3001
 ---
 apiVersion: portus-gateway.dev/v1beta1

@@ -36,7 +36,7 @@ into the provider's endpoints.
 
 | Field | Values | Notes |
 |---|---|---|
-| `kind` | `anthropic`, `openai`, `openai-compatible`, `mcp` | Decides how usage is read from responses, the default credential header and the refusal shape |
+| `type` | `anthropic`, `openai`, `openai-compatible`, `mcp` | Decides how usage is read from responses, the default credential header and the refusal shape |
 | `url` | `https://host[:port]` | Scheme and host only; the request path passes through unchanged. A host that names a Service in the cluster (`name`, `name.ns.svc`, `name.ns.svc.cluster.local`) resolves to the Service's ready pods, not its ClusterIP, so affinity, health checks and outlier ejection work per pod; any other host is resolved by DNS every 30 s |
 | `credential.secretRef.name` / `.key` | Secret in the provider's namespace; key defaults to `api-key` | Injected on every forwarded request; the client's own credential is stripped |
 | `credential.oauth2` | instead of `secretRef` | A token the controller mints and refreshes; see [Minted credentials](#minted-credentials) |
@@ -61,7 +61,7 @@ metadata:
   name: tools
   namespace: apps
 spec:
-  kind: mcp
+  type: mcp
   url: https://tools.example.com
   credential:
     oauth2:
@@ -357,14 +357,14 @@ The older HTTP+SSE transport (2024-11-05) flows through an ordinary path rule: i
 ### Federation
 
 Several MCP servers behind one endpoint, with namespaced tool names, is an `AIProvider`
-of kind `mcp-federation` whose members are other `mcp` providers in the same namespace:
+of type `mcp-federation` whose members are other `mcp` providers in the same namespace:
 
 ```yaml
 apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: tools, namespace: agents}
 spec:
-  kind: mcp-federation
+  type: mcp-federation
   members:
   - {name: github, provider: github-mcp}          # path defaults to /mcp
   - {name: wiki, provider: deepwiki, path: /mcp}
