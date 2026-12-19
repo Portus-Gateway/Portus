@@ -40,10 +40,6 @@ pub struct JwtPolicy {
     pub tools_by_group: Arc<[(String, Vec<String>)]>,
 }
 
-/// The allow-list entry that matches no tool: what a subject gets when
-/// nothing grants it a tool.
-pub const NO_TOOLS: &str = "(none)";
-
 /// The `WWW-Authenticate` value a 401 carries on a route that accepts
 /// OAuth tokens (RFC 9728 §5.1 / MCP authorization): where the metadata
 /// document for this request path lives, the scopes to ask for, and
@@ -73,7 +69,7 @@ pub fn step_up_header(scheme: &str, host: &str, path: &str, policy: &JwtPolicy, 
     }
     let mut scopes: Vec<&str> = policy.scopes.split_whitespace().collect();
     for s in held.iter().map(String::as_str).chain([tool]) {
-        if s != NO_TOOLS && quotable(s) && !scopes.contains(&s) {
+        if quotable(s) && !scopes.contains(&s) {
             scopes.push(s);
         }
     }
@@ -142,8 +138,8 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
             }
         }
     }
-    if tools.is_empty() {
-        tools.push(if policy.tools_any { "*" } else { NO_TOOLS }.to_string());
+    if tools.is_empty() && policy.tools_any {
+        tools.push("*".to_string());
     }
     // The name people read in the ledger: an address or username when the
     // token has one, else the opaque subject (dex's `sub` is a protobuf).
@@ -344,13 +340,13 @@ mod tests {
         assert_eq!(tools(&mint(serde_json::json!(["eng", "ops"]), None)), vec!["github.*", "echo", "fleet_report"], "union, no duplicates");
         assert_eq!(tools(&mint(serde_json::json!("ops"), None)), vec!["fleet_report", "echo"], "a string groups claim");
         assert_eq!(tools(&mint(serde_json::json!(["eng"]), Some("deploy"))), vec!["deploy", "github.*", "echo"], "the tools claim still counts");
-        assert_eq!(tools(&mint(serde_json::json!(["sales"]), None)), vec![NO_TOOLS], "unmapped: nothing, not everything");
-        assert_eq!(tools(&mint(serde_json::json!([]), None)), vec![NO_TOOLS]);
+        assert_eq!(tools(&mint(serde_json::json!(["sales"]), None)), Vec::<String>::new(), "unmapped: nothing, not everything");
+        assert!(tools(&mint(serde_json::json!([]), None)).is_empty());
         let info = verify(&mint(serde_json::json!(["sales"]), None), &p, &set, now()).unwrap().0;
         assert_eq!(super::super::keys::check_access(&info, super::super::keys::Access::ToolCall(Some("echo"))), Err(super::super::keys::Refusal::ToolNotAllowed));
         assert_eq!(super::super::keys::check_access(&info, super::super::keys::Access::Other), Ok(()), "tools/list and initialize still work");
         // Without a map the claim alone decides, and a token without the claim gets nothing.
-        assert_eq!(verify(&mint(serde_json::json!(["sales"]), None), &policy(None), &set, now()).unwrap().0.allowed_tools.to_vec(), vec![NO_TOOLS]);
+        assert!(verify(&mint(serde_json::json!(["sales"]), None), &policy(None), &set, now()).unwrap().0.allowed_tools.is_empty());
     }
 
     #[test]
@@ -411,7 +407,7 @@ mod tests {
         let mut p = policy(None);
         p.tools_claim = Some(Arc::from("scope"));
         p.scopes = Arc::from("openid mcp");
-        let held = vec!["mcp".to_string(), "search".to_string(), NO_TOOLS.to_string()];
+        let held = vec!["mcp".to_string(), "search".to_string()];
         assert_eq!(
             step_up_header("https", "mcp.example.com", "/mcp/", &p, &held, "deploy").as_deref(),
             Some(r#"Bearer realm="portus", error="insufficient_scope", scope="openid mcp search deploy", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp""#)
@@ -532,10 +528,6 @@ mod tests {
             (&own, Some(serde_json::json!("echo")), "echo", no),
             (&own, Some(serde_json::json!(["*"])), "echo", ok),
             (&delegated, Some(serde_json::json!(["*"])), "echo", ok),
-            (&own, Some(serde_json::json!(["echo"])), "echo", ok),
-            (&own, Some(serde_json::json!(["echo"])), "shell.run", no),
-            (&own, Some(serde_json::json!(["github.*"])), "github.search", ok),
-            (&own, Some(serde_json::json!(["github.*"])), "jira.search", no),
         ];
         for (claims, agent_tools, tool, want) in cases {
             let mut c = claims.clone();

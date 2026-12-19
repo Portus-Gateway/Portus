@@ -12,16 +12,18 @@ pub const PARAMS_CAPTURE_LIMIT: usize = 64 * 1024;
 const NAME_KEYS: &[&str] = &["name"];
 
 /// The tool a `tools/call` names: `params.name`, read from the captured
-/// `params` object.
-pub fn tool_name(params: &[u8]) -> Option<String> {
-    let mut scanner = FieldScanner::new(NAME_KEYS);
-    if scanner.feed(params) == Progress::Invalid {
-        return None;
+/// `params` object. `Err` says why a server could read another name: an
+/// escaped key or a second `name`.
+pub fn tool_name(params: &[u8]) -> Result<Option<String>, String> {
+    let mut scanner = FieldScanner::new(NAME_KEYS).strict();
+    let progress = scanner.feed(params);
+    if let Some(why) = scanner.ambiguity() {
+        return Err(format!("params: {why}"));
     }
-    match scanner.get("name") {
-        Some(Scalar::Str(s)) => Some(s.clone()),
+    Ok(match (progress, scanner.get("name")) {
+        (Progress::Complete, Some(Scalar::Str(s))) => Some(s.clone()),
         _ => None,
-    }
+    })
 }
 
 /// A JSON-RPC error object, the shape an MCP client surfaces to its user.
@@ -52,6 +54,9 @@ pub fn split_session(value: &str) -> (Option<&str>, &str) {
 
 /// JSON-RPC error codes the gateway answers with (the -32000 to -32099
 /// range is reserved for implementation-defined server errors).
+/// JSON-RPC "Invalid Request": a body the gateway cannot read the way the
+/// server would.
+pub const CODE_INVALID_REQUEST: i32 = -32600;
 pub const CODE_UNAUTHENTICATED: i32 = -32001;
 pub const CODE_NOT_ALLOWED: i32 = -32002;
 pub const CODE_BUDGET_EXHAUSTED: i32 = -32003;
@@ -64,12 +69,12 @@ mod tests {
 
     #[test]
     fn the_tool_name_comes_out_of_params_whatever_else_is_in_there() {
-        assert_eq!(tool_name(br#"{"arguments":{"name":"decoy","q":"}"},"name":"github.search"}"#), Some("github.search".into()));
-        assert_eq!(tool_name(br#"{"name":"a\/b"}"#), Some("a/b".into()));
-        assert_eq!(tool_name(br#"{"arguments":{}}"#), None);
-        assert_eq!(tool_name(br#"{"name":7}"#), None);
-        assert_eq!(tool_name(b"[1,2]"), None);
-        assert_eq!(tool_name(b"{"), None, "a truncated capture is not a name");
+        assert_eq!(tool_name(br#"{"arguments":{"name":"decoy","q":"}"},"name":"github.search"}"#), Ok(Some("github.search".into())));
+        assert_eq!(tool_name(br#"{"name":"a\/b"}"#), Ok(Some("a/b".into())));
+        assert_eq!(tool_name(br#"{"arguments":{}}"#), Ok(None));
+        assert_eq!(tool_name(br#"{"name":7}"#), Ok(None));
+        assert_eq!(tool_name(b"[1,2]"), Ok(None));
+        assert_eq!(tool_name(b"{"), Ok(None), "a truncated capture is not a name");
     }
 
     #[test]

@@ -49,7 +49,7 @@ use portus_dataplane_core::ai::keys::{authorize, check_access, key_tool_refusal,
 use portus_dataplane_core::ai::jwt::{challenge_header, step_up_header, tool_refusal};
 use portus_dataplane_core::readiness::unix_now;
 use portus_dataplane_core::ai::usage::Dialect;
-use portus_dataplane_core::ai::mcp::{split_session, tag_session};
+use portus_dataplane_core::ai::mcp::{error_body as mcp_error_body, split_session, tag_session, CODE_INVALID_REQUEST};
 use portus_dataplane_core::pool::endpoint_tag;
 use portus_dataplane_core::ai::ledger::LedgerReporter;
 use super::tls::{client_auth_for, upstream_tls_for, ClientCert};
@@ -210,6 +210,7 @@ impl ProxyService {
         // can be taken and replaced between them.
         let mut req = req;
         let mut body_fields: Option<BodyFields> = None;
+        let mut unreadable: Option<String> = None;
         let (plan, logged) = loop {
             let step = {
                 let path: std::borrow::Cow<'_, str> =
@@ -258,15 +259,30 @@ impl ProxyService {
                     }
                     let (parts, body) = req.into_parts();
                     match scan_body(body, need).await {
-                        Ok((fields, replay)) => {
-                            body_fields = Some(fields);
-                            req = Request::from_parts(parts, replay);
+                        Ok(scanned) => {
+                            body_fields = Some(scanned.fields);
+                            unreadable = scanned.unreadable;
+                            req = Request::from_parts(parts, scanned.body);
                         }
                         Err(status) => return status_response(status),
                     }
                 }
             }
         };
+        // R-64: the tool check reads the fields above, the server reads the
+        // body; refuse a body they could disagree on. A federated route
+        // rebuilds the body from the fields, so it is not affected.
+        if let (Some(why), Some(ai)) = (unreadable.as_deref(), plan.ai.as_ref())
+            && ai.dialect == Dialect::Mcp
+            && ai.federation.is_none()
+        {
+            plan.finish(400);
+            if let Some((method, path)) = &logged {
+                access_log(peer_ip, method, path, plan.service_name.as_ref(), 400, start);
+            }
+            let message = format!("the request body cannot be read unambiguously: {why}");
+            return reply_response(Reply::json(400, mcp_error_body(None, CODE_INVALID_REQUEST, &message)));
+        }
         // HTTP/2 carries the authority in `:authority`, not a `Host` header;
         // the backend must still see the client's authority, not ours.
         let authority = if req.headers().contains_key(HOST) {
@@ -1338,6 +1354,34 @@ mod tests {
             assert_eq!(status, 403);
             assert!(challenge.is_some_and(|c| c.contains("insufficient_scope")));
             assert_eq!(body, r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"tool shell.run is not granted to this token: claim \"scope\" (auth.jwt.toolsClaim) holds [openid, github.read]"}}"#);
+        }
+
+        /// R-64: an MCP body the server could read differently from the
+        /// gateway's tool check is refused before it reaches the server.
+        #[tokio::test]
+        async fn an_mcp_body_a_server_could_read_differently_is_refused() {
+            let (key, jwks) = issuer_keys();
+            let proxy = serving(policy(ISSUER), jwks).await;
+            let t = token(&key, "openid echo");
+            for (body, want) in [
+                (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#, 200),
+                (INITIALIZE, 200),
+                (r#"[{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"shell"}}]"#, 400),
+                (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"shell"}"#, 400),
+                (r#"{"jsonrpc":"2.0","id":7,"me\u0074hod":"tools/call","params":{"name":"shell"}}"#, 400),
+                (r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"name":"shell"},"method":"tools/call"}"#, 400),
+                (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","id":8,"params":{"name":"echo"}}"#, 400),
+                (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo"},"params":{"name":"shell"}}"#, 400),
+                (r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","name":"shell"}}"#, 400),
+            ] {
+                let (status, _, reply) = call(&proxy, Some(&t), body).await;
+                assert_eq!(status, want, "{body}: {reply}");
+                if want == 400 {
+                    let v: serde_json::Value = serde_json::from_str(&reply).expect("json");
+                    assert_eq!((v["id"].is_null(), v["error"]["code"].as_i64()), (true, Some(-32600)), "{reply}");
+                    assert!(v["error"]["message"].as_str().is_some_and(|m| m.starts_with("the request body cannot be read unambiguously: ")), "{reply}");
+                }
+            }
         }
 
         /// An AIRoute with `auth.jwt.audience` refuses a token naming no

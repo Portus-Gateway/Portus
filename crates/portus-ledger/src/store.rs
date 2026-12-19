@@ -960,9 +960,16 @@ mod tests {
         assert!(store.summary(0, GroupBy::Tenant).unwrap()[0].key_labels.is_empty(), "no key, no labels");
     }
 
+    /// A directory no other test run uses, even one in another checkout
+    /// started in the same process-id space.
+    fn unique_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        std::env::temp_dir().join(format!("portus-ledger-{name}-{}-{nanos}", std::process::id()))
+    }
+
     #[test]
     fn a_0_2_9_budget_limit_is_cleared_on_open() {
-        let dir = std::env::temp_dir().join(format!("portus-ledger-budget-{}", std::process::id()));
+        let dir = unique_dir("budget");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.db");
         {
@@ -986,7 +993,7 @@ mod tests {
 
     #[test]
     fn keys_stored_before_0_10_with_no_tool_list_become_any_tool_once() {
-        let dir = std::env::temp_dir().join(format!("portus-ledger-tools-{}", std::process::id()));
+        let dir = unique_dir("tools");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.db");
         {

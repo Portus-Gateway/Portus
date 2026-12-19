@@ -258,6 +258,18 @@ pub fn intersect_tools(a: &[String], b: &[String]) -> Vec<String> {
     out
 }
 
+/// The tools a subject token allows its next Agent: its `agent_tools`; none
+/// when an Agent's token (with `act`, or whose `sub` is an Agent) lacks the
+/// claim; any for a user's token, which sets no ceiling.
+fn subject_tools(claims: &Value) -> Vec<String> {
+    let agents = claims.get("act").is_some() || claims.get("sub").and_then(Value::as_str).is_some_and(|s| s.starts_with("agent:"));
+    match claims.get("agent_tools") {
+        Some(t) => string_list(Some(t)),
+        None if agents => Vec::new(),
+        None => vec!["*".to_string()],
+    }
+}
+
 fn string_list(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
@@ -438,13 +450,7 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
         act["act"] = inner.clone();
     }
     let mut extra = Map::from_iter([("act".to_string(), act)]);
-    // A subject token without the claim is a user's, which sets no ceiling.
-    let upstream = match claims.get("agent_tools") {
-        Some(t) => string_list(Some(t)),
-        None if claims.get("act").is_some() => Vec::new(),
-        None => vec!["*".to_string()],
-    };
-    extra.insert("agent_tools".into(), json!(intersect_tools(&upstream, &agent.tools)));
+    extra.insert("agent_tools".into(), json!(intersect_tools(&subject_tools(&claims), &agent.tools)));
     // The client that handed the user over stays named down the chain.
     if let Some(by) = claims.get("handoff_by").filter(|v| v.is_string()) {
         extra.insert("handoff_by".into(), by.clone());
@@ -606,6 +612,19 @@ mod tests {
             (&["a"], &["b"], none),
         ] {
             assert_eq!(intersect_tools(&v(a), &v(b)), v(want), "{a:?} and {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_subject_token_without_agent_tools_allows_any_tool_only_when_it_is_a_user_s() {
+        for (claims, want) in [
+            (json!({"sub": "alice"}), vec!["*"]),
+            (json!({"sub": "alice", "act": {"sub": "agent:apps/a"}}), vec![]),
+            (json!({"sub": "agent:apps/a"}), vec![]),
+            (json!({"sub": "alice", "agent_tools": ["echo"]}), vec!["echo"]),
+            (json!({"sub": "alice", "act": {"sub": "agent:apps/a"}, "agent_tools": []}), vec![]),
+        ] {
+            assert_eq!(subject_tools(&claims), want, "{claims}");
         }
     }
 

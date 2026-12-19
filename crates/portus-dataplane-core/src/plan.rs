@@ -20,7 +20,7 @@ use crate::circuit_breaker::{CircuitBreaker, ConnectionLimiter};
 use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::pool::Pool;
 use crate::rate_limiter::RateLimiterMode;
-use crate::ai::scan::{FieldScanner, Scalar};
+use crate::ai::scan::{FieldScanner, Progress, Scalar};
 use crate::router::{
     cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
     detect_misdirected_request, extract_client_ip, header_str, listener_scheme_and_port,
@@ -81,8 +81,29 @@ pub const OAUTH_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 pub const AI_BODY_KEYS: &[&str] = &["model", "stream", "max_tokens", "method", "id", "params"];
 
 /// The scanner a network stack runs over a request body for [`BodyNeed`].
+/// Strict, so [`unreadable_body`] can tell when a server would read the
+/// body differently.
 pub fn body_scanner(need: &BodyNeed) -> FieldScanner {
-    FieldScanner::new(need.keys).capturing_compounds().capture_limit(crate::ai::mcp::PARAMS_CAPTURE_LIMIT)
+    FieldScanner::new(need.keys).strict().capturing_compounds().capture_limit(crate::ai::mcp::PARAMS_CAPTURE_LIMIT)
+}
+
+/// Why a JSON-RPC server could read the scanned body differently from the
+/// fields the scanner extracted: not one JSON object (a batch, invalid or
+/// cut-off JSON), a key with an escape, or a repeated key, `params.name`
+/// included. Call once the scanner finished or the body ended.
+pub fn unreadable_body(scanner: &FieldScanner) -> Option<String> {
+    match scanner.progress() {
+        Progress::Invalid => return Some("the body is not a single JSON object (JSON-RPC batches are not accepted)".into()),
+        Progress::NeedMore => return Some("the body ends before its JSON object closes".into()),
+        Progress::Complete => {}
+    }
+    if let Some(why) = scanner.ambiguity() {
+        return Some(why.to_string());
+    }
+    match scanner.get("params") {
+        Some(Scalar::Raw(raw)) => crate::ai::mcp::tool_name(raw).err(),
+        _ => None,
+    }
 }
 
 /// Turn what the scanner found into the request's body fields: scalars as
@@ -95,7 +116,7 @@ pub fn body_fields_from(scanner: &FieldScanner, need: &BodyNeed) -> BodyFields {
         let value = match (key, scanner.get(key)) {
             ("id", Some(Scalar::Str(s))) => serde_json::to_string(s).unwrap_or_default(),
             ("params", Some(Scalar::Raw(raw))) => {
-                if let Some(tool) = crate::ai::mcp::tool_name(raw) {
+                if let Ok(Some(tool)) = crate::ai::mcp::tool_name(raw) {
                     fields.push(("tool", tool));
                 }
                 continue;
@@ -974,6 +995,41 @@ mod tests {
         let mut scanner = body_scanner(&need);
         scanner.feed(body.as_bytes());
         body_fields_from(&scanner, &need)
+    }
+
+    /// R-64: bodies a JSON-RPC server could read differently from the
+    /// fields extracted, fed whole and one byte at a time.
+    #[test]
+    fn a_body_a_server_could_read_differently_is_unreadable() {
+        let need = BodyNeed { keys: AI_BODY_KEYS, max_bytes: AI_BODY_SCAN_LIMIT };
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"name":"x"}}}"#;
+        let cases: [(&str, Option<&str>); 11] = [
+            (call, None),
+            (r#"{"model":"m","stream":true,"max_tokens":1,"method":"ping","id":1,"params":{}}"#, None),
+            (r#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}}]"#, Some("not a single JSON object")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}"#, Some("ends before")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call" "params":{}}"#, Some("not a single JSON object")),
+            (r#"{"jsonrpc":"2.0","id":1,"me\u0074hod":"tools/call","params":{"name":"shell"}}"#, Some("contains an escape")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"name":"shell"},"method":"tools/call"}"#, Some(r#"the key "method" appears twice"#)),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","id":2,"params":{"name":"echo"}}"#, Some(r#"the key "id" appears twice"#)),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"},"params":{"name":"shell"}}"#, Some(r#"the key "params" appears twice"#)),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","name":"shell"}}"#, Some(r#"params: the key "name" appears twice"#)),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"na\u006de":"shell"}}"#, Some("params: the key")),
+        ];
+        for (body, want) in cases {
+            for chunk in [body.len(), 1] {
+                let mut scanner = body_scanner(&need);
+                for part in body.as_bytes().chunks(chunk) {
+                    scanner.feed(part);
+                }
+                let got = unreadable_body(&scanner);
+                match want {
+                    None => assert_eq!(got, None, "{body}"),
+                    Some(w) => assert!(got.as_deref().is_some_and(|g| g.contains(w)), "{body}: {got:?}"),
+                }
+            }
+        }
+        assert_eq!(fields_of(call).iter().find(|(k, _)| *k == "tool").map(|(_, v)| v.as_str()), Some("echo"));
     }
 
     #[test]

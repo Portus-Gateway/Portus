@@ -12,7 +12,8 @@
 //! Only scalars at depth one are extracted: strings (unescaped), `true`,
 //! `false`, `null` and numbers (kept as text). A wanted key whose value is an
 //! object or array is reported as [`Scalar::Compound`] and skipped. The first
-//! occurrence of a key wins; scanning stops before any duplicate is reached.
+//! occurrence of a key wins; scanning stops before any duplicate is reached,
+//! unless the scanner is [`FieldScanner::strict`].
 
 use memchr::{memchr, memchr2, memchr3};
 
@@ -105,6 +106,10 @@ pub struct FieldScanner {
     capture_limit: usize,
     /// The wanted key whose compound value is being copied into `token`.
     capturing: Option<usize>,
+    /// Read to the end of the root object and note keys a server could read
+    /// differently: see [`FieldScanner::strict`].
+    strict: bool,
+    ambiguity: Option<String>,
 }
 
 impl FieldScanner {
@@ -120,6 +125,32 @@ impl FieldScanner {
             capture_compound: false,
             capture_limit: usize::MAX,
             capturing: None,
+            strict: false,
+            ambiguity: None,
+        }
+    }
+
+    /// Scan to the end of the root object and report, through
+    /// [`FieldScanner::ambiguity`], a key that contains an escape or a wanted
+    /// key that appears twice. Servers decode escapes and most keep the last
+    /// duplicate, so such a body can mean something other than what this
+    /// scanner extracted.
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// Why a [`FieldScanner::strict`] scan could disagree with a server about
+    /// the body, if it could.
+    pub fn ambiguity(&self) -> Option<&str> {
+        self.ambiguity.as_deref()
+    }
+
+    /// Where the scan stands: `NeedMore` until it finished.
+    pub fn progress(&self) -> Progress {
+        match self.state {
+            State::Done(p) => p,
+            _ => Progress::NeedMore,
         }
     }
 
@@ -194,7 +225,7 @@ impl FieldScanner {
                     i = next;
                     self.state = match end {
                         StringEnd::Closed => {
-                            self.current = self.wanted_index();
+                            self.current = self.key_read();
                             State::ExpectColon
                         }
                         StringEnd::Pending { escaped } => State::InKey { escaped },
@@ -253,7 +284,7 @@ impl FieldScanner {
                                     return self.finish(Progress::Invalid);
                                 };
                                 self.record(w, Scalar::Str(s));
-                                if self.found == self.keys.len() {
+                                if self.all_found() {
                                     return self.finish(Progress::Complete);
                                 }
                             }
@@ -279,7 +310,7 @@ impl FieldScanner {
                     };
                     if let Some(w) = wanted {
                         self.record(w, value);
-                        if self.found == self.keys.len() {
+                        if self.all_found() {
                             return self.finish(Progress::Complete);
                         }
                     }
@@ -303,7 +334,7 @@ impl FieldScanner {
                                 let raw = std::mem::take(&mut self.token);
                                 self.record(w, Scalar::Raw(raw));
                             }
-                            if self.found == self.keys.len() {
+                            if self.all_found() {
                                 return self.finish(Progress::Complete);
                             }
                             State::AfterValue
@@ -336,14 +367,26 @@ impl FieldScanner {
 
     /// Index of the wanted key equal to the key just read, if it is still
     /// missing a value. Keys with escapes never match.
-    fn wanted_index(&self) -> Option<usize> {
+    fn key_read(&mut self) -> Option<usize> {
         if memchr(b'\\', &self.token).is_some() {
+            if self.strict && self.ambiguity.is_none() {
+                self.ambiguity = Some(format!("the key {:?} contains an escape", String::from_utf8_lossy(&self.token)));
+            }
             return None;
         }
-        self.keys
-            .iter()
-            .position(|k| k.as_bytes() == self.token.as_slice())
-            .filter(|&i| self.values[i].is_none())
+        let i = self.keys.iter().position(|k| k.as_bytes() == self.token.as_slice())?;
+        if self.values[i].is_some() {
+            if self.strict && self.ambiguity.is_none() {
+                self.ambiguity = Some(format!("the key {:?} appears twice", self.keys[i]));
+            }
+            return None;
+        }
+        Some(i)
+    }
+
+    /// Every wanted key has a value and the scan may stop early.
+    fn all_found(&self) -> bool {
+        !self.strict && self.found == self.keys.len()
     }
 
     fn record(&mut self, index: usize, value: Scalar) {

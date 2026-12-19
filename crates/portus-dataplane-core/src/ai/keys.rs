@@ -207,7 +207,7 @@ impl Refusal {
         let message = match self {
             Refusal::Unauthenticated => "invalid or missing Portus API key".to_string(),
             Refusal::ModelNotAllowed => format!("this API key may not use model {subject}"),
-            Refusal::ToolNotAllowed => format!("this API key may not call tool {subject}"),
+            Refusal::ToolNotAllowed => tool_not_allowed(subject),
         };
         self.reply_with(dialect, &message, request_id)
     }
@@ -255,6 +255,10 @@ pub fn key_tool_refusal(info: &KeyInfo, tool: &str) -> String {
     if info.allowed_tools.is_empty() {
         return format!(r#"tool {tool} is refused: this key's allowed_tools is empty (set ["*"] for any tool)"#);
     }
+    tool_not_allowed(tool)
+}
+
+fn tool_not_allowed(tool: &str) -> String {
     format!("this API key may not call tool {tool}")
 }
 
@@ -282,6 +286,8 @@ pub fn check_access(info: &KeyInfo, access: Access<'_>) -> Result<(), Refusal> {
             }
         }
         Access::ToolCall(tool) => {
+            // `*` also passes a tools/call whose name could not be read, as an
+            // empty list did before 0.10.0, so migrated keys keep their access.
             let within = |list: &[String]| list.iter().any(|a| a == "*") || tool.is_some_and(|t| tool_allowed(list, t));
             if !within(&info.allowed_tools) || info.tool_ceiling.as_deref().is_some_and(|c| !within(c)) {
                 return Err(Refusal::ToolNotAllowed);
