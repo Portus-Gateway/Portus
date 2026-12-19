@@ -14,8 +14,8 @@ Common rules:
   policy on a listener beats one on the whole Gateway.
 - Two policies of one kind on the same target conflict: the oldest (by
   `creationTimestamp`) applies there and the other reports `Accepted: False`, reason
-  `Conflicted`; that is the only way a BasicAuthPolicy, ApiKeyAuthPolicy or JWTAuthPolicy
-  stops applying to its target. A TrafficPolicy with several targets can win on one and
+  `Conflicted`; that is the only way a BasicAuthPolicy, ApiKeyAuthPolicy, JWTAuthPolicy
+  or ExtAuthPolicy stops applying to its target. A TrafficPolicy with several targets can win on one and
   lose on another.
 - A route-level policy overrides a Gateway-level one of the same kind for that route.
   TrafficPolicy goes member by member: a route takes each of `timeouts`, `retry`, `cors`
@@ -179,7 +179,8 @@ and `to: {group: "", kind: Secret}`; the same holds for APIKeyAuthPolicy. A Secr
 missing, or in another namespace without that grant, does not detach the policy: the
 route refuses every request with `401` until it resolves, and the policy reports
 `ResolvedRefs: False`, reason `InvalidSecret` or `RefNotPermitted`. The grant is checked on
-every compile, so deleting it closes the route. A missing or wrong credential gets `401` with
+every compile, so deleting it closes the route; the status follows the Secret and the
+grants in its namespace as they change. A missing or wrong credential gets `401` with
 `WWW-Authenticate: Basic realm="…"`. Verification is constant-time and bounded to half
 the CPUs so a flood of bad passwords cannot starve the proxy.
 
@@ -272,7 +273,9 @@ route can require a JWT and also ask a service. A Service in another namespace n
 ReferenceGrant in that namespace with `from: {group: portus-gateway.dev, kind:
 ExtAuthPolicy, namespace: <policy namespace>}` and `to: {group: "", kind: Service}`.
 Without one the route refuses every request with `500` (it is never left open) and the
-policy reports `ResolvedRefs: False`, reason `RefNotPermitted`. Connections to the service
+policy reports `ResolvedRefs: False`, reason `RefNotPermitted`. An invalid spec (for example
+a `path` that does not start with `/`) reports `Accepted: False`, reason `Invalid`, and
+also refuses every request with `500` until it is fixed. Connections to the service
 are plain HTTP and kept alive.
 
 To ask a service for every request a Gateway listener accepts, before route matching, use

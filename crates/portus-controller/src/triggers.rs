@@ -225,7 +225,7 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
             }
             Event::Namespace(name) => ns == *name,
             Event::IdentityProvider(idp) => route.identity_providers().contains(idp),
-            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) | Event::AIProviderCredential(_) => false,
+            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) | Event::RequestFilter(_) | Event::AIProviderCredential(_) | Event::Secret(_) => false,
         }
     };
     routes.iter().filter(|r| affected(r)).map(|r| ObjectRef::from_obj(r.as_ref())).collect()
@@ -348,7 +348,7 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
             .filter(|gw| gateway_filters_use_request_filter(gw, key))
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
-        Event::Gateway(_) | Event::Policy { .. } | Event::IdentityProvider(_) | Event::AIProviderCredential(_) => Vec::new(),
+        Event::Gateway(_) | Event::Policy { .. } | Event::IdentityProvider(_) | Event::AIProviderCredential(_) | Event::Secret(_) => Vec::new(),
     }
 }
 
@@ -378,7 +378,7 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
                 parents.iter().any(|(k, p)| *k == ParentKind::ListenerSet && *p == me)
             }
             Event::Namespace(_) => true,
-            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } | Event::RequestFilter(_) | Event::IdentityProvider(_) | Event::AIProviderCredential(_) => false,
+            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } | Event::RequestFilter(_) | Event::IdentityProvider(_) | Event::AIProviderCredential(_) | Event::Secret(_) => false,
         }
     };
     sets.iter().filter(|ls| affected(ls)).map(|ls| ObjectRef::from_obj(ls.as_ref())).collect()
@@ -394,6 +394,11 @@ pub trait PolicyRefs: Resource<DynamicType = ()> + Clone + Send + Sync + 'static
     fn target_ref(&self) -> &PolicyTargetRef;
     /// `status.ancestors` as last written, by every controller.
     fn ancestors(&self) -> &[crate::gateway_types::PolicyAncestorStatus];
+    /// The object the policy reads, as (kind, key): its status follows that
+    /// object and the ReferenceGrants in its namespace.
+    fn referenced(&self) -> Option<(&'static str, NamespacedName)> {
+        None
+    }
 
     fn target(&self) -> PolicyTargetKey {
         let t = self.target_ref();
@@ -408,7 +413,7 @@ pub trait PolicyRefs: Resource<DynamicType = ()> + Clone + Send + Sync + 'static
 }
 
 macro_rules! policy_refs {
-    ($($ty:ident),* $(,)?) => {$(
+    ($($ty:ident $(=> |$p:ident| $referenced:expr)?),* $(,)?) => {$(
         impl PolicyRefs for crate::policy_types::$ty {
             const KIND: &'static str = stringify!($ty);
             fn target_ref(&self) -> &PolicyTargetRef {
@@ -417,16 +422,27 @@ macro_rules! policy_refs {
             fn ancestors(&self) -> &[crate::gateway_types::PolicyAncestorStatus] {
                 self.status.as_ref().map_or(&[], |s| &s.ancestors)
             }
+            $(fn referenced(&self) -> Option<(&'static str, NamespacedName)> {
+                let $p = self;
+                $referenced
+            })?
         }
     )*};
 }
+
+/// `(kind, key)` of a reference that defaults to the policy's namespace.
+fn reference(kind: &'static str, policy: &impl Resource, namespace: Option<&String>, name: &str) -> Option<(&'static str, NamespacedName)> {
+    let namespace = namespace.cloned().or_else(|| policy.meta().namespace.clone())?;
+    Some((kind, NamespacedName { namespace, name: name.to_string() }))
+}
+
 policy_refs!(
     CircuitBreakerPolicy,
     ConnectionPolicy,
-    BasicAuthPolicy,
-    APIKeyAuthPolicy,
+    BasicAuthPolicy => |p| reference("Secret", p, p.spec.basic_auth.secret_ref.namespace.as_ref(), &p.spec.basic_auth.secret_ref.name),
+    APIKeyAuthPolicy => |p| reference("Secret", p, p.spec.api_key.secret_ref.namespace.as_ref(), &p.spec.api_key.secret_ref.name),
     JWTAuthPolicy,
-    ExtAuthPolicy,
+    ExtAuthPolicy => |p| reference("Service", p, p.spec.ext_auth.backend_ref.namespace.as_ref(), &p.spec.ext_auth.backend_ref.name),
     IPAllowlistPolicy,
     RequestBodySizeLimitPolicy,
     HealthCheckPolicy,
@@ -435,14 +451,17 @@ policy_refs!(
 /// Policies whose status depends on the changed object: every policy when a
 /// data plane acks (`Programmed` per Gateway), the siblings of a policy of the
 /// same kind on the same target (oldest wins; the others report `Conflicted`),
-/// and those whose target changed (its ancestors, `TargetNotFound`). The
-/// publishing policy itself is excluded so a reconcile can never re-trigger
-/// itself.
+/// those whose target changed (its ancestors, `TargetNotFound`), and those
+/// whose Secret changed or that reference into a namespace whose
+/// ReferenceGrants changed (`ResolvedRefs`). The publishing policy itself is
+/// excluded so a reconcile can never re-trigger itself.
 pub fn policies_for<K: PolicyRefs>(event: &Event, policies: &[Arc<K>]) -> Vec<ObjectRef<K>> {
     let affected = |p: &K| -> bool {
         match event {
             Event::Programmed(_) => true,
             Event::Policy { kind, key, target } => *kind == K::KIND && key_of(p) != *key && p.target() == *target,
+            Event::Secret(key) => p.referenced().is_some_and(|(kind, r)| kind == "Secret" && r == *key),
+            Event::ReferenceGrant { namespace } => p.referenced().is_some_and(|(_, r)| r.namespace == *namespace),
             _ => touches_target(event, &p.target()),
         }
     };
@@ -881,6 +900,42 @@ mod tests {
         // The target appearing, changing or going away moves its ancestors.
         assert_eq!(names(policies_for(&route_event("apps", "route"), &policies)), vec!["apps/newer", "apps/older"]);
         assert!(policies_for(&route_event("other", "route"), &policies).is_empty(), "same name, other namespace");
+    }
+
+    /// R-4: an auth policy's `ResolvedRefs` follows its Secret and the
+    /// ReferenceGrants in the namespace of what it references.
+    #[test]
+    fn auth_policies_follow_their_secret_and_grants_where_it_lives() {
+        use crate::policy_types::{BasicAuthPolicy, BasicAuthPolicySpec, BasicAuthSpec, ExtAuthPolicy, ExtAuthPolicySpec, ExtAuthSpec, SecretRef, ServiceBackendRef};
+        let basic = |name: &str, secret_ns: Option<&str>| {
+            Arc::new(BasicAuthPolicy {
+                metadata: meta("apps", name),
+                spec: BasicAuthPolicySpec {
+                    target_ref: route_ref("route"),
+                    basic_auth: BasicAuthSpec { secret_ref: SecretRef { name: "creds".into(), namespace: secret_ns.map(String::from) }, realm: None },
+                },
+                status: None,
+            })
+        };
+        let policies = vec![basic("local", None), basic("cross", Some("vault"))];
+        assert_eq!(names(policies_for(&Event::Secret(nn("apps", "creds")), &policies)), vec!["apps/local"]);
+        assert_eq!(names(policies_for(&Event::Secret(nn("vault", "creds")), &policies)), vec!["apps/cross"]);
+        assert!(policies_for(&Event::Secret(nn("vault", "other")), &policies).is_empty());
+        assert_eq!(names(policies_for(&Event::ReferenceGrant { namespace: "vault".into() }, &policies)), vec!["apps/cross"]);
+        assert!(policies_for(&Event::ReferenceGrant { namespace: "elsewhere".into() }, &policies).is_empty());
+
+        let ext = Arc::new(ExtAuthPolicy {
+            metadata: meta("apps", "ext"),
+            spec: ExtAuthPolicySpec {
+                target_ref: route_ref("route"),
+                ext_auth: ExtAuthSpec { backend_ref: ServiceBackendRef { name: "oauth2-proxy".into(), namespace: Some("auth".into()), port: 4180 }, ..Default::default() },
+            },
+            status: None,
+        });
+        let ext = vec![ext];
+        assert_eq!(names(policies_for(&Event::ReferenceGrant { namespace: "auth".into() }, &ext)), vec!["apps/ext"]);
+        assert!(policies_for(&Event::Secret(nn("auth", "oauth2-proxy")), &ext).is_empty(), "it references a Service, not a Secret");
+        assert!(policies_for(&Event::Secret(nn("apps", "creds")), &[body_limit("apps", "b", "route")]).is_empty());
     }
 
     #[test]

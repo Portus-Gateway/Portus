@@ -1800,12 +1800,14 @@ fn apply_policies(
             });
         }
 
-        // ExtAuthPolicy: runs after the route's own authentication. A Service
-        // the policy may not reference compiles to an empty name, which
-        // refuses every request rather than leaving the route open.
+        // ExtAuthPolicy: runs after the route's own authentication. An invalid
+        // policy (no Service) or a Service it may not reference compiles to an
+        // empty name, which refuses every request rather than leaving the
+        // route open.
         if let Some(idx) = find_matching_policy(&ext_auths, &ea_ri, &ea_gi, source, |p| &p.target) {
             let p = &ext_auths[idx];
-            let permitted = crate::reconcilers::ext_auth_policy::reference_permitted(store, &p.target.namespace, p);
+            let permitted = !p.service_name.is_empty()
+                && crate::reconcilers::ext_auth_policy::reference_permitted(store, &p.target.namespace, p);
             route.ext_auth = Some(ExtAuthConfig {
                 service_name: if permitted { backend_id(&p.service_namespace, &p.service_name) } else { String::new() },
                 service_namespace: p.service_namespace.clone(),
@@ -8437,8 +8439,12 @@ mod tests {
     }
 
     /// How many credentials (Basic users, API keys or JWT issuers) a route
-    /// accepts; `None` when it has no auth at all.
+    /// accepts, or for ExtAuth 1 when it may call its service and 0 when it
+    /// refuses everything; `None` when it has no auth at all.
     fn accepted_credentials(route: &RouteConfig) -> Option<usize> {
+        if let Some(ext) = &route.ext_auth {
+            return Some(usize::from(!ext.service_name.is_empty()));
+        }
         Some(match route.auth.as_ref()?.auth_type.as_ref()? {
             auth_config::AuthType::BasicAuth(b) => b.credentials.len(),
             auth_config::AuthType::ApiKey(k) => k.valid_keys.len(),
@@ -8482,6 +8488,23 @@ mod tests {
             );
         };
         let jwt_target = target.clone();
+        let ext_target = target.clone();
+        let ext = move |ns: Option<&str>, path: &str| {
+            let backend_ref = ServiceBackendRef { name: "oauth2-proxy".into(), namespace: ns.map(str::to_string), port: 4180 };
+            let spec = ExtAuthPolicySpec { target_ref: ext_target.clone(), ext_auth: ExtAuthSpec { backend_ref, path: Some(path.into()), ..Default::default() } };
+            let p = ExtAuthPolicy { metadata: meta(), spec, status: None };
+            move |s: &ConfigStore| crate::reconcilers::ext_auth_policy::reconcile_inner(&p, s).unwrap()
+        };
+        let service_grant = |s: &ConfigStore| {
+            s.reference_grants.insert(
+                NamespacedName { namespace: "vault".into(), name: "allow".into() },
+                ReferenceGrantState {
+                    namespace: "vault".into(),
+                    from: vec![ReferenceGrantFrom { group: "portus-gateway.dev".into(), kind: "ExtAuthPolicy".into(), namespace: "default".into() }],
+                    to: vec![ReferenceGrantTo { group: String::new(), kind: "Service".into(), name: None }],
+                },
+            );
+        };
         let no_grant = |s: &ConfigStore| {
             s.reference_grants.clear();
         };
@@ -8499,6 +8522,10 @@ mod tests {
             ("api key: no ReferenceGrant", Box::new(move |s| secret(s, "vault")), Box::new(api_key(Some("vault"))), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "RefNotPermitted")),
             ("api key: granted", Box::new(move |s| { secret(s, "vault"); grant(s, "APIKeyAuthPolicy") }), Box::new(api_key(Some("vault"))), Box::new(|_| {}), 1, ("ResolvedRefs", "True", "ResolvedRefs")),
             ("api key: grant deleted", Box::new(move |s| { secret(s, "vault"); grant(s, "APIKeyAuthPolicy") }), Box::new(api_key(Some("vault"))), Box::new(no_grant), 0, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("ext auth: invalid spec", Box::new(|_| {}), Box::new(ext(None, "check")), Box::new(|_| {}), 0, ("Accepted", "False", "Invalid")),
+            ("ext auth: no ReferenceGrant", Box::new(|_| {}), Box::new(ext(Some("vault"), "/check")), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "RefNotPermitted")),
+            ("ext auth: granted", Box::new(service_grant), Box::new(ext(Some("vault"), "/check")), Box::new(|_| {}), 1, ("ResolvedRefs", "True", "ResolvedRefs")),
+            ("ext auth: grant deleted", Box::new(service_grant), Box::new(ext(Some("vault"), "/check")), Box::new(no_grant), 0, ("ResolvedRefs", "True", "ResolvedRefs")),
             (
                 "jwt: invalid spec",
                 Box::new(|_| {}),

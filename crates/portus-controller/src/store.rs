@@ -153,6 +153,8 @@ pub enum Event {
     Route { kind: RouteKind, key: NamespacedName, parents: Vec<(ParentKind, NamespacedName)>, backends: Vec<NamespacedName> },
     /// A ReferenceGrant in `namespace` changed or was removed.
     ReferenceGrant { namespace: String },
+    /// A stored Secret appeared, changed or was removed. Carries only the key.
+    Secret(NamespacedName),
     /// A Service's ports changed or the Service was removed.
     Service(NamespacedName),
     /// A RequestFilter changed or was removed.

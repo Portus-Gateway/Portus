@@ -5,11 +5,12 @@
 //! secrets (database passwords, service account tokens, etc.) are never held
 //! in controller memory.
 //!
-//! When a referenced Secret changes, triggers recompilation so listeners and
-//! auth policies pick up new credentials.
+//! When a stored Secret changes, triggers recompilation so listeners and
+//! auth policies pick up new credentials, and publishes `Event::Secret` so
+//! the auth policies naming it re-run their status.
 
 use super::{ReconcileContext, ReconcileError};
-use crate::store::{ConfigStore, NamespacedName, SecretState};
+use crate::store::{ConfigStore, Event, NamespacedName, SecretState};
 use k8s_openapi::api::core::v1::Secret;
 use kube::runtime::controller::Action;
 use std::collections::HashMap;
@@ -39,7 +40,7 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
 
     // Handle deletion: remove from store
     if secret.metadata.deletion_timestamp.is_some() {
-        store.remove_and_notify(&store.secrets, &key);
+        gone(store, Some(namespace), name);
         return Ok(());
     }
 
@@ -70,9 +71,22 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
         }
     }
 
-    store.insert_and_notify(&store.secrets, key, SecretState { data });
+    if store.insert_and_notify(&store.secrets, key.clone(), SecretState { data }) {
+        store.publish(Event::Secret(key));
+    }
 
     Ok(())
+}
+
+/// Eviction hook: drop a Secret Kubernetes no longer has and tell the auth
+/// policies that name it.
+pub fn gone(store: &ConfigStore, namespace: Option<&str>, name: &str) -> bool {
+    let key = NamespacedName { namespace: namespace.unwrap_or_default().to_string(), name: name.to_string() };
+    let removed = store.remove_and_notify(&store.secrets, &key).is_some();
+    if removed {
+        store.publish(Event::Secret(key));
+    }
+    removed
 }
 
 pub async fn reconcile_secret(
@@ -107,6 +121,23 @@ mod tests {
             ),
             ..Default::default()
         }
+    }
+
+    /// R-4: auth policies re-run when their Secret appears, changes or goes
+    /// away, and not for a store write that changes nothing.
+    #[test]
+    fn a_secret_change_is_published_once() {
+        let store = ConfigStore::new();
+        let mut events = store.events.subscribe();
+        let key = NamespacedName { namespace: "apps".into(), name: "creds".into() };
+        reconcile_inner(&make_secret("creds", "apps"), &store).unwrap();
+        assert_eq!(events.try_recv().unwrap(), crate::store::Event::Secret(key.clone()));
+        reconcile_inner(&make_secret("creds", "apps"), &store).unwrap();
+        assert!(events.try_recv().is_err(), "unchanged data publishes nothing");
+        assert!(gone(&store, Some("apps"), "creds"));
+        assert_eq!(events.try_recv().unwrap(), crate::store::Event::Secret(key));
+        assert!(!gone(&store, Some("apps"), "creds"));
+        assert!(events.try_recv().is_err(), "nothing removed, nothing published");
     }
 
     fn make_gateway_with_tls_ref(
