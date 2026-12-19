@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "portus-controller"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "portus-dataplane"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -3167,7 +3167,7 @@ dependencies = [
 
 [[package]]
 name = "portus-dataplane-core"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "arc-swap",
  "arrayvec",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "portus-idp"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3245,7 +3245,7 @@ dependencies = [
 
 [[package]]
 name = "portus-ledger"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "axum",
  "env_logger",
@@ -3267,7 +3267,7 @@ dependencies = [
 
 [[package]]
 name = "portus-types"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",

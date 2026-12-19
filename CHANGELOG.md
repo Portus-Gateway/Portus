@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19
+
 ### Security
 - A data plane cached a verified AIRoute bearer token by the token alone, so a token verified on one AIRoute was accepted on any other, whatever its issuer, audience or tools policy, with the first route's tool grants; and it kept being accepted after the route's `auth.jwt` changed or its issuer's keys were removed, until the token expired. The cache is now keyed by the token, the route's issuer, audience, claim names and tools policy, and the issuer's keys. Present in 0.8.3 and earlier.
 - A token with no `aud` claim passed an audience requirement: AIRoute `auth.jwt.audience`, JWTAuthPolicy `audiences` and listener JWT filters checked `aud` only when the token carried one. Where an audience is configured, a token must now carry a matching `aud`; where none is, nothing changes. Present in 0.8.3 and earlier.
