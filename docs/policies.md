@@ -15,7 +15,7 @@ Common rules:
   Gateway or to that section); a policy on a listener beats one on the whole Gateway.
 - Two policies of one kind on the same target conflict: the oldest (by
   `creationTimestamp`) applies there and the other reports `Accepted: False`, reason
-  `Conflicted`; that is the only way a BasicAuthPolicy, ApiKeyAuthPolicy, JWTAuthPolicy
+  `Conflicted`; that is the only way a BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy
   or ExtAuthPolicy stops applying to its target. A TrafficPolicy with several targets can win on one and
   lose on another.
 - A route-level policy overrides a Gateway-level one of the same kind for that route.
@@ -39,11 +39,11 @@ printer columns.
 | [IPAllowlistPolicy](#ipallowlistpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | Allow and deny CIDRs, with trusted proxies |
 | [RequestBodySizeLimitPolicy](#requestbodysizelimitpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | 413 above `maxBytes`, streamed bodies included |
 | [BasicAuthPolicy](#basicauthpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | HTTP Basic against bcrypt hashes in a Secret |
-| [ApiKeyAuthPolicy](#apikeyauthpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | A header checked against keys in a Secret |
+| [APIKeyAuthPolicy](#apikeyauthpolicy) | HTTPRoute, GRPCRoute, AIRoute, Gateway | A header checked against keys in a Secret |
 | [JWTAuthPolicy](#jwtauthpolicy) | HTTPRoute, GRPCRoute, Gateway | Bearer JWTs verified against an issuer's published keys; claims to headers |
 | [ExtAuthPolicy](#extauthpolicy) | HTTPRoute, GRPCRoute, Gateway | Ask an authorization service (forward-auth: oauth2-proxy, Authelia, Authentik) |
 | [AIUsagePolicy](ai-gateway.md#aiusagepolicy) | AIRoute | Token or call budgets per key, tenant or route |
-| BackendTLSPolicy | Service | Gateway API v1: CA bundle and SANs for TLS to a backend |
+| BackendTLSPolicy | Service | Gateway API v1: CA bundle and SANs for TLS to a backend. A policy whose CA does not resolve (ConfigMap missing, deleted or of the wrong kind) answers 5xx for the backend; it never falls back to plaintext. |
 
 ## TrafficPolicy
 
@@ -185,7 +185,7 @@ grants in its namespace as they change. A missing or wrong credential gets `401`
 `WWW-Authenticate: Basic realm="…"`. Verification is constant-time and bounded to half
 the CPUs so a flood of bad passwords cannot starve the proxy.
 
-## ApiKeyAuthPolicy
+## APIKeyAuthPolicy
 
 ```yaml
 spec:
@@ -259,7 +259,7 @@ fetched set of the namespace holding the most; otherwise a set past a cap is not
 fetched, its tokens are refused, and `ResolvedRefs` says which cap.
 
 A route has one authentication policy: when several target it, BasicAuthPolicy wins over
-ApiKeyAuthPolicy, which wins over JWTAuthPolicy, even when the winner does not resolve
+APIKeyAuthPolicy, which wins over JWTAuthPolicy, even when the winner does not resolve
 and refuses everything, and whatever level each targets: a BasicAuthPolicy on a Gateway
 beats a JWTAuthPolicy on a route served there. A policy left out this way reports
 `Accepted: False`, reason `Conflicted`, naming the policy that wins. AIRoutes take OAuth tokens through their

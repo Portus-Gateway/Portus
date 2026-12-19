@@ -75,13 +75,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("failed to install rustls crypto provider");
     portus_types::logging::init("error");
 
-    // Configuration errors stop the controller here, before it takes the
-    // lease: the dataplane template, and the gRPC mTLS material (re-read
-    // while running, so renewals and CA rotations need no restart).
-    reconcilers::gateway::init_dataplane_template()?;
-    let grpc_tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
-    let handshakes_per_address = portus_types::mtls::handshakes_per_address()?;
-
     // kube-client 4 defaults `read_timeout` to None. Restore the kube 3 safety net
     // so a dead connection cannot hang a request indefinitely; watches are bounded
     // by the 290 s server-side timeout and bookmarks, so a healthy stream never
@@ -104,6 +97,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+
+    // Configuration errors stop the controller here, before it takes the
+    // lease: the dataplane template, and the gRPC mTLS material (re-read
+    // while running, so renewals and CA rotations need no restart).
+    // `migrate-storage` above runs as a Helm hook with none of it set.
+    reconcilers::gateway::init_dataplane_template()?;
+    let grpc_tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+    let handshakes_per_address = portus_types::mtls::handshakes_per_address()?;
 
     let store = Arc::new(ConfigStore::new());
     let health = Arc::new(health::Health::default());
