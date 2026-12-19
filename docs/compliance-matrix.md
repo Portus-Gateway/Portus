@@ -18,7 +18,7 @@ These are the request routing and traffic management features defined in the Gat
 |---------|--------|-------|
 | Path matching (Exact) | Supported | Core. Case-sensitive exact string match. |
 | Path matching (PathPrefix) | Supported | Core. Longest-prefix-wins with proper `/` boundary handling. |
-| Path matching (RegularExpression) | Supported | Regex compiled once at config time, not per-request. |
+| Path matching (RegularExpression) | Supported | Regex compiled once at config time, not per-request. Regexes starting `^` plus a literal are indexed on hosts with many rules; others are tried in order, so anchor them. |
 | Header matching (Exact) | Supported | Core. Case-insensitive header name, exact value. |
 | Header matching (RegularExpression) | Supported | Extended. Compiled regex, same as path regex. |
 | Method matching | Supported | Extended (`HTTPRouteMethodMatching`). Matches HTTP method (GET, POST, etc.). |

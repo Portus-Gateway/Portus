@@ -372,9 +372,14 @@ pub struct HostRoutes {
     index: Option<RuleIndex>,
 }
 
-/// From this many rules on, a host's prefix and regex rules are indexed;
-/// below it a scan is cheaper than the lookups.
+/// A host's prefix and regex rules are indexed once it has this many of
+/// them, or `INDEX_MIN_REGEXES` regexes the index can key; below both a scan
+/// is cheaper. Measured crossover (`benches/route_match.rs`, matching rule
+/// last, 2026-12-19): prefix rules index 13.2 ns at any count, scan 10.2 ns
+/// at 8 and 14.7 ns at 16; regexes index 40.4 ns, scan 41.1 ns at 4 and
+/// 51.9 ns at 8.
 const INDEX_MIN_RULES: usize = 16;
+const INDEX_MIN_REGEXES: usize = 4;
 
 /// Positions in `HostRoutes::rules`, by what can match a request path.
 /// Every list is ascending, so the first rule of each list that matches is
@@ -446,6 +451,19 @@ impl RuleIndex {
         Self { prefixes, prefix_lens, regex_prefixes, regex_lens, scanned }
     }
 
+    /// `path_matches` for the rules a key does not settle: exact rules and
+    /// regexes. Prefix rules are matched by key alone, so never come here.
+    /// Kept apart from `path_matches` so that has one caller, the scan, which
+    /// is then compiled tighter: shared, a scan of 8 prefix rules took
+    /// 16.6 ns instead of 10.2.
+    fn matches_unkeyed(rule: &PathRoute, path: &str) -> bool {
+        match &rule.match_type {
+            PathMatchType::RegularExpression(re) => re.is_match(path),
+            PathMatchType::Exact => path == rule.path.as_ref(),
+            PathMatchType::Prefix => false,
+        }
+    }
+
     /// Position of the first rule whose path matches `path` and that
     /// `accept` takes, without allocating.
     fn first_match(&self, rules: &[PathRoute], path: &str, mut accept: impl FnMut(&PathRoute) -> bool) -> Option<usize> {
@@ -454,7 +472,7 @@ impl RuleIndex {
             if let Some(&p) = positions
                 .iter()
                 .take_while(|&&p| p < best)
-                .find(|&&p| (!check_path || path_matches(&rules[p], path)) && accept(&rules[p]))
+                .find(|&&p| (!check_path || Self::matches_unkeyed(&rules[p], path)) && accept(&rules[p]))
             {
                 best = p;
             }
@@ -482,7 +500,6 @@ impl RuleIndex {
 }
 
 /// Whether a route's path matches the request path.
-#[inline]
 fn path_matches(rule: &PathRoute, request_path: &str) -> bool {
     match rule.match_type {
         PathMatchType::Exact => request_path == rule.path.as_ref(),
@@ -573,7 +590,11 @@ impl HostRoutes {
         let all = || exact_map.values().flatten().chain(rules.iter()).chain(catch_all.iter());
         let needs_body = all().any(route_needs_body);
         let oauth = oauth_of(all());
-        let index = (rules.len() >= INDEX_MIN_RULES).then(|| RuleIndex::new(&rules));
+        let keyed_regexes = rules
+            .iter()
+            .filter(|r| matches!(&r.match_type, PathMatchType::RegularExpression(re) if regex_literal_prefix(re.as_str()).is_some()))
+            .count();
+        let index = (rules.len() >= INDEX_MIN_RULES || keyed_regexes >= INDEX_MIN_REGEXES).then(|| RuleIndex::new(&rules));
         Self { exact_map, rules, catch_all, needs_body, oauth, index }
     }
 
@@ -1683,6 +1704,23 @@ mod tests {
                     assert_eq!(pick(&indexed), pick(&scanned), "{method} {path:?} {headers:?}");
                 }
             }
+        }
+    }
+
+    /// The index takes over where the bench shows it is cheaper than a scan.
+    #[test]
+    fn a_host_is_indexed_from_sixteen_rules_or_four_keyed_regexes() {
+        let cases: [(usize, &[&str], bool); 5] = [
+            (15, &[], false),
+            (16, &[], true),
+            (0, &["^/a", "^/b", "^/c"], false),
+            (1, &["^/a", "^/b", "^/c", "^/d"], true),
+            (0, &["/a", "/b", "/c", "^(/d)"], false),
+        ];
+        for (prefixes, regexes, indexed) in cases {
+            let mut rules: Vec<PathRoute> = regexes.iter().map(|r| make_path_route(r, PathMatchType::RegularExpression(regex::Regex::new(r).unwrap()))).collect();
+            rules.extend((0..prefixes).map(|i| make_path_route(&format!("/p{i}"), PathMatchType::Prefix)));
+            assert_eq!(HostRoutes::new(HashMap::new(), rules, None).index.is_some(), indexed, "{prefixes} prefixes, regexes {regexes:?}");
         }
     }
 

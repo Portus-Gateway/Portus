@@ -20,11 +20,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - An ExtAuthPolicy whose `extAuth.path`, or a listener `ExternalAuth` filter whose `http.path`, is not a valid URI path is refused when applied (`Accepted: False`, reason `Invalid` or `InvalidListenerFilter`) instead of failing every request.
 - A BackendTLSPolicy with `subjectAltNames` whose CA certificates cannot be used refuses every connection to the backend; before, the connection was verified against the CA and SNI only, without the subjectAltNames check.
 - MCP federation calls its members at the same time (`initialize`, `tools/list`, notifications, `DELETE`), each within the route's timeout or 30 s when it sets none: one slow member delays only its own answer, and a member that does not answer in time fails `initialize` or is left out of `tools/list`. Failed notifications and session ends are logged.
-- A host with 16 or more prefix and regex path rules matches through an index (prefix rules by the path's segment boundaries, `^`-anchored regex rules by their literal start) instead of trying each rule in turn; precedence is unchanged.
+- A host with 16 or more prefix and regex path rules matches through an index (prefix rules by the path's segment boundaries, regex rules starting `^` plus a literal by that literal) instead of trying each rule in turn; precedence is unchanged. Other regexes are still tried in order: anchor path regexes with `^`.
 - TLSRoute Terminate builds its TLS server config once per certificate when the config is applied, not per connection.
-- The AI token cache, when full, drops expired tokens (or an eighth of its capacity) instead of emptying, and counts its size without locking every shard.
-- Returning a connection to a full upstream pool evicts the oldest idle connection from a list the 5 s sweep keeps, instead of sweeping every target; expired connections are dropped by the sweep.
-- portus-idp's SQLite store runs its statements on tokio's blocking pool, off the async threads. Both stores index `grants(family)` and every `expires` column; the indexes are created on start.
+- The AI token cache, when full, evicts expired tokens and then others, a different part of the key space each time, down to seven eighths of its capacity, instead of emptying; one caller evicts at a time, and it counts its size without locking every shard.
+- Returning a connection to a full upstream pool evicts the oldest idle connection from a list the 5 s sweep keeps (rebuilt when used up), instead of sweeping every target or dropping the returned connection; expired connections are dropped by the sweep.
+- portus-idp's SQLite store runs its statements on tokio's blocking pool, off the async threads; statements waiting for the database wait in async, holding no blocking thread. Both stores index `grants(family)` and every `expires` column; the indexes are created on start.
 
 ### Fixed
 - An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.
