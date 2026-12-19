@@ -668,20 +668,6 @@ fn grpc_listen_addr(port: Option<&str>) -> Result<std::net::SocketAddr, String> 
     Ok(std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_grpc_listen_port_comes_from_portus_grpc_port() {
-        for (port, want) in [(None, Ok("[::]:50051")), (Some("6000"), Ok("[::]:6000")), (Some("0"), Err(())), (Some("70000"), Err(())), (Some("grpc"), Err(()))] {
-            let got = super::grpc_listen_addr(port);
-            match want {
-                Ok(addr) => assert_eq!(got, Ok(addr.parse().unwrap()), "{port:?}"),
-                Err(()) => assert!(got.unwrap_err().contains("PORTUS_GRPC_PORT"), "{port:?}"),
-            }
-        }
-    }
-}
-
 fn live_names<K>(reader: &kube::runtime::reflector::Store<K>) -> std::collections::HashSet<(String, String)>
 where
     K: kube::Resource<DynamicType = ()> + Clone + 'static,
@@ -922,4 +908,18 @@ where
             None => false,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_grpc_listen_port_comes_from_portus_grpc_port() {
+        for (port, want) in [(None, Ok("[::]:50051")), (Some("6000"), Ok("[::]:6000")), (Some("0"), Err(())), (Some("70000"), Err(())), (Some("grpc"), Err(()))] {
+            let got = super::grpc_listen_addr(port);
+            match want {
+                Ok(addr) => assert_eq!(got, Ok(addr.parse().unwrap()), "{port:?}"),
+                Err(()) => assert!(got.unwrap_err().contains("PORTUS_GRPC_PORT"), "{port:?}"),
+            }
+        }
+    }
 }

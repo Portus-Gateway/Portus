@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- `docs/api-policy.md`: what an upgrade may change in the `portus-gateway.dev` kinds. Alpha may change; beta changes only additively or with conversion; a deprecated field lives one minor release; no upgrade may remove protection from a route. 0.10.0 is the last release that breaks a beta kind without conversion.
+- A post-upgrade Job (`portus-controller migrate-storage`) rewrites every stored object of the multi-version Portus CRDs at `v1beta1` and trims each CRD's `status.storedVersions` to `["v1beta1"]`, so the next release can stop serving `v1alpha1`. An object it cannot rewrite fails the Job and the upgrade, is named in the Job's log, and keeps its CRD's `storedVersions`.
+
+### Changed
+- **Breaking: `AIProvider.spec.kind` is `spec.type`**, so it no longer shadows the resource's `kind`. The values are unchanged. See Migration.
+- A Gateway listener on 8081 or 9090, the ports every dataplane keeps for health and metrics, is `Accepted: False` with reason `PortUnavailable`. Before, it was accepted and never served.
+- `controller.grpcPort` sets the port the controller listens on for the config stream (`PORTUS_GRPC_PORT`). Before, the controller always listened on 50051, so any other value broke the stream.
+
+### Migration
+- **AIProvider:** after `helm upgrade`, re-apply every AIProvider with `type:` in place of `kind:` under `spec` (`kubectl get aiproviders -A` lists them). Until then the new CRD drops `spec.kind` from every read, the controller cannot read the provider, and its AIRoutes have no backend. The `migrate-storage` Job fails on each AIProvider that still lacks `spec.type`; once they are re-applied, run `helm upgrade` again to finish it. Update the source manifests too (Git, Helm values, anything that re-applies AIProviders).
+
 ## [0.9.0] - 2026-12-19
 
 ### Security

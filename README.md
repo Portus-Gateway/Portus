@@ -423,7 +423,8 @@ helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway
 Full reference: [`docs/deployment.md`](docs/deployment.md). Policies: [`docs/policies.md`](docs/policies.md).
 AI gateway and MCP: [`docs/ai-gateway.md`](docs/ai-gateway.md). What is supported, planned and not
 planned: [`docs/compliance-matrix.md`](docs/compliance-matrix.md). Without Kubernetes (a YAML file,
-hot reload, ACME certificates): [`docs/standalone.md`](docs/standalone.md).
+hot reload, ACME certificates): [`docs/standalone.md`](docs/standalone.md). What an upgrade may
+change in the `portus-gateway.dev` kinds: [`docs/api-policy.md`](docs/api-policy.md).
 
 ## Building from Source
 
