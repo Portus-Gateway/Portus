@@ -2099,32 +2099,16 @@ fn compile_http_rule(
     for filter in &rule.filters {
         match filter {
             HTTPFilterState::RequestHeaderModifier { add, set, remove } => {
-                let mut add_map = std::collections::BTreeMap::new();
-                for (k, v) in add.iter() {
-                    add_map.insert(k.clone(), v.clone());
-                }
-                let mut set_map = std::collections::BTreeMap::new();
-                for (k, v) in set.iter() {
-                    set_map.insert(k.clone(), v.clone());
-                }
                 request_headers = Some(HeaderMutation {
-                    add: add_map,
-                    set: set_map,
+                    add: add.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    set: set.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     remove: remove.clone(),
                 });
             }
             HTTPFilterState::ResponseHeaderModifier { add, set, remove } => {
-                let mut add_map = std::collections::BTreeMap::new();
-                for (k, v) in add.iter() {
-                    add_map.insert(k.clone(), v.clone());
-                }
-                let mut set_map = std::collections::BTreeMap::new();
-                for (k, v) in set.iter() {
-                    set_map.insert(k.clone(), v.clone());
-                }
                 response_headers = Some(HeaderMutation {
-                    add: add_map,
-                    set: set_map,
+                    add: add.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    set: set.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     remove: remove.clone(),
                 });
             }
