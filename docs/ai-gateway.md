@@ -211,8 +211,7 @@ route; the oldest wins a conflict).
 | `budget.calls` | integer ≥ 1 | JSON-RPC requests that reached the server per window (MCP routes) |
 | `budget.window` | `Hourly`, `Daily`, `Monthly` | Fixed windows in UTC |
 | `budget.per` | `Key` (default), `Subject`, `Tenant`, `Route` | Whose counter the request spends from. `Subject`: the user behind the call, the `auth.onBehalfOf` name under its key, else the key or OAuth subject itself |
-
-| `onLedgerUnavailable` | `Closed` (default), `Open` | Before the first sync of a window with the ledger unreachable |
+| `onLedgerUnavailable` | `Closed` (default), `Open` | What a data plane does while the ledger cannot answer: see [When the ledger is unreachable](#when-the-ledger-is-unreachable) |
 | `onExhausted.fallbackModel` | model name | Token budgets only: a spent budget sends the request to this model (same provider) instead of a 429 |
 | `onExhausted.overflowTokens` | integer ≥ 1, default a tenth of `budget.tokens` | What the fallback may spend per subject and window; when it is spent too, requests are refused |
 
@@ -246,8 +245,30 @@ to the same row, so the overrun bound is the one above whichever replica a data 
 reaches; a threshold event fires once per subject and window across replicas. Every
 replica re-reads the key snapshot's version from the database each second, so a key
 issued or revoked on one replica reaches data planes connected to another within about
-two seconds. See [The ledger's data](deployment.md#the-ledgers-data) for Postgres, backup
-and retention.
+two seconds, and within about 13 s when that replica has lost Postgres (it ends its key
+streams and the data planes move). See [The ledger's data](deployment.md#the-ledgers-data)
+for Postgres, backup, restore and retention.
+
+### When the ledger is unreachable
+
+A data plane decides budgets from its own counters and syncs them with the ledger each
+second; `onLedgerUnavailable` says what it does when it cannot.
+
+- **`Closed` (default).** A subject the pod holds no figure for in this window is refused
+  (429, `Retry-After: 1`) until the ledger answers. A subject it has a figure for is still
+  decided locally for 5 s after the ledger last answered, which covers losing a ledger
+  replica and reconnecting to another, so a failover refuses nobody; after that it is
+  refused until a sync succeeds. An outage lets through at most about five seconds of each
+  pod's spend.
+- **`Open`.** Requests are served on the pod's own counters for as long as the ledger is
+  away, and the spend is synced when it answers again. The budget can run over by what
+  every pod served in the meantime.
+
+Spend is never counted twice. Each sync carries an id that the ledger applies once, and a
+sync whose answer was lost (a timeout, a replica that went away mid-call) is resent
+unchanged, so the ledger takes it once whether or not the first try landed. Usage
+batches work the same way. A ledger call gives up after 2 s and the ledger waits at most
+1 s for a Postgres connection, so a call the data plane abandoned does not commit later.
 
 ## Keys
 
