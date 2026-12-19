@@ -8488,7 +8488,8 @@ mod tests {
         type Step = Box<dyn Fn(&ConfigStore)>;
         type Reconcile = Box<dyn Fn(&ConfigStore) -> Vec<Condition>>;
         // (case, store before reconcile, reconcile, store after reconcile, credentials compiled, condition reported)
-        let cases: Vec<(&str, Step, Reconcile, Step, usize, (&str, &str, &str))> = vec![
+        type Case = (&'static str, Step, Reconcile, Step, usize, (&'static str, &'static str, &'static str));
+        let cases: Vec<Case> = vec![
             ("basic: Secret missing", Box::new(|_| {}), Box::new(basic(None)), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "InvalidSecret")),
             ("basic: Secret created after the policy", Box::new(|_| {}), Box::new(basic(None)), Box::new(move |s| secret(s, "default")), 1, ("ResolvedRefs", "False", "InvalidSecret")),
             ("basic: no ReferenceGrant", Box::new(move |s| secret(s, "vault")), Box::new(basic(Some("vault"))), Box::new(|_| {}), 0, ("ResolvedRefs", "False", "RefNotPermitted")),
