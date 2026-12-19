@@ -247,8 +247,9 @@ pub trait Store: Send + Sync {
 /// One replica's store: a SQLite file.
 pub struct Sqlite {
     /// rusqlite blocks, so every statement runs on tokio's blocking pool,
-    /// never on an async worker thread.
-    db: Arc<Mutex<Connection>>,
+    /// never on an async worker thread. The lock is async and taken before a
+    /// blocking thread is, so a backlog waits as futures, holding no thread.
+    db: Arc<tokio::sync::Mutex<Connection>>,
     refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -320,15 +321,12 @@ impl Sqlite {
              CREATE INDEX IF NOT EXISTS session_clients_expires ON session_clients (expires);",
         )
         .map_err(e)?;
-        Ok(Self { db: Arc::new(Mutex::new(db)), refreshing: Mutex::new(HashMap::new()) })
+        Ok(Self { db: Arc::new(tokio::sync::Mutex::new(db)), refreshing: Mutex::new(HashMap::new()) })
     }
 
     async fn with<T: Send + 'static>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> R<T> {
-        let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || {
-            let db = db.lock().map_err(|_| e("poisoned"))?;
-            f(&db).map_err(e)
-        })
+        let db = Arc::clone(&self.db).lock_owned().await;
+        tokio::task::spawn_blocking(move || f(&db).map_err(e))
         .await
         .map_err(|err| e(format!("statement task failed: {err}")))?
     }
@@ -910,7 +908,7 @@ mod tests {
         let db = Arc::clone(&s.db);
         let (held_tx, held) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _busy = db.lock().unwrap();
+            let _busy = db.blocking_lock();
             held_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(500));
         });
@@ -926,10 +924,43 @@ mod tests {
         holder.join().unwrap();
     }
 
+    /// Statements queued behind a busy database wait in async, so the
+    /// blocking pool stays free for everything else.
+    #[test]
+    fn a_backlog_on_the_database_does_not_occupy_the_blocking_pool() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let s = Arc::new(Sqlite::memory().unwrap());
+            let slow = tokio::spawn({
+                let s = Arc::clone(&s);
+                async move {
+                    s.with(|_| {
+                        std::thread::sleep(Duration::from_millis(500));
+                        Ok(())
+                    })
+                    .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let backlog: Vec<_> = (0..8).map(|_| tokio::spawn({
+                let s = Arc::clone(&s);
+                async move { s.ping().await }
+            })).collect();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let started = std::time::Instant::now();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(started.elapsed() < Duration::from_millis(250), "other blocking work waited {:?}", started.elapsed());
+            slow.await.unwrap().unwrap();
+            for ping in backlog {
+                ping.await.unwrap().unwrap();
+            }
+        });
+    }
+
     #[test]
     fn sqlite_purge_and_family_revocation_use_indexes() {
         let s = Sqlite::memory().unwrap();
-        let db = s.db.lock().unwrap();
+        let db = s.db.try_lock().unwrap();
         for sql in SQLITE_PURGE.iter().chain([&SQLITE_REVOKE_FAMILY_GRANTS]) {
             let explain = format!("EXPLAIN QUERY PLAN {}", sql.replace("?1", "0").replace("?2", "0"));
             let plan: Vec<String> = db.prepare(&explain).unwrap().query_map([], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
