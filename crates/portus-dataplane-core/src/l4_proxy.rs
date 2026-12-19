@@ -567,7 +567,8 @@ pub struct Handoffs {
 
 /// Shutdown of the listener manager, driven by the network stack: stop
 /// accepting on every listener port (late clients are refused), then let the
-/// L4 sessions in flight (TCP, TLS passthrough and terminate, UDP) finish.
+/// TCP sessions in flight (TCPRoute, TLS passthrough and terminate) finish;
+/// UDP ports close when it stops accepting.
 #[derive(Clone)]
 pub struct L4Drain {
     stop: Arc<tokio::sync::watch::Sender<bool>>,
@@ -846,7 +847,6 @@ pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: 
                                 port,
                                 l4_config.clone(),
                                 lbs.clone(),
-                                drain.clone(),
                             )),
                         );
                     }
@@ -909,9 +909,10 @@ pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: 
             () = drain.stopped() => {
                 // Dropping each accept loop closes its listening socket, so
                 // late clients are refused rather than accepted and reset.
-                // UDP loops drain themselves. Returning would drop this
-                // runtime and every session on it, so wait for them.
-                for (_, h) in bound.drain() {
+                // UDP has no end of session to wait for: its ports close now.
+                // Returning would drop this runtime and every TCP session on
+                // it, so wait for those.
+                for (_, h) in bound.drain().chain(bound_udp.drain()) {
                     h.abort();
                 }
                 drop(handoffs);
@@ -1581,6 +1582,51 @@ mod tests {
             .await
             .expect("the listener manager returns once its last session ends")
             .expect("no panic");
+    }
+
+    #[tokio::test]
+    async fn on_stop_udp_ports_close_at_once_and_do_not_hold_the_drain() {
+        let backend = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((n, peer)) = backend.recv_from(&mut buf).await {
+                let _ = backend.send_to(&buf[..n], peer).await;
+            }
+        });
+        let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        let mut cfg = L4Config::default();
+        cfg.udp_proxy.insert(port, tcp_target(&[("dns", 53, 1)]));
+        let mut lbs = HashMap::new();
+        lbs.insert((Arc::from("dns"), 53), Arc::new(crate::pool::Pool::new([backend_addr], None)));
+        let (http, _http_rx) = tokio::sync::mpsc::channel(1);
+        let (https, _https_rx) = tokio::sync::mpsc::channel(1);
+        let drain = L4Drain::default();
+        let manager = tokio::spawn(run_l4_proxy(
+            Arc::new(ArcSwap::from_pointee(cfg)),
+            Arc::new(ArcSwap::from_pointee(lbs)),
+            Handoffs { http, https },
+            drain.clone(),
+        ));
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 64];
+        let mut answered = false;
+        for _ in 0..200 {
+            client.send_to(b"ping", ("127.0.0.1", port)).await.unwrap();
+            if let Ok(Ok((n, _))) = tokio::time::timeout(std::time::Duration::from_millis(10), client.recv_from(&mut buf)).await {
+                answered = &buf[..n] == b"ping";
+                break;
+            }
+        }
+        assert!(answered, "a UDP session is open before the stop");
+
+        drain.stop_accepting();
+        tokio::time::timeout(std::time::Duration::from_millis(500), manager)
+            .await
+            .expect("an open UDP session does not hold the drain")
+            .expect("no panic");
+        std::net::UdpSocket::bind(("0.0.0.0", port)).expect("the UDP port is closed");
     }
 
     fn tcp_target(backends: &[(&str, u16, u32)]) -> Arc<L4RouteTarget> {

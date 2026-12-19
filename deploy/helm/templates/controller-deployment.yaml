@@ -58,6 +58,11 @@ spec:
               value: {{ .Values.dataplane.image.pullPolicy | quote }}
             - name: PORTUS_DATAPLANE_REPLICAS
               value: {{ .Values.dataplane.replicasPerGateway | default 2 | quote }}
+            {{- if not (regexMatch "^[0-9]+$" (toString .Values.dataplane.drainDelaySeconds)) }}
+            {{- fail (printf "dataplane.drainDelaySeconds must be a whole number of seconds, got %v" .Values.dataplane.drainDelaySeconds) }}
+            {{- end }}
+            - name: PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS
+              value: {{ .Values.dataplane.drainDelaySeconds | toString | quote }}
             - name: PORTUS_DATAPLANE_SERVICE_TYPE
               value: {{ .Values.dataplane.service.type | default "LoadBalancer" | quote }}
             {{- if .Values.dataplane.service.annotations }}

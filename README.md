@@ -373,7 +373,7 @@ balancing passively (a connect failure or five consecutive 5xx) and readmitted a
 back-off. Route matching follows Gateway API precedence: exact paths before prefix paths, longest
 prefix first, header, method and query matches as tiebreakers. Config updates swap atomically via
 `ArcSwap`. On SIGTERM a pod reports not ready, keeps accepting for 5 s while the Service drops it,
-then closes its listeners and lets requests and L4 sessions in flight finish before it exits.
+then closes its listeners and lets requests and TCP connections in flight finish before it exits.
 
 The **ledger** (opt-in with the AI gateway) issues keys, keeps budgets as a shared counter the data
 planes sync every second, stores usage in SQLite and fetches OAuth issuers' JWKS. It pushes

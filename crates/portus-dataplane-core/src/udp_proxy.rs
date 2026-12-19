@@ -20,7 +20,7 @@ use hashbrown::HashMap;
 use log::{debug, info, warn};
 use tokio::net::UdpSocket;
 
-use crate::l4_proxy::{resolve_backend, L4ConfigSlot, L4Drain, L4RouteTarget};
+use crate::l4_proxy::{resolve_backend, L4ConfigSlot, L4RouteTarget};
 use crate::router::ServiceLbMap;
 
 /// Default idle timeout for a UDP session. Far shorter than the TCP default:
@@ -98,10 +98,6 @@ impl Sessions {
 
     pub fn len(&self) -> usize {
         self.table.len()
-    }
-
-    pub fn contains(&self, peer: &SocketAddr) -> bool {
-        self.table.contains_key(peer)
     }
 
     fn now_ms(&self) -> u64 {
@@ -238,41 +234,20 @@ pub async fn udp_listener_loop(
     port: u16,
     l4_config: L4ConfigSlot,
     lbs: ServiceLbMap,
-    drain: L4Drain,
 ) {
     let mut sessions = Sessions::new(udp_idle_timeout(), MAX_UDP_SESSIONS);
     let mut buf = vec![0u8; DATAGRAM_MAX];
     let mut reap = tokio::time::interval(REAP_INTERVAL);
-    // Held from the drain's start while sessions remain: they keep
-    // forwarding, new clients get none, and the port closes when the last
-    // session goes idle (or the process reaches its drain limit).
-    let mut draining = None;
     loop {
         tokio::select! {
-            () = drain.stopped(), if draining.is_none() => {
-                if sessions.is_empty() {
-                    info!("UDP proxy: port {port} closed for shutdown");
-                    return;
-                }
-                info!("UDP proxy: port {port}: draining {} sessions", sessions.len());
-                draining = Some(drain.session());
-            }
             _ = reap.tick() => {
                 let reaped = sessions.reap();
                 if reaped > 0 {
                     debug!("UDP proxy: port {port}: reaped {reaped} idle sessions, {} live", sessions.len());
                 }
-                if draining.is_some() && sessions.is_empty() {
-                    info!("UDP proxy: port {port} drained");
-                    return;
-                }
             }
             received = socket.recv_from(&mut buf) => match received {
                 Ok((n, peer)) => {
-                    if draining.is_some() && !sessions.contains(&peer) {
-                        debug!("UDP proxy: port {port} is draining; dropping datagram from new client {peer}");
-                        continue;
-                    }
                     let target = l4_config.load().udp_proxy.get(&port).cloned();
                     let Some(target) = target else {
                         debug!("UDP proxy: UDP listener on port {port} has no UDPRoute yet; dropping datagram from {peer}");
@@ -355,59 +330,12 @@ mod tests {
 
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let listener = socket.local_addr().unwrap();
-        let loop_task = tokio::spawn(udp_listener_loop(socket, 5300, slot, lbs, L4Drain::default()));
+        let loop_task = tokio::spawn(udp_listener_loop(socket, 5300, slot, lbs));
 
         assert_eq!(ask(listener, b"foo.bar.com").await, b"dns:foo.bar.com");
         // A second datagram from a new client works too (new session).
         assert_eq!(ask(listener, b"again").await, b"dns:again");
         loop_task.abort();
-    }
-
-    #[tokio::test]
-    async fn on_stop_open_sessions_keep_forwarding_and_new_clients_are_dropped() {
-        let backend = echo_backend("dns").await;
-        let lbs = lbs_for(&[("coredns", 53, backend)]);
-        let mut cfg = L4Config::default();
-        cfg.udp_proxy.insert(5300, target(&[("coredns", 53, 1)]));
-        let slot: L4ConfigSlot = Arc::new(ArcSwap::from_pointee(cfg));
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let listener = socket.local_addr().unwrap();
-        let drain = L4Drain::default();
-        let loop_task = tokio::spawn(udp_listener_loop(socket, 5300, slot, lbs, drain.clone()));
-
-        let open = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut buf = [0u8; 64];
-        open.send_to(b"one", listener).await.unwrap();
-        let (n, _) = tokio::time::timeout(Duration::from_secs(2), open.recv_from(&mut buf)).await.expect("reply").unwrap();
-        assert_eq!(&buf[..n], b"dns:one");
-
-        drain.stop_accepting();
-        open.send_to(b"two", listener).await.unwrap();
-        let (n, _) = tokio::time::timeout(Duration::from_secs(2), open.recv_from(&mut buf)).await.expect("reply during the drain").unwrap();
-        assert_eq!(&buf[..n], b"dns:two");
-
-        let late = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        late.send_to(b"late", listener).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), late.recv_from(&mut buf)).await.is_err(),
-            "a client with no session gets none once draining"
-        );
-        assert!(tokio::time::timeout(Duration::from_millis(10), drain.idle()).await.is_err(), "the open session holds the drain");
-        assert!(!loop_task.is_finished());
-        loop_task.abort();
-    }
-
-    #[tokio::test]
-    async fn on_stop_a_udp_port_without_sessions_closes_at_once() {
-        let slot: L4ConfigSlot = Arc::new(ArcSwap::from_pointee(L4Config::default()));
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let drain = L4Drain::default();
-        let loop_task = tokio::spawn(udp_listener_loop(socket, 5300, slot, lbs_for(&[]), drain.clone()));
-        // Past the reap interval's immediate first tick.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        drain.stop_accepting();
-        // Not on the next 1 s reap tick: at once.
-        tokio::time::timeout(Duration::from_millis(50), loop_task).await.expect("closes at once").expect("no panic");
     }
 
     #[tokio::test]

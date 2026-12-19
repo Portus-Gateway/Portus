@@ -83,6 +83,23 @@ pub struct DataplaneTemplate {
     pub cpu_request: String,
     pub memory_request: String,
     pub memory_limit: String,
+    /// Seconds a pod keeps accepting after SIGTERM while unready, so load
+    /// balancers stop sending first (`PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS`).
+    pub drain_delay_seconds: u64,
+}
+
+/// `PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS`, or the default when it is unset or
+/// not a whole number of seconds (the chart refuses such a value first).
+fn drain_delay_from(raw: Option<&str>) -> u64 {
+    let default = portus_types::drain::DELAY_SECONDS;
+    match raw.map(|v| v.trim().parse::<u64>()) {
+        None => default,
+        Some(Ok(secs)) => secs,
+        Some(Err(e)) => {
+            log::error!("PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS={raw:?} is not a whole number of seconds ({e}); using {default}");
+            default
+        }
+    }
 }
 
 /// Where the dataplane pods export spans and how they sample, passed to them
@@ -139,6 +156,7 @@ impl DataplaneTemplate {
             cpu_request: var("PORTUS_DATAPLANE_CPU_REQUEST").unwrap_or_else(|| "250m".into()),
             memory_request: var("PORTUS_DATAPLANE_MEMORY_REQUEST").unwrap_or_else(|| "256Mi".into()),
             memory_limit: var("PORTUS_DATAPLANE_MEMORY_LIMIT").unwrap_or_else(|| "512Mi".into()),
+            drain_delay_seconds: drain_delay_from(var("PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS").as_deref()),
         }
     }
 
@@ -413,12 +431,17 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     let mut pod_labels = common_labels(gw);
     pod_labels.extend(selector.clone());
 
+    // The dataplane refuses to start with a drain that does not fit the
+    // grace period it is told, which is the pod's own.
+    let grace = portus_types::drain::termination_grace_seconds(tpl.drain_delay_seconds);
     let mut envs = vec![
         env("RUST_LOG", &tpl.log_level),
         env("PORTUS_ACCESS_LOG", if tpl.access_log { "true" } else { "false" }),
         env("CONTROLLER_ADDR", &tpl.controller_addr),
         env("GATEWAY_NAMESPACE", &gw.namespace),
         env("GATEWAY_NAME", &gw.name),
+        env("PORTUS_DRAIN_DELAY_SECONDS", &tpl.drain_delay_seconds.to_string()),
+        env("PORTUS_TERMINATION_GRACE_SECONDS", &grace.to_string()),
     ];
     if let Some(threads) = tpl.threads {
         envs.push(env("DATAPLANE_THREADS", &threads.to_string()));
@@ -472,7 +495,8 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         name: "config-cache".into(),
         empty_dir: Some(EmptyDirVolumeSource {
             medium: Some("Memory".into()),
-            size_limit: Some(Quantity("130Mi".into())),
+            // The file and its replacement while one is renamed over the other.
+            size_limit: Some(Quantity(format!("{}Mi", 2 * portus_types::CONFIG_CACHE_MAX_BYTES / (1 << 20) + 4))),
             ..Default::default()
         }),
         ..Default::default()
@@ -597,9 +621,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
-                    // The dataplane refuses to start with a drain that does
-                    // not fit this, and uses the same defaults.
-                    termination_grace_period_seconds: Some(portus_types::drain::TERMINATION_GRACE_SECONDS as i64),
+                    termination_grace_period_seconds: Some(i64::try_from(grace).unwrap_or(i64::MAX)),
                     affinity,
                     topology_spread_constraints,
                     service_account_name: tpl.service_account.clone(),
@@ -820,6 +842,7 @@ mod tests {
             cpu_request: "250m".into(),
             memory_request: "256Mi".into(),
             memory_limit: "512Mi".into(),
+            drain_delay_seconds: 5,
         }
     }
 
@@ -928,6 +951,28 @@ mod tests {
     }
 
     #[test]
+    fn the_drain_delay_is_set_on_the_pods_and_the_grace_period_follows_it() {
+        // (chart delay, PORTUS_DRAIN_DELAY_SECONDS, PORTUS_TERMINATION_GRACE_SECONDS and the pod's grace)
+        for (delay, want_delay, want_grace) in [(5, "5", 35), (0, "0", 30), (12, "12", 42)] {
+            let dep = desired_deployment(&gw(), &DataplaneTemplate { drain_delay_seconds: delay, ..tpl() });
+            let pod = dep.spec.template.spec.unwrap();
+            let envs: BTreeMap<String, String> =
+                pod.containers[0].env.clone().unwrap().into_iter().map(|e| (e.name, e.value.unwrap_or_default())).collect();
+            assert_eq!(envs["PORTUS_DRAIN_DELAY_SECONDS"], want_delay, "delay {delay}");
+            assert_eq!(envs["PORTUS_TERMINATION_GRACE_SECONDS"], want_grace.to_string(), "delay {delay}: the dataplane checks its drain against this");
+            assert_eq!(pod.termination_grace_period_seconds, Some(want_grace), "delay {delay}");
+            assert!(!envs.contains_key("PORTUS_DRAIN_SECONDS"), "the drain limit stays the default");
+        }
+    }
+
+    #[test]
+    fn a_malformed_drain_delay_falls_back_to_the_default() {
+        for (raw, want) in [(None, 5), (Some("12"), 12), (Some(" 7 "), 7), (Some("5s"), 5), (Some("-1"), 5)] {
+            assert_eq!(drain_delay_from(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn deployment_pins_the_gateway_and_talks_tls_to_the_controller() {
         let dep = desired_deployment(&gw(), &tpl());
         let spec = dep.spec;
@@ -936,11 +981,6 @@ mod tests {
         assert_eq!(ru.max_unavailable, Some(IntOrString::Int(0)));
         let pod = spec.template.spec.unwrap();
         assert_eq!(pod.automount_service_account_token, Some(false));
-        assert_eq!(
-            pod.termination_grace_period_seconds,
-            Some(portus_types::drain::TERMINATION_GRACE_SECONDS as i64),
-            "the dataplane's drain defaults fit the grace period it checks at startup"
-        );
         assert_eq!(pod.service_account_name.as_deref(), Some("portus-dataplane"));
         let c = &pod.containers[0];
         let readiness = c.readiness_probe.as_ref().unwrap();
@@ -961,7 +1001,6 @@ mod tests {
         assert_eq!(envs["PORTUS_ACCESS_LOG"], "false", "access log off by default");
         assert_eq!(envs["GRPC_TLS_CA"], "/etc/grpc-tls/ca.crt");
         assert!(!envs.contains_key("GRPC_TLS_INSECURE"));
-        assert!(!envs.contains_key("PORTUS_DRAIN_SECONDS") && !envs.contains_key("PORTUS_DRAIN_DELAY_SECONDS"), "drain knobs are standalone only");
         let volumes = pod.volumes.clone().unwrap();
         assert_eq!(
             volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
@@ -973,7 +1012,7 @@ mod tests {
         let cache = volumes.iter().find(|v| v.name == "config-cache").expect("config cache volume");
         let empty_dir = cache.empty_dir.as_ref().expect("emptyDir");
         assert_eq!(empty_dir.medium.as_deref(), Some("Memory"));
-        assert_eq!(empty_dir.size_limit, Some(Quantity("130Mi".into())), "two copies at the 64 MiB config limit while one replaces the other");
+        assert_eq!(empty_dir.size_limit, Some(Quantity("20Mi".into())), "two copies at the 8 MiB cache cap while one replaces the other");
         let mount = c.volume_mounts.as_ref().unwrap().iter().find(|m| m.name == "config-cache").expect("mounted");
         assert_eq!(envs["PORTUS_CONFIG_CACHE"], format!("{}/config.pb", mount.mount_path));
         assert_ne!(mount.read_only, Some(true));

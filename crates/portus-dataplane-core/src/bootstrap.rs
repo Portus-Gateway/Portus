@@ -109,11 +109,13 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
             let metrics = metrics.clone();
             let addr = controller_addr.clone();
             std::thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
+                let refused = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("config receiver runtime")
-                    .block_on(config_stream_loop(addr, state, readiness, metrics, crate::config_cache::path_from_env()));
+                    .block_on(config_stream_loop(addr, state, readiness.clone(), metrics, crate::config_cache::path_from_env()));
+                readiness.start_draining();
+                fatal(&refused);
             })
         };
 
