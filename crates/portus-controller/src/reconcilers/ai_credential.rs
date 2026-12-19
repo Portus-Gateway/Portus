@@ -894,7 +894,7 @@ mod tests {
         let provider = AIProviderState {
             namespace: "apps".into(),
             name: "tools-prod".into(),
-            kind: "mcp".into(),
+            r#type: "mcp".into(),
             tls: true,
             host: "tools.example.com".into(),
             port: 443,

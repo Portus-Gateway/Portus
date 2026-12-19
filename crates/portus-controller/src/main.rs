@@ -658,7 +658,6 @@ struct PruneReaders {
     endpoint_slices: kube::runtime::reflector::Store<EndpointSlice>,
 }
 
-/// Live (namespace, name) pairs from a reflector store.
 /// The config stream's listen address: `[::]:<PORTUS_GRPC_PORT>`, default 50051.
 fn grpc_listen_addr(port: Option<&str>) -> Result<std::net::SocketAddr, String> {
     let port = match port {
@@ -668,6 +667,7 @@ fn grpc_listen_addr(port: Option<&str>) -> Result<std::net::SocketAddr, String> 
     Ok(std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)))
 }
 
+/// Live (namespace, name) pairs from a reflector store.
 fn live_names<K>(reader: &kube::runtime::reflector::Store<K>) -> std::collections::HashSet<(String, String)>
 where
     K: kube::Resource<DynamicType = ()> + Clone + 'static,

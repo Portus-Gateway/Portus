@@ -367,7 +367,7 @@ kubectl logs -n portus -l app.kubernetes.io/component=dataplane --tail=50 | grep
 kubectl get pods -n portus -l app.kubernetes.io/component=controller
 ```
 
-The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adaptive flow control. If you're seeing disconnects across a service mesh or network policy boundary, make sure port 50051 TCP is allowed between dataplane and controller pods.
+The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adaptive flow control. If you're seeing disconnects across a service mesh or network policy boundary, make sure the controller's gRPC port (`controller.grpcPort`, default 50051) is allowed over TCP between dataplane and controller pods.
 
 ### TLS Certificate Not Loading
 
@@ -415,8 +415,8 @@ kubectl get gateways -A
 
 **What to check**:
 - Is the controller pod running? `kubectl get pods -n portus`
-- Can the dataplane resolve the controller Service? The default address is `<release>-controller:50051`.
-- Is there a NetworkPolicy blocking port 50051 between the components?
+- Can the dataplane resolve the controller Service? The default address is `<release>-portus-gateway-controller.<namespace>:<controller.grpcPort>` (port 50051 unless set).
+- Is there a NetworkPolicy blocking the controller's gRPC port (`controller.grpcPort`, default 50051) between the components?
 
 ## Running Conformance Tests
 

@@ -214,8 +214,8 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | Connection pooling (upstream keepalive) | Supported | 1024-connection upstream pool. |
 | Load balancing (round-robin) | Supported | Default. |
 | Load balancing (keyed / consistent) | Supported for MCP | Rendezvous hashing on `Mcp-Session-Id` for `AIProvider type: mcp`; a general LoadBalancerPolicy is planned. |
-| Prometheus metrics | Supported | Exposed on configurable metrics port (default 9090). |
-| Health/readiness probes | Supported | Dedicated health port (default 8081). |
+| Prometheus metrics | Supported | Exposed on port 9090, reserved on every dataplane (a listener on it is `PortUnavailable`). |
+| Health/readiness probes | Supported | Dedicated health port 8081, reserved on every dataplane (a listener on it is `PortUnavailable`). |
 | PodDisruptionBudget | Supported | Helm chart creates PDB with configurable minAvailable. |
 
 ---

@@ -45,8 +45,8 @@ fn federation_members(spec: &AIProviderSpec, namespace: &str, store: &ConfigStor
         }
         let provider = m.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(name).to_string();
         match store.ai_providers.get(&NamespacedName { namespace: namespace.to_string(), name: provider.clone() }) {
-            Some(p) if p.kind == "mcp" => {}
-            Some(p) => return Err(format!("member {name}: AIProvider {provider} is type {}, not mcp", p.kind)),
+            Some(p) if p.r#type == "mcp" => {}
+            Some(p) => return Err(format!("member {name}: AIProvider {provider} is type {}, not mcp", p.r#type)),
             None => return Err(format!("member {name}: AIProvider {namespace}/{provider} not found or not accepted")),
         }
         let path = m.path.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or("/mcp");
@@ -235,8 +235,10 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
 
     let spec = &provider.spec;
     let mut problems = Vec::new();
-    if !TYPES.contains(&spec.r#type.as_str()) {
-        problems.push(format!("type must be one of {}", TYPES.join(", ")));
+    if spec.r#type.is_empty() {
+        problems.push(format!("spec.type is not set: set it to one of {} (spec.kind was renamed spec.type in 0.10.0)", TYPES.join(", ")));
+    } else if !TYPES.contains(&spec.r#type.as_str()) {
+        problems.push(format!("spec.type must be one of {}, not {:?}", TYPES.join(", "), spec.r#type));
     }
     if let Some(a) = spec.session_affinity.as_deref()
         && !matches!(a, "header" | "none")
@@ -276,7 +278,7 @@ pub fn reconcile_inner(provider: &AIProvider, store: &ConfigStore) -> Result<Vec
         let state = AIProviderState {
             namespace: namespace.to_string(),
             name: name.to_string(),
-            kind: spec.r#type.clone(),
+            r#type: spec.r#type.clone(),
             tls,
             host,
             port,
@@ -440,7 +442,7 @@ pub async fn resolve_all(store: &ConfigStore) {
     let providers: Vec<AIProviderState> = store.ai_providers.iter().map(|e| e.value().clone()).collect();
     for provider in providers {
         // A federation has no address; its members resolve on their own.
-        if provider.kind == FEDERATION || sync_cluster_local(store, &provider) {
+        if provider.r#type == FEDERATION || sync_cluster_local(store, &provider) {
             continue;
         }
         let key = provider.service_key();
@@ -522,10 +524,12 @@ mod tests {
             "apiVersion: portus-gateway.dev/v1beta1\nkind: AIProvider\nmetadata: {name: tools, namespace: llm}\nspec: {kind: mcp, url: 'http://tools.llm:8080'}\n",
         )
         .unwrap();
-        for p in [old, provider("grpc", "http://x:1", None)] {
+        for (p, want) in [
+            (old, "spec.type is not set: set it to one of anthropic, openai, openai-compatible, mcp, mcp-federation (spec.kind was renamed spec.type in 0.10.0)"),
+            (provider("grpc", "http://x:1", None), "spec.type must be one of anthropic, openai, openai-compatible, mcp, mcp-federation, not \"grpc\""),
+        ] {
             let c = reconcile_inner(&p, &store).unwrap();
-            assert_eq!(c[0].status, "False");
-            assert!(c[0].message.contains("type must be one of"), "{}", c[0].message);
+            assert_eq!((c[0].status.as_str(), c[0].message.as_str()), ("False", want));
         }
         assert!(store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).is_none(), "spec.kind has no alias");
     }
@@ -579,7 +583,7 @@ mod tests {
         let conditions = reconcile_inner(&mcp, &store).unwrap();
         assert_eq!(conditions[0].status, "True", "{}", conditions[0].message);
         let state = store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() }).unwrap().clone();
-        assert_eq!((state.kind.as_str(), state.tls, state.host.as_str(), state.port), ("mcp", false, "github-mcp.tools", 8080));
+        assert_eq!((state.r#type.as_str(), state.tls, state.host.as_str(), state.port), ("mcp", false, "github-mcp.tools", 8080));
         assert_eq!(state.credential.unwrap().header, "authorization");
         assert!(state.session_affinity, "MCP providers pin sessions by default");
         let llm = store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "anthropic".into() });
@@ -612,7 +616,7 @@ mod tests {
         let ok = reconcile_inner(&fed(vec![m("gh", Some("anthropic"), None), m("wiki", Some("anthropic"), Some("/"))]), &store).unwrap();
         assert_eq!(ok[0].status, "True", "{}", ok[0].message);
         let state = store.ai_providers.get(&key).unwrap().clone();
-        assert_eq!((state.kind.as_str(), state.host.as_str(), state.port), ("mcp-federation", "", 0));
+        assert_eq!((state.r#type.as_str(), state.host.as_str(), state.port), ("mcp-federation", "", 0));
         assert_eq!(state.members, vec![AIFederationMember { name: "gh".into(), provider: "anthropic".into(), path: "/mcp".into() }, AIFederationMember { name: "wiki".into(), provider: "anthropic".into(), path: "/".into() }]);
 
         for (members, expect) in [

@@ -318,7 +318,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         if resolved { "All providers resolved" } else { &problem_text },
         generation,
     ));
-    let mcp = state.rules.iter().any(|r| store.ai_providers.get(&r.provider).is_some_and(|p| p.kind.starts_with("mcp")));
+    let mcp = state.rules.iter().any(|r| store.ai_providers.get(&r.provider).is_some_and(|p| p.r#type.starts_with("mcp")));
     if let Some(j) = state.jwt.as_ref().filter(|_| mcp && !jwt_invalid) {
         let by_group = route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()).and_then(|s| s.tools_by_group.as_ref());
         let (named, reason, message) = if j.tools_any || j.tools_claim.is_some() || by_group.is_some_and(|m| !m.is_empty()) {
@@ -436,7 +436,7 @@ mod tests {
             AIProviderState {
                 namespace: "llm".into(),
                 name: name.into(),
-                kind: "anthropic".into(),
+                r#type: "anthropic".into(),
                 tls: true,
                 host: "api.anthropic.com".into(),
                 port: 443,
@@ -505,7 +505,7 @@ mod tests {
         provider(&store, "anthropic");
         provider(&store, "tools");
         store.ai_providers.alter(&NamespacedName { namespace: "llm".into(), name: "tools".into() }, |_, mut p| {
-            p.kind = "mcp".into();
+            p.r#type = "mcp".into();
             p
         });
         let jwt = |f: &dyn Fn(&mut AIJwtSpec)| {

@@ -603,8 +603,8 @@ impl RouteState for AIRouteState {
 pub struct AIProviderState {
     pub namespace: String,
     pub name: String,
-    /// `anthropic`, `openai` or `openai-compatible`.
-    pub kind: String,
+    /// `spec.type`: `anthropic`, `openai`, `openai-compatible`, `mcp` or `mcp-federation`.
+    pub r#type: String,
     pub tls: bool,
     pub host: String,
     pub port: u16,

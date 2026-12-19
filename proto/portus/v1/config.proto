@@ -303,7 +303,7 @@ message BackendEndpoint {
 // by that prefix and carries every member's session inside the client's
 // Mcp-Session-Id, so no gateway pod holds state.
 message McpFederation {
-  string name = 1;                // namespace/name of the AIProvider (kind mcp-federation)
+  string name = 1;                // namespace/name of the AIProvider (type mcp-federation)
   repeated McpMember members = 2;
 }
 message McpMember {
