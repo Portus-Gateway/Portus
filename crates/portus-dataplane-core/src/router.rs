@@ -373,8 +373,8 @@ pub struct HostRoutes {
 }
 
 /// A host's prefix and regex rules are indexed once it has this many of
-/// them, or `INDEX_MIN_REGEXES` regexes the index can key; below both a scan
-/// is cheaper. Measured crossover (`benches/route_match.rs`, matching rule
+/// them, or `INDEX_MIN_REGEXES` regexes the index can key, and at least one
+/// rule the index can key; otherwise a scan is cheaper. Measured crossover (`benches/route_match.rs`, matching rule
 /// last, 2026-12-19): prefix rules index 13.1 ns at any count, scan 9.8 ns
 /// at 8 and 14.7-16.4 ns at 16; regexes index 40.3 ns, scan 41.2 ns at 4
 /// and 51-57 ns at 8.
@@ -594,7 +594,10 @@ impl HostRoutes {
             .iter()
             .filter(|r| matches!(&r.match_type, PathMatchType::RegularExpression(re) if regex_literal_prefix(re.as_str()).is_some()))
             .count();
-        let index = (rules.len() >= INDEX_MIN_RULES || keyed_regexes >= INDEX_MIN_REGEXES).then(|| RuleIndex::new(&rules));
+        let prefixes = rules.iter().filter(|r| r.match_type == PathMatchType::Prefix).count();
+        // A host with no rule to key would only pay the index's lookups on top of the scan.
+        let worth_it = prefixes + keyed_regexes > 0 && (rules.len() >= INDEX_MIN_RULES || keyed_regexes >= INDEX_MIN_REGEXES);
+        let index = worth_it.then(|| RuleIndex::new(&rules));
         Self { exact_map, rules, catch_all, needs_body, oauth, index }
     }
 
@@ -1672,17 +1675,29 @@ mod tests {
     fn an_indexed_host_matches_exactly_as_a_scan_does() {
         let prefixes = ["", "/", "/a", "/a/", "/a/b", "/a/b/", "/ab", "/a/bc", "/x/y/z", "/v1", "/v1/messages", "/v1/messages/", "/caf\u{e9}", "/caf\u{e9}/menu"];
         let regexes = ["^/a/[0-9]+$", "^/v1/.*", "/b", "^/caf.*", "^/xb?c", "^/(v1|v2)/x", "^/v1\\.0/.*", "^/a|^/zz"];
+        let unanchored: Vec<String> = (0..16).map(|i| format!("/v{i}/.*")).collect();
+        let unanchored: Vec<&str> = unanchored.iter().map(String::as_str).collect();
+        // (prefixes, regexes, with the header, method and exact rules, indexed)
+        let hosts: [(&[&str], &[&str], bool, bool); 3] = [
+            (&prefixes, &regexes, true, true),
+            // 4 to 15 rules: indexed for its four keyed regexes.
+            (&["/a", "/a/b", "/v1"], &["^/a/[0-9]+$", "^/v1/.*", "^/xb?c", "^/caf.*", "/b"], true, true),
+            // Nothing to key: scanned, however many rules.
+            (&[], &unanchored, false, false),
+        ];
         // PathRoute is not Clone: each host gets its own copy.
-        let build = || {
+        let build = |prefixes: &[&str], regexes: &[&str], extras: bool| {
             let mut rules: Vec<PathRoute> = regexes.iter().map(|r| make_path_route(r, PathMatchType::RegularExpression(regex::Regex::new(r).unwrap()))).collect();
             rules.extend(prefixes.iter().map(|p| make_path_route(p, PathMatchType::Prefix)));
-            let mut canary = make_path_route("/a", PathMatchType::Prefix);
-            canary.header_matches = vec![HeaderMatchEntry { name: HeaderName::from_static("x-env"), value: "canary".into(), match_type: HeaderMatchType::Exact }];
-            let mut post = make_path_route("/v1", PathMatchType::Prefix);
-            post.method_match = Some(http::Method::POST);
-            rules.insert(0, canary);
-            rules.insert(1, post);
-            rules.push(make_path_route("/exact", PathMatchType::Exact));
+            if extras {
+                let mut canary = make_path_route("/a", PathMatchType::Prefix);
+                canary.header_matches = vec![HeaderMatchEntry { name: HeaderName::from_static("x-env"), value: "canary".into(), match_type: HeaderMatchType::Exact }];
+                let mut post = make_path_route("/v1", PathMatchType::Prefix);
+                post.method_match = Some(http::Method::POST);
+                rules.insert(0, canary);
+                rules.insert(1, post);
+                rules.push(make_path_route("/exact", PathMatchType::Exact));
+            }
             // Longest path first, as the config receiver orders them.
             rules.sort_by_key(|r| std::cmp::Reverse(r.path.len()));
             for (i, rule) in rules.iter_mut().enumerate() {
@@ -1690,18 +1705,19 @@ mod tests {
             }
             rules
         };
-        let indexed = HostRoutes::new(HashMap::new(), build(), None);
-        assert!(indexed.index.is_some(), "{} rules are indexed", indexed.rules.len());
-        let scanned = HostRoutes { index: None, ..HostRoutes::new(HashMap::new(), build(), None) };
-
         let mut canary_headers = http::HeaderMap::new();
         canary_headers.insert("x-env", http::HeaderValue::from_static("canary"));
-        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/a/x", "/xc", "/xbc/d", "/v2/x", "/v1.0/a", "/zz", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b"];
-        for path in paths {
-            for method in ["GET", "POST"] {
-                for headers in [&http::HeaderMap::new(), &canary_headers] {
-                    let pick = |h: &HostRoutes| h.match_request(path, method, headers, None).map(|r| r.service_name.clone());
-                    assert_eq!(pick(&indexed), pick(&scanned), "{method} {path:?} {headers:?}");
+        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "/a/b/", "/a/bc", "/a/b/c", "/a/bcd", "/ab", "/abc", "/a/123", "/a/12x", "/a/x", "/xc", "/xbc/d", "/v2/x", "/v1.0/a", "/zz", "/v1", "/v1/", "/v1/messages", "/v1/messagesx", "/v1x", "/caf\u{e9}", "/caf\u{e9}/menu/x", "/cafe", "/exact", "/exact/", "/x/y/z/w", "/x/y", "/zzz/b", "/v3/x", "/x/v15/y", "/v15"];
+        for (prefixes, regexes, extras, indexed) in hosts {
+            let host = HostRoutes::new(HashMap::new(), build(prefixes, regexes, extras), None);
+            assert_eq!(host.index.is_some(), indexed, "{} rules, {regexes:?}", host.rules.len());
+            let scanned = HostRoutes { index: None, ..HostRoutes::new(HashMap::new(), build(prefixes, regexes, extras), None) };
+            for path in paths {
+                for method in ["GET", "POST"] {
+                    for headers in [&http::HeaderMap::new(), &canary_headers] {
+                        let pick = |h: &HostRoutes| h.match_request(path, method, headers, None).map(|r| r.service_name.clone());
+                        assert_eq!(pick(&host), pick(&scanned), "{method} {path:?} {headers:?} on {regexes:?}");
+                    }
                 }
             }
         }
