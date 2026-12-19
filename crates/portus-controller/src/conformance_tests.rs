@@ -33,18 +33,23 @@ mod tests {
 
     fn compile_config(store: &ConfigStore) -> CompiledConfig {
         use prost::Message;
-        use std::hash::{Hash, Hasher};
+        use sha2::{Digest, Sha256};
         let config = crate::compiler::compile_config(store);
         let test = std::thread::current().name().unwrap_or_default().to_string();
         let call = COMPILES_IN_TEST.with(|n| {
             n.set(n.get() + 1);
             n.get()
         });
-        let mut routes = std::collections::hash_map::DefaultHasher::new();
+        // SHA-256 of the routes' encodings in order, length-prefixed so two
+        // routes cannot read as one; its first 8 bytes are recorded.
+        let mut routes = Sha256::new();
         for r in &config.routes {
-            r.encode_to_vec().hash(&mut routes);
+            let bytes = r.encode_to_vec();
+            routes.update((bytes.len() as u64).to_le_bytes());
+            routes.update(&bytes);
         }
-        let line = format!("{test} {call} {:016x} {:016x}", crate::compiler::config_fingerprint(&config), routes.finish());
+        let routes = u64::from_be_bytes(routes.finalize()[..8].try_into().expect("8 bytes"));
+        let line = format!("{test} {call} {:016x} {routes:016x}", crate::compiler::config_fingerprint(&config));
         if let Ok(path) = std::env::var("PORTUS_RECORD_COMPILES") {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("record file");
