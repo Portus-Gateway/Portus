@@ -22,6 +22,11 @@
 #       new IdP CRDs kept, and the session from before the upgrade still works.
 #
 #   PORTUS_TAG=s9-123 tests/upgrade/idp-0.8.3.sh
+#   PORTUS_TAG=s9-123 MODE=go-back tests/upgrade/idp-0.8.3.sh
+#       # after the migration, runs "Going back to 0.8.3" from
+#       # docs/deployment.md as written (the probe still running), checks 0.8.3,
+#       # migrates to this checkout again and checks the CRDs are the release's
+#       # again; skips (a) to (f) and migrates every AIRoute.
 #       # portus-gateway/{controller,dataplane,idp}:$PORTUS_TAG, built from this
 #       # checkout with deploy/docker/Dockerfile.*.dev. The ledger stays at
 #       # 0.8.3 (the chart's appVersion; its code is unchanged since).
@@ -135,8 +140,8 @@ code_of() { sed 's/.*[?&]code=\([^&]*\).*/\1/' <<<"$1"; }
 chat=(-H 'content-type: application/json' -d '{"model":"m","messages":[{"role":"user","content":"hi"}]}')
 llm() { req "${1:-llm}" /v1/chat/completions "${chat[@]}" </dev/null; }
 llm_is() { [[ $(status "$(llm "${2:-llm}")") == "$1" ]]; }
-with_key() { printf 'header = "x-api-key: %s"\n' "$api_key" | req llm /v1/chat/completions "${chat[@]}"; }
-with_key_is() { [[ $(status "$(with_key)") == "$1" ]]; }
+with_key() { printf 'header = "x-api-key: %s"\n' "$api_key" | req "${1:-llm}" /v1/chat/completions "${chat[@]}"; }
+with_key_is() { [[ $(status "$(with_key "${2:-llm}")") == "$1" ]]; }
 secrets() { for a in app1 app2; do $k get secret -n upgrade-test "$a-oidc" -o jsonpath='{.data}'; echo; done; }
 retry 60 req gw /.well-known/openid-configuration -f -o /dev/null </dev/null >/dev/null 2>&1 || fail "the issuer never answered through the Gateway"
 
@@ -173,61 +178,144 @@ echo "AIRoute llm with the ledger key -> 200"
 # Asks AIRoute llm without credentials twice a second, from inside the
 # browser pod, until /tmp/probe-stop exists (at most 15 minutes). Prints one
 # status per request; stops at the first 200.
-$k exec -n $NS browser -- rm -f /tmp/probe-stop
-# Not $k: its request timeout would end the exec after 30 s.
-kubectl exec -n $NS browser -- sh -c "i=0; while [ ! -f /tmp/probe-stop ] && [ \$i -lt 1800 ]; do
-    c=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 --resolve llm.upgrade.test:80:$GW http://llm.upgrade.test/v1/chat/completions \
-      -H 'content-type: application/json' -d '{\"model\":\"m\",\"messages\":[]}'); echo \"\$(date +%s) \$c\"
-    [ \"\$c\" = 200 ] && exit 1; i=\$((i + 1)); sleep 0.5; done" >"$WORK/probe.log" 2>&1 &
-probe=$!
-echo "probe on AIRoute llm started"
+probe_start() {
+  $k exec -n $NS browser -- rm -f /tmp/probe-stop
+  # Not $k: its request timeout would end the exec after 30 s.
+  kubectl exec -n $NS browser -- sh -c "i=0; while [ ! -f /tmp/probe-stop ] && [ \$i -lt 1800 ]; do
+      c=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 --resolve llm.upgrade.test:80:$GW http://llm.upgrade.test/v1/chat/completions \
+        -H 'content-type: application/json' -d '{\"model\":\"m\",\"messages\":[]}'); echo \"\$(date +%s) \$c\"
+      [ \"\$c\" = 200 ] && exit 1; i=\$((i + 1)); sleep 0.5; done" >"$WORK/probe.log" 2>&1 &
+  probe=$!
+  echo "probe on AIRoute llm started"
+}
 
-step "migration step 1: the controller to 0 replicas"
-migration_started=$(date +%s)
-$k scale deploy -n $NS -l app.kubernetes.io/component=controller --replicas=0 >/dev/null
-$k wait pod -n $NS -l app.kubernetes.io/component=controller --for=delete --timeout=120s >/dev/null
-echo "controller pods: $($k get pods -n $NS -l app.kubernetes.io/component=controller -o name | wc -l)"
+# The Migration procedure of docs/deployment.md, steps 1 to 5, to this
+# checkout. $SKIP names an AIRoute that step 3 leaves out.
+migrate() {
+  step "migration step 1: the controller to 0 replicas"
+  $k scale deploy -n $NS -l app.kubernetes.io/component=controller --replicas=0 >/dev/null
+  $k wait pod -n $NS -l app.kubernetes.io/component=controller --for=delete --timeout=120s >/dev/null
+  echo "controller pods: $($k get pods -n $NS -l app.kubernetes.io/component=controller -o name | wc -l)"
 
-step "migration step 3 (listed before step 2, which prunes the field): AIRoutes with requireApiKey: true"
-$k get airoutes -A -o jsonpath='{range .items[?(@.spec.requireApiKey==true)]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' >"$WORK/require-api-key.txt"
-cat "$WORK/require-api-key.txt"
-grep -qx upgrade-test/llm "$WORK/require-api-key.txt" || fail "the finder did not list upgrade-test/llm"
+  step "migration step 3 (listed before step 2, which prunes the field): AIRoutes with requireApiKey: true"
+  $k get airoutes -A -o jsonpath='{range .items[?(@.spec.requireApiKey==true)]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' >"$WORK/require-api-key.txt"
+  cat "$WORK/require-api-key.txt"
+  grep -qx upgrade-test/llm "$WORK/require-api-key.txt" || fail "the finder did not list upgrade-test/llm"
 
-step "migration step 2: the new AIRoute CRD from the chart"
-helm template portus $CHART --show-only templates/crds/airoute.yaml | $k apply --server-side --force-conflicts -f -
-[[ -z $($k get airoute -n upgrade-test llm -o jsonpath='{.spec.requireApiKey}') ]] || fail "requireApiKey still served after the new CRD"
+  step "migration step 2: the new AIRoute CRD from the chart"
+  helm template portus $CHART --show-only templates/crds/airoute.yaml | $k apply --server-side --force-conflicts -f -
+  [[ -z $($k get airoute -n upgrade-test llm -o jsonpath='{.spec.requireApiKey}') ]] || fail "requireApiKey still served after the new CRD"
 
-step "migration step 3: auth.apiKeys on each listed AIRoute (all but upgrade-test/unmigrated, left as an operator who skipped this step)"
-while IFS=/ read -r ns name; do
-  [[ $ns/$name == upgrade-test/unmigrated ]] && continue
-  $k patch airoute -n "$ns" "$name" --type merge -p '{"spec":{"auth":{"apiKeys":{}}}}'
-done <"$WORK/require-api-key.txt"
+  step "migration step 3: auth.apiKeys on each listed AIRoute${SKIP:+ but $SKIP, left as an operator who skipped this step}"
+  while IFS=/ read -r ns name; do
+    [[ $ns/$name == "$SKIP" ]] && continue
+    $k patch airoute -n "$ns" "$name" --type merge -p '{"spec":{"auth":{"apiKeys":{}}}}'
+  done <"$WORK/require-api-key.txt"
 
-step "migration step 4: MCP AIRoutes with auth.jwt and no tools source"
-$k get airoutes -A -o json | jq -r '.items[] | select(.spec.auth.jwt != null) | select([.spec.auth.jwt | has("toolsByGroup", "toolsClaim", "tools")] | any | not) | "\(.metadata.namespace)/\(.metadata.name)"' >"$WORK/no-tools.txt"
-echo "listed: $(wc -l <"$WORK/no-tools.txt") (this cluster has none)"
-[[ ! -s $WORK/no-tools.txt ]] || fail "unexpected AIRoutes without a tools source: $(cat "$WORK/no-tools.txt")"
+  step "migration step 4: MCP AIRoutes with auth.jwt and no tools source"
+  $k get airoutes -A -o json | jq -r '.items[] | select(.spec.auth.jwt != null) | select([.spec.auth.jwt | has("toolsByGroup", "toolsClaim", "tools")] | any | not) | "\(.metadata.namespace)/\(.metadata.name)"' >"$WORK/no-tools.txt"
+  echo "listed: $(wc -l <"$WORK/no-tools.txt") (this cluster has none)"
+  [[ ! -s $WORK/no-tools.txt ]] || fail "unexpected AIRoutes without a tools source: $(cat "$WORK/no-tools.txt")"
 
-step "the data plane while the controller is down"
-r=$(llm); echo "AIRoute llm, no credentials -> $(status "$r")"
-[[ $(status "$r") == 401 ]] || fail "AIRoute llm answered $(status "$r") without credentials while the controller was down"
-r=$(with_key); echo "AIRoute llm, the ledger key -> $(status "$r")"
-[[ $(status "$r") == 200 ]] || fail "the data plane lost its config while the controller was down: $(head -1 <<<"$r")"
+  step "the data plane while the controller is down"
+  r=$(llm); echo "AIRoute llm, no credentials -> $(status "$r")"
+  [[ $(status "$r") == 401 ]] || fail "AIRoute llm answered $(status "$r") without credentials while the controller was down"
+  r=$(with_key); echo "AIRoute llm, the ledger key -> $(status "$r")"
+  [[ $(status "$r") == 200 ]] || fail "the data plane lost its config while the controller was down: $(head -1 <<<"$r")"
 
-step "migration step 5: helm upgrade to this checkout ($TAG)"
-helm upgrade portus $CHART -n $NS "${VALUES[@]}" "${LOCAL[@]}" --wait --timeout 5m >/dev/null
-helm list -n $NS -o json | python3 -c "import sys, json; [print(r['name'], r['chart'], 'revision', r['revision'], r['status']) for r in json.load(sys.stdin)]"
-DP=$($k get deploy -n upgrade-test -l gateway.portus.dev/name=login -o name)
-retry 60 bash -c "$k get -n upgrade-test $DP -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -q ':$TAG\$'" || fail "the Gateway's dataplane was not moved to $TAG"
-$k rollout status -n upgrade-test "$DP" --timeout=180s >/dev/null
-$k rollout status -n $NS deploy -l app.kubernetes.io/component=idp --timeout=180s >/dev/null
-$k rollout status -n $NS deploy -l app.kubernetes.io/component=controller --timeout=180s >/dev/null
+  step "migration step 5: helm upgrade to this checkout ($TAG)"
+  helm upgrade portus $CHART -n $NS "${VALUES[@]}" "${LOCAL[@]}" --wait --timeout 5m >/dev/null
+  helm list -n $NS -o json | python3 -c "import sys, json; [print(r['name'], r['chart'], 'revision', r['revision'], r['status']) for r in json.load(sys.stdin)]"
+  DP=$($k get deploy -n upgrade-test -l gateway.portus.dev/name=login -o name)
+  retry 60 bash -c "$k get -n upgrade-test $DP -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -q ':$TAG\$'" || fail "the Gateway's dataplane was not moved to $TAG"
+  $k rollout status -n upgrade-test "$DP" --timeout=180s >/dev/null
+  $k rollout status -n $NS deploy -l app.kubernetes.io/component=idp --timeout=180s >/dev/null
+  $k rollout status -n $NS deploy -l app.kubernetes.io/component=controller --timeout=180s >/dev/null
+}
 images() {
   $k get pods -n $NS -o custom-columns=POD:.metadata.name,IMAGE:.spec.containers[0].image,RESTARTS:.status.containerStatuses[0].restartCount --no-headers | awk '!/browser|oidc-upstream/'
   $k get pods -n upgrade-test -o custom-columns=POD:.metadata.name,IMAGE:.spec.containers[0].image --no-headers | awk '!/echo/'
 }
+
+# Stops the probe and fails unless it ran from before $migration_started
+# until now without a 200.
+probe_check() {
+  probe_until=$(date +%s)
+  $k exec -n $NS browser -- touch /tmp/probe-stop
+  wait "$probe" || fail "the probe saw AIRoute llm answer 200 without credentials: $(tail -3 "$WORK/probe.log")"
+  probe=
+  echo "probe on AIRoute llm, no credentials, from before the first step to now: $(wc -l <"$WORK/probe.log") requests over $(( $(tail -1 "$WORK/probe.log" | cut -d' ' -f1) - $(head -1 "$WORK/probe.log" | cut -d' ' -f1) )) s, by status: $(cut -d' ' -f2 "$WORK/probe.log" | sort | uniq -c | awk '{printf "%s×%s ", $2, $1}')"
+  awk '$2 == 200 {exit 1}' "$WORK/probe.log" || fail "the probe log holds a 200"
+  (( $(head -1 "$WORK/probe.log" | cut -d' ' -f1) <= migration_started && $(tail -1 "$WORK/probe.log" | cut -d' ' -f1) >= probe_until - 3 )) \
+    || fail "the probe did not cover the migration (it ran $(head -1 "$WORK/probe.log" | cut -d' ' -f1)..$(tail -1 "$WORK/probe.log" | cut -d' ' -f1), the migration $migration_started..$probe_until)"
+}
+# On 0.8.3 after going back ($1 says how): the session from before the
+# upgrade gets a code for app1, the code a refresh token, and that refreshes.
+login_083() {
+  retry 60 req gw /.well-known/openid-configuration -f -o /dev/null </dev/null >/dev/null 2>&1 || fail "the issuer never answered on 0.8.3 after $1"
+  r=$(printf 'header = "Cookie: %s"\n' "$session" \
+    | req gw "/authorize?client_id=$(secret_field upgrade-test app1-oidc client_id)&redirect_uri=https%3A%2F%2Fapp1.upgrade.test%2Fcb&response_type=code&scope=openid%20email%20offline_access&state=s3&nonce=n3")
+  app=$(location "$r")
+  [[ $(status "$r") == 302 && $app == https://app1.upgrade.test/cb?*code=*state=s3* ]] || fail "authorize on 0.8.3 after $1 went to $(redact <<<"$app"): $(head -1 <<<"$r")"
+  r=$({ user app1; printf 'data = "grant_type=authorization_code&code=%s&redirect_uri=https%%3A%%2F%%2Fapp1.upgrade.test%%2Fcb"\n' "$(code_of "$app")"; } | req gw /token)
+  [[ $(status "$r") == 200 ]] || fail "code exchange on 0.8.3 after $1: $(head -1 <<<"$r") $(body "$r" | redact)"
+  r=$({ user app1; printf 'data = "grant_type=refresh_token&refresh_token=%s"\n' "$(body "$r" | json refresh_token)"; } | req gw /token)
+  [[ $(status "$r") == 200 ]] || fail "refresh on 0.8.3 after $1: $(head -1 <<<"$r") $(body "$r" | redact)"
+}
+
+probe_start
+migration_started=$(date +%s)
+SKIP=$([[ ${MODE:-} == go-back ]] || echo upgrade-test/unmigrated)
+migrate
 images
 retry 60 req gw /.well-known/openid-configuration -f -o /dev/null </dev/null >/dev/null 2>&1 || fail "the issuer never answered after the upgrade"
+
+if [[ ${MODE:-} == go-back ]]; then
+  step "going back to 0.8.3: the bash block under \"Going back to 0.8.3\" in docs/deployment.md, run as it is"
+  awk '/^\*\*Going back to 0.8.3\.\*\*/ {on=1} on && /^```bash$/ {getline; while ($0 != "```") {print; getline}; exit}' ../../docs/deployment.md >"$WORK/go-back.sh"
+  [[ -s $WORK/go-back.sh ]] || fail "no Going back block in docs/deployment.md"
+  sed 's/^/  | /' "$WORK/go-back.sh"
+  printf 'idp: {enabled: true}\naiGateway: {enabled: true}\ndataplane: {service: {type: ClusterIP}, replicasPerGateway: 1}\n' >"$WORK/my-values.yaml"
+  (cd "$WORK" && CHART=oci://ghcr.io/portus-gateway/charts/portus-gateway bash -euo pipefail go-back.sh)
+  echo "api-keys.txt: $(paste -sd ' ' "$WORK/api-keys.txt")"
+  retry 60 bash -c "$k get -n upgrade-test $DP -o jsonpath='{.spec.template.spec.containers[0].image}' | grep -q ':0.8.3\$'" || fail "the Gateway's dataplane did not go back to 0.8.3"
+  $k rollout status -n upgrade-test "$DP" --timeout=180s >/dev/null
+  $k rollout status -n $NS deploy -l app.kubernetes.io/component=controller --timeout=180s >/dev/null
+  $k rollout status -n $NS deploy -l app.kubernetes.io/component=idp --timeout=180s >/dev/null
+  helm history portus -n $NS --max 1 -o json | python3 -c "import sys, json; [print('revision', r['revision'], r['chart'], r['status'], r.get('description') or '') for r in json.load(sys.stdin)]"
+  images
+
+  step "on 0.8.3 after going back"
+  for route in llm unmigrated; do
+    retry 60 llm_is 401 $route || fail "AIRoute $route answers $(status "$(llm $route)") without credentials after going back"
+    retry 30 with_key_is 200 $route || fail "AIRoute $route refused the ledger key after going back: $(head -1 <<<"$(with_key $route)")"
+    echo "AIRoute $route: requireApiKey=$($k get airoute -n upgrade-test $route -o jsonpath='{.spec.requireApiKey}'); no credentials -> 401, the ledger key -> 200"
+  done
+  $k wait -n upgrade-test oidcclient/app1 oidcclient/app2 agent/triage --for=condition=Accepted --timeout=60s >/dev/null
+  login_083 "going back"
+  echo "0.8.3 portus-idp on the upgraded database: OIDCClients and Agent Accepted; the session from before the upgrade -> code -> /token 200 -> refresh 200"
+
+  step "upgrade again, with the migration"
+  SKIP=
+  migrate
+  images
+  probe_check
+
+  step "the CRDs are the release's again"
+  manifest=$(helm get manifest portus -n $NS)
+  for crd in identityproviders oidcclients agents airoutes; do
+    line=$($k get crd "$crd.portus-gateway.dev" -o jsonpath='release={.metadata.annotations.meta\.helm\.sh/release-name}/{.metadata.annotations.meta\.helm\.sh/release-namespace} managed-by={.metadata.labels.app\.kubernetes\.io/managed-by} {range .spec.versions[*]}{.name}:storage={.storage} {end}storedVersions={.status.storedVersions}')
+    in_release=$(awk -v n="  name: $crd.portus-gateway.dev" '$0 == n {c++} END {print c + 0}' <<<"$manifest")
+    echo "$crd: $line in-release-manifest=$in_release"
+    [[ $line == "release=portus/portus managed-by=Helm v1beta1:storage=true"* && $in_release == 1 ]] || fail "$crd is not managed by the release, or does not store v1beta1"
+  done
+  retry 60 llm_is 401 llm || fail "AIRoute llm open after the second upgrade"
+  retry 30 with_key_is 200 llm || fail "AIRoute llm refused the ledger key after the second upgrade"
+  echo "AIRoute llm: no credentials -> 401, the ledger key -> 200"
+  echo
+  echo "PASS (go-back): 0.8.3 -> $TAG -> 0.8.3 by docs/deployment.md -> $TAG, no answer without credentials throughout; 0.8.3 logged in and refreshed on the upgraded database; the CRDs are the release's again"
+  exit 0
+fi
 
 step "(a) OIDCClient Secrets unchanged"
 secrets >"$WORK/secrets.after"
@@ -288,14 +376,7 @@ step "(e) the AIRoutes"
 r=$(with_key)
 [[ $(status "$r") == 200 ]] || fail "AIRoute llm refused the ledger key after the upgrade: $(head -1 <<<"$r") $(body "$r" | redact | head -3)"
 echo "AIRoute llm (migrated), the ledger key -> 200"
-probe_until=$(date +%s)
-$k exec -n $NS browser -- touch /tmp/probe-stop
-wait "$probe" || fail "the probe saw AIRoute llm answer 200 without credentials: $(tail -3 "$WORK/probe.log")"
-probe=
-echo "probe on AIRoute llm, no credentials, from before step 1 to now: $(wc -l <"$WORK/probe.log") requests over $(( $(tail -1 "$WORK/probe.log" | cut -d' ' -f1) - $(head -1 "$WORK/probe.log" | cut -d' ' -f1) )) s, by status: $(cut -d' ' -f2 "$WORK/probe.log" | sort | uniq -c | awk '{printf "%s×%s ", $2, $1}')"
-awk '$2 == 200 {exit 1}' "$WORK/probe.log" || fail "the probe log holds a 200"
-(( $(head -1 "$WORK/probe.log" | cut -d' ' -f1) <= migration_started && $(tail -1 "$WORK/probe.log" | cut -d' ' -f1) >= probe_until - 3 )) \
-  || fail "the probe did not cover the migration (it ran $(head -1 "$WORK/probe.log" | cut -d' ' -f1)..$(tail -1 "$WORK/probe.log" | cut -d' ' -f1), the migration $migration_started..$probe_until)"
+probe_check
 echo "spec of unmigrated after the upgrade: $($k get airoute -n upgrade-test unmigrated -o jsonpath='{.spec}')"
 retry 60 llm_is 200 unmigrated || fail "AIRoute unmigrated did not open after the upgrade: $(head -1 <<<"$(llm unmigrated)")"
 r=$(llm unmigrated)
@@ -336,15 +417,7 @@ for crd in identityproviders oidcclients agents; do
   echo "$crd: $($k get crd "$crd.portus-gateway.dev" -o jsonpath='{range .spec.versions[*]}{.name}:storage={.storage} {end}')"
 done
 $k wait -n upgrade-test oidcclient/app1 oidcclient/app2 oidcclient/app3 agent/triage --for=condition=Accepted --timeout=60s >/dev/null
-retry 60 req gw /.well-known/openid-configuration -f -o /dev/null </dev/null >/dev/null 2>&1 || fail "the issuer never answered on 0.8.3 after the rollback"
-r=$(printf 'header = "Cookie: %s"\n' "$session" \
-  | req gw "/authorize?client_id=$(secret_field upgrade-test app1-oidc client_id)&redirect_uri=https%3A%2F%2Fapp1.upgrade.test%2Fcb&response_type=code&scope=openid%20email%20offline_access&state=s3&nonce=n3")
-app=$(location "$r")
-[[ $(status "$r") == 302 && $app == https://app1.upgrade.test/cb?*code=*state=s3* ]] || fail "authorize on 0.8.3 after the rollback went to $(redact <<<"$app"): $(head -1 <<<"$r")"
-r=$({ user app1; printf 'data = "grant_type=authorization_code&code=%s&redirect_uri=https%%3A%%2F%%2Fapp1.upgrade.test%%2Fcb"\n' "$(code_of "$app")"; } | req gw /token)
-[[ $(status "$r") == 200 ]] || fail "code exchange on 0.8.3 after the rollback: $(head -1 <<<"$r") $(body "$r" | redact)"
-r=$({ user app1; printf 'data = "grant_type=refresh_token&refresh_token=%s"\n' "$(body "$r" | json refresh_token)"; } | req gw /token)
-[[ $(status "$r") == 200 ]] || fail "refresh on 0.8.3 after the rollback: $(head -1 <<<"$r") $(body "$r" | redact)"
+login_083 "the rollback"
 echo "0.8.3 portus-idp on the upgraded database: OIDCClients and Agent Accepted; the session from before the upgrade -> code -> /token 200 -> refresh 200"
 
 echo
