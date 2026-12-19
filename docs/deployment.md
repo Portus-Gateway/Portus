@@ -319,6 +319,8 @@ With the AI gateway on, also alert on `proxy_ledger_connected{stream="keys"} == 
 
 ### Controller probes and metrics
 
+At start the controller asks the API server which Gateway API and Portus kinds it serves. A kind whose CRD is not installed counts as listed and empty and is logged once (`… is not served (its CRD is not installed); treating it as empty`); install the CRD and restart the controller to use it. A kind that is served but has not listed is named in a warning every 30 s, and after 5 minutes the leader fails `/healthz`.
+
 The controller serves `/healthz`, `/readyz` and `/metrics` on port 8082 from the moment it starts, before leader election, and its Service exposes the port as `metrics`.
 
 - **`/readyz`** is 200 on a standby (it watches nothing) and on the leader once every watched kind has listed and the first config has been compiled, so `helm install --wait` and the controller PodDisruptionBudget work with two replicas.
@@ -348,7 +350,7 @@ monitoring:
 | `PortusDataplaneConfigBehind` | `portus_dataplanes_behind` is above 0 for 10 min: a data plane is not running its Gateway's current config. |
 | `PortusLedgerRecordsDropped` | `proxy_ledger_records_discarded_total` grew in the last 10 min. |
 | `PortusIdpRefreshTokenReuse` | `portus_idp_refreshes_total{result="reused"}` grew in the last 10 min: a refresh token was used twice and its family revoked. |
-| `PortusCertificateExpiringSoon` | `portus_cert_expiry_timestamp_seconds` is less than 7 days away. |
+| `PortusCertificateExpiringSoon` | A dataplane's shortest listener certificate expiry (`proxy_tls_cert_expiry_seconds`) is less than 7 days away. |
 
 Both need the `monitoring.coreos.com` CRDs in the cluster.
 

@@ -132,11 +132,12 @@ spec:
             summary: "portus-idp saw a refresh token used twice and revoked its family"
             description: "A reused refresh token can mean a stolen token. portus-idp logs the provider and the revoked family."
         - alert: PortusCertificateExpiringSoon
-          expr: portus_cert_expiry_timestamp_seconds - time() < 7 * 86400
+          # The dataplane's shortest listener certificate expiry (unix time); 0 until one is loaded.
+          expr: proxy_tls_cert_expiry_seconds > 0 and proxy_tls_cert_expiry_seconds - time() < 7 * 86400
           labels:
             severity: warning
           annotations:
-            summary: "A Portus certificate expires within 7 days"
+            summary: "A Portus listener certificate expires within 7 days"
             description: "{{ "{{" }} $labels {{ "}}" }} expires in {{ "{{" }} $value | humanizeDuration {{ "}}" }}. Renew it or check what issues it."
 {{- end }}
 {{- end }}

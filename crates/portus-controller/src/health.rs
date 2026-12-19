@@ -294,3 +294,36 @@ mod tests {
         assert_eq!(dataplanes_behind(&store), 2);
     }
 }
+
+#[cfg(test)]
+mod alert_rules {
+    /// Every metric an alert in the chart's PrometheusRule reads is one some
+    /// Portus binary exports; a misspelt name is an alert that never fires.
+    #[test]
+    fn every_metric_an_alert_reads_is_exported_by_the_code() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rules = std::fs::read_to_string(root.join("deploy/helm/templates/monitoring.yaml")).unwrap();
+        let metrics: std::collections::BTreeSet<&str> = rules
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("expr:"))
+            .flat_map(|expr| expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+            .filter(|token| token.contains('_') && !token.starts_with(|c: char| c.is_ascii_digit()))
+            .collect();
+        assert_eq!(metrics.len(), 5, "{metrics:?}");
+
+        let mut source = String::new();
+        let mut dirs = vec![root.join("crates")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().map(Result::unwrap) {
+                let path = entry.path();
+                if path.is_dir() && !path.ends_with("target") {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    source.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let missing: Vec<_> = metrics.iter().filter(|m| !source.contains(&format!("\"{m}\"")) && !source.contains(&format!(" {m} "))).collect();
+        assert!(missing.is_empty(), "alerts read metrics no binary exports: {missing:?}");
+    }
+}

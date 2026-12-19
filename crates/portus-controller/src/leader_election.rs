@@ -227,10 +227,13 @@ pub fn spawn_renewal_task(
         let mut renewed_at = Instant::now();
         loop {
             tokio::time::sleep(RENEWAL_INTERVAL).await;
+            // Stamped before the write: the Lease runs from when the renewal
+            // was sent, not from when its answer arrived.
+            let sent_at = Instant::now();
             let attempt = tokio::time::timeout_at(renewed_at + RENEW_DEADLINE, try_renew(&leases, &lease_name, &identity)).await.ok();
             match renewal_outcome(attempt, renewed_at.elapsed()) {
                 Renewal::Renewed => {
-                    renewed_at = Instant::now();
+                    renewed_at = sent_at;
                     log::debug!("leader election: renewed lease {}/{}", namespace, lease_name);
                 }
                 Renewal::Retry => log::warn!("leader election: renewal of {}/{} failed, retrying", namespace, lease_name),

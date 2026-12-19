@@ -126,6 +126,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     });
 
+    // A kind whose CRD is not installed counts as listed and empty (logged
+    // once by `registry::spawn`) instead of being waited for.
+    match kube::discovery::Discovery::new(client.clone()).filter(&registry::CRD_GROUPS).run().await {
+        Ok(discovery) => registry::set_served(
+            discovery
+                .groups()
+                .flat_map(|group| group.versions().flat_map(|v| group.versioned_resources(v)).collect::<Vec<_>>())
+                .map(|(ar, _)| (ar.group, ar.version, ar.kind))
+                .collect(),
+        ),
+        Err(e) => log::error!("API discovery failed ({e}); waiting for every watched kind to list, installed or not"),
+    }
+
     let ctx = Arc::new(ReconcileContext {
         store: Arc::clone(&store),
         client: client.clone(),
@@ -608,6 +621,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if !still_leader {
+        // Drop the label so the Service stops sending data planes here at
+        // once rather than when the pod goes; bounded, the exit matters more.
+        match tokio::time::timeout(std::time::Duration::from_secs(2), leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, false)).await {
+            Ok(Ok(())) => log::info!("removed the leader label from pod {pod_namespace}/{pod_name}"),
+            Ok(Err(e)) => log::warn!("could not remove the leader label from pod {pod_namespace}/{pod_name}: {e}"),
+            Err(_) => log::warn!("removing the leader label from pod {pod_namespace}/{pod_name} took over 2 s; exiting anyway"),
+        }
         return Err("leadership lost".into());
     }
     // Hand the lease over now rather than making the successor wait for expiry.

@@ -11,7 +11,8 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -252,6 +253,36 @@ where
     })
 }
 
+/// API groups whose kinds come from CRDs a cluster may not have installed.
+pub const CRD_GROUPS: [&str; 3] = ["gateway.networking.k8s.io", "gateway.networking.x-k8s.io", "portus-gateway.dev"];
+
+/// (group, version, kind) the API server serves in [`CRD_GROUPS`], found by
+/// discovery at start. Unset when discovery failed: then every kind is
+/// assumed served and waited for, never assumed absent.
+static SERVED: OnceLock<HashSet<(String, String, String)>> = OnceLock::new();
+
+pub fn set_served(served: HashSet<(String, String, String)>) {
+    if SERVED.set(served).is_err() {
+        log::warn!("served kinds already recorded; keeping the first discovery");
+    }
+}
+
+fn is_served(group: &str, version: &str, kind: &str, served: Option<&HashSet<(String, String, String)>>) -> bool {
+    !CRD_GROUPS.contains(&group) || served.is_none_or(|s| s.contains(&(group.to_string(), version.to_string(), kind.to_string())))
+}
+
+/// A store that has listed and holds nothing: what a kind whose CRD is not
+/// installed amounts to.
+fn listed_empty<K>() -> Store<K>
+where
+    K: Resource<DynamicType = ()> + Clone + 'static,
+{
+    let (reader, mut writer) = reflector::store::<K>();
+    writer.apply_watcher_event(&watcher::Event::Init);
+    writer.apply_watcher_event(&watcher::Event::InitDone);
+    reader
+}
+
 /// Run `ctrl` for `kind` with the shared policies and return its reflector
 /// store. `ctrl` arrives with its watches already attached; `gone` says how to
 /// evict a deleted object from the [`ConfigStore`] (None: nothing cached by
@@ -268,6 +299,11 @@ where
     R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
 {
+    let (group, version) = (K::group(&()), K::version(&()));
+    if !is_served(&group, &version, &K::kind(&()), SERVED.get()) {
+        log::warn!("{kind}: {group}/{version} is not served (its CRD is not installed); treating it as empty");
+        return listed_empty();
+    }
     let reader = ctrl.store();
 
     let timed = move |obj: Arc<K>, ctx: Arc<ReconcileContext>| {
@@ -336,6 +372,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_crd_kind_missing_from_discovery_is_unserved() {
+        let served: HashSet<_> = [("gateway.networking.k8s.io", "v1", "HTTPRoute")].map(|(g, v, k)| (g.into(), v.into(), k.into())).into();
+        for (group, version, kind, want) in [
+            ("gateway.networking.k8s.io", "v1", "HTTPRoute", true),
+            ("gateway.networking.k8s.io", "v1alpha2", "TLSRoute", false),
+            ("gateway.networking.k8s.io", "v1alpha2", "HTTPRoute", false),
+            ("", "v1", "Secret", true),
+            ("discovery.k8s.io", "v1", "EndpointSlice", true),
+        ] {
+            assert_eq!(is_served(group, version, kind, Some(&served)), want, "{group}/{version} {kind}");
+        }
+        assert!(is_served("portus-gateway.dev", "v1alpha1", "AIRoute", None), "discovery failed: wait for it rather than assume it absent");
+    }
+
+    #[tokio::test]
+    async fn an_unserved_kind_is_listed_and_empty() {
+        let store = listed_empty::<k8s_openapi::api::core::v1::Secret>();
+        tokio::time::timeout(Duration::from_secs(1), store.wait_until_ready()).await.expect("listed").expect("writer kept");
+        assert!(store.state().is_empty());
+    }
 
     #[test]
     fn gone_map_removes_the_key_and_reports_it() {
