@@ -627,7 +627,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_config_streams_end_at_certificate_expiry_or_max_age() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        for (cert_left, open_for) in [(120, std::time::Duration::from_secs(120)), (365 * 86_400, MAX_STREAM_AGE)] {
+        for (cert_left, open_for) in [(120, std::time::Duration::from_secs(120)), (365 * 86_400, std::time::Duration::from_secs(30 * 60))] {
             let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
             let store = Arc::new(ConfigStore::new());
             store.gateways.insert(gw("ns", "a"), Default::default());
