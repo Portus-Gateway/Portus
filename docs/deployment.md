@@ -290,6 +290,8 @@ The controller's ClusterRole (`deploy/helm/templates/controller-rbac.yaml`) gran
 |---|---|---|---|
 | `gateway.networking.k8s.io` | gatewayclasses, gateways, listenersets, httproutes, grpcroutes, tlsroutes, tcproutes, udproutes, referencegrants, backendtlspolicies | list, watch | each kind's controller (`main.rs`, `registry::controller`/`spec_controller`) |
 | `gateway.networking.k8s.io` | the same kinds' `/status`, except referencegrants | patch | `status::patch_status` from each kind's reconciler |
+| `gateway.networking.k8s.io` | gateways/finalizers | update | the provisioner's Deployment, Service, PDB and gRPC TLS Secret carry an owner reference to their Gateway with `blockOwnerDeletion: true`; where the OwnerReferencesPermissionEnforcement admission plugin is on (OpenShift), setting one needs `update` on the owner's finalizers (`provisioner.rs`) |
+| `portus-gateway.dev` | identityproviders/finalizers, oidcclients/finalizers | update | the same, for an IdentityProvider's Secrets and HTTPRoute (`identity_provider.rs`) and an OIDCClient's Secret (`oidc_client.rs`) |
 | `gateway.networking.k8s.io` | httproutes | create, patch | the HTTPRoute that routes an IdentityProvider's issuer URL to portus-idp (`identity_provider.rs`, server-side apply) |
 | `portus-gateway.dev` | the 17 Portus kinds (policies, RequestFilter, AIProvider, AIRoute, AIUsagePolicy, IdentityProvider, OIDCClient, Agent) | list, watch | each kind's controller (`main.rs`) |
 | `portus-gateway.dev` | their `/status` | patch | `policy_status.rs`, `ai_provider.rs`, `ai_route.rs`, `request_filter.rs`, `identity_provider.rs`, `oidc_client.rs`, `agent.rs` |

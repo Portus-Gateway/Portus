@@ -47,6 +47,16 @@ rules:
       - backendtlspolicies/status
       - listenersets/status
     verbs: ["patch"]
+  # Owner references with blockOwnerDeletion (a Gateway's dataplane objects,
+  # an IdentityProvider's and an OIDCClient's Secrets and HTTPRoute) need
+  # update on the owner's finalizers where OwnerReferencesPermissionEnforcement
+  # is on (OpenShift).
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways/finalizers"]
+    verbs: ["update"]
+  - apiGroups: ["portus-gateway.dev"]
+    resources: ["identityproviders/finalizers", "oidcclients/finalizers"]
+    verbs: ["update"]
   - apiGroups: ["portus-gateway.dev"]
     resources:
       - trafficpolicies

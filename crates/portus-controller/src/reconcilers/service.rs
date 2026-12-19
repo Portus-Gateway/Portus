@@ -107,8 +107,7 @@ pub fn reconcile_service_inner(
     });
 
     if snapshot(store, namespace, name) != before {
-        store.notify_change();
-        store.publish(Event::Service(NamespacedName { namespace: namespace.to_string(), name: name.to_string() }));
+        changed(store, namespace, name);
     }
     Ok(())
 }
@@ -142,10 +141,21 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     store.endpoint_port_names.retain(|(svc, _), _| !(svc.namespace == namespace && svc.name == name));
     let removed = store.service_port_map.len() + store.service_app_protocols.len() + store.service_port_names.len() < before;
     if removed {
-        store.notify_change();
-        store.publish(Event::Service(NamespacedName { namespace: namespace.to_string(), name: name.to_string() }));
+        changed(store, namespace, name);
     }
     removed
+}
+
+/// A Service's ports changed. The compiler reads them only for the backends it
+/// compiles, so it wakes only when a compiled backend uses the Service or a
+/// compile is reading the store; the routes naming the Service re-run on the
+/// event, and a route that starts using it wakes the compiler itself.
+fn changed(store: &ConfigStore, namespace: &str, name: &str) {
+    let service = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
+    if store.endpoints_matter(&service) {
+        store.notify_change();
+    }
+    store.publish(Event::Service(service));
 }
 
 /// Main reconcile function for Service resources.
@@ -182,6 +192,30 @@ mod tests {
                 ..Default::default()
             }),
             ..Default::default()
+        }
+    }
+
+    /// A Service change wakes the compiler only when a compiled backend uses
+    /// the Service or a compile is reading the store (it may add the first
+    /// route to it); route reconcilers still hear of every change.
+    #[test]
+    fn a_service_change_compiles_only_when_something_uses_it() {
+        use std::sync::atomic::Ordering;
+        let svc = NamespacedName { namespace: "default".into(), name: "svc".into() };
+        let port = ServicePort { port: 80, target_port: Some(IntOrString::Int(8080)), ..Default::default() };
+        for (case, compiled, compiling, wakes) in [("unused", false, false, false), ("compiled backend", true, false, true), ("compile in flight", false, true, true)] {
+            let store = make_store();
+            if compiled {
+                store.compiled_services.write().expect("lock").insert(svc.clone());
+            }
+            store.compiling.store(compiling, Ordering::SeqCst);
+            store.take_dirty();
+            let mut events = store.events.subscribe();
+            reconcile_service_inner(&make_service("svc", "default", vec![port.clone()]), &store).expect("reconcile");
+            assert_eq!(store.take_dirty(), wakes, "{case}: compile on create");
+            assert!(events.try_recv().is_ok(), "{case}: routes told of the new Service");
+            assert!(forget(&store, "default", "svc"), "{case}: forgotten");
+            assert_eq!(store.take_dirty(), wakes, "{case}: compile on delete");
         }
     }
 

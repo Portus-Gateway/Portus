@@ -76,9 +76,9 @@ pub struct ConfigStore {
     /// Gateway frontend validation CA bundles.
     pub config_maps: DashMap<NamespacedName, SecretState>,
     /// Secrets and ConfigMaps (by kind) a reconcile asked for with
-    /// `referenced::ensure`, and when it last asked: their watch events fetch
-    /// data even before the referencing state is stored.
-    pub wanted_data: DashMap<(&'static str, NamespacedName), Instant>,
+    /// `referenced::ensure`: their watch events fetch data even before the
+    /// referencing state is stored.
+    pub wanted_data: DashMap<(&'static str, NamespacedName), Wanted>,
     /// Gateway-wide TLS settings (`spec.tls`), keyed by Gateway. Written by the
     /// Gateway reconciler next to `gateways`; absent = no mTLS on that Gateway.
     pub gateway_tls: DashMap<NamespacedName, GatewayTlsState>,
@@ -610,6 +610,16 @@ impl ConfigStore {
         }
         out
     }
+}
+
+/// A reconcile's request for an object's data (`referenced::ensure`).
+#[derive(Debug, Clone, Copy)]
+pub struct Wanted {
+    /// When a reconcile last asked.
+    pub asked: Instant,
+    /// When the watch last wrote or removed the object's data: a GET that
+    /// started before then returned a copy at least as old.
+    pub watch_wrote: Option<Instant>,
 }
 
 /// One Gateway's config stream: the slice its data planes run and how many

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log;
-use tokio::sync::watch;
 
 use portus_types::*;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -2437,8 +2436,8 @@ pub const COMPILE_DEBOUNCE: Duration = Duration::from_millis(100);
 /// parked, so a notification sent between two iterations is never lost; there
 /// is no timer. A panic inside compile_config is logged and counted in
 /// [`COMPILE_PANICS`]; the data planes keep the last config and the loop goes on.
-pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>) {
-    run_compilation_loop(store, tx, compile_config).await
+pub async fn compilation_loop(store: Arc<ConfigStore>) {
+    run_compilation_loop(store, compile_config).await
 }
 
 /// Compilations that panicked since the controller started.
@@ -2466,7 +2465,7 @@ fn compiled_services(config: &CompiledConfig) -> std::collections::HashSet<Names
         .collect()
 }
 
-async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>, compile: impl Fn(&ConfigStore) -> CompiledConfig) {
+async fn run_compilation_loop(store: Arc<ConfigStore>, compile: impl Fn(&ConfigStore) -> CompiledConfig) {
     let mut version: u64 = 0;
     let mut last_fingerprint: u64 = 0;
     let mut iterations: u64 = 0;
@@ -2574,10 +2573,6 @@ async fn run_compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
                 store.publish_slice(&key, scope_config(&config, &key.namespace, &key.name));
             }
             store.retire_slices(&live);
-        }
-
-        if changed {
-            let _ = tx.send(config);
         }
     }
 }
@@ -4437,12 +4432,10 @@ mod tests {
     #[tokio::test]
     async fn test_compilation_loop_debounce_and_broadcast() {
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-
-        let store_clone = Arc::clone(&store);
-        let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
-        });
+        let gw = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.gateways.insert(gw.clone(), bench_gateway(&[80]));
+        let mut rx = store.subscribe_slice(&gw);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store)));
 
         // Signal a change
         store.notify_change();
@@ -4496,10 +4489,10 @@ mod tests {
         // full window; writes closer together than that coalesce into one
         // compile; back-to-back single writes each propagate quickly.
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
-        tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let mut rx = store.subscribe_slice(&gw_key);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store)));
+        tokio::time::sleep(COMPILE_QUIET * 2).await;
 
         let started = std::time::Instant::now();
         store.insert_and_notify(&store.gateways, gw_key.clone(), bench_gateway(&[80]));
@@ -4535,10 +4528,10 @@ mod tests {
         // exactly 1 ms apart: on Linux a real `sleep(1ms)` lasts ~2 ms, which
         // stretched the churn past the receive timeout and made this flaky.
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
-        tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let mut rx = store.subscribe_slice(&gw_key);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store)));
+        tokio::time::sleep(COMPILE_QUIET * 2).await;
         let churn = tokio::spawn({
             let store = Arc::clone(&store);
             let gw_key = gw_key.clone();
@@ -4569,13 +4562,13 @@ mod tests {
         // Verify the full lifecycle: add route → compile → delete route → compile
         // The dataplane must receive a config with 0 routes after deletion.
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
 
         // Set up a gateway so routes compile
         let gw_key = NamespacedName {
             namespace: "default".to_string(),
             name: "test-gw".to_string(),
         };
+        let mut rx = store.subscribe_slice(&gw_key);
         store.gateways.insert(
             gw_key,
             GatewayState {
@@ -4603,10 +4596,7 @@ mod tests {
             },
         );
 
-        let store_clone = Arc::clone(&store);
-        let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
-        });
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store)));
 
         // Step 1: Add an HTTPRoute
         let route_key = NamespacedName {
@@ -4682,14 +4672,12 @@ mod tests {
         // Verify that notify_change without actual store changes doesn't
         // send a new config (prevents unnecessary dataplane churn).
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let gw = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.gateways.insert(gw.clone(), bench_gateway(&[80]));
+        let mut rx = store.subscribe_slice(&gw);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store)));
 
-        let store_clone = Arc::clone(&store);
-        let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
-        });
-
-        // First notify: empty store → version 1
+        // First notify: one Gateway → version 1
         store.notify_change();
         tokio::time::timeout(Duration::from_secs(2), rx.changed())
             .await
@@ -7577,14 +7565,9 @@ mod tests {
     #[tokio::test]
     async fn test_compilation_loop_tls_passthrough_through_watch() {
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-
-        // Clone tx like main.rs does (compilation loop gets the clone, gRPC server gets the original)
-        let comp_tx = tx.clone();
-        let store_clone = Arc::clone(&store);
-        let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, comp_tx).await;
-        });
+        let gw = NamespacedName { namespace: "default".into(), name: "tls-gw".into() };
+        let mut rx = store.subscribe_slice(&gw);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store)));
 
         // Simulate what reconcilers do: add gateway + TLS route + endpoints
         let ns = "default";
@@ -7666,11 +7649,9 @@ mod tests {
         assert_eq!(tls.tls_mode, "Passthrough");
         assert_eq!(tls.listener_port, 443);
 
-        // Now verify that the ORIGINAL tx (held by gRPC server) also reflects the update
-        // by subscribing a new receiver from it
-        let mut rx2 = tx.subscribe();
-        let latest = rx2.borrow_and_update().clone();
-        assert_eq!(latest.version, 1, "original tx should also have the latest config");
+        // A data plane connecting now (a new subscriber) starts from the latest slice.
+        let latest = store.subscribe_slice(&gw).borrow().clone();
+        assert_eq!(latest.version, 1, "a new subscriber gets the latest slice");
         assert_eq!(latest.tls_passthrough_routes.len(), 1);
 
         handle.abort();
@@ -9202,14 +9183,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_panic_in_compile_keeps_the_last_config_counts_and_the_loop_goes_on() {
         let store = Arc::new(empty_store());
-        let (tx, mut rx) = watch::channel(CompiledConfig::default());
+        let gw = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.gateways.insert(gw.clone(), bench_gateway(&[80]));
+        let mut rx = store.subscribe_slice(&gw);
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counted = Arc::clone(&calls);
         // Each call compiles a different config; the second one panics.
-        tokio::spawn(run_compilation_loop(Arc::clone(&store), tx, move |_| {
+        tokio::spawn(run_compilation_loop(Arc::clone(&store), move |_| {
             let n = counted.fetch_add(1, Ordering::Relaxed);
             assert_ne!(n, 1, "injected compile panic");
-            CompiledConfig { listeners: vec![Listener { port: 1000 + n, ..Default::default() }], ..Default::default() }
+            let listener = Listener { port: 1000 + n, gateway_namespace: "default".into(), gateway_name: "gw".into(), ..Default::default() };
+            CompiledConfig { listeners: vec![listener], ..Default::default() }
         }));
         let wait = Duration::from_secs(5);
         let before = COMPILE_PANICS.load(Ordering::Relaxed);
@@ -9285,8 +9269,7 @@ mod tests {
 
         let a_service = Arc::new(std::sync::Mutex::new("svc-1"));
         let current = Arc::clone(&a_service);
-        let (tx, _rx) = watch::channel(CompiledConfig::default());
-        tokio::spawn(run_compilation_loop(Arc::clone(&store), tx, move |_| {
+        tokio::spawn(run_compilation_loop(Arc::clone(&store), move |_| {
             let route = |gw: &str, svc: &str| RouteConfig { service_name: svc.into(), gateway_namespace: "ns".into(), gateway_name: gw.into(), ..Default::default() };
             CompiledConfig { routes: vec![route("a", *current.lock().unwrap()), route("b", "svc-b")], ..Default::default() }
         }));

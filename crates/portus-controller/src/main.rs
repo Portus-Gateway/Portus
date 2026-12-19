@@ -21,8 +21,6 @@ use kube::api::Api;
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::Controller;
 use portus_types::proto::portus::config::v1::config_distribution_server::ConfigDistributionServer;
-use portus_types::*;
-use tokio::sync::watch;
 
 use crate::ai_types::{AIProvider, AIRoute, AIUsagePolicy};
 use crate::gateway_types::{GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute, UDPRoute};
@@ -89,10 +87,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut leader_lost_rx = leader_election::spawn_renewal_task(client.clone(), &leader_config);
 
     let store = Arc::new(ConfigStore::new());
-    let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
-        schema_version: "1.0.0".to_string(),
-        ..Default::default()
-    });
 
     let ctx = Arc::new(ReconcileContext {
         store: Arc::clone(&store),
@@ -103,7 +97,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This guarantees it can never be starved by reconciler tasks flooding
     // the main runtime's worker threads during heavy resource churn.
     let comp_store = Arc::clone(&store);
-    let comp_tx = tx.clone();
     std::thread::Builder::new()
         .name("compilation-loop".to_string())
         .spawn(move || {
@@ -112,7 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("failed to build compilation runtime");
             rt.block_on(async move {
-                compiler::compilation_loop(comp_store, comp_tx).await;
+                compiler::compilation_loop(comp_store).await;
                 log::error!("BUG: compilation_loop exited — no more configs will be sent to data planes");
             });
         })
@@ -157,19 +150,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // specs (reflectors), so an object named by a spec whose reconcile has not
     // stored it yet, or that failed to resolve, still has its data fetched.
     let gw_specs = gw_ctrl.store();
-    let secret_refs: referenced::References = Arc::new(move |store: &ConfigStore, ns: &str, name: &str| {
-        let key = crate::store::NamespacedName { namespace: ns.to_string(), name: name.to_string() };
-        reconcilers::gateway::dataplane_template().is_grpc_tls_source(ns, name)
-            || store.is_secret_referenced(ns, name)
-            || gw_specs.state().iter().any(|gw| referenced::gateway_refs(gw).0.contains(&key))
+    let secret_refs: referenced::References = Arc::new(move |store: &ConfigStore| {
+        let mut refs = store.referenced_secrets();
+        refs.extend(referenced::owned_gateway_refs(store, &gw_specs.state()).0);
+        let tpl = reconcilers::gateway::dataplane_template();
+        if let Some(name) = &tpl.grpc_tls_secret {
+            refs.insert(crate::store::NamespacedName { namespace: tpl.controller_namespace.clone(), name: name.clone() });
+        }
+        refs
     });
     let (secrets, [secret_changes]) = referenced::watch::<Secret, 1>(&client, ctx.store.clone(), secret_refs);
     let gw_specs = gw_ctrl.store();
     let btls_specs = btls_ctrl.store();
-    let config_map_refs: referenced::References = Arc::new(move |_: &ConfigStore, ns: &str, name: &str| {
-        let key = crate::store::NamespacedName { namespace: ns.to_string(), name: name.to_string() };
-        gw_specs.state().iter().any(|gw| referenced::gateway_refs(gw).1.contains(&key))
-            || btls_specs.state().iter().any(|p| backend_tls_policy_references_ca_config_map(p, ns, name))
+    let config_map_refs: referenced::References = Arc::new(move |store: &ConfigStore| {
+        let mut refs = referenced::owned_gateway_refs(store, &gw_specs.state()).1;
+        refs.extend(referenced::backend_tls_ca_refs(store, &btls_specs.state()));
+        refs
     });
     let (config_maps, [gw_config_map_changes, btls_config_map_changes]) = referenced::watch::<ConfigMap, 2>(&client, ctx.store.clone(), config_map_refs);
     let secrets = Arc::new(secrets);
