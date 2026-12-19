@@ -28,6 +28,8 @@ rustls = { workspace = true }
 hashbrown = { workspace = true }
 arrayvec = { workspace = true }
 rand = "0.10"
+# The reserved health and metrics ports; the CompiledConfig the proxy tests apply.
+portus-types = { path = "../portus-types" }
 
 [dev-dependencies]
 rcgen = "0.14"
@@ -35,5 +37,3 @@ tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 # Signs the tokens the proxy's auth.jwt gate verifies in tests; already built for portus-dataplane-core.
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
-# The CompiledConfig the proxy tests apply.
-portus-types = { path = "../portus-types" }
