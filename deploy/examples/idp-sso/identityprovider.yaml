@@ -1,7 +1,7 @@
 # The issuer https://login.sso.localhost, handing each login to one upstream.
 # As shipped it uses the mock upstream. For your own upstream, change
 # upstream.oidc.issuer and clientID (docs/idp-quickstart.md, step 4).
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: IdentityProvider
 metadata:
   name: login

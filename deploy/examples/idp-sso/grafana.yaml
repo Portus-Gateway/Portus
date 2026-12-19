@@ -1,7 +1,7 @@
 # Grafana, which speaks OpenID Connect itself, at https://grafana.sso.localhost.
 # The OIDCClient registers it; the controller writes its client id, secret
 # and issuer into the Secret grafana-oidc, and Grafana reads them from there.
-apiVersion: portus-gateway.dev/v1alpha1
+apiVersion: portus-gateway.dev/v1beta1
 kind: OIDCClient
 metadata:
   name: grafana

@@ -79,6 +79,49 @@ kubectl delete crd timeoutpolicies.portus-gateway.dev retrypolicies.portus-gatew
 
 Every policy kind's status is now GEP-713 `status.ancestors` (one entry per Gateway, with `Accepted` and `Programmed`) instead of `status.conditions`; scripts that read or wait on `status.conditions` of a policy should read `status.ancestors[*].conditions`.
 
+#### From 0.8.3: AIRoute auth and the IdP kinds at v1beta1
+
+AIRoute's `requireApiKey` is replaced by `auth.apiKeys`. The new CRD drops `requireApiKey` and the 0.8.3 CRD drops `auth.apiKeys`, so a route can't carry the new field before the upgrade, and loses the old one the moment the new CRD is in place: a plain `helm upgrade` opens every route that had `requireApiKey: true`. Upgrade with the controller stopped while the AIRoutes change. Its data planes keep serving their last config meanwhile, so the routes stay closed throughout (`tests/upgrade/idp-0.8.3.sh` asks a migrated route twice a second through all five steps and fails on any 200). Release `portus` in namespace `portus`, `<new>` the chart version:
+
+```bash
+CHART=oci://ghcr.io/portus-gateway/charts/portus-gateway
+# 1. Stop the controller. Data planes keep serving their last config.
+kubectl scale deployment -n portus -l app.kubernetes.io/component=controller --replicas=0
+kubectl wait pod -n portus -l app.kubernetes.io/component=controller --for=delete --timeout=2m
+# 2. List the AIRoutes to migrate (after the new CRD the field is gone), then apply the new AIRoute CRD.
+kubectl get airoutes -A -o jsonpath='{range .items[?(@.spec.requireApiKey==true)]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' > require-api-key.txt
+helm template portus $CHART --version <new> --show-only templates/crds/airoute.yaml | kubectl apply --server-side --force-conflicts -f -
+# 3. Each listed route accepts Portus API keys again.
+while IFS=/ read -r ns name; do
+  kubectl patch airoute -n "$ns" "$name" --type merge -p '{"spec":{"auth":{"apiKeys":{}}}}'
+done < require-api-key.txt
+# 4. MCP routes with auth.jwt and no tools source: give each toolsByGroup, toolsClaim or tools: Any.
+kubectl get airoutes -A -o json | jq -r '.items[] | select(.spec.auth.jwt != null) | select([.spec.auth.jwt | has("toolsByGroup", "toolsClaim", "tools")] | any | not) | "\(.metadata.namespace)/\(.metadata.name)"'
+# 5. Upgrade; this brings the controller back.
+helm upgrade portus $CHART --version <new> -n portus -f my-values.yaml
+```
+
+For step 4, `toolsClaim: scope` reads tools from `scope` as 0.8.3 did, except that a token without the claim now gets no tools; `toolsByGroup` grants tools per group; `tools: Any` makes authentication the only gate. See [`docs/ai-gateway.md`](ai-gateway.md).
+
+Update the source manifests as well (Git, Helm values, anything that re-applies AIRoutes): an AIRoute applied later with `requireApiKey` and no `auth.apiKeys` is open.
+
+IdentityProvider, OIDCClient and Agent move to `v1beta1`, with nothing to do before upgrading. Every OIDCClient Secret, browser session and refresh token survives, and `v1alpha1` is still served for this release, so change `apiVersion` in your manifests before the next one. After the upgrade the three CRDs' `status.storedVersions` is `["v1alpha1", "v1beta1"]`: the next release's notes say how to move the stored objects before it drops `v1alpha1`.
+
+**Going back to 0.8.3.** Don't use `helm rollback`. The 0.8.3 IdP CRDs don't list `v1beta1`, which is now in their `storedVersions`, so the API server refuses them and the rollback fails, but only after it has put back the 0.8.3 controller, data planes, portus-idp and AIRoute CRD. The 0.8.3 CRD prunes `auth.apiKeys`, so every migrated AIRoute is open. Instead, keep the new IdP CRDs (they still serve the `v1alpha1` that 0.8.3 reads) and reverse the AIRoute steps:
+
+```bash
+kubectl scale deployment -n portus -l app.kubernetes.io/component=controller --replicas=0
+kubectl wait pod -n portus -l app.kubernetes.io/component=controller --for=delete --timeout=2m
+kubectl get airoutes -A -o json | jq -r '.items[] | select(.spec.auth.apiKeys != null) | "\(.metadata.namespace)/\(.metadata.name)"' > api-keys.txt
+helm template portus $CHART --version 0.8.3 --show-only templates/crds/airoute.yaml | kubectl apply --server-side --force-conflicts -f -
+while IFS=/ read -r ns name; do
+  kubectl patch airoute -n "$ns" "$name" --type merge -p '{"spec":{"requireApiKey":true}}'
+done < api-keys.txt
+helm upgrade portus $CHART --version 0.8.3 -n portus -f my-values.yaml --set crds.install=false
+```
+
+If `helm rollback` has already run, the routes are open now: run the `kubectl patch … requireApiKey` loop at once (with the list from step 2 of the upgrade, or from your manifests), then the last `helm upgrade` line to leave the failed release. 0.8.3's portus-idp reads the database the new version wrote: sessions and refresh tokens keep working. The CRDs keep their Helm ownership annotations, so a later upgrade with `crds.install` true (the default) manages them again.
+
 ### mTLS on the config stream
 
 The stream between controller and dataplanes carries the compiled routing config, the Gateways' TLS private keys and auth credentials, so it is encrypted and mutually authenticated by default (`grpcTls.enabled: true`):
