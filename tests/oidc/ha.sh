@@ -3,7 +3,8 @@
 # login and in the middle of refreshes, and every request still completes.
 # Needs: Portus installed by helm (release portus, namespace portus) with
 # idp.enabled, on k3d. Upgrades the release to two idp replicas sharing the
-# in-cluster Postgres from ha-fixtures.yaml.
+# in-cluster Postgres from ha-fixtures.yaml over TLS (a CA made here), and
+# checks that a Postgres certificate from another CA is refused.
 set -euo pipefail
 cd "$(dirname "$0")"
 NS=portus
@@ -12,12 +13,28 @@ fail() { echo "FAIL: $*"; exit 1; }
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=login.ha.test -addext subjectAltName=DNS:login.ha.test \
   -keyout "$WORK/tls.key" -out "$WORK/tls.crt" 2>/dev/null
+# Postgres's certificate, signed by a CA made here; and a second CA that did not sign it.
+for ca in ca other-ca; do
+  openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj "/CN=ha.sh $ca" -keyout "$WORK/$ca.key" -out "$WORK/$ca.crt" 2>/dev/null
+done
+openssl req -newkey rsa:2048 -nodes -subj /CN=idp-postgres -keyout "$WORK/pg.key" -out "$WORK/pg.csr" 2>/dev/null
+openssl x509 -req -in "$WORK/pg.csr" -CA "$WORK/ca.crt" -CAkey "$WORK/ca.key" -CAcreateserial -days 7 \
+  -extfile <(printf 'subjectAltName=DNS:idp-postgres,DNS:idp-postgres.portus.svc') -out "$WORK/pg.crt" 2>/dev/null
+kubectl create namespace $NS --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create secret generic idp-postgres-tls -n $NS --from-file=tls.crt="$WORK/pg.crt" --from-file=tls.key="$WORK/pg.key" --from-file=ca.crt="$WORK/ca.crt" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create secret generic idp-postgres-other-ca -n $NS --from-file=ca.crt="$WORK/other-ca.crt" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl apply -f ha-fixtures.yaml >/dev/null
+# Postgres reads its certificate at start: restart it so it serves this run's.
+kubectl rollout restart -n $NS deploy/idp-postgres >/dev/null
 kubectl create secret tls login-tls -n ha-test --cert "$WORK/tls.crt" --key "$WORK/tls.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl rollout status -n $NS deploy/idp-postgres deploy/oidc-upstream --timeout=180s >/dev/null
 helm upgrade portus ../../deploy/helm -n $NS --reuse-values --set idp.replicas=2 \
-  --set idp.storage.postgres.url=postgres://portus@idp-postgres:5432/portus --set idp.storage.postgres.passwordSecret.name=idp-postgres --wait >/dev/null
+  --set idp.storage.postgres.url=postgres://portus@idp-postgres:5432/portus --set idp.storage.postgres.passwordSecret.name=idp-postgres \
+  --set idp.storage.postgres.tls.caSecret.name=idp-postgres-tls --set idp.storage.postgres.tls.plaintext=false >/dev/null
 IDP=$(kubectl get deploy -n $NS -l app.kubernetes.io/component=idp -o name)
+# A rerun made a new CA: restart portus-idp so it reads it.
+kubectl rollout restart -n $NS "$IDP" >/dev/null
 kubectl rollout status -n $NS "$IDP" --timeout=180s >/dev/null
 kubectl wait -n $NS identityprovider/login --for=condition=Programmed --timeout=120s >/dev/null
 kubectl wait -n ha-test oidcclient/app --for=condition=Accepted --timeout=60s >/dev/null
@@ -106,4 +123,40 @@ done
 r=$(token "grant_type=refresh_token&refresh_token=$rt")
 [[ $(status "$r") == 200 ]] || fail "final refresh: $(head -1 <<<"$r")"
 echo "refreshes logged by (pods still running): $(who_logged 'refresh sub=alice')"
-echo "PASS: $((n + 2)) refreshes and one login, $(( $(kubectl get pods -n $NS -l app.kubernetes.io/component=idp -o name | wc -l) )) replicas now, 4 pods deleted, no request failed"
+echo "== TLS: the replicas' connections to Postgres"
+kubectl exec -n $NS deploy/idp-postgres -- psql -U portus -d portus -Atc \
+  "SELECT count(*) || ' connection(s) from portus-idp, ssl=' || string_agg(DISTINCT ssl::text, ',') || ' ' || string_agg(DISTINCT version, ',') FROM pg_stat_ssl JOIN pg_stat_activity USING (pid) WHERE usename = 'portus' AND pid <> pg_backend_pid()"
+
+echo "== TLS: a portus-idp trusting another CA is refused"
+IMAGE=$(kubectl get -n $NS "$IDP" -o jsonpath='{.spec.template.spec.containers[0].image}')
+kubectl delete pod -n $NS idp-wrong-ca --ignore-not-found >/dev/null
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: idp-wrong-ca, namespace: $NS}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: idp
+      image: $IMAGE
+      imagePullPolicy: Never
+      env:
+        - {name: IDP_POSTGRES_URL, value: "postgres://portus@idp-postgres:5432/portus"}
+        - name: IDP_POSTGRES_PASSWORD
+          valueFrom: {secretKeyRef: {name: idp-postgres, key: password}}
+        - {name: IDP_POSTGRES_CA_FILE, value: /ca/ca.crt}
+      volumeMounts: [{name: ca, mountPath: /ca}]
+  volumes: [{name: ca, secret: {secretName: idp-postgres-other-ca}}]
+YAML
+for _ in $(seq 60); do
+  phase=$(kubectl get pod -n $NS idp-wrong-ca -o jsonpath='{.status.phase}')
+  [[ $phase == Succeeded || $phase == Failed ]] && break
+  sleep 1
+done
+[[ $phase == Failed ]] || fail "portus-idp trusting another CA did not fail (phase $phase)"
+log=$(kubectl logs -n $NS idp-wrong-ca)
+echo "$log" | tail -1
+grep -q "UnknownIssuer" <<<"$log" || fail "the refusal does not say the certificate's issuer is unknown"
+kubectl delete pod -n $NS idp-wrong-ca >/dev/null
+
+echo "PASS: $((n + 2)) refreshes and one login, $(( $(kubectl get pods -n $NS -l app.kubernetes.io/component=idp -o name | wc -l) )) replicas now, 4 pods deleted, no request failed; TLS to Postgres verified, another CA refused"

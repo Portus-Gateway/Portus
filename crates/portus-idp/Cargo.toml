@@ -37,6 +37,8 @@ x509-parser = { workspace = true }
 async-trait = { workspace = true }
 # The Postgres store for several replicas: tokio-postgres behind a bounded pool that reconnects after a database restart.
 deadpool-postgres = "0.15"
+# TLS to Postgres with rustls (already our TLS stack), so the server certificate is verified against the chart's CA.
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
 
 [dev-dependencies]
 rcgen = "0.14"

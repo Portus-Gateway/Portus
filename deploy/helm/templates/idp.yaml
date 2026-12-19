@@ -7,12 +7,20 @@ reads one Secret, the configuration the controller writes
 (portus-idp-config), and asks the API server who a service-account token
 belongs to (TokenReview) when an Agent logs in.
 */ -}}
-{{- $pg := .Values.idp.storage.postgres }}
-{{- if and (gt (int .Values.idp.replicas) 1) (not $pg.url) }}
-{{- fail (printf "idp.replicas is %d, but SQLite has one writer: set idp.storage.postgres.url and idp.storage.postgres.passwordSecret to share state in Postgres, or set idp.replicas to 1" (int .Values.idp.replicas)) }}
+{{- /* Defaults here too: `helm upgrade --reuse-values` from a release without these values passes none. */ -}}
+{{- $replicas := int (.Values.idp.replicas | default 1) }}
+{{- $pg := .Values.idp.storage.postgres | default dict }}
+{{- $pgPassword := $pg.passwordSecret | default dict }}
+{{- $pgTLS := $pg.tls | default dict }}
+{{- $pgCA := $pgTLS.caSecret | default dict }}
+{{- if and (gt $replicas 1) (not $pg.url) }}
+{{- fail (printf "idp.replicas is %d, but SQLite has one writer: set idp.storage.postgres.url and idp.storage.postgres.passwordSecret to share state in Postgres, or set idp.replicas to 1" $replicas) }}
 {{- end }}
-{{- if and $pg.url (not $pg.passwordSecret.name) }}
+{{- if and $pg.url (not $pgPassword.name) }}
 {{- fail "idp.storage.postgres.url is set without idp.storage.postgres.passwordSecret.name: name the Secret holding the database password" }}
+{{- end }}
+{{- if and $pg.url (eq (not $pgCA.name) (not $pgTLS.plaintext)) }}
+{{- fail "idp.storage.postgres needs exactly one of tls.caSecret.name (the CA that signed the server's certificate) and tls.plaintext: true (test databases only)" }}
 {{- end }}
 apiVersion: v1
 kind: ServiceAccount
@@ -129,7 +137,7 @@ metadata:
     {{- include "portus-gateway.labels" . | nindent 4 }}
     app.kubernetes.io/component: idp
 spec:
-  replicas: {{ int .Values.idp.replicas }}
+  replicas: {{ $replicas }}
   {{- if not $pg.url }}
   strategy:
     type: Recreate
@@ -178,8 +186,15 @@ spec:
             - name: IDP_POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ $pg.passwordSecret.name }}
-                  key: {{ $pg.passwordSecret.key }}
+                  name: {{ $pgPassword.name }}
+                  key: {{ $pgPassword.key | default "password" }}
+            {{- if $pgCA.name }}
+            - name: IDP_POSTGRES_CA_FILE
+              value: /etc/portus-idp/postgres-ca/ca.crt
+            {{- else }}
+            - name: IDP_POSTGRES_PLAINTEXT
+              value: "true"
+            {{- end }}
             {{- else }}
             - name: IDP_DB_PATH
               value: /data/idp.db
@@ -204,14 +219,41 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+          {{- else if $pgCA.name }}
+          volumeMounts:
+            - name: postgres-ca
+              mountPath: /etc/portus-idp/postgres-ca
+              readOnly: true
           {{- end }}
       {{- if not $pg.url }}
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "portus-gateway.idpServiceName" . }}
+      {{- else if $pgCA.name }}
+      volumes:
+        - name: postgres-ca
+          secret:
+            secretName: {{ $pgCA.name }}
+            items:
+              - key: {{ $pgCA.key | default "ca.crt" }}
+                path: ca.crt
       {{- end }}
-{{- if gt (int .Values.idp.replicas) 1 }}
+      {{- if gt $replicas 1 }}
+      # Replicas on different nodes where the cluster has them, so losing a
+      # node does not take every replica; preferred, so one node still fits all.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "portus-gateway.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: idp
+      {{- end }}
+{{- if gt $replicas 1 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

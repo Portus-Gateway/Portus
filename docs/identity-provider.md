@@ -645,14 +645,27 @@ idp:
       passwordSecret:
         name: idp-postgres    # in the release namespace
         key: password
+      tls:
+        caSecret:
+          name: postgres-ca   # the CA that signed the server's certificate
+          key: ca.crt
 ```
 
 - `helm install` refuses `idp.replicas` above 1 without
-  `idp.storage.postgres.url`, and a `url` without `passwordSecret.name`.
+  `idp.storage.postgres.url`, a `url` without `passwordSecret.name`, and a
+  `url` without exactly one of `tls.caSecret.name` and `tls.plaintext: true`.
 - The database must exist and the user must be able to create tables in it:
   `portus-idp` creates its tables on start. A URL that carries a password is
   refused; the password comes only from the Secret.
-- The connection is not TLS-encrypted: keep Postgres on a network you trust.
+- TLS is required and the server's certificate is verified, chain and host
+  name, against `tls.caSecret` only (a Secret, because cert-manager and
+  Postgres operators such as CloudNativePG publish their CA as `ca.crt` in
+  one). A server without TLS, or with a certificate that does not verify, is
+  refused and the replica does not start; the log says why. `tls.plaintext:
+  true` turns TLS off, for a test database on a network you trust.
+- With two or more replicas, the pods prefer different nodes
+  (`podAntiAffinity` on `kubernetes.io/hostname`, preferred, so a one-node
+  cluster still runs them all).
 - With two or more replicas the chart adds a PodDisruptionBudget
   (`minAvailable: 1`) and drops the volume.
 - Any replica can finish a login, consent or refresh another one started:

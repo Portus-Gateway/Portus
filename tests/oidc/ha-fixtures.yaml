@@ -1,4 +1,5 @@
-# ha.sh's cluster side: Postgres for portus-idp's replicas to share, a mock
+# ha.sh's cluster side: Postgres (TLS, with the certificate ha.sh makes in
+# the Secret idp-postgres-tls) for portus-idp's replicas to share, a mock
 # upstream OpenID provider that signs in as alice without a login page, an
 # IdentityProvider behind a Gateway, one OIDCClient, and a pod to run curl in
 # (the Gateway's address is a ClusterIP).
@@ -23,9 +24,16 @@ spec:
     metadata:
       labels: {app: idp-postgres}
     spec:
+      securityContext:
+        fsGroup: 999  # the postgres group may read the key (0640)
+      volumes:
+        - name: tls
+          secret: {secretName: idp-postgres-tls, defaultMode: 0640}
       containers:
         - name: postgres
           image: postgres:17
+          args: [-c, ssl=on, -c, ssl_cert_file=/tls/tls.crt, -c, ssl_key_file=/tls/tls.key]
+          volumeMounts: [{name: tls, mountPath: /tls, readOnly: true}]
           env:
             - {name: POSTGRES_USER, value: portus}
             - {name: POSTGRES_DB, value: portus}

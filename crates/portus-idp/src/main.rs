@@ -10,7 +10,9 @@
 //!   in SQLite, for one replica.
 //! - `IDP_POSTGRES_URL` (`postgres://user@host:5432/database`) and
 //!   `IDP_POSTGRES_PASSWORD`: keep them in Postgres instead, which two or more
-//!   replicas can share. `IDP_DB_PATH` is then unused.
+//!   replicas can share. `IDP_DB_PATH` is then unused. With it, either
+//!   `IDP_POSTGRES_CA_FILE` (PEM: TLS required, the server's certificate
+//!   verified against it) or `IDP_POSTGRES_PLAINTEXT=true`.
 //! - `IDP_CONFIG_SECRET` (default `portus-idp-config`) in `IDP_NAMESPACE`:
 //!   the Secret the controller writes; watched. Or `IDP_CONFIG_FILE`: a file
 //!   with the same JSON, re-read every few seconds (local runs and tests).
@@ -166,7 +168,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn open_store() -> Result<Box<dyn store::Store>, Box<dyn std::error::Error>> {
     if let Some(url) = std::env::var("IDP_POSTGRES_URL").ok().filter(|v| !v.is_empty()) {
         let password = std::env::var("IDP_POSTGRES_PASSWORD").ok().filter(|v| !v.is_empty()).ok_or("IDP_POSTGRES_PASSWORD is empty: set idp.storage.postgres.passwordSecret")?;
-        let pg = store::postgres::Postgres::connect(&url, &password).await?;
+        let transport = match (std::env::var("IDP_POSTGRES_CA_FILE").ok().filter(|v| !v.is_empty()), env_or("IDP_POSTGRES_PLAINTEXT", "false").as_str()) {
+            (Some(path), _) => store::postgres::Transport::Tls { ca_pem: std::fs::read(&path).map_err(|e| format!("reading the Postgres CA file {path}: {e}"))? },
+            (None, "true") => store::postgres::Transport::Plaintext,
+            (None, _) => return Err("IDP_POSTGRES_URL is set without IDP_POSTGRES_CA_FILE: set idp.storage.postgres.tls.caSecret, or idp.storage.postgres.tls.plaintext: true for a test database".into()),
+        };
+        let pg = store::postgres::Postgres::connect(&url, &password, transport).await?;
         log::info!("portus-idp store in Postgres");
         return Ok(Box::new(pg));
     }

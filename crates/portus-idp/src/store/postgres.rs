@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use deadpool_postgres::tokio_postgres::config::SslMode;
 use deadpool_postgres::tokio_postgres::{self, NoTls};
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
 use sha2::{Digest, Sha256};
@@ -49,11 +50,20 @@ pub struct Postgres {
     pool: Pool,
 }
 
+/// How the connection to Postgres is protected.
+pub enum Transport {
+    /// TLS, required, with the server's certificate verified (chain and host
+    /// name) against these PEM CA certificates only.
+    Tls { ca_pem: Vec<u8> },
+    /// Plain TCP: only when the operator asks for it (in-cluster test databases).
+    Plaintext,
+}
+
 impl Postgres {
     /// Connect to `url` (`postgres://user@host:5432/db`) with `password`,
     /// and create the tables. The password never comes in the URL, which
     /// sits in the Deployment for anyone who can read it.
-    pub async fn connect(url: &str, password: &str) -> R<Self> {
+    pub async fn connect(url: &str, password: &str, transport: Transport) -> R<Self> {
         let mut cfg: tokio_postgres::Config =
             url.parse().map_err(|err| format!("store: IDP_POSTGRES_URL is not a Postgres URL ({err}); expected postgres://user@host:5432/database"))?;
         if cfg.get_password().is_some() {
@@ -63,11 +73,23 @@ impl Postgres {
             .connect_timeout(POOL_WAIT)
             .keepalives_idle(Duration::from_secs(30))
             .options(format!("-c statement_timeout={STATEMENT_TIMEOUT}"));
-        Self::with_config(cfg).await
+        let recycling = ManagerConfig { recycling_method: RecyclingMethod::Fast };
+        let manager = match transport {
+            Transport::Tls { ca_pem } => {
+                // Require, whatever sslmode the URL names: a server that
+                // declines TLS is refused rather than spoken to in plain text.
+                cfg.ssl_mode(SslMode::Require);
+                Manager::from_config(cfg, tls_connector(&ca_pem)?, recycling)
+            }
+            Transport::Plaintext => {
+                cfg.ssl_mode(SslMode::Disable);
+                Manager::from_config(cfg, NoTls, recycling)
+            }
+        };
+        Self::with_manager(manager).await
     }
 
-    async fn with_config(cfg: tokio_postgres::Config) -> R<Self> {
-        let manager = Manager::from_config(cfg, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
+    async fn with_manager(manager: Manager) -> R<Self> {
         let pool = Pool::builder(manager)
             .max_size(POOL_SIZE)
             .wait_timeout(Some(POOL_WAIT))
@@ -86,12 +108,38 @@ impl Postgres {
     }
 }
 
-/// A Postgres error with the server's message (its Display alone is "db error").
-fn pe(err: impl std::error::Error) -> String {
-    match err.source() {
-        Some(cause) => format!("store: {err}: {cause}"),
-        None => format!("store: {err}"),
+/// A TLS connector that trusts only the CA certificates in `ca_pem`.
+fn tls_connector(ca_pem: &[u8]) -> R<tokio_postgres_rustls::MakeRustlsConnect> {
+    use rustls::pki_types::{pem::PemObject as _, CertificateDer};
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca_pem) {
+        let cert = cert.map_err(|err| format!("store: the Postgres CA file is not PEM ({err})"))?;
+        roots.add(cert).map_err(|err| format!("store: the Postgres CA file holds a certificate rustls cannot use ({err})"))?;
     }
+    if roots.is_empty() {
+        return Err("store: the Postgres CA file holds no certificate; check idp.storage.postgres.tls.caSecret".into());
+    }
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(e)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
+}
+
+/// A Postgres error with every cause under it: its Display alone is "db
+/// error" or "error performing TLS handshake", which says nothing of why.
+fn pe(err: impl std::error::Error) -> String {
+    let mut out = format!("store: {err}");
+    let mut cause = err.source();
+    while let Some(c) = cause {
+        let msg = c.to_string();
+        if !out.ends_with(&msg) {
+            out = format!("{out}: {msg}");
+        }
+        cause = c.source();
+    }
+    out
 }
 
 fn json<T: serde::Serialize>(v: &T) -> R<String> {
@@ -387,7 +435,8 @@ pub mod tests {
         cfg.options(format!("-c search_path={schema}"));
         let mut stores = Vec::new();
         for _ in 0..n {
-            stores.push(Postgres::with_config(cfg.clone()).await.unwrap());
+            let manager = Manager::from_config(cfg.clone(), NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
+            stores.push(Postgres::with_manager(manager).await.unwrap());
         }
         stores
     }
