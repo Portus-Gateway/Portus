@@ -1595,6 +1595,23 @@ fn pick_oldest<'a>(
     }
 }
 
+/// The auth policies Kubernetes has, by kind (the controllers' reflectors).
+#[derive(Debug, Default)]
+pub struct AuthPolicyKeys {
+    pub basic: Vec<NamespacedName>,
+    pub api_key: Vec<NamespacedName>,
+    pub jwt: Vec<NamespacedName>,
+    pub ext: Vec<NamespacedName>,
+}
+
+/// Whether every listed auth policy has a ConfigStore entry.
+pub fn auth_policies_stored(store: &ConfigStore, listed: &AuthPolicyKeys) -> bool {
+    listed.basic.iter().all(|k| store.basic_auth_policies.contains_key(k))
+        && listed.api_key.iter().all(|k| store.api_key_auth_policies.contains_key(k))
+        && listed.jwt.iter().all(|k| store.jwt_auth_policies.contains_key(k))
+        && listed.ext.iter().all(|k| store.ext_auth_policies.contains_key(k))
+}
+
 /// Find the first policy (by index) that matches a route source.
 /// Uses pre-built index for O(1) direct-target lookup, then falls back to
 /// linear scan for gateway-targeted policies only.
@@ -2398,7 +2415,11 @@ pub const COMPILE_DEBOUNCE: Duration = Duration::from_millis(100);
 /// parked, so a notification sent between two iterations is never lost; there
 /// is no timer. Panics inside compile_config are caught and logged — the loop
 /// never dies silently.
-pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>) {
+///
+/// Nothing compiles before `first_compile` resolves: after a restart a route
+/// compiled before its auth policy is in the store would be served open.
+pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>, first_compile: impl std::future::Future<Output = ()>) {
+    first_compile.await;
     let mut version: u64 = 0;
     let mut last_fingerprint: u64 = 0;
     let mut iterations: u64 = 0;
@@ -4367,7 +4388,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, std::future::ready(())).await;
         });
 
         // Signal a change
@@ -4416,6 +4437,23 @@ mod tests {
         }
     }
 
+    /// Nothing is sent before the first-compile gate opens (auth policies
+    /// stored), and the writes made meanwhile compile as soon as it does.
+    #[tokio::test]
+    async fn compilation_loop_sends_nothing_before_its_gate_opens() {
+        let store = Arc::new(ConfigStore::new());
+        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let (open, gate) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, async move { gate.await.unwrap() }));
+        let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.insert_and_notify(&store.gateways, gw_key, bench_gateway(&[80]));
+        assert!(tokio::time::timeout(COMPILE_DEBOUNCE * 2, rx.changed()).await.is_err(), "compiled before the gate opened");
+        open.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("compiles once open").unwrap();
+        assert_eq!(rx.borrow().listeners.len(), 1);
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn compilation_loop_compiles_after_a_short_quiet_period_and_batches_a_burst() {
         // PERF-CP-2: a single write compiles after COMPILE_QUIET, not after the
@@ -4423,7 +4461,7 @@ mod tests {
         // compile; back-to-back single writes each propagate quickly.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, std::future::ready(())));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
 
@@ -4462,7 +4500,7 @@ mod tests {
         // stretched the churn past the receive timeout and made this flaky.
         let store = Arc::new(ConfigStore::new());
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, std::future::ready(())));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
         let churn = tokio::spawn({
@@ -4531,7 +4569,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, std::future::ready(())).await;
         });
 
         // Step 1: Add an HTTPRoute
@@ -4612,7 +4650,7 @@ mod tests {
 
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx).await;
+            compilation_loop(store_clone, tx, std::future::ready(())).await;
         });
 
         // First notify: empty store → version 1
@@ -7509,7 +7547,7 @@ mod tests {
         let comp_tx = tx.clone();
         let store_clone = Arc::clone(&store);
         let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, comp_tx).await;
+            compilation_loop(store_clone, comp_tx, std::future::ready(())).await;
         });
 
         // Simulate what reconcilers do: add gateway + TLS route + endpoints
@@ -8567,6 +8605,23 @@ mod tests {
                 accepted: true,
             },
         );
+    }
+
+    /// The first compile waits until every auth policy Kubernetes has is in
+    /// the store, so no route compiles before the policy that protects it.
+    #[test]
+    fn test_auth_policies_stored_needs_every_listed_policy() {
+        let store = empty_store();
+        let key = |name: &str| NamespacedName { namespace: "default".into(), name: name.into() };
+        let listed = AuthPolicyKeys { basic: vec![key("basic")], api_key: vec![], jwt: vec![key("jwt")], ext: vec![] };
+        assert!(auth_policies_stored(&store, &AuthPolicyKeys::default()), "nothing listed, nothing to wait for");
+        assert!(!auth_policies_stored(&store, &listed));
+        basic_auth_on(&store, "basic", "HTTPRoute", "api", None);
+        assert!(!auth_policies_stored(&store, &listed), "the JWTAuthPolicy is not stored yet");
+        store.jwt_auth_policies.insert(key("jwt"), jwt_policy("HTTPRoute", "api", &["https://dex.example.com"]));
+        assert!(auth_policies_stored(&store, &listed));
+        let listed = AuthPolicyKeys { ext: vec![key("ext")], ..listed };
+        assert!(!auth_policies_stored(&store, &listed), "each kind is checked in its own map");
     }
 
     /// A route has one authentication policy (Basic, then API key, then

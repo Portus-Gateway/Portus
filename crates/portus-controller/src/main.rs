@@ -104,6 +104,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the main runtime's worker threads during heavy resource churn.
     let comp_store = Arc::clone(&store);
     let comp_tx = tx.clone();
+    // Opened once every auth policy Kubernetes has is in the store (spawned
+    // below, after the controllers). A dropped sender keeps it shut.
+    let (auth_synced_tx, auth_synced_rx) = tokio::sync::oneshot::channel::<()>();
+    let first_compile = async move {
+        if auth_synced_rx.await.is_err() {
+            log::error!("auth policy sync never finished; no config will be sent to data planes");
+            std::future::pending::<()>().await;
+        }
+    };
     std::thread::Builder::new()
         .name("compilation-loop".to_string())
         .spawn(move || {
@@ -112,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("failed to build compilation runtime");
             rt.block_on(async move {
-                compiler::compilation_loop(comp_store, comp_tx).await;
+                compiler::compilation_loop(comp_store, comp_tx, first_compile).await;
                 log::error!("BUG: compilation_loop exited — no more configs will be sent to data planes");
             });
         })
@@ -406,6 +415,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let secret_reader = spawn("Secret", controller::<Secret>(&client), reconcile_secret, ctx.clone(), Some(Arc::new(reconcilers::secret::gone)));
 
+    {
+        let (store, basic, api_key, jwt, ext) = (Arc::clone(&store), bap_reader.clone(), akp_reader.clone(), jwt_reader.clone(), eap_reader.clone());
+        tokio::spawn(async move {
+            match auth_policies_synced(&store, &basic, &api_key, &jwt, &ext).await {
+                Ok(()) => {
+                    log::info!("auth policies synced; compiling");
+                    let _ = auth_synced_tx.send(());
+                }
+                Err(e) => log::error!("auth policy reflector closed before ready ({e}); config stays unsent"),
+            }
+        });
+    }
+
     // Periodic store pruning. kube-rs doesn't always emit ObjectNotFound for
     // deleted objects (e.g. deleted with no requeue pending), so every two
     // minutes each ConfigStore map is checked against the controllers' own
@@ -645,6 +667,37 @@ where
         .iter()
         .map(|r| (r.namespace().unwrap_or_default(), r.name_any()))
         .collect()
+}
+
+/// Resolves once the four auth-policy reflectors have listed and every policy
+/// they hold has a ConfigStore entry. Waits as long as that takes: compiling
+/// earlier could serve a protected route without its policy.
+async fn auth_policies_synced(
+    store: &ConfigStore,
+    basic: &kube::runtime::reflector::Store<BasicAuthPolicy>,
+    api_key: &kube::runtime::reflector::Store<APIKeyAuthPolicy>,
+    jwt: &kube::runtime::reflector::Store<JWTAuthPolicy>,
+    ext: &kube::runtime::reflector::Store<ExtAuthPolicy>,
+) -> Result<(), kube::runtime::reflector::store::WriterDropped> {
+    basic.wait_until_ready().await?;
+    api_key.wait_until_ready().await?;
+    jwt.wait_until_ready().await?;
+    ext.wait_until_ready().await?;
+    fn keys<K: kube::Resource<DynamicType = ()> + Clone + 'static>(r: &kube::runtime::reflector::Store<K>) -> Vec<crate::store::NamespacedName> {
+        live_names(r).into_iter().map(|(namespace, name)| crate::store::NamespacedName { namespace, name }).collect()
+    }
+    let mut polls: u64 = 0;
+    loop {
+        polls += 1;
+        let listed = compiler::AuthPolicyKeys { basic: keys(basic), api_key: keys(api_key), jwt: keys(jwt), ext: keys(ext) };
+        if compiler::auth_policies_stored(store, &listed) {
+            return Ok(());
+        }
+        if polls.is_multiple_of(300) {
+            log::warn!("first compile still waiting for auth policies to reach the store ({}s)", polls / 10);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// Remove entries from `map` whose (namespace, name) is no longer in the live set.
