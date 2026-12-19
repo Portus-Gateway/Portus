@@ -109,7 +109,7 @@ impl Reloader {
             let wait = next_dns.saturating_duration_since(Instant::now());
             match rx.recv_timeout(wait) {
                 Ok(Trigger::FileChanged) => {
-                    let burst = settle(&rx);
+                    let burst = settle(&rx, QUIET, MAX_SETTLE);
                     if burst.closed {
                         return;
                     }
@@ -302,12 +302,14 @@ struct Burst {
     closed: bool,
 }
 
-/// Wait out a burst of file events, remembering any issuance in between.
-fn settle(rx: &Receiver<Trigger>) -> Burst {
-    let deadline = Instant::now() + MAX_SETTLE;
+/// Wait out a burst of file events (until none for `quiet`, at most `max`
+/// in all), remembering any issuance in between. [`QUIET`] and
+/// [`MAX_SETTLE`] in production; tests shorten both.
+fn settle(rx: &Receiver<Trigger>, quiet: Duration, max: Duration) -> Burst {
+    let deadline = Instant::now() + max;
     let mut burst = Burst::default();
     loop {
-        let wait = QUIET.min(deadline.saturating_duration_since(Instant::now()));
+        let wait = quiet.min(deadline.saturating_duration_since(Instant::now()));
         match rx.recv_timeout(wait) {
             Ok(trigger) => {
                 burst.cert_issued |= matches!(trigger, Trigger::CertIssued);
@@ -330,20 +332,25 @@ mod tests {
     use std::net::IpAddr;
     use std::sync::Mutex;
 
+    /// The production waits scaled down 5x and 20x: events 10 ms apart stay
+    /// well inside the quiet time even on a busy machine.
+    const QUIET: Duration = Duration::from_millis(40);
+    const MAX_SETTLE: Duration = Duration::from_millis(100);
+
     #[test]
     fn settle_waits_for_quiet() {
         let (tx, rx) = mpsc::channel();
         let sender = std::thread::spawn(move || {
             for _ in 0..4 {
                 tx.send(Trigger::FileChanged).unwrap();
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(10));
             }
             tx
         });
         let started = Instant::now();
-        assert_eq!(settle(&rx), Burst::default());
-        // Four events 100 ms apart, then QUIET: never before the last event.
-        assert!(started.elapsed() >= Duration::from_millis(300 + 200));
+        assert_eq!(settle(&rx, QUIET, Duration::from_secs(2)), Burst::default());
+        // Four events 10 ms apart, then QUIET: never before the last event.
+        assert!(started.elapsed() >= Duration::from_millis(30) + QUIET);
         drop(sender.join().unwrap());
     }
 
@@ -353,13 +360,17 @@ mod tests {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         let sender = std::thread::spawn(move || {
-            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            // Bounded, so a settle that never gives up fails instead of hanging.
+            for _ in 0..200 {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let _ = tx.send(Trigger::FileChanged);
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(10));
             }
         });
         let started = Instant::now();
-        assert!(!settle(&rx).closed);
+        assert!(!settle(&rx, QUIET, MAX_SETTLE).closed);
         assert!(started.elapsed() < MAX_SETTLE + Duration::from_millis(500));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         sender.join().unwrap();
@@ -369,7 +380,7 @@ mod tests {
     fn settle_reports_a_closed_channel() {
         let (tx, rx) = mpsc::channel::<Trigger>();
         drop(tx);
-        assert!(settle(&rx).closed);
+        assert!(settle(&rx, QUIET, MAX_SETTLE).closed);
     }
 
     /// Found by the Pebble e2e run: the ACME cache under the YAML's directory
@@ -382,7 +393,7 @@ mod tests {
         tx.send(Trigger::FileChanged).unwrap();
         tx.send(Trigger::CertIssued).unwrap();
         tx.send(Trigger::FileChanged).unwrap();
-        assert_eq!(settle(&rx), Burst { cert_issued: true, closed: false });
+        assert_eq!(settle(&rx, QUIET, MAX_SETTLE), Burst { cert_issued: true, closed: false });
         drop(tx);
     }
 
@@ -410,7 +421,7 @@ mod tests {
         )
         .unwrap();
         *ADDRS.lock().unwrap() = vec!["10.1.0.1".parse().unwrap()];
-        let state = super::super::test_support::proxy_state();
+        let state = crate::test_support::proxy_state();
         let (tx, _rx) = mpsc::channel();
         let mut r = Reloader {
             path: path.clone(),
@@ -452,18 +463,14 @@ mod tests {
         let path = dir.join("portus.yaml");
         let config = |host: &str| format!("listeners:\n  - port: 80\n    routes:\n      - hosts: [{host}]\n        backends: [{{address: \"10.0.0.1:80\"}}]\n");
         std::fs::write(&path, config("before.example.com")).unwrap();
-        let state = super::super::test_support::proxy_state();
+        let state = crate::test_support::proxy_state();
         start_with_lookup(path.to_str().unwrap(), state.clone(), table_lookup).unwrap();
         let serves = |host: &str| state.snapshot.load().listeners_by_port.get(&80).is_some_and(|l| l.iter().any(|b| b.exact.contains_key(host)));
         assert!(serves("before.example.com"));
-        // The reload thread adds its watches after start returns, so an edit
-        // made at once could land before them: write again until it is seen.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !serves("after.example.com") && Instant::now() < deadline {
-            std::fs::write(&path, config("after.example.com")).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(serves("after.example.com"), "the edit was not applied within 10 s");
+        assert!(
+            crate::test_support::write_until_seen(&path, config("after.example.com"), || serves("after.example.com")),
+            "the edit was not applied within 10 s"
+        );
         assert!(!serves("before.example.com"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -477,7 +484,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("portus.yaml");
         std::fs::write(&path, "listeners:\n  - port: 80\n    routes:\n      - hosts: [good.example.com]\n        backends: [{address: \"10.0.0.1:80\"}]\n").unwrap();
-        let state = super::super::test_support::proxy_state();
+        let state = crate::test_support::proxy_state();
         let (tx, _rx) = mpsc::channel();
         let mut r = Reloader {
             path: path.clone(),

@@ -416,40 +416,9 @@ async fn watch_keys_loop(addr: String, node: String, keys: Arc<ArcSwap<KeySet>>,
     }
 }
 
-/// A fake ledger over mTLS for tests: one CA, a server certificate for
-/// "ledger" and a data plane client certificate.
-#[cfg(test)]
-pub(crate) mod test_ledger {
-    use std::sync::{Arc, LazyLock};
-
-    use portus_types::mtls::{TlsMaterial, testing::*};
-
-    static TLS: LazyLock<(Arc<TlsMaterial>, Arc<TlsMaterial>)> = LazyLock::new(|| {
-        let ca = TestCa::new("ca");
-        let (cert, key) = ca.leaf(&["ledger"], &[]);
-        let server = TlsMaterial::load(files(&write_dir("ledger", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).expect("server TLS");
-        let (cert, key) = ca.client_leaf(&portus_types::mtls::gateway_uri("ns", "gw"));
-        let client = TlsMaterial::load(files(&write_dir("dp", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).expect("client TLS");
-        (server, client)
-    });
-
-    /// An [`super::EndpointFor`] dialling the fake ledger at `addr`.
-    pub(crate) fn endpoint(addr: &str) -> Result<crate::config_receiver::GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(crate::config_receiver::GrpcEndpoint {
-            endpoint: tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?,
-            connector: portus_types::mtls::Connector::new(TLS.1.client_config(), "ledger")?,
-        })
-    }
-
-    /// The fake ledger's connections on `listener`, after the handshake.
-    pub(crate) fn incoming(listener: tokio::net::TcpListener) -> impl tokio_stream::Stream<Item = Result<portus_types::mtls::PeerConn, std::io::Error>> {
-        portus_types::mtls::incoming(listener, TLS.0.server_config(), portus_types::mtls::DEFAULT_HANDSHAKES_PER_ADDRESS)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::test_ledger::endpoint as test_endpoint;
+    use crate::test_support::ledger::{self as test_ledger, endpoint as test_endpoint};
     use super::*;
     use crate::ai::usage::{Dialect, Tokens};
     use arrayvec::ArrayString;
@@ -462,7 +431,7 @@ mod tests {
         addr.to_string()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_frozen_ledger_holds_neither_usage_reports_nor_the_key_watch() {
         // Completes the TLS handshake, then never speaks.
         use tokio_stream::StreamExt;
@@ -513,6 +482,8 @@ mod tests {
         }
     }
 
+    /// Real time: the fake ledger answers over a real socket, which paused
+    /// time would race (its deadlines would fire while the bytes are in flight).
     #[tokio::test]
     async fn a_resent_usage_batch_carries_the_id_it_was_first_sent_with() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -523,9 +494,10 @@ mod tests {
         let ring = Arc::new(UsageRing::new(16));
         ring.push(record());
         let drain = tokio::spawn(drain_loop(addr, "n".into(), Arc::clone(&ring), test_endpoint));
-        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        let sent = |n: usize| ledger.ids.lock().unwrap().len() >= n;
+        assert!(crate::test_support::eventually_async(Duration::from_secs(10), || sent(2)).await, "sent and resent");
         ring.push(record());
-        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        assert!(crate::test_support::eventually_async(Duration::from_secs(10), || sent(3)).await, "the next batch");
         drain.abort();
         let ids = ledger.ids.lock().unwrap().clone();
         assert!(ids.len() >= 3, "sent, resent, then the next batch: {ids:?}");
@@ -567,7 +539,7 @@ mod tests {
         assert!(got.is_err() && t.elapsed() < Duration::from_millis(1_500), "{:?} after {:?}", got.err(), t.elapsed());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_key_watch_retries_at_least_every_five_seconds() {
         // Takes each connection and closes it at once: every watch fails fast.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -576,7 +548,7 @@ mod tests {
         let log = Arc::clone(&accepted);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                log.lock().unwrap().push(std::time::Instant::now());
+                log.lock().unwrap().push(tokio::time::Instant::now());
                 drop(socket);
             }
         });
@@ -620,7 +592,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unreachable_ledger_shows_on_metrics_not_only_in_the_log() {
         let ring = Arc::new(UsageRing::new(16));
         ring.push(UsageRecord {

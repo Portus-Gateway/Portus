@@ -14,7 +14,10 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// Tokio's clock, so tests can pause it; the same as std's otherwise.
+use tokio::time::Instant;
 
 use hashbrown::HashMap;
 use log::{debug, info, warn};
@@ -377,7 +380,7 @@ mod tests {
         assert_eq!(sessions.len(), 30);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn idle_sessions_are_reaped_and_the_limit_is_enforced() {
         let backend = echo_backend("b").await;
         let lbs = lbs_for(&[("b", 1, backend)]);

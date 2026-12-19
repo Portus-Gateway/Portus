@@ -919,7 +919,7 @@ mod tests {
     use hashbrown::HashMap;
 
     fn messages_route(service: &str, model: Option<&str>) -> PathRoute {
-        let mut route = crate::router::test_support::path_route("/v1/messages", PathMatchType::Exact);
+        let mut route = crate::test_support::path_route("/v1/messages", PathMatchType::Exact);
         route.service_name = Arc::from(service);
         if let Some(model) = model {
             route.header_matches = vec![HeaderMatchEntry {
@@ -1150,7 +1150,7 @@ mod tests {
     /// A snapshot with one host routing everything to `service`, the shape of
     /// cert-manager's HTTP-01 solver route in Kubernetes mode.
     fn catch_all_snapshot(host: &str, service: &str) -> ProxySnapshot {
-        let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        let mut route = crate::test_support::path_route("/", PathMatchType::Prefix);
         route.service_name = Arc::from(service);
         let host_routes = HostRoutes::new(HashMap::new(), vec![route], None);
         let bucket = ListenerBucket {
@@ -1361,7 +1361,7 @@ mod tests {
     /// svc-two, anything else → svc-default.
     fn env_split_snapshot(filters: Vec<crate::listener_filter::ListenerFilter>) -> ProxySnapshot {
         let env_route = |value: &str, service: &str| {
-            let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+            let mut route = crate::test_support::path_route("/", PathMatchType::Prefix);
             route.service_name = Arc::from(service);
             route.header_matches = vec![HeaderMatchEntry {
                 name: HeaderName::from_static("x-env"),
@@ -1370,7 +1370,7 @@ mod tests {
             }];
             route
         };
-        let mut fallback = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        let mut fallback = crate::test_support::path_route("/", PathMatchType::Prefix);
         fallback.service_name = Arc::from("svc-default");
         let host_routes = HostRoutes::new(HashMap::new(), vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback], None);
         let bucket = ListenerBucket {

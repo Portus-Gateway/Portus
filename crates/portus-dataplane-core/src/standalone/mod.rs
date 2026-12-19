@@ -830,7 +830,7 @@ fn build_header_mutation(mutation: &Option<YamlHeaderMutation>) -> Option<portus
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::compile;
+    use crate::test_support::compile;
     use super::*;
 
     #[test]
@@ -1613,41 +1613,15 @@ listeners:
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
-    use crate::config_receiver::{ProxyState, TlsCertSlot};
-    use crate::l4_proxy::L4Config;
-    use arc_swap::ArcSwap;
-    use std::sync::atomic::AtomicU32;
-    use std::sync::Arc;
-
-    pub(crate) fn proxy_state() -> Arc<ProxyState> {
-        let tls_cert: TlsCertSlot = Arc::new(ArcSwap::from_pointee(None));
-        Arc::new(ProxyState {
-            snapshot: Arc::new(ArcSwap::from_pointee(crate::router::ProxySnapshot::default())),
-            lbs: Arc::new(ArcSwap::from_pointee(Default::default())),
-            l4_config: Arc::new(ArcSwap::from_pointee(L4Config::default())),
-            tls_cert,
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
-            health_check_min_interval: Arc::new(AtomicU32::new(10)),
-        })
-    }
-
-    /// Compile with no DNS table (IP-literal backends only).
-    pub(crate) fn compile(config: &super::StandaloneConfig) -> Result<portus_types::CompiledConfig, String> {
-        super::to_compiled_config(config, &super::DnsTable::new()).map(|c| c.config)
-    }
-}
-
 /// Regression tests for standalone bugs found in the 2026-10-01 survey: each
 /// drives the YAML through `apply_config` and checks what the router sees.
 #[cfg(test)]
 mod pipeline_tests {
-    use super::test_support::{compile, proxy_state};
+    use crate::test_support::{compile, eventually, proxy_state, write_until_seen};
     use super::*;
     use crate::config_receiver::{apply_config, ProxyState};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn has_host(state: &ProxyState, port: u16, host: &str) -> bool {
         state
@@ -1656,18 +1630,6 @@ mod pipeline_tests {
             .listeners_by_port
             .get(&port)
             .is_some_and(|buckets| buckets.iter().any(|b| b.exact.contains_key(host)))
-    }
-
-    /// Poll `cond` for up to `within`; file watchers deliver asynchronously.
-    fn eventually(within: Duration, cond: impl Fn() -> bool) -> bool {
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if cond() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        cond()
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -1756,10 +1718,7 @@ mod pipeline_tests {
         std::fs::write(&path, route_yaml("v1.example.com")).unwrap();
         let state = proxy_state();
         reload::start_with_lookup(path.to_str().unwrap(), state.clone(), system_lookup).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-
-        std::fs::write(&path, route_yaml("v2.example.com")).unwrap();
-        assert!(eventually(Duration::from_secs(5), || has_host(&state, 80, "v2.example.com")));
+        assert!(write_until_seen(&path, route_yaml("v2.example.com"), || has_host(&state, 80, "v2.example.com")));
         std::fs::write(&path, route_yaml("v3.example.com")).unwrap();
         assert!(
             eventually(Duration::from_secs(5), || has_host(&state, 80, "v3.example.com")),
@@ -1793,16 +1752,14 @@ mod pipeline_tests {
         .unwrap();
         let state = proxy_state();
         reload::start_with_lookup(path.to_str().unwrap(), state.clone(), system_lookup).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
 
         let (cert2, key2) = crate::tls::generate_self_signed_cert().unwrap();
         std::fs::write(cert_dir.join("key.pem"), &key2).unwrap();
-        std::fs::write(cert_dir.join("cert.pem"), &cert2).unwrap();
         let served = |pem: &str| {
             state.tls_cert.load().as_ref().as_ref().is_some_and(|d| d.entries.iter().any(|e| e.cert_pem == pem))
         };
         assert!(
-            eventually(Duration::from_secs(5), || served(&cert2)),
+            write_until_seen(&cert_dir.join("cert.pem"), &cert2, || served(&cert2)),
             "renewed certificate was not picked up"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1819,14 +1776,16 @@ mod pipeline_tests {
         std::fs::write(&path, route_yaml("still.example.com")).unwrap();
         let state = proxy_state();
         reload::start_with_lookup(path.to_str().unwrap(), state.clone(), system_lookup).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        // An edit seen proves the watches are in place.
+        assert!(write_until_seen(&path, route_yaml("watched.example.com"), || has_host(&state, 80, "watched.example.com")));
         let applied = state.snapshot.load_full();
         let log = dir.join("portus.log");
-        for i in 0..15 {
+        for i in 0..5 {
             std::fs::write(&log, format!("line {i}\n")).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // Absence takes real time: twice the reloader's 200 ms quiet time.
+        std::thread::sleep(Duration::from_millis(400));
         assert!(Arc::ptr_eq(&applied, &state.snapshot.load_full()), "config was reapplied with no change");
         // ...and a real edit still lands.
         std::fs::write(&path, route_yaml("moved.example.com")).unwrap();

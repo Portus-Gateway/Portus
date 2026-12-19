@@ -1075,11 +1075,11 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(Silent);
-            tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::ai::ledger::test_ledger::incoming(listener)));
+            tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::test_support::ledger::incoming(listener)));
             addr
         };
         for (case, addr) in [("no handshake", black_hole().await.0), ("no answer", silent)] {
-            let budgets = Budgets::start_with(addr, "pod".into(), crate::ai::ledger::test_ledger::endpoint);
+            let budgets = Budgets::start_with(addr, "pod".into(), crate::test_support::ledger::endpoint);
             let p = policy(1_000);
             let subject: Arc<str> = Arc::from("key-1");
             assert_eq!(budgets.check(&p, &subject, 10, now_micros()), Verdict::Unknown);
@@ -1104,14 +1104,16 @@ mod tests {
         }
     }
 
+    /// Real time: the fake ledger answers over a real socket, which paused
+    /// time would race (the sync deadline fires while the bytes are in flight).
     #[tokio::test]
     async fn every_subject_due_on_a_tick_is_synced_in_one_call() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let ledger = FakeLedger::default();
         let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(ledger.clone());
-        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::ai::ledger::test_ledger::incoming(listener)));
-        let budgets = Budgets::start_with(addr, "pod".into(), crate::ai::ledger::test_ledger::endpoint);
+        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::test_support::ledger::incoming(listener)));
+        let budgets = Budgets::start_with(addr, "pod".into(), crate::test_support::ledger::endpoint);
         let p = policy(1_000_000);
         let now = now_micros();
         let subjects: Vec<Arc<str>> = (0..50).map(|i| Arc::from(format!("key-{i}"))).collect();
@@ -1122,7 +1124,10 @@ mod tests {
             let Verdict::Allow(r) = budgets.check(&p, s, 10, now) else { panic!("{s} has budget") };
             r.settle(Some(&tokens(7)));
         }
-        tokio::time::sleep(SYNC_INTERVAL * 2 + Duration::from_millis(500)).await;
+        let applied = || subjects.iter().all(|s| budgets.counter(&p, s).remaining() == 1_000_000 - 7);
+        crate::test_support::eventually_async(Duration::from_secs(10), applied).await;
+        // One more tick, which must find nothing to sync.
+        tokio::time::sleep(SYNC_INTERVAL + Duration::from_millis(200)).await;
         assert_eq!(*ledger.calls.lock().unwrap(), vec![50], "one call carrying all 50 subjects, and none once nothing is left to sync");
         assert!(subjects.iter().all(|s| budgets.counter(&p, s).remaining() == 1_000_000 - 7), "every total was applied");
     }
@@ -1184,21 +1189,24 @@ mod tests {
         assert_eq!(&*resend.asks[0].subject, "open");
     }
 
+    /// Real time: the fake ledger answers over a real socket, which paused
+    /// time would race (the sync deadline fires while the bytes are in flight).
     #[tokio::test]
     async fn a_sync_resent_after_a_lost_acknowledgement_is_counted_once() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let ledger = LosesFirstAck::default();
         let server = portus_types::proto::portus::ledger::v1::budget_server::BudgetServer::new(ledger.clone());
-        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::ai::ledger::test_ledger::incoming(listener)));
-        let budgets = Budgets::start_with(addr, "pod".into(), crate::ai::ledger::test_ledger::endpoint);
+        tokio::spawn(tonic::transport::Server::builder().add_service(server).serve_with_incoming(crate::test_support::ledger::incoming(listener)));
+        let budgets = Budgets::start_with(addr, "pod".into(), crate::test_support::ledger::endpoint);
         let p = policy(1_000);
         let subject: Arc<str> = Arc::from("key-1");
         let now = now_micros();
         budgets.counter(&p, &subject).apply_sync(0, Window::Hourly.end_of(now));
         let Verdict::Allow(r) = budgets.check(&p, &subject, 10, now) else { panic!("within budget") };
         r.settle(Some(&tokens(7)));
-        tokio::time::sleep(SYNC_INTERVAL * 3 + Duration::from_millis(500)).await;
+        let counter = budgets.counter(&p, &subject);
+        crate::test_support::eventually_async(Duration::from_secs(10), || ledger.sent.lock().unwrap().len() >= 2 && counter.remaining() == 1_000 - 7).await;
         let sent = ledger.sent.lock().unwrap().clone();
         assert!(sent.len() >= 2, "sent, then resent: {sent:?}");
         assert!(!sent[0].0.is_empty() && sent[0] == sent[1], "the resend is the same sync: {sent:?}");

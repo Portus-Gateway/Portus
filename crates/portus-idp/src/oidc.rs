@@ -2240,12 +2240,14 @@ mod tests {
         let before = ok();
         let (status, _, _) = h.get("/logout", &session).await;
         assert_eq!(status, StatusCode::OK);
+        // Delivered and counted: the sender is done with this logout.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        while (received.lock().unwrap().is_empty() || ok() == before) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(!received.lock().unwrap().is_empty(), "delivered within 5 s");
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // A second token would have been sent with the first.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let received = received.lock().unwrap().clone();
         assert_eq!(received.len(), 1, "one token, to the client with a URI: {received:?}");
         assert_eq!(received[0].0, "/notes/bcl");
@@ -2293,6 +2295,7 @@ mod tests {
             raw.query_row("SELECT id_hash, body, expires FROM sessions", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         raw.execute("DELETE FROM sessions", []).unwrap();
         raw.execute("INSERT INTO sessions (id_hash, body, expires) VALUES (?1, ?2, ?3)", rusqlite::params![hash, body, expires]).unwrap();
+        drop(raw);
 
         let first = query_of(&location(&h.get(&authorize_path(""), &session).await.1))["code"].clone();
         let later = query_of(&location(&h.get(&authorize_path(""), &session).await.1))["code"].clone();
@@ -2320,7 +2323,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let got = received.lock().unwrap().clone();
         let _ = std::fs::remove_file(&db);

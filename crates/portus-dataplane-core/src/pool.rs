@@ -481,11 +481,11 @@ mod tests {
         let silent = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let _keep = listener.accept().await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            std::future::pending::<()>().await;
         });
         let mut c = check(1);
-        c.timeout = Duration::from_millis(100);
-        let err = probe(silent, &c).await.unwrap_err();
+        c.timeout = Duration::from_millis(20);
+        let err = tokio::time::timeout(Duration::from_secs(5), probe(silent, &c)).await.expect("the probe gives up on its own").unwrap_err();
         assert!(err.contains("timed out"), "{err}");
     }
 }

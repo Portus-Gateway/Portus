@@ -124,7 +124,7 @@ mod tests {
         assert!(drained.is_ok(), "idle keep-alive connection held the drain: {drained:?}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_request_in_flight_finishes_before_the_drain_completes() {
         let (fire, signal) = tokio::sync::oneshot::channel::<()>();
         let shutdown = Shutdown::new(async move { let _ = signal.await; });
@@ -138,7 +138,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(exec);
         fire.send(()).expect("signal");
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let drained = shutdown.shutdown_with_limit(Duration::from_secs(5)).await;
         assert!(drained.is_ok(), "drain timed out with one request in flight: {drained:?}");
         assert!(started.elapsed() >= Duration::from_millis(500), "drain finished before the in-flight request did");

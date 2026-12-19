@@ -18,7 +18,10 @@
 //! that is still failing is simply ejected again on its next failure.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// Tokio's clock, so tests can pause it; the same as std's otherwise.
+use tokio::time::Instant;
 
 use dashmap::DashMap;
 use std::net::SocketAddr;
@@ -180,7 +183,7 @@ mod tests {
         })
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_connect_failure_ejects_at_once_and_the_endpoint_comes_back() {
         let lb = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
         let outliers = quick();
@@ -200,7 +203,7 @@ mod tests {
         assert!(outliers.ejected_for(&bad).is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn repeated_ejections_grow_to_the_cap_and_decay_after_good_behaviour() {
         let lb = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
         let outliers = quick();
