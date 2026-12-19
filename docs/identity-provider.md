@@ -681,12 +681,29 @@ idp:
   upstream never sees its refresh token twice.
 - A deleted pod goes on serving for 5 s while the Service stops sending it
   requests, then finishes the requests in flight.
-- Each replica opens at most 24 connections: 16 for statements and 8 for
-  refresh locks (a refresh holds one of those across its upstream call). A
-  request waits at most 5 s for one, a statement runs at most 10 s, and a refresh waits at most 30 s for
-  another replica's refresh of the same family. When Postgres cannot be
-  reached, requests that need it fail with a server error and `/readyz`
-  reports not ready.
+- A request waits at most 5 s for a connection, a statement runs at most
+  10 s, and a refresh waits at most 30 s for another replica's refresh of the
+  same family. A token request that runs out of any of these, or finds
+  Postgres unreachable, gets `503 temporarily_unavailable` with
+  `Retry-After: 1` and has used nothing up: the client retries the same
+  request. `/readyz` reports not ready while Postgres cannot be reached.
+
+Capacity per replica:
+
+| | Per replica |
+|---|---|
+| Refreshes in flight at once | 8 (each holds a lock connection across its upstream call; the 9th waits up to 5 s, then gets the 503) |
+| Postgres connections | up to 24: 16 for statements, 8 for refresh locks |
+
+A replica's refresh rate is therefore about 8 divided by the upstream's
+refresh latency (8/s at 1 s, 16/s at 0.5 s); add replicas for more. Size
+Postgres for `max_connections >= 24 × N + R`. N is the most portus-idp pods
+alive at once: during a rollout, the new pods (up to 25 % more, rounded up)
+start while old ones still finish their requests, so take N as twice
+`idp.replicas` to be safe. R is what Postgres's other clients and its
+`superuser_reserved_connections` (3 by default) need. Two replicas:
+`24 × 4 + 3 = 99`, just under Postgres's default of 100; raise
+`max_connections` for three or more.
 
 Moving from SQLite to Postgres copies nothing: users log in again, and refresh
 tokens issued before stop working.

@@ -47,7 +47,7 @@ use crate::config::{ProviderRt, Runtime};
 use crate::jwt;
 use crate::metrics::METRICS;
 use crate::cimd::MetadataClient;
-use crate::store::{Code, CodeUse, ConsentPending, Grant, Pending, RefreshGrant, RefreshState, Session, Store};
+use crate::store::{Code, CodeUse, ConsentPending, Grant, Pending, RefreshGrant, RefreshState, Session, Store, StoreError, R};
 use crate::upstream::{self, RefreshError, Upstreams};
 
 /// Authorization codes live this long.
@@ -718,7 +718,7 @@ struct Mint<'a> {
 
 /// Sign an access token (and an ID token with `openid`), and record the
 /// access token for userinfo and revocation: the response body and its jti.
-async fn mint(app: &App, p: &ProviderRt, m: &Mint<'_>, now: u64) -> Result<(Value, String), String> {
+async fn mint(app: &App, p: &ProviderRt, m: &Mint<'_>, now: u64) -> R<(Value, String)> {
     let jti = random_token();
     let access_exp = now + p.cfg.access_ttl_secs;
     let mut access_claims = json!({
@@ -765,9 +765,18 @@ pub(crate) fn in_allowed_groups(client: &portus_types::idp::Client, claims: &Val
     client.allowed_groups.is_empty() || groups(claims).iter().any(|g| client.allowed_groups.iter().any(|a| a == g))
 }
 
-pub(crate) fn server_error(p: &ProviderRt, e: &str) -> Response {
+/// A token request that failed in the store: 503 with `Retry-After` when the
+/// store is unavailable (the request used nothing up), 500 otherwise.
+pub(crate) fn server_error(p: &ProviderRt, e: &StoreError) -> Response {
     log::error!("{}: {e}", p.cfg.key);
-    token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again")
+    match e {
+        StoreError::Unavailable(_) => {
+            let mut r = token_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", "the identity provider's store is busy or unreachable; retry later");
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            r
+        }
+        StoreError::Failed(_) => token_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again"),
+    }
 }
 
 async fn token(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> Response {
@@ -1797,6 +1806,73 @@ mod tests {
         assert_eq!(winner.0, StatusCode::OK, "{outcomes:?}");
         assert_eq!((loser.0, loser.1["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{outcomes:?}");
         assert_eq!((status, after["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "the winner's new token went with the family");
+    }
+
+    /// A replay that lands after the first exchange used the code but before
+    /// it recorded the tokens it made: those tokens are revoked all the same.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn a_code_replayed_during_its_first_exchange_revokes_what_that_exchange_made() {
+        let mut db = crate::store::postgres::tests::shared(1).await;
+        let (blocker, rows) = (db.client().await, db.client().await);
+        let h = Harness::with_store(Box::new(db.stores.remove(0)), |_| {}).await;
+        let (back, _) = login(&h, &offline_path(), alice()).await;
+        let code = query_of(&back)["code"].clone();
+        // The first exchange's access-token insert waits on this lock, after
+        // it used the code and before it records what it made.
+        blocker.batch_execute("BEGIN; LOCK TABLE grants IN EXCLUSIVE MODE").await.unwrap();
+        let count = |sql: &'static str| {
+            let rows = &rows;
+            async move { rows.query_one(sql, &[]).await.unwrap().get::<_, i64>(0) }
+        };
+        let wait_for = |sql: &'static str| async move {
+            for _ in 0..100 {
+                if count(sql).await > 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("timed out waiting for: {sql}");
+        };
+        let ((first, _), (replay, _)) = tokio::join!(exchange(&h, &code, ""), async {
+            wait_for("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO grants%'").await;
+            let replay = exchange(&h, &code, "");
+            let release = async {
+                wait_for("SELECT count(*) FROM codes WHERE replayed").await;
+                blocker.batch_execute("COMMIT").await.unwrap();
+            };
+            tokio::join!(replay, release).0
+        });
+        let live_grants = count("SELECT count(*) FROM grants WHERE NOT revoked").await;
+        let live_families = count("SELECT count(*) FROM families WHERE NOT revoked").await;
+        println!("first exchange: {first}; replay: {replay}; live access tokens: {live_grants}; live refresh families: {live_families}");
+        assert_eq!(first, StatusCode::BAD_REQUEST, "the first exchange learns of the replay");
+        assert_eq!(replay, StatusCode::BAD_REQUEST);
+        assert_eq!((live_grants, live_families), (0, 0), "what the first exchange made is revoked");
+    }
+
+    /// A refresh that cannot get a lock connection within the pool's bound
+    /// is told to retry, and its refresh token is not used up.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn a_refresh_that_cannot_get_a_lock_in_time_is_told_to_retry() {
+        let mut db = crate::store::postgres::tests::shared(1).await;
+        let h = Harness::with_store(Box::new(db.stores.remove(0)), |_| {}).await;
+        let tokens = offline_tokens(&h, alice()).await;
+        let mut held = Vec::new();
+        for i in 0..crate::store::postgres::LOCK_POOL_SIZE {
+            held.push(h.app.store.lock_family(&format!("other{i}")).await.unwrap());
+        }
+        let body = format!("grant_type=refresh_token&refresh_token={}", rt(&tokens));
+        let (status, headers, body) = post_form(&h, "/token", Some("notes.notes:s3cret"), &body).await;
+        println!("lock pool full: {status} retry-after={:?} {body}", headers.get(header::RETRY_AFTER));
+        let err: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, err["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("temporarily_unavailable")));
+        assert_eq!(headers.get(header::RETRY_AFTER).map(|v| v.to_str().unwrap()), Some("1"));
+        drop(held);
+        let (status, again) = refresh(&h, &rt(&tokens), "").await;
+        println!("after the locks are released: {status}");
+        assert_eq!(status, StatusCode::OK, "the retry works: {again}");
     }
 
     /// 40 refreshes at once on one replica (20 families, two each) with a

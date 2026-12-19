@@ -181,7 +181,7 @@ async fn issue(app: &App, p: &ProviderRt, i: Issue<'_>, now: u64) -> Response {
     }
     let token = match jwt::sign(p, "at+jwt", &claims, now) {
         Ok(t) => t,
-        Err(e) => return server_error(p, &e),
+        Err(e) => return server_error(p, &e.into()),
     };
     let stored = Grant { provider: p.cfg.key.clone(), scope: i.scope.clone(), claims: with_sub(&i.user, i.sub), expires: exp };
     if let Err(e) = app.store.put_grant(&jti, &stored, None).await {

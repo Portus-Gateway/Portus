@@ -132,7 +132,38 @@ pub struct Grant {
 /// Held while a refresh of one family runs; dropping it lets the next one in.
 pub type FamilyLock = Box<dyn Send>;
 
-pub type R<T> = Result<T, String>;
+pub type R<T> = Result<T, StoreError>;
+
+/// Why a store call failed. `Unavailable` (no connection within its bound,
+/// the database unreachable, a lock or statement timed out) is worth a retry;
+/// `Failed` is anything else.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoreError {
+    Unavailable(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(m) | Self::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<String> for StoreError {
+    fn from(m: String) -> Self {
+        Self::Failed(m)
+    }
+}
+
+impl From<&str> for StoreError {
+    fn from(m: &str) -> Self {
+        Self::Failed(m.into())
+    }
+}
 
 /// Where portus-idp keeps its state. Every method behaves the same on every
 /// backend; single-use things (codes, refresh tokens, pending logins,
@@ -201,8 +232,8 @@ pub struct Sqlite {
     refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-fn e(err: impl std::fmt::Display) -> String {
-    format!("store: {err}")
+fn e(err: impl std::fmt::Display) -> StoreError {
+    StoreError::Failed(format!("store: {err}"))
 }
 
 impl Sqlite {
@@ -242,7 +273,7 @@ impl Sqlite {
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> R<T> {
-        let db = self.db.lock().map_err(|_| "store: poisoned".to_string())?;
+        let db = self.db.lock().map_err(|_| e("poisoned"))?;
         f(&db).map_err(e)
     }
 }

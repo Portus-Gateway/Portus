@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - portus-idp's `/readyz` also fails while its store cannot be reached, and on SIGTERM it keeps serving for 5 s, then finishes the requests in flight.
+- portus-idp's `/token` answers `503 temporarily_unavailable` with `Retry-After: 1`, not `500 server_error`, when its store is busy or unreachable (no connection or lock in time, Postgres down); the request used nothing up and can be retried.
 
 ## [0.8.3] - 2026-12-18
 

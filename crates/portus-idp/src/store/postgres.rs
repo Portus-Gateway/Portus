@@ -12,7 +12,7 @@ use deadpool_postgres::tokio_postgres::{self, NoTls};
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
 use sha2::{Digest, Sha256};
 
-use super::{e, Code, CodeUse, ConsentPending, FamilyLock, Grant, Pending, RefreshGrant, RefreshRecord, RefreshState, Session, Store, R};
+use super::{e, Code, StoreError, CodeUse, ConsentPending, FamilyLock, Grant, Pending, RefreshGrant, RefreshRecord, RefreshState, Session, Store, R};
 use crate::oidc::sha256_hex;
 
 /// Connections per replica for statements. Each is held for one statement
@@ -23,7 +23,7 @@ const POOL_SIZE: usize = 16;
 /// statement pool: a refresh holds its lock connection across the upstream
 /// call and meanwhile needs statement connections, which would starve if
 /// both came from one pool.
-const LOCK_POOL_SIZE: usize = 8;
+pub(crate) const LOCK_POOL_SIZE: usize = 8;
 /// How long a request waits for a connection, or to open one.
 const POOL_WAIT: Duration = Duration::from_secs(5);
 /// Server-side bound on any one statement.
@@ -150,7 +150,7 @@ fn tls_connector(ca_pem: &[u8]) -> R<tokio_postgres_rustls::MakeRustlsConnect> {
 
 /// A Postgres error with every cause under it: its Display alone is "db
 /// error" or "error performing TLS handshake", which says nothing of why.
-fn pe(err: impl std::error::Error) -> String {
+fn pe(err: impl std::error::Error + 'static) -> StoreError {
     let mut out = format!("store: {err}");
     let mut cause = err.source();
     while let Some(c) = cause {
@@ -160,7 +160,24 @@ fn pe(err: impl std::error::Error) -> String {
         }
         cause = c.source();
     }
-    out
+    if unavailable(&err) { StoreError::Unavailable(out) } else { StoreError::Failed(out) }
+}
+
+/// No connection within its bound, the server unreachable or going away, or
+/// a statement (a lock wait included) cancelled by its timeout: retrying later
+/// may work. Anything else is a fault in the request or in portus-idp.
+fn unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
+    use deadpool_postgres::PoolError;
+    if let Some(p) = err.downcast_ref::<PoolError>() {
+        return matches!(p, PoolError::Timeout(_) | PoolError::Backend(_) | PoolError::Closed);
+    }
+    let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() else { return false };
+    match pg.code() {
+        // Classes 08 connection exception, 53 insufficient resources, 57
+        // operator intervention (57014: statement or lock timeout).
+        Some(state) => ["08", "53", "57"].iter().any(|class| state.code().starts_with(class)),
+        None => pg.is_closed() || std::error::Error::source(pg).is_some_and(|s| s.is::<std::io::Error>()),
+    }
 }
 
 fn json<T: serde::Serialize>(v: &T) -> R<String> {
@@ -479,6 +496,33 @@ pub mod tests {
             stores.push(Postgres::with_managers([manager(&cfg, NoTls), manager(&cfg, NoTls)]).await.unwrap());
         }
         TestDb { stores, url, schema }
+    }
+
+    impl TestDb {
+        /// A connection of its own to this schema, for a test to hold locks
+        /// or read rows with.
+        pub async fn client(&self) -> tokio_postgres::Client {
+            let mut cfg: tokio_postgres::Config = self.url.parse().unwrap();
+            cfg.options(format!("-c search_path={}", self.schema));
+            let (client, conn) = cfg.connect(NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn store_errors_say_whether_a_retry_may_work() {
+        let db = shared(1).await;
+        let c = db.client().await;
+        for (sql, retry) in [
+            ("SET statement_timeout = '50ms'; SELECT pg_sleep(1)", true),
+            ("SET statement_timeout = 0; SELECT 1 / 0", false),
+            ("SELECT * FROM no_such_table", false),
+        ] {
+            let err = pe(c.batch_execute(sql).await.unwrap_err());
+            assert_eq!(matches!(err, StoreError::Unavailable(_)), retry, "{sql}: {err}");
+        }
     }
 
     impl Drop for TestDb {
