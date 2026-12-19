@@ -86,7 +86,7 @@ These are the request routing and traffic management features defined in the Gat
 | Listener status attachedRoutes | Supported | Accurate count per listener. |
 | Multiple listeners per Gateway | Supported | Including mixed protocols on different ports. |
 | ReferenceGrant | Supported | Dedicated reconciler, enforced on cross-namespace backend and Secret refs. |
-| Secret (TLS certificates) | Supported | Reconciler watches Secrets, feeds cert PEM to dataplane. |
+| Secret (TLS certificates) | Supported | Secret names watched; the data of referenced Secrets is cached and its cert PEM fed to the dataplane. |
 | EndpointSlice resolution | Supported | Watches EndpointSlices for backend IP resolution. |
 | Gateway address assignment (`GatewayAddressEmpty`) | Supported | Extended. A `spec.addresses` entry with type `IPAddress`/`Hostname` and no value is assigned by the per-Gateway Service. Unsupported types → `Accepted=False/UnsupportedAddress`. |
 | Gateway static addresses | Supported, not claimed | Extended (`GatewayStaticAddresses`). A fixed `IPAddress` becomes the Service's `loadBalancerIP` when the GatewayClass's GatewayParameters set `allowStaticAddresses: true`; otherwise `Programmed=False/AddressNotUsable`. `Programmed` follows what the load balancer assigns (`AddressNotAssigned`, `AddressNotUsable`). The feature is not declared yet: its conformance test needs a LoadBalancer implementation with known usable addresses. |

@@ -4,7 +4,6 @@ use futures::{Stream, StreamExt};
 use portus_types::proto::portus::config::v1::config_distribution_server::ConfigDistribution;
 use portus_types::{AppliedAck, AppliedReport, CompiledConfig, ConfigRequest};
 use std::pin::Pin;
-use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
 use tonic::{Request, Response, Status};
 
@@ -23,7 +22,6 @@ fn gateway_ref(namespace: &str, name: &str) -> Option<NamespacedName> {
 }
 
 pub struct ConfigServer {
-    pub tx: watch::Sender<CompiledConfig>,
     pub store: Arc<ConfigStore>,
     /// The controller's own TLS material: signs each slice's ledger grant.
     pub grants: Arc<portus_types::mtls::TlsMaterial>,
@@ -165,18 +163,18 @@ impl ConfigDistribution for ConfigServer {
         }
 
         // WatchStream::new yields the current value immediately, then yields
-        // on each subsequent change. This replaces the old broadcast+initial-config
-        // pattern — the data plane always gets the latest config on connect, and
-        // can never miss an update (watch never lags).
-        let rx = self.tx.subscribe();
+        // on each subsequent change: the data plane gets its Gateway's slice on
+        // connect, then each slice whose fingerprint changed (computed once per
+        // compile by the compile loop), and can never miss an update.
+        let rx = self.store.subscribe_slice(&gateway);
         let session = DataPlaneSession {
             store: Arc::clone(&self.store),
             gateway: gateway.clone(),
             node_id: req.node_id.clone(),
         };
-        // Stream only this Gateway's slice, with the slice's own fingerprint so
-        // unrelated Gateways never churn it. The stream ends at its deadline,
-        // and at the first compile after the Gateway is deleted.
+        // Stream only this Gateway's slice. Each slice sent carries a freshly
+        // signed ledger grant. The stream ends at its deadline, and at the
+        // first slice after the Gateway is deleted.
         let (store, deleted, signer) = (Arc::clone(&self.store), gateway.clone(), Arc::clone(&self.grants));
         let slices = WatchStream::new(rx)
             .take_while(move |cfg| {
@@ -187,11 +185,10 @@ impl ConfigDistribution for ConfigServer {
                 std::future::ready(!gone)
             })
             .map(move |cfg| {
-                if cfg.version == 0 {
-                    return Ok(cfg); // sentinel "no config yet"
+                let mut slice = CompiledConfig::clone(&cfg);
+                if slice.version != 0 {
+                    slice.ledger_grant = ledger_grant(&signer, &gateway, &slice);
                 }
-                let mut slice = crate::compiler::scope_config(&cfg, &gateway.namespace, &gateway.name);
-                slice.ledger_grant = ledger_grant(&signer, &gateway, &slice);
                 Ok(slice)
             })
             .take_until(tokio::time::sleep_until(deadline));
@@ -287,12 +284,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_config_watch() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
         store.gateways.insert(gw("ns", "gw"), Default::default());
         let server = ConfigServer {
             grants: test_grants(),
-            tx: tx.clone(),
             store: Arc::clone(&store),
         };
 
@@ -315,13 +310,14 @@ mod tests {
             .unwrap();
         assert_eq!(initial.version, 0); // default config
 
-        // Send a real config
+        // The compile loop publishes the Gateway's slice
         let config = CompiledConfig {
             schema_version: "1.0.0".to_string(),
             version: 42,
+            fingerprint: 0x42,
             ..Default::default()
         };
-        tx.send(config).unwrap();
+        assert!(store.publish_slice(&NamespacedName { namespace: "ns".into(), name: "gw".into() }, config));
 
         // Client should receive it
         let received = futures::StreamExt::next(&mut stream)
@@ -334,7 +330,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_config_records_applied_fingerprint_on_connect() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
         store
             .compiled_fingerprint
@@ -346,7 +341,6 @@ mod tests {
 
         let server = ConfigServer {
             grants: test_grants(),
-            tx: tx.clone(),
             store: Arc::clone(&store),
         };
 
@@ -366,14 +360,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stream_config_scopes_to_the_requesting_gateway() {
-        use portus_types::{Listener, RouteConfig};
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+    async fn test_stream_config_streams_only_the_requesting_gateways_slice() {
         let store = Arc::new(ConfigStore::new());
         store.gateways.insert(gw("ns", "a"), Default::default());
         let server = ConfigServer {
             grants: test_grants(),
-            tx: tx.clone(),
             store: Arc::clone(&store),
         };
         let request = signed(ConfigRequest {
@@ -388,43 +379,15 @@ mod tests {
         let sentinel = futures::StreamExt::next(&mut stream).await.unwrap().unwrap();
         assert_eq!(sentinel.version, 0);
 
-        let mk_route = |gw: &str, svc: &str| RouteConfig {
-            host: "*".into(),
-            service_name: svc.into(),
-            port: 8080,
-            gateway_namespace: "ns".into(),
-            gateway_name: gw.into(),
-            ..Default::default()
-        };
-        let mk_listener = |gw: &str| Listener {
-            name: "http".into(),
-            port: 80,
-            protocol: "HTTP".into(),
-            gateway_namespace: "ns".into(),
-            gateway_name: gw.into(),
-            ..Default::default()
-        };
-        tx.send(CompiledConfig {
-            schema_version: "1.0.0".into(),
-            version: 7,
-            fingerprint: 0xffff,
-            routes: vec![mk_route("a", "svc-a"), mk_route("b", "svc-b")],
-            listeners: vec![mk_listener("a"), mk_listener("b")],
-            ..Default::default()
-        })
-        .unwrap();
-        let scoped = futures::StreamExt::next(&mut stream).await.unwrap().unwrap();
-        assert_eq!(scoped.version, 7);
-        assert_eq!(scoped.routes.len(), 1);
-        assert_eq!(scoped.routes[0].service_name, "svc-a");
-        assert_eq!(scoped.listeners.len(), 1);
-        assert_ne!(scoped.fingerprint, 0xffff, "slice carries its own fingerprint");
-        assert_ne!(scoped.fingerprint, 0);
+        let slice = |fingerprint| CompiledConfig { schema_version: "1.0.0".into(), version: 7, fingerprint, ..Default::default() };
+        store.publish_slice(&NamespacedName { namespace: "ns".into(), name: "b".into() }, slice(0xb));
+        store.publish_slice(&NamespacedName { namespace: "ns".into(), name: "a".into() }, slice(0xa));
+        let got = futures::StreamExt::next(&mut stream).await.unwrap().unwrap();
+        assert_eq!((got.version, got.fingerprint), (7, 0xa), "A's slice, not B's");
     }
 
     #[tokio::test]
     async fn test_dropping_the_stream_forgets_the_data_plane() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
         store
             .compiled_fingerprint
@@ -435,7 +398,6 @@ mod tests {
         );
         let server = ConfigServer {
             grants: test_grants(),
-            tx: tx.clone(),
             store: Arc::clone(&store),
         };
         let request = signed(ConfigRequest {
@@ -458,7 +420,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_report_applied_updates_programmed_state() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
         store
             .compiled_fingerprint
@@ -469,7 +430,6 @@ mod tests {
         );
         let server = ConfigServer {
             grants: test_grants(),
-            tx,
             store: Arc::clone(&store),
         };
 
@@ -543,9 +503,8 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
-        let server = ConfigServer { tx, store: Arc::clone(&store), grants: Arc::clone(&server_tls) };
+        let server = ConfigServer { store: Arc::clone(&store), grants: Arc::clone(&server_tls) };
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(ConfigDistributionServer::new(server))
@@ -595,9 +554,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_config_rejects_a_data_plane_without_a_gateway() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
-        let server = ConfigServer { tx, store: Arc::clone(&store), grants: test_grants() };
+        let server = ConfigServer { store: Arc::clone(&store), grants: test_grants() };
         let request = signed(ConfigRequest {
             node_id: "anon".to_string(),
             last_known_version: 0,
@@ -613,8 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_config_refuses_a_missing_or_other_major_schema_version() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let server = ConfigServer { tx, store: Arc::new(ConfigStore::new()), grants: test_grants() };
+        let server = ConfigServer { store: Arc::new(ConfigStore::new()), grants: test_grants() };
         for (schema, refused) in [("", true), ("2.0.0", true), ("0.9.0", true), ("1.0.0", false), (portus_types::SCHEMA_VERSION, false)] {
             let request = signed(ConfigRequest {
                 node_id: "dp".to_string(),
@@ -635,9 +592,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_report_applied_accepts_a_refusal_and_records_what_still_serves() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
-        let server = ConfigServer { tx, store: Arc::clone(&store), grants: test_grants() };
+        let server = ConfigServer { store: Arc::clone(&store), grants: test_grants() };
         let refusal = |fingerprint| AppliedReport {
             node_id: "dp-1".into(),
             fingerprint,
@@ -659,21 +615,22 @@ mod tests {
         ConfigRequest { node_id: format!("dp-{gateway}"), schema_version: "1.0.0".into(), gateway_namespace: "ns".into(), gateway_name: gateway.into(), ..Default::default() }
     }
 
-    /// A deleted Gateway's streams close at the next compile; others stay.
+    /// A deleted Gateway's streams close at its next slice; others stay.
     #[tokio::test]
     async fn test_deleting_a_gateway_closes_its_config_streams() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
         store.gateways.insert(gw("ns", "a"), Default::default());
         store.gateways.insert(gw("ns", "b"), Default::default());
-        let server = ConfigServer { tx: tx.clone(), store: Arc::clone(&store), grants: test_grants() };
+        let server = ConfigServer { store: Arc::clone(&store), grants: test_grants() };
         let mut a = server.stream_config(signed(ask("a"))).await.unwrap().into_inner();
         let mut b = server.stream_config(signed(ask("b"))).await.unwrap().into_inner();
         assert_eq!(a.next().await.unwrap().unwrap().version, 0);
         assert_eq!(b.next().await.unwrap().unwrap().version, 0);
 
         store.gateways.remove(&gw("ns", "a"));
-        tx.send(CompiledConfig { version: 2, ..Default::default() }).unwrap();
+        for name in ["a", "b"] {
+            store.publish_slice(&gw("ns", name), CompiledConfig { version: 2, fingerprint: 2, ..Default::default() });
+        }
         assert!(a.next().await.is_none(), "a's stream ends");
         assert_eq!(b.next().await.unwrap().unwrap().version, 2, "b's carries on");
     }
@@ -685,10 +642,9 @@ mod tests {
     async fn test_config_streams_end_at_certificate_expiry_or_max_age() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let lifetime = async |cert_left: i64| {
-            let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-            let store = Arc::new(ConfigStore::new());
+                let store = Arc::new(ConfigStore::new());
             store.gateways.insert(gw("ns", "a"), Default::default());
-            let server = ConfigServer { tx, store, grants: test_grants() };
+            let server = ConfigServer { store, grants: test_grants() };
             let mut stream = server.stream_config(with_peer(ask("a"), Some(("ns", "a")), now + cert_left)).await.unwrap().into_inner();
             assert_eq!(stream.next().await.unwrap().unwrap().version, 0);
             let opened = tokio::time::Instant::now();
@@ -707,8 +663,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_call_without_a_gateway_certificate_is_refused() {
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let server = ConfigServer { tx, store: Arc::new(ConfigStore::new()), grants: test_grants() };
+        let server = ConfigServer { store: Arc::new(ConfigStore::new()), grants: test_grants() };
         for (request, code) in [
             (Request::new(ask("a")), tonic::Code::Unauthenticated),
             (with_peer(ask("a"), None, in_a_year()), tonic::Code::PermissionDenied),
@@ -730,10 +685,9 @@ mod tests {
             TlsMaterial::load(files(&write_dir(dns, &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap()
         };
         let (controller, ledger) = (load("controller"), load("ledger"));
-        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
         store.gateways.insert(gw("infra", "gw"), Default::default());
-        let server = ConfigServer { tx: tx.clone(), store, grants: controller };
+        let server = ConfigServer { store: Arc::clone(&store), grants: controller };
         let mut stream = server.stream_config(signed(ConfigRequest { gateway_namespace: "infra".into(), ..ask("gw") })).await.unwrap().into_inner();
         assert!(stream.next().await.unwrap().unwrap().ledger_grant.is_empty(), "nothing to grant before the first compile");
 
@@ -751,11 +705,12 @@ mod tests {
         let granted = |slice: &CompiledConfig| ledger.verify_grant(&slice.ledger_grant, &peer, "controller", now).map(|g| (g.namespaces, g.hosts));
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let attached = vec![route("gw", "apps/daily"), route("gw", "infra/own"), route("other", "elsewhere/b"), plain.clone()];
-        tx.send(CompiledConfig { version: 1, routes: attached, ..Default::default() }).unwrap();
+        let publish = |config: CompiledConfig| store.publish_slice(&gw("infra", "gw"), crate::compiler::scope_config(&config, "infra", "gw"));
+        publish(CompiledConfig { version: 1, routes: attached, ..Default::default() });
         let slice = stream.next().await.unwrap().unwrap();
         assert_eq!(granted(&slice), Ok((s(&["apps"]), s(&["apps/daily.llm", "infra/own.llm"]))), "another Gateway's budgets and hosts, and non-AI hosts, are not granted");
 
-        tx.send(CompiledConfig { version: 2, routes: vec![route("gw", "infra/own")], ..Default::default() }).unwrap();
+        publish(CompiledConfig { version: 2, routes: vec![route("gw", "infra/own")], ..Default::default() });
         let slice = stream.next().await.unwrap().unwrap();
         assert_eq!(granted(&slice), Ok((vec![], s(&["infra/own.llm"]))), "detached: apps and its host are gone");
     }

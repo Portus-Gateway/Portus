@@ -170,6 +170,7 @@ pub fn reconcile_inner(
         let state = BackendTLSPolicyState {
             target: target.clone(),
             ca_cert_pem: ca_cert_pem.clone(),
+            ca_refs: validation.ca_certificate_refs.iter().map(|r| r.name.clone()).collect(),
             hostname: validation.hostname.clone(),
             subject_alt_names: subject_alt_names.clone(),
             generation,
@@ -307,6 +308,10 @@ pub async fn reconcile_backend_tls_policy(
     policy: Arc<BackendTLSPolicy>,
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ReconcileError> {
+    let policy_ns = policy.metadata.namespace.as_deref().unwrap_or_default();
+    for ca in policy.spec.validation.ca_certificate_refs.iter().filter(|r| r.group.is_empty() && (r.kind.is_empty() || r.kind == "ConfigMap")) {
+        super::referenced::ensure::<k8s_openapi::api::core::v1::ConfigMap>(&ctx.client, &ctx.store, policy_ns, &ca.name).await?;
+    }
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
         &ctx.store.backend_tls_policies,

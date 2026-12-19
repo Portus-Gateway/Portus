@@ -186,7 +186,7 @@ Because the event is published after the store write, the dependent reconcile al
 
 Deletions come from the watch itself: `registry::controller` builds every controller from a `touched_objects` reflector stream (`Controller::for_stream`), so a delete triggers a reconcile request that the runtime reports as `ObjectNotFound` and the kind's `Gone` hook evicts the object and publishes its event. (`Controller::new` only reconciles applied objects; with timed requeues gone, a deleted route would otherwise have stayed compiled until the prune task ran.)
 
-`watches` on other kinds remain only where the dependency is a Kubernetes object we do not reconcile in dependency order (ConfigMap, Secret, the dataplane's own EndpointSlice), and they go through `registry::cache_then`, which writes the cache before naming the dependents.
+`watches` on other kinds remain only where the dependency is a Kubernetes object we do not reconcile in dependency order. The dataplane's own EndpointSlice goes through `registry::cache_then`, which writes the cache before naming the dependents. Secrets and ConfigMaps go through `reconcilers::referenced`: names are watched, data is fetched only for referenced objects, and the dependents (Gateways and BackendTLSPolicies on a ConfigMap) are named after the cache is written; a Secret change publishes `Event::Secret` instead.
 
 ### Store Pruning
 

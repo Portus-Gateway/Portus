@@ -18,14 +18,12 @@ pub mod store;
 
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::{Secret, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::Api;
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::Controller;
 use portus_types::proto::portus::config::v1::config_distribution_server::ConfigDistributionServer;
-use portus_types::*;
-use tokio::sync::watch;
 
 use crate::ai_types::{AIProvider, AIRoute, AIUsagePolicy};
 use crate::gateway_types::{GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute, UDPRoute};
@@ -36,7 +34,6 @@ use crate::policy_types::{
 };
 use crate::gateway_types::BackendTLSPolicy;
 use crate::reconcilers::backend_tls_policy::reconcile_backend_tls_policy;
-use crate::reconcilers::configmap::{reconcile_configmap, reconcile_configmap_inner};
 use crate::reconcilers::ai_provider::reconcile_ai_provider;
 use crate::reconcilers::ai_route::reconcile_ai_route;
 use crate::reconcilers::ai_usage_policy::reconcile_ai_usage_policy;
@@ -59,13 +56,13 @@ use crate::reconcilers::ip_allowlist_policy::reconcile_ip_allowlist_policy;
 use crate::reconcilers::traffic_policy::reconcile_traffic_policy;
 use crate::reconcilers::reference_grant::reconcile_reference_grant;
 use crate::reconcilers::request_body_size_limit_policy::reconcile_request_body_size_limit_policy;
-use crate::reconcilers::secret::reconcile_secret;
 use crate::reconcilers::service::reconcile_service;
 use crate::reconcilers::l4_route::reconcile_l4_route;
 use crate::reconcilers::tls_route::reconcile_tls_route;
 use crate::reconcilers::ReconcileContext;
 use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
-use crate::registry::{cache_then, controller, spawn, spec_controller};
+use crate::reconcilers::referenced::{self, Watched};
+use crate::registry::{cache_then, controller, spawn, spec_controller, watch_config};
 use crate::store::{ConfigStore, Event, RouteKind};
 use crate::triggers::{ai_providers_for, backend_tls_policies_for, gateways_for, listener_sets_for, on_events, policies_for, routes_for, traffic_policies_for, PolicyRefs, RouteRefs};
 
@@ -146,10 +143,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = leader_election::lost(leader_lost_rx.clone()) => return Err("lost the lease while labelling this pod as leader".into()),
     }
 
-    let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
-        schema_version: portus_types::SCHEMA_VERSION.to_string(),
-        ..Default::default()
-    });
 
     // A kind whose CRD is not installed counts as listed and empty (logged
     // once by `registry::spawn`) instead of being waited for.
@@ -167,7 +160,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This guarantees it can never be starved by reconciler tasks flooding
     // the main runtime's worker threads during heavy resource churn.
     let comp_store = Arc::clone(&store);
-    let comp_tx = tx.clone();
     let comp_health = Arc::clone(&health);
     // Opened once every auth policy Kubernetes has is in the store (spawned
     // below, after the controllers). A dropped sender keeps it shut.
@@ -186,7 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("failed to build compilation runtime");
             rt.block_on(async move {
-                compiler::compilation_loop(comp_store, comp_tx, comp_health, first_compile).await;
+                compiler::compilation_loop(comp_store, comp_health, first_compile).await;
                 log::error!("BUG: compilation_loop exited — no more configs will be sent to data planes");
             });
         })
@@ -198,10 +190,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // re-reconciles on its own watch and on the store's dependency events
     // (`triggers`): the reconciler owning some state publishes an event right
     // after writing it, and the controllers deriving status from that state
-    // map the event to their objects. Kubernetes `watches` remain only where
+    // map the event to their objects. Kubernetes watches remain only where
     // the dependency is a Kubernetes object we do not otherwise reconcile in
-    // order (ConfigMap, the dataplane's EndpointSlice), wrapped in
-    // `cache_then` so the cache is written before the dependent runs.
+    // order: the dataplane's EndpointSlice (`cache_then`), and the Secrets and
+    // ConfigMaps of `reconcilers::referenced`, whose streams yield an object
+    // after its data is cached. Either way the dependent reads the new data.
     // GatewayClass: re-run when the GatewayParameters its parametersRef names changes.
     let gc_ctrl = spec_controller::<GatewayClass>(&client);
     let gc_event_reader = gc_ctrl.store();
@@ -228,14 +221,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels,
     // Secrets) arrives as store events.
     let gw_ctrl = spec_controller::<Gateway>(&client)
-        .owns(Api::<Service>::all(client.clone()), Default::default())
-        .owns(Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()), Default::default());
+        .owns(Api::<Service>::all(client.clone()), watch_config())
+        .owns(Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()), watch_config());
     let gw_reader_for_cm = gw_ctrl.store();
     let gw_reader_for_events = gw_ctrl.store();
     let gw_reader_for_eps = gw_ctrl.store();
     let gw_event_store = ctx.store.clone();
+    let btls_ctrl = spec_controller::<BackendTLSPolicy>(&client);
+
+    // Secrets and ConfigMaps: names watched, data cached only for what is
+    // referenced (`reconcilers::referenced`). The references come from the
+    // specs (reflectors), so an object named by a spec whose reconcile has not
+    // stored it yet, or that failed to resolve, still has its data fetched.
+    let gw_specs = gw_ctrl.store();
+    let secret_refs: referenced::References = Arc::new(move |store: &ConfigStore| {
+        let mut refs = store.referenced_secrets();
+        refs.extend(referenced::owned_gateway_refs(store, &gw_specs.state()).0);
+        // Followed so that rotating it publishes `Event::Secret`, which
+        // re-provisions every Gateway's data plane certificate.
+        let tpl = reconcilers::gateway::dataplane_template();
+        refs.insert(crate::store::NamespacedName { namespace: tpl.controller_namespace.clone(), name: tpl.grpc_tls_secret.clone() });
+        refs
+    });
+    // Gateways and auth policies follow Secrets through `Event::Secret`.
+    let (secrets, []) = referenced::watch::<Secret, 0>(&client, ctx.store.clone(), secret_refs);
+    let gw_specs = gw_ctrl.store();
+    let btls_specs = btls_ctrl.store();
+    let config_map_refs: referenced::References = Arc::new(move |store: &ConfigStore| {
+        let mut refs = referenced::owned_gateway_refs(store, &gw_specs.state()).1;
+        refs.extend(referenced::backend_tls_ca_refs(store, &btls_specs.state()));
+        refs
+    });
+    let (config_maps, [gw_config_map_changes, btls_config_map_changes]) = referenced::watch::<ConfigMap, 2>(&client, ctx.store.clone(), config_map_refs);
+    let secrets = Arc::new(secrets);
+    let config_maps = Arc::new(config_maps);
+    {
+        let (secrets, config_maps, store) = (Arc::clone(&secrets), Arc::clone(&config_maps), Arc::clone(&store));
+        health.set_cache_metrics(Box::new(move || secrets.render_metrics(&store) + &config_maps.render_metrics(&store)));
+    }
+
     let gw_ctrl = gw_ctrl
-        .watches(Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
+        .watches_stream(gw_config_map_changes, move |cm| {
             let (Some(ns), Some(name)) = (cm.metadata.namespace.as_deref(), cm.metadata.name.as_deref()) else {
                 return Vec::new();
             };
@@ -245,8 +271,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|gw| gateway_references_ca_config_map(gw, ns, name))
                 .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                 .collect::<Vec<_>>()
-        }))
-        .watches(Api::<EndpointSlice>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_endpointslice_inner, move |eps| {
+        })
+        .watches(Api::<EndpointSlice>::all(client.clone()), watch_config(), cache_then(ctx.store.clone(), reconcile_endpointslice_inner, move |eps| {
             let Some(labels) = eps.metadata.labels.as_ref() else { return Vec::new() };
             let gateways = gw_reader_for_eps.state();
             let names = gateways.iter().filter_map(|gw| Some((gw.metadata.namespace.as_deref()?, gw.metadata.name.as_deref()?)));
@@ -477,44 +503,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // BackendTLSPolicy: re-run when the ConfigMap holding its CA changes, and
     // (as store events) on acks, siblings, and routes using its target Service
     // (ancestors).
-    let btls_ctrl = spec_controller::<BackendTLSPolicy>(&client);
     let btls_cm_reader = btls_ctrl.store();
     let btls_event_reader = btls_ctrl.store();
     let btls_ctrl = btls_ctrl
-        .watches(Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
+        .watches_stream(btls_config_map_changes, move |cm| {
             let (Some(ns), Some(name)) = (cm.metadata.namespace.as_deref(), cm.metadata.name.as_deref()) else {
                 return Vec::new();
             };
             btls_cm_reader
                 .state()
                 .iter()
-                .filter(|p| {
-                    p.metadata.namespace.as_deref() == Some(ns)
-                        && p.spec.validation.ca_certificate_refs.iter().any(|r| {
-                            r.name == name && (r.kind.is_empty() || r.kind == "ConfigMap") && r.group.is_empty()
-                        })
-                })
+                .filter(|p| backend_tls_policy_references_ca_config_map(p, ns, name))
                 .map(|p| ObjectRef::from_obj(p.as_ref()))
                 .collect::<Vec<_>>()
-        }))
+        })
         .reconcile_on(on_events(&ctx.store, btls_event_reader, |event, reader| backend_tls_policies_for(event, &reader.state())));
     let btls_reader = spawn("BackendTLSPolicy", btls_ctrl, reconcile_backend_tls_policy, ctx.clone(), Some(gone_policy("BackendTLSPolicy", |s| &s.backend_tls_policies)));
 
-    let cm_reader = spawn(
-        "ConfigMap",
-        controller::<k8s_openapi::api::core::v1::ConfigMap>(&client),
-        reconcile_configmap,
-        ctx.clone(),
-        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| {
-            let key = crate::store::NamespacedName { namespace: ns.unwrap_or_default().to_string(), name: name.to_string() };
-            let removed = store.config_maps.remove(&key).is_some();
-            if removed {
-                store.notify_change();
-            }
-            removed
-        })),
-    );
-    let secret_reader = spawn("Secret", controller::<Secret>(&client), reconcile_secret, ctx.clone(), Some(Arc::new(reconcilers::secret::gone)));
 
     {
         let (store, basic, api_key, jwt, ext) = (Arc::clone(&store), bap_reader.clone(), akp_reader.clone(), jwt_reader.clone(), eap_reader.clone());
@@ -565,8 +570,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ai_providers: aip_reader,
             ai_routes: air_reader,
             ai_usage_policies: aiup_reader,
-            secrets: secret_reader,
-            config_maps: cm_reader,
+            secrets: Arc::clone(&secrets),
+            config_maps: Arc::clone(&config_maps),
             gateway_classes: gc_reader,
             endpoint_slices: eps_reader,
         };
@@ -623,7 +628,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .expect("failed to build gRPC runtime");
         rt.block_on(async move {
             let server = grpc_server::ConfigServer {
-                tx,
                 store: grpc_store,
                 grants: Arc::clone(&grpc_tls),
             };
@@ -731,8 +735,8 @@ struct PruneReaders {
     ai_providers: kube::runtime::reflector::Store<AIProvider>,
     ai_routes: kube::runtime::reflector::Store<AIRoute>,
     ai_usage_policies: kube::runtime::reflector::Store<AIUsagePolicy>,
-    secrets: kube::runtime::reflector::Store<Secret>,
-    config_maps: kube::runtime::reflector::Store<k8s_openapi::api::core::v1::ConfigMap>,
+    secrets: Arc<Watched<Secret>>,
+    config_maps: Arc<Watched<ConfigMap>>,
     gateway_classes: kube::runtime::reflector::Store<GatewayClass>,
     endpoint_slices: kube::runtime::reflector::Store<EndpointSlice>,
 }
@@ -877,8 +881,8 @@ impl PruneReaders {
             ("AIProvider", Box::pin(self.ai_providers.wait_until_ready())),
             ("AIRoute", Box::pin(self.ai_routes.wait_until_ready())),
             ("AIUsagePolicy", Box::pin(self.ai_usage_policies.wait_until_ready())),
-            ("Secret", Box::pin(self.secrets.wait_until_ready())),
-            ("ConfigMap", Box::pin(self.config_maps.wait_until_ready())),
+            ("Secret", Box::pin(self.secrets.names.wait_until_ready())),
+            ("ConfigMap", Box::pin(self.config_maps.names.wait_until_ready())),
             ("GatewayClass", Box::pin(self.gateway_classes.wait_until_ready())),
             ("EndpointSlice", Box::pin(self.endpoint_slices.wait_until_ready())),
         ]
@@ -939,9 +943,11 @@ impl PruneReaders {
         pruned += prune_map(&store.ai_providers, &live_names(&self.ai_providers), "AIProvider");
         pruned += prune_map(&store.ai_routes, &live_names(&self.ai_routes), "AIRoute");
         pruned += prune_map(&store.ai_usage_policies, &live_names(&self.ai_usage_policies), "AIUsagePolicy");
-        // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory.
-        pruned += reconcilers::secret::prune(store, &live_names(&self.secrets));
-        pruned += prune_map(&store.config_maps, &live_names(&self.config_maps), "ConfigMap");
+        // Secret and ConfigMap data is dropped by their watch only (a delete,
+        // a relist, or nothing referencing it), which tells the state built
+        // from it; the name store may also lag an `ensure` that just fetched.
+        pruned += self.secrets.prune_unreferenced(store);
+        pruned += self.config_maps.prune_unreferenced(store);
         pruned += prune_endpoint_slices(store, &live_names(&self.endpoint_slices));
 
         // GatewayClass is cluster-scoped and keyed by name.
@@ -981,6 +987,12 @@ fn gateway_references_ca_config_map(gw: &Gateway, ns: &str, name: &str) -> bool 
                 && (r.kind.is_empty() || r.kind == "ConfigMap")
                 && r.namespace.as_deref().unwrap_or(gw_ns) == ns
         })
+}
+
+/// True when BackendTLSPolicy `p` names ConfigMap `ns/name` as a CA bundle.
+fn backend_tls_policy_references_ca_config_map(p: &BackendTLSPolicy, ns: &str, name: &str) -> bool {
+    p.metadata.namespace.as_deref() == Some(ns)
+        && p.spec.validation.ca_certificate_refs.iter().any(|r| r.name == name && (r.kind.is_empty() || r.kind == "ConfigMap") && r.group.is_empty())
 }
 
 /// The controller shape shared by every route kind: its own watch plus the
@@ -1062,5 +1074,66 @@ mod tests {
         listed.send(()).unwrap();
         assert!(wait.await.is_ok());
         assert_eq!(warned.borrow().len(), 2, "no warning once listed");
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use crate::store::{NamespacedName, SecretState};
+
+    fn empty<K: kube::Resource<DynamicType = ()> + Clone + 'static>() -> kube::runtime::reflector::Store<K> {
+        kube::runtime::reflector::store().0
+    }
+
+    /// Secret and ConfigMap data is the watch's to drop: the periodic prune
+    /// leaves a referenced object alone even when the name store has not
+    /// listed it (an `ensure` just fetched it). Only the watch's drops clear
+    /// the state built from the data (a BackendTLSPolicy's PEM).
+    #[test]
+    fn the_periodic_prune_leaves_referenced_data_to_its_watch() {
+        let store = ConfigStore::new();
+        let key = |name: &str| NamespacedName { namespace: "ns".into(), name: name.into() };
+        store.config_maps.insert(key("ca"), SecretState { data: [("ca.crt".to_string(), "PEM".to_string())].into() });
+        store.secrets.insert(key("cert"), SecretState { data: Default::default() });
+        let referenced = |name: &'static str| -> crate::reconcilers::referenced::References {
+            Arc::new(move |_| std::collections::HashSet::from([NamespacedName { namespace: "ns".into(), name: name.into() }]))
+        };
+        let readers = PruneReaders {
+            http_routes: empty(),
+            gateways: empty(),
+            listener_sets: empty(),
+            reference_grants: empty(),
+            grpc_routes: empty(),
+            tls_routes: empty(),
+            tcp_routes: empty(),
+            udp_routes: empty(),
+            traffic_policies: empty(),
+            circuit_breaker_policies: empty(),
+            connection_policies: empty(),
+            basic_auth_policies: empty(),
+            api_key_auth_policies: empty(),
+            jwt_auth_policies: empty(),
+            ext_auth_policies: empty(),
+            request_filters: empty(),
+            gateway_parameters: empty(),
+            identity_providers: empty(),
+            oidc_clients: empty(),
+            agents: empty(),
+            ip_allowlist_policies: empty(),
+            request_body_size_limit_policies: empty(),
+            health_check_policies: empty(),
+            backend_tls_policies: empty(),
+            ai_providers: empty(),
+            ai_routes: empty(),
+            ai_usage_policies: empty(),
+            secrets: Arc::new(Watched::unwatched(referenced("cert"))),
+            config_maps: Arc::new(Watched::unwatched(referenced("ca"))),
+            gateway_classes: empty(),
+            endpoint_slices: empty(),
+        };
+        readers.prune(&store);
+        assert!(store.config_maps.contains_key(&key("ca")), "the CA stays while it is referenced");
+        assert!(store.secrets.contains_key(&key("cert")), "the certificate too");
     }
 }

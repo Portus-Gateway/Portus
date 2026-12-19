@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log;
-use tokio::sync::watch;
 
 use portus_types::*;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -1171,6 +1170,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             .service_port_names
             .get(key)
             .map(|v| v.value().clone());
+        let ca_unresolved;
         let backend_tls = {
             let mut section_match: Option<&crate::store::BackendTLSPolicyState> = None;
             let mut service_wide: Option<&crate::store::BackendTLSPolicyState> = None;
@@ -1178,12 +1178,19 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             let btls_snapshot: Vec<_> = store.backend_tls_policies.iter()
                 .map(|e| e.value().clone())
                 .collect();
+            // A policy for this port that was rejected because its CA does not
+            // resolve (it has no PEM; a conflict loser keeps its own).
+            let mut rejected_for_ca = false;
             for policy in &btls_snapshot {
-                if !policy.accepted
-                    || policy.target.kind != "Service"
+                if policy.target.kind != "Service"
                     || policy.target.namespace != key.namespace
                     || policy.target.name != key.name
                 {
+                    continue;
+                }
+                let applies = policy.target.section_name.as_deref().is_none_or(|section| port_name.as_deref() == Some(section));
+                if !policy.accepted {
+                    rejected_for_ca |= applies && policy.ca_cert_pem.is_empty();
                     continue;
                 }
                 if let Some(ref section) = policy.target.section_name {
@@ -1198,6 +1205,10 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             }
             // sectionName match takes precedence over service-wide
             let winner = section_match.or(service_wide);
+            // A backend whose policy has no usable CA (dropped from the cache,
+            // or the policy rejected for it) is denied (no endpoints) rather
+            // than reached in plaintext.
+            ca_unresolved = winner.map_or(rejected_for_ca, |p| p.ca_cert_pem.is_empty());
             winner.map(|p| BackendTlsConfig {
                 ca_cert_pem: p.ca_cert_pem.clone(),
                 hostname: p.hostname.clone(),
@@ -1211,7 +1222,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         backends.push(BackendGroup {
             service_name: backend_id(&key.namespace, &key.name),
             port: key.port as u32,
-            endpoints,
+            endpoints: if ca_unresolved { Vec::new() } else { endpoints },
             health_check,
             backend_tls,
         });
@@ -2342,39 +2353,61 @@ fn compile_http_rule(
 
 /// Compute an order-independent fingerprint for a CompiledConfig.
 /// Uses wrapping-add of per-element proto-encoded hashes so DashMap iteration
-/// order doesn't matter. This replaces the clone+sort+compare pattern —
-/// zero clones, O(n) hashing during compilation.
+/// order doesn't matter. Each hash is seeded by its field's proto number, so the
+/// same element in two fields of one type (a TCP and a UDP route) differs.
+/// The destructuring lists every field: one added to the proto without being
+/// fingerprinted here fails to compile, and a missed field is a config change
+/// the data planes never receive.
 pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
     use prost::Message;
     use std::hash::{Hash, Hasher};
     use std::collections::hash_map::DefaultHasher;
 
-    fn hash_bytes(bytes: &[u8]) -> u64 {
+    fn hash_bytes(field: u32, bytes: &[u8]) -> u64 {
         let mut h = DefaultHasher::new();
+        field.hash(&mut h);
         bytes.hash(&mut h);
         h.finish()
     }
 
-    fn hash_msg<M: Message>(msg: &M) -> u64 {
-        hash_bytes(&msg.encode_to_vec())
+    fn sum<M: Message>(field: u32, items: &[M]) -> u64 {
+        items.iter().fold(0u64, |fp, m| fp.wrapping_add(hash_bytes(field, &m.encode_to_vec())))
     }
 
+    let CompiledConfig {
+        schema_version,
+        version: _,
+        fingerprint: _,
+        routes,
+        backends,
+        listeners,
+        tls_passthrough_routes,
+        tcp_proxy_routes,
+        udp_proxy_routes,
+        tls_passthrough_listener_hostnames,
+        gateway_backend_tls,
+        mcp_federations,
+        issuer_keys,
+        // Signed per stream when a slice is sent (`grpc_server`), after the
+        // fingerprint: it never changes the content.
+        ledger_grant: _,
+    } = config;
     // Order-independent: wrapping add of individual hashes.
-    // Same set of elements in any order → same fingerprint.
-    let mut fp: u64 = 0;
-    for r in &config.routes { fp = fp.wrapping_add(hash_msg(r)); }
-    for b in &config.backends { fp = fp.wrapping_add(hash_msg(b)); }
-    for l in &config.listeners { fp = fp.wrapping_add(hash_msg(l)); }
-    for t in &config.tls_passthrough_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for t in &config.tcp_proxy_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for t in &config.udp_proxy_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for h in &config.tls_passthrough_listener_hostnames {
-        fp = fp.wrapping_add(hash_bytes(h.as_bytes()));
-    }
-    for g in &config.gateway_backend_tls { fp = fp.wrapping_add(hash_msg(g)); }
-    for f in &config.mcp_federations { fp = fp.wrapping_add(hash_msg(f)); }
-    for k in &config.issuer_keys { fp = fp.wrapping_add(hash_msg(k)); }
-    fp
+    [
+        hash_bytes(1, schema_version.as_bytes()),
+        sum(3, routes),
+        sum(4, backends),
+        sum(5, listeners),
+        sum(7, tls_passthrough_routes),
+        sum(8, tcp_proxy_routes),
+        sum(12, udp_proxy_routes),
+        tls_passthrough_listener_hostnames.iter().fold(0u64, |fp, h| fp.wrapping_add(hash_bytes(9, h.as_bytes()))),
+        sum(11, gateway_backend_tls),
+        sum(13, mcp_federations),
+        sum(14, issuer_keys),
+    ]
+    .into_iter()
+    .fold(0u64, u64::wrapping_add)
 }
 
 /// Quiet period: after a write the loop waits this long for more writes before
@@ -2399,29 +2432,41 @@ pub const COMPILE_DEBOUNCE: Duration = Duration::from_millis(100);
 /// the liveness probe.
 pub async fn compilation_loop(
     store: Arc<ConfigStore>,
-    tx: watch::Sender<CompiledConfig>,
     health: Arc<crate::health::Health>,
     first_compile: impl std::future::Future<Output = ()>,
 ) {
     health.wait_synced().await;
     first_compile.await;
-    run_compilation_loop(store, tx, health, compile_config).await
+    run_compilation_loop(store, health, compile_config).await
 }
 
 /// Compilations that panicked since the controller started.
 pub static COMPILE_PANICS: AtomicU64 = AtomicU64::new(0);
 
+/// Compilations run since the controller started.
+pub static COMPILES: AtomicU64 = AtomicU64::new(0);
+
 /// Prometheus text for the compiler's own counters.
 pub fn render_metrics() -> String {
     format!(
-        "# TYPE portus_controller_compile_panics_total counter\nportus_controller_compile_panics_total {}\n",
-        COMPILE_PANICS.load(Ordering::Relaxed)
+        "# TYPE portus_controller_compile_panics_total counter\nportus_controller_compile_panics_total {}\n# TYPE portus_controller_compiles_total counter\nportus_controller_compiles_total {}\n",
+        COMPILE_PANICS.load(Ordering::Relaxed),
+        COMPILES.load(Ordering::Relaxed)
     )
+}
+
+/// The Services a compiled config has backends for.
+fn compiled_services(config: &CompiledConfig) -> std::collections::HashSet<NamespacedName> {
+    config
+        .backends
+        .iter()
+        .filter_map(|b| service_of(&b.service_name))
+        .map(|(namespace, name)| NamespacedName { namespace: namespace.to_string(), name: name.to_string() })
+        .collect()
 }
 
 async fn run_compilation_loop(
     store: Arc<ConfigStore>,
-    tx: watch::Sender<CompiledConfig>,
     health: Arc<crate::health::Health>,
     compile: impl Fn(&ConfigStore) -> CompiledConfig,
 ) {
@@ -2440,14 +2485,24 @@ async fn run_compilation_loop(
                 break;
             }
         }
+        // Raised before the store is read, so an endpoint write racing this
+        // compile wakes the next one (`ConfigStore::endpoints_matter`).
+        store.compiling.store(true, std::sync::atomic::Ordering::SeqCst);
         // Clear the dirty flag *before* compiling so writes that race with this
         // compilation are picked up by the next wake.
         if !store.take_dirty() {
+            store.compiling.store(false, std::sync::atomic::Ordering::SeqCst);
             continue;
         }
         iterations += 1;
+        COMPILES.fetch_add(1, Ordering::Relaxed);
 
-        let config = match portus_types::panic::catch(|| compile(&store)) {
+        let compiled = portus_types::panic::catch(|| compile(&store));
+        if let Ok(config) = &compiled {
+            *store.compiled_services.write().unwrap_or_else(std::sync::PoisonError::into_inner) = compiled_services(config);
+        }
+        store.compiling.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut config = match compiled {
             Ok(config) => config,
             Err(e) => {
                 COMPILE_PANICS.fetch_add(1, Ordering::Relaxed);
@@ -2463,66 +2518,69 @@ async fn run_compilation_loop(
         // Order-independent fingerprint for change detection. No clone needed —
         // wrapping-add of per-element hashes is immune to DashMap iteration order.
         let fp = config_fingerprint(&config);
+        let changed = fp != last_fingerprint || version == 0;
+        if changed {
+            version += 1;
+            last_fingerprint = fp;
+            log::info!(
+                "compiled config v{}: {} routes, {} backends, {} listeners, {} tls_passthrough",
+                version,
+                config.routes.len(),
+                config.backends.len(),
+                config.listeners.len(),
+                config.tls_passthrough_routes.len(),
+            );
+            // Published BEFORE any slice is sent so that when a data plane
+            // applies it and reports back, is_programmed() already compares
+            // against it.
+            store.compiled_version.store(version, Ordering::Release);
+            store.compiled_fingerprint.store(fp, Ordering::Release);
+        }
+        config.version = version;
+        config.fingerprint = fp;
 
-        // Refresh per-Gateway slice fingerprints on every compile, not only
-        // when the global config changed. A Gateway that contributes nothing to
-        // the compiled config (all listeners invalid, or its content identical
-        // to what a departing Gateway contributed) would otherwise never get an
-        // entry here, and `is_programmed_for` would report it unprogrammed for
-        // ever. The store publishes `Programmed` only when a Gateway's answer
-        // moves; a data plane still on the previous slice keeps it Programmed
-        // for `PROGRAMMED_GRACE`, after which the scheduled check reports a
-        // data plane that never caught up.
+        // Each Gateway's slice, computed once per compile. Its fingerprint is
+        // refreshed on every compile, not only when the global config changed:
+        // a Gateway that contributes nothing to the compiled config (all
+        // listeners invalid, or its content identical to what a departing
+        // Gateway contributed) would otherwise never get an entry, and
+        // `is_programmed_for` would report it unprogrammed for ever. The store
+        // publishes `Programmed` only when a Gateway's answer moves; a data
+        // plane still on the previous slice keeps it Programmed for
+        // `PROGRAMMED_GRACE`, after which the scheduled check reports a data
+        // plane that never caught up. A slice reaches the Gateway's data planes
+        // only when its own fingerprint changed.
         {
-            let live: Vec<NamespacedName> = store.gateways.iter().map(|e| e.key().clone()).collect();
+            let live: std::collections::HashSet<NamespacedName> = store.gateways.iter().map(|e| e.key().clone()).collect();
             let departed: Vec<NamespacedName> = store
                 .compiled_gateway_fingerprints
                 .iter()
                 .map(|e| e.key().clone())
                 .filter(|k| !live.contains(k))
                 .collect();
-            for key in departed {
-                store.remove_compiled_slice(&key);
+            for key in &departed {
+                store.remove_compiled_slice(key);
             }
-            for key in live {
-                let slice_fp = scope_config(&config, &key.namespace, &key.name).fingerprint;
-                if store.set_compiled_slice(&key, slice_fp) {
+            for key in &live {
+                let slice = scope_config(&config, &key.namespace, &key.name);
+                if store.set_compiled_slice(key, slice.fingerprint) {
                     let store = Arc::clone(&store);
+                    let key = key.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(crate::store::PROGRAMMED_GRACE).await;
                         store.expire_programmed_grace(&key);
                     });
                 }
+                store.publish_slice(key, slice);
             }
+            // Data planes of a departed Gateway still connected get its empty slice.
+            let listened: Vec<NamespacedName> =
+                store.gateway_slices.iter().map(|e| e.key().clone()).filter(|k| !live.contains(k)).collect();
+            for key in listened {
+                store.publish_slice(&key, scope_config(&config, &key.namespace, &key.name));
+            }
+            store.retire_slices(&live);
         }
-
-        if fp == last_fingerprint && version > 0 {
-            continue;
-        }
-
-        version += 1;
-        last_fingerprint = fp;
-        let route_count = config.routes.len();
-        let backend_count = config.backends.len();
-        let tls_passthrough_count = config.tls_passthrough_routes.len();
-        let listener_count = config.listeners.len();
-        log::info!(
-            "compiled config v{}: {} routes, {} backends, {} listeners, {} tls_passthrough",
-            version, route_count, backend_count, listener_count, tls_passthrough_count,
-        );
-        // Publish version and fingerprint BEFORE sending so that when a data
-        // plane applies this config and reports back, is_programmed() already
-        // compares against it.
-        store
-            .compiled_version
-            .store(version, std::sync::atomic::Ordering::Release);
-        store
-            .compiled_fingerprint
-            .store(fp, std::sync::atomic::Ordering::Release);
-        let mut broadcast = config;
-        broadcast.version = version;
-        broadcast.fingerprint = fp;
-        let _ = tx.send(broadcast);
         health.set_compiled();
     }
 }
@@ -3871,6 +3929,7 @@ mod tests {
                 section_name: Some(section.to_string()),
             },
             ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".to_string(),
+            ca_refs: vec![],
             hostname: "abc.example.com".to_string(),
             subject_alt_names: vec![],
             generation: 1,
@@ -3888,6 +3947,110 @@ mod tests {
         let config = compile_config(&store);
         let group = config.backends.iter().find(|b| b.service_name == "default/btls-backend").expect("backend group");
         assert!(group.backend_tls.is_none());
+    }
+
+    fn route_to_svc(store: &ConfigStore) {
+        let parent = setup_default_gateway(store);
+        store.http_routes.insert(
+            NamespacedName { namespace: "default".into(), name: "r".into() },
+            make_http_route("default", vec!["a.example.com"], vec![parent], "/", "svc"),
+        );
+    }
+
+    fn svc_endpoints(config: &CompiledConfig) -> Option<Vec<u32>> {
+        config.backends.iter().find(|b| b.service_name == "default/svc").map(|b| b.endpoints.iter().map(|e| e.port).collect())
+    }
+
+    /// (b) A BackendTLSPolicy whose CA data was dropped (empty PEM) denies its
+    /// backend instead of reaching it without the CA.
+    #[test]
+    fn a_backend_tls_policy_without_its_ca_denies_the_backend() {
+        let store = empty_store();
+        route_to_svc(&store);
+        store.endpoints.insert(
+            ServiceKey { namespace: "default".into(), name: "svc".into(), port: 8080 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+        );
+        let policy = |pem: &str| crate::store::BackendTLSPolicyState {
+            target: PolicyTargetKey { group: String::new(), kind: "Service".into(), namespace: "default".into(), name: "svc".into(), section_name: None },
+            ca_cert_pem: pem.into(),
+            ca_refs: vec!["ca".into()],
+            hostname: "svc".into(),
+            subject_alt_names: vec![],
+            generation: 1,
+            creation_timestamp: None,
+            accepted: true,
+        };
+        let name = NamespacedName { namespace: "default".into(), name: "btls".into() };
+        store.backend_tls_policies.insert(name.clone(), policy("PEM"));
+        assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![8080]));
+        store.backend_tls_policies.insert(name, policy(""));
+        assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![]), "denied until the CA is fetched again");
+    }
+
+    /// A BackendTLSPolicy that is not accepted because its CA does not
+    /// resolve (deleted, wrong kind) denies the backend: no plaintext to a
+    /// backend that asked for TLS. A conflict loser (a valid CA) does not.
+    #[test]
+    fn a_backend_tls_policy_rejected_for_its_ca_denies_the_backend() {
+        let store = empty_store();
+        route_to_svc(&store);
+        store.endpoints.insert(
+            ServiceKey { namespace: "default".into(), name: "svc".into(), port: 8080 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+        );
+        let policy = |pem: &str, accepted: bool, section: Option<&str>| crate::store::BackendTLSPolicyState {
+            target: PolicyTargetKey { group: String::new(), kind: "Service".into(), namespace: "default".into(), name: "svc".into(), section_name: section.map(Into::into) },
+            ca_cert_pem: pem.into(),
+            ca_refs: vec!["ca".into()],
+            hostname: "svc".into(),
+            subject_alt_names: vec![],
+            generation: 1,
+            creation_timestamp: None,
+            accepted,
+        };
+        let cases = [
+            ("CA unresolved, not accepted", policy("", false, None), Some(vec![])),
+            ("conflict loser with a valid CA", policy("PEM", false, None), Some(vec![8080])),
+            ("unresolved, for another port name", policy("", false, Some("other")), Some(vec![8080])),
+        ];
+        for (case, state, expected) in cases {
+            store.backend_tls_policies.clear();
+            store.backend_tls_policies.insert(NamespacedName { namespace: "default".into(), name: "btls".into() }, state);
+            assert_eq!(svc_endpoints(&compile_config(&store)), expected, "{case}");
+        }
+    }
+
+    /// A route that names a Service before the Service exists compiles once
+    /// it appears: the compiled config already has the backend, so the
+    /// Service and its endpoints wake the compiler.
+    #[test]
+    fn a_route_naming_a_service_before_it_exists_compiles_once_it_appears() {
+        use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+        let store = empty_store();
+        route_to_svc(&store);
+        let config = compile_config(&store);
+        assert_eq!(svc_endpoints(&config), Some(vec![]), "no Service yet");
+        *store.compiled_services.write().expect("lock") = compiled_services(&config);
+        store.take_dirty();
+
+        let service = Service {
+            metadata: kube::api::ObjectMeta { name: Some("svc".into()), namespace: Some("default".into()), ..Default::default() },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort { port: 8080, target_port: Some(IntOrString::Int(9090)), ..Default::default() }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::reconcilers::service::reconcile_service_inner(&service, &store).expect("reconcile");
+        assert!(store.take_dirty(), "the Service's arrival compiles");
+        assert!(store.endpoints_matter(&NamespacedName { namespace: "default".into(), name: "svc".into() }), "its endpoints will too");
+        store.endpoints.insert(
+            ServiceKey { namespace: "default".into(), name: "svc".into(), port: 9090 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 9090 }],
+        );
+        assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![9090]));
     }
 
     #[test]
@@ -4394,12 +4557,10 @@ mod tests {
     #[tokio::test]
     async fn test_compilation_loop_debounce_and_broadcast() {
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-
-        let store_clone = Arc::clone(&store);
-        let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx, crate::health::Health::synced(), std::future::ready(())).await;
-        });
+        let gw = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.gateways.insert(gw.clone(), bench_gateway(&[80]));
+        let mut rx = store.subscribe_slice(&gw);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), crate::health::Health::synced(), std::future::ready(())));
 
         // Signal a change
         store.notify_change();
@@ -4429,9 +4590,9 @@ mod tests {
         let health = Arc::new(crate::health::Health::default());
         health.set_label_cleared();
         health.set_leader();
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, Arc::clone(&health), std::future::ready(())));
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let mut rx = store.subscribe_slice(&gw_key);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), Arc::clone(&health), std::future::ready(())));
         store.insert_and_notify(&store.gateways, gw_key, bench_gateway(&[80]));
         assert!(tokio::time::timeout(COMPILE_DEBOUNCE * 3, rx.changed()).await.is_err(), "compiled before the caches listed");
         assert!(!health.ready());
@@ -4447,12 +4608,16 @@ mod tests {
         let health = Arc::new(crate::health::Health::default());
         health.set_label_cleared();
         health.set_leader();
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, Arc::clone(&health), std::future::ready(())));
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), Arc::clone(&health), std::future::ready(())));
         health.mark_synced(&store);
-        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("first compile of an empty cluster").unwrap();
-        assert_eq!(rx.borrow_and_update().version, 1);
-        assert!(health.ready());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !health.ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first compile of an empty cluster");
+        assert_eq!(store.compiled_version.load(Ordering::Acquire), 1);
         handle.abort();
     }
 
@@ -4485,10 +4650,10 @@ mod tests {
     #[tokio::test]
     async fn compilation_loop_sends_nothing_before_its_gate_opens() {
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let (open, gate) = tokio::sync::oneshot::channel::<()>();
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced(), async move { gate.await.unwrap() }));
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let mut rx = store.subscribe_slice(&gw_key);
+        let (open, gate) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), crate::health::Health::synced(), async move { gate.await.unwrap() }));
         store.insert_and_notify(&store.gateways, gw_key, bench_gateway(&[80]));
         assert!(tokio::time::timeout(COMPILE_DEBOUNCE * 2, rx.changed()).await.is_err(), "compiled before the gate opened");
         open.send(()).unwrap();
@@ -4503,10 +4668,10 @@ mod tests {
         // full window; writes closer together than that coalesce into one
         // compile; back-to-back single writes each propagate quickly.
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced(), std::future::ready(())));
-        tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let mut rx = store.subscribe_slice(&gw_key);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), crate::health::Health::synced(), std::future::ready(())));
+        tokio::time::sleep(COMPILE_QUIET * 2).await;
 
         let started = std::time::Instant::now();
         store.insert_and_notify(&store.gateways, gw_key.clone(), bench_gateway(&[80]));
@@ -4542,10 +4707,10 @@ mod tests {
         // exactly 1 ms apart: on Linux a real `sleep(1ms)` lasts ~2 ms, which
         // stretched the churn past the receive timeout and made this flaky.
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced(), std::future::ready(())));
-        tokio::time::sleep(COMPILE_QUIET * 2).await;
         let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let mut rx = store.subscribe_slice(&gw_key);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), crate::health::Health::synced(), std::future::ready(())));
+        tokio::time::sleep(COMPILE_QUIET * 2).await;
         let churn = tokio::spawn({
             let store = Arc::clone(&store);
             let gw_key = gw_key.clone();
@@ -4576,13 +4741,13 @@ mod tests {
         // Verify the full lifecycle: add route → compile → delete route → compile
         // The dataplane must receive a config with 0 routes after deletion.
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
 
         // Set up a gateway so routes compile
         let gw_key = NamespacedName {
             namespace: "default".to_string(),
             name: "test-gw".to_string(),
         };
+        let mut rx = store.subscribe_slice(&gw_key);
         store.gateways.insert(
             gw_key,
             GatewayState {
@@ -4610,10 +4775,7 @@ mod tests {
             },
         );
 
-        let store_clone = Arc::clone(&store);
-        let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx, crate::health::Health::synced(), std::future::ready(())).await;
-        });
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), crate::health::Health::synced(), std::future::ready(())));
 
         // Step 1: Add an HTTPRoute
         let route_key = NamespacedName {
@@ -4689,14 +4851,12 @@ mod tests {
         // Verify that notify_change without actual store changes doesn't
         // send a new config (prevents unnecessary dataplane churn).
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let gw = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.gateways.insert(gw.clone(), bench_gateway(&[80]));
+        let mut rx = store.subscribe_slice(&gw);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), crate::health::Health::synced(), std::future::ready(())));
 
-        let store_clone = Arc::clone(&store);
-        let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, tx, crate::health::Health::synced(), std::future::ready(())).await;
-        });
-
-        // First notify: empty store → version 1
+        // First notify: one Gateway → version 1
         store.notify_change();
         tokio::time::timeout(Duration::from_secs(2), rx.changed())
             .await
@@ -7584,14 +7744,9 @@ mod tests {
     #[tokio::test]
     async fn test_compilation_loop_tls_passthrough_through_watch() {
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-
-        // Clone tx like main.rs does (compilation loop gets the clone, gRPC server gets the original)
-        let comp_tx = tx.clone();
-        let store_clone = Arc::clone(&store);
-        let handle = tokio::spawn(async move {
-            compilation_loop(store_clone, comp_tx, crate::health::Health::synced(), std::future::ready(())).await;
-        });
+        let gw = NamespacedName { namespace: "default".into(), name: "tls-gw".into() };
+        let mut rx = store.subscribe_slice(&gw);
+        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), crate::health::Health::synced(), std::future::ready(())));
 
         // Simulate what reconcilers do: add gateway + TLS route + endpoints
         let ns = "default";
@@ -7673,11 +7828,9 @@ mod tests {
         assert_eq!(tls.tls_mode, "Passthrough");
         assert_eq!(tls.listener_port, 443);
 
-        // Now verify that the ORIGINAL tx (held by gRPC server) also reflects the update
-        // by subscribing a new receiver from it
-        let mut rx2 = tx.subscribe();
-        let latest = rx2.borrow_and_update().clone();
-        assert_eq!(latest.version, 1, "original tx should also have the latest config");
+        // A data plane connecting now (a new subscriber) starts from the latest slice.
+        let latest = store.subscribe_slice(&gw).borrow().clone();
+        assert_eq!(latest.version, 1, "a new subscriber gets the latest slice");
         assert_eq!(latest.tls_passthrough_routes.len(), 1);
 
         handle.abort();
@@ -9478,14 +9631,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_panic_in_compile_keeps_the_last_config_counts_and_the_loop_goes_on() {
         let store = Arc::new(empty_store());
-        let (tx, mut rx) = watch::channel(CompiledConfig::default());
+        let gw = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        store.gateways.insert(gw.clone(), bench_gateway(&[80]));
+        let mut rx = store.subscribe_slice(&gw);
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counted = Arc::clone(&calls);
         // Each call compiles a different config; the second one panics.
-        tokio::spawn(run_compilation_loop(Arc::clone(&store), tx, crate::health::Health::synced(), move |_| {
+        tokio::spawn(run_compilation_loop(Arc::clone(&store), crate::health::Health::synced(), move |_| {
             let n = counted.fetch_add(1, Ordering::Relaxed);
             assert_ne!(n, 1, "injected compile panic");
-            CompiledConfig { listeners: vec![Listener { port: 1000 + n, ..Default::default() }], ..Default::default() }
+            let listener = Listener { port: 1000 + n, gateway_namespace: "default".into(), gateway_name: "gw".into(), ..Default::default() };
+            CompiledConfig { listeners: vec![listener], ..Default::default() }
         }));
         let wait = Duration::from_secs(5);
         let before = COMPILE_PANICS.load(Ordering::Relaxed);
@@ -9505,5 +9661,86 @@ mod tests {
         store.notify_change();
         tokio::time::timeout(wait, rx.changed()).await.expect("the loop compiles again after a panic").expect("loop alive");
         assert_eq!(rx.borrow().listeners[0].port, 1002);
+    }
+
+    /// R-24: every `CompiledConfig` field moves the fingerprint, and the same
+    /// element in two fields of one type (TCP vs UDP routes) does not collide.
+    /// A field added to the proto without fingerprinting fails to compile in
+    /// `config_fingerprint`'s exhaustive destructuring.
+    #[test]
+    fn test_fingerprint_covers_every_field_seeded_by_field() {
+        let l4 = L4ProxyRoute { listener_port: 53, backend_service: "ns/svc".into(), ..Default::default() };
+        let base = CompiledConfig::default();
+        let variants: Vec<(&str, CompiledConfig)> = vec![
+            ("schema_version", CompiledConfig { schema_version: "1.0.0".into(), ..Default::default() }),
+            ("routes", CompiledConfig { routes: vec![RouteConfig::default()], ..Default::default() }),
+            ("backends", CompiledConfig { backends: vec![BackendGroup::default()], ..Default::default() }),
+            ("listeners", CompiledConfig { listeners: vec![Listener::default()], ..Default::default() }),
+            ("tls_passthrough_routes", CompiledConfig { tls_passthrough_routes: vec![TlsPassthroughRoute::default()], ..Default::default() }),
+            ("tcp_proxy_routes", CompiledConfig { tcp_proxy_routes: vec![l4.clone()], ..Default::default() }),
+            ("udp_proxy_routes", CompiledConfig { udp_proxy_routes: vec![l4], ..Default::default() }),
+            ("tls_passthrough_listener_hostnames", CompiledConfig { tls_passthrough_listener_hostnames: vec![String::new()], ..Default::default() }),
+            ("gateway_backend_tls", CompiledConfig { gateway_backend_tls: vec![GatewayBackendTls::default()], ..Default::default() }),
+            ("mcp_federations", CompiledConfig { mcp_federations: vec![McpFederation::default()], ..Default::default() }),
+            ("issuer_keys", CompiledConfig { issuer_keys: vec![IssuerKeys::default()], ..Default::default() }),
+        ];
+        let mut seen = std::collections::HashMap::new();
+        seen.insert(config_fingerprint(&base), "empty");
+        for (field, config) in &variants {
+            let fp = config_fingerprint(config);
+            if let Some(other) = seen.insert(fp, field) {
+                panic!("{field} fingerprints the same as {other}");
+            }
+        }
+        let informational = CompiledConfig { version: 9, fingerprint: 9, ..Default::default() };
+        assert_eq!(config_fingerprint(&informational), config_fingerprint(&base), "version and fingerprint are not content");
+    }
+
+    /// R-22: each Gateway's slice is computed by the compile loop and reaches
+    /// its data planes only when the slice's fingerprint changed: a route
+    /// change on Gateway A sends nothing to Gateway B.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_on_one_gateway_sends_nothing_to_another() {
+        let store = Arc::new(empty_store());
+        for gw in ["a", "b"] {
+            store.gateways.insert(
+                NamespacedName { namespace: "ns".into(), name: gw.into() },
+                GatewayState { name: gw.into(), namespace: "ns".into(), listeners: vec![], generation: 1, allowed_listener_namespaces_from: None, allowed_listener_match_labels: Vec::new() },
+            );
+        }
+        let a = NamespacedName { namespace: "ns".into(), name: "a".into() };
+        let b = NamespacedName { namespace: "ns".into(), name: "b".into() };
+        let mut rx_a = store.subscribe_slice(&a);
+        let mut rx_b = store.subscribe_slice(&b);
+        assert_eq!(rx_a.borrow_and_update().version, 0, "placeholder before the first compile");
+        rx_b.borrow_and_update();
+
+        let a_service = Arc::new(std::sync::Mutex::new("svc-1"));
+        let current = Arc::clone(&a_service);
+        tokio::spawn(run_compilation_loop(Arc::clone(&store), crate::health::Health::synced(), move |_| {
+            let route = |gw: &str, svc: &str| RouteConfig { service_name: svc.into(), gateway_namespace: "ns".into(), gateway_name: gw.into(), ..Default::default() };
+            CompiledConfig { routes: vec![route("a", *current.lock().unwrap()), route("b", "svc-b")], ..Default::default() }
+        }));
+        let wait = Duration::from_secs(5);
+        let sends = |gw: &NamespacedName| store.gateway_slices.get(gw).unwrap().sends.load(Ordering::Relaxed);
+
+        store.notify_change();
+        tokio::time::timeout(wait, rx_a.changed()).await.expect("A's first slice").expect("alive");
+        tokio::time::timeout(wait, rx_b.changed()).await.expect("B's first slice").expect("alive");
+        assert_eq!(rx_a.borrow_and_update().routes[0].service_name, "svc-1");
+        assert_eq!(rx_b.borrow_and_update().routes[0].service_name, "svc-b");
+        assert_eq!((sends(&a), sends(&b)), (1, 1));
+
+        *a_service.lock().unwrap() = "svc-2";
+        store.notify_change();
+        tokio::time::timeout(wait, rx_a.changed()).await.expect("A's new slice").expect("alive");
+        assert_eq!(rx_a.borrow_and_update().routes[0].service_name, "svc-2");
+        assert!(!rx_b.has_changed().expect("alive"), "B's slice was not resent");
+        assert_eq!((sends(&a), sends(&b)), (2, 1));
+        assert!(store.render_slice_metrics().contains("portus_controller_slice_sends_total{gateway=\"ns/b\"} 1\n"));
+
+        store.notify_change();
+        tokio::time::sleep(COMPILE_DEBOUNCE * 2).await;
+        assert!(!rx_a.has_changed().expect("alive"), "an identical recompile sends nothing");
     }
 }

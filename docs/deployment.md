@@ -458,11 +458,47 @@ With `dataplane.replicasPerGateway` of 2 or more, a Gateway's pods prefer differ
 
 On cold start, the dataplane waits up to 60 seconds for the first config from the controller. If no config arrives within that deadline, the process exits with an error. This prevents the dataplane from starting with an empty route table.
 
+## What the controller reads from Secrets and ConfigMaps
+
+The controller watches every Secret's and ConfigMap's name (metadata only) and holds the data only of those a Gateway, ListenerSet, policy, AIProvider, IdentityProvider or the chart references. A change to any other Secret or ConfigMap costs no fetch and no recompile. `portus_controller_{secrets,configmaps}_cached` and `_referenced` on the controller's `/metrics` count them.
+
+- A referenced object's data is fetched when its watch reports a change, each GET cut at 10 s and at most 8 at a time. A fetch that fails keeps the last copy and is retried with backoff (1 s doubling to 30 s) until it succeeds or nothing references the object.
+- Every watch call lasts at most 60 s. A connection cut without a reset (a network partition) is noticed within about a minute, and the watch resumes or relists. After a relist, the data of every object the list no longer returns is dropped, as a delete would be: a credential deleted while the controller was cut off stops working once it reconnects.
+- A BackendTLSPolicy whose CA ConfigMap is missing or was dropped denies its backend (5xx) until the CA can be read again.
+- The leader also gives up its Lease after 10 s without a renewal (see Which controller replica leads), so a partition longer than that hands over to the standby, which lists everything afresh.
+
+## RBAC
+
+The controller's ClusterRole (`deploy/helm/templates/controller-rbac.yaml`) grants only the verbs the controller calls. A watch needs `list` and `watch`; status is written by server-side apply (`patch` on `/status`); an apply that creates its object needs `create` as well. The objects the controller creates carry owner references, and Kubernetes garbage-collects them with their owner; it deletes only a Gateway's HPA when the Gateway leaves autoscaling and an IdentityProvider's issuer HTTPRoute.
+
+| API group | Resources | Verbs | Why (code) |
+|---|---|---|---|
+| `gateway.networking.k8s.io` | gatewayclasses, gateways, listenersets, httproutes, grpcroutes, tlsroutes, tcproutes, udproutes, referencegrants, backendtlspolicies | list, watch | each kind's controller (`main.rs`, `registry::controller`/`spec_controller`) |
+| `gateway.networking.k8s.io` | the same kinds' `/status`, except referencegrants | patch | `status::patch_status` from each kind's reconciler |
+| `gateway.networking.k8s.io` | gateways/finalizers | update | the provisioner's Deployment, Service, PDB, HPA and data plane certificate Secret carry an owner reference to their Gateway with `blockOwnerDeletion: true`; where the OwnerReferencesPermissionEnforcement admission plugin is on (OpenShift), setting one needs `update` on the owner's finalizers (`provisioner.rs`) |
+| `portus-gateway.dev` | identityproviders/finalizers, oidcclients/finalizers | update | the same, for an IdentityProvider's Secrets and HTTPRoute (`identity_provider.rs`) and an OIDCClient's Secret (`oidc_client.rs`) |
+| `gateway.networking.k8s.io` | httproutes | create, patch, delete | the HTTPRoute that routes an IdentityProvider's issuer URL to portus-idp (`identity_provider.rs`, server-side apply; deleted with its issuer) |
+| `portus-gateway.dev` | the 18 Portus kinds (policies, RequestFilter, GatewayParameters, AIProvider, AIRoute, AIUsagePolicy, IdentityProvider, OIDCClient, Agent) | list, watch | each kind's controller (`main.rs`) |
+| `portus-gateway.dev` | their `/status` | patch | `policy_status.rs`, `ai_provider.rs`, `ai_route.rs`, `request_filter.rs`, `identity_provider.rs`, `oidc_client.rs`, `agent.rs` |
+| `""` | services | list, watch, create, patch | the Service controller and the Gateway controller's owned Services; the provisioner applies each Gateway's dataplane Service (`provisioner.rs`) |
+| `apps` | deployments | get, list, watch, create, patch | the Gateway controller's owned Deployments; the provisioner reads and applies each dataplane Deployment |
+| `autoscaling` | horizontalpodautoscalers | create, patch, delete | the provisioner applies a Gateway's HPA, and deletes it when the Gateway leaves autoscaling (`provisioner.rs`) |
+| `policy` | poddisruptionbudgets | create, patch | the provisioner applies each dataplane PDB (nothing watches them) |
+| `""` | secrets | get, list, watch, create, patch, update | list/watch: names only, cluster-wide (`reconcilers/referenced.rs`); get: the data of referenced Secrets, the gRPC TLS source the data plane certificates are issued from, each Gateway's data plane certificate (`dataplane_identity.rs`), IdentityProvider and OIDCClient Secrets; create/update: IdentityProvider signing keys and OIDCClient credentials; patch: the provisioner's per-Gateway data plane certificate and portus-idp's config Secret |
+| `""` | configmaps | get, list, watch | list/watch: names only, cluster-wide; get: the CA bundles a Gateway, BackendTLSPolicy or IdentityProvider names |
+| `certificates.k8s.io` | clustertrustbundles | get | an IdentityProvider's workload CAs (`identity_provider.rs`) |
+| `""` | namespaces | get, list, watch | namespace labels for `allowedRoutes`/`allowedListeners` selectors (Namespace controller); get: `oidc_client.rs` when the label cache has not seen the namespace |
+| `discovery.k8s.io` | endpointslices | list, watch | backend endpoints (EndpointSlice controller) and dataplane address publication (Gateway controller) |
+| `coordination.k8s.io` (Role, release namespace) | leases | get, create, patch | leader election (`leader_election.rs`) |
+| `""` (Role, release namespace) | pods | patch | the leader label on the controller's own pod (`leader_election.rs`) |
+
 ## Monitoring
 
 ### Prometheus Metrics
 
 The dataplane exposes Prometheus metrics on port 9090. The dataplane pods are annotated with `prometheus.io/scrape: "true"` and `prometheus.io/port` for automatic discovery.
+
+The controller serves its own metrics on `:8082/metrics`: per-kind reconcile counters, `portus_controller_compiles_total` and `portus_controller_compile_panics_total`, `portus_controller_slice_sends_total{gateway}` (config slices sent to a Gateway's data planes; one per change of that Gateway's slice), and `portus_controller_{secrets,configmaps}_cached` / `_referenced` (objects whose data the controller holds, and existing objects something references; equal once every reference resolved).
 
 #### Available Metrics
 

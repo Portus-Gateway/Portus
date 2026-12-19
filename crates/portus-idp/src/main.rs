@@ -88,7 +88,9 @@ async fn watch_file(app: Arc<App>, path: PathBuf) {
 async fn watch_secret(app: Arc<App>, namespace: String, name: String) -> Result<(), Box<dyn std::error::Error>> {
     let client = kube::Client::try_default().await?;
     let api: kube::Api<Secret> = kube::Api::namespaced(client, &namespace);
-    let cfg = watcher::Config::default().fields(&format!("metadata.name={name}"));
+    // A 60 s watch call (the client gives up 5 s later): a connection cut
+    // without a reset is noticed in about a minute, not kube's default 295 s.
+    let cfg = watcher::Config::default().fields(&format!("metadata.name={name}")).timeout(60);
     let mut stream = std::pin::pin!(watcher(api, cfg).default_backoff().applied_objects());
     while let Some(event) = stream.next().await {
         match event {

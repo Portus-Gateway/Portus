@@ -69,7 +69,7 @@ pub fn reconcile_endpointslice_inner(
     }
     changed |= set_slice(store, &service, slice_name, Some(ports));
 
-    if changed {
+    if changed && store.endpoints_matter(&service) {
         store.notify_change();
     }
     // AI providers fronting this Service follow its pods.
@@ -126,11 +126,11 @@ pub fn forget(store: &ConfigStore, namespace: &str, slice: &str) -> bool {
         .filter(|e| e.key().namespace == namespace && e.value().contains_key(slice))
         .map(|e| e.key().clone())
         .collect();
-    let mut changed = false;
+    let mut wake = false;
     for service in &services {
-        changed |= set_slice(store, service, slice, None);
+        wake |= set_slice(store, service, slice, None) && store.endpoints_matter(service);
     }
-    if changed {
+    if wake {
         store.notify_change();
     }
     for service in &services {
@@ -307,6 +307,7 @@ mod tests {
     #[test]
     fn an_unchanged_slice_does_not_wake_the_compiler() {
         let store = make_store();
+        store.compiled_services.write().unwrap().insert(NamespacedName { namespace: "default".into(), name: "svc".into() });
         store.take_dirty();
         let slice = make_endpoint_slice(
             "svc-abc",
@@ -581,5 +582,29 @@ mod tests {
         let result = reconcile_endpointslice_inner(&eps, &store);
         assert!(result.is_ok());
         assert!(store.endpoints.is_empty(), "no service label = skip");
+    }
+
+    /// R-21: a pod change behind a Service the compiled config does not use
+    /// writes the store but wakes no compile; behind a compiled backend, or
+    /// while a compile is reading the store, it does. Deleting a slice too.
+    #[test]
+    fn endpoint_changes_wake_the_compiler_only_when_they_can_change_the_config() {
+        let svc = NamespacedName { namespace: "default".into(), name: "svc".into() };
+        let cases = [("unused Service", false, false, false), ("compiled backend", true, false, true), ("compile in flight", false, true, true)];
+        for (case, compiled, compiling, wakes) in cases {
+            let store = make_store();
+            if compiled {
+                store.compiled_services.write().unwrap().insert(svc.clone());
+            }
+            store.compiling.store(compiling, std::sync::atomic::Ordering::SeqCst);
+            store.take_dirty();
+            let eps = make_endpoint_slice("svc-1", "default", "svc", vec![named_port(Some("http"), 8080)], vec![make_ready_endpoint(vec!["10.0.0.1"])]);
+            reconcile_endpointslice_inner(&eps, &store).unwrap();
+            assert_eq!(store.endpoints.len(), 1, "{case}: endpoints always cached");
+            assert_eq!(store.take_dirty(), wakes, "{case}: compile on add");
+            forget(&store, "default", "svc-1");
+            assert!(store.endpoints.is_empty(), "{case}: removed");
+            assert_eq!(store.take_dirty(), wakes, "{case}: compile on delete");
+        }
     }
 }
