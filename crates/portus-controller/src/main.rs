@@ -59,7 +59,7 @@ use crate::reconcilers::tls_route::reconcile_tls_route;
 use crate::reconcilers::ReconcileContext;
 use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
 use crate::reconcilers::referenced::{self, Watched};
-use crate::registry::{cache_then, controller, spawn, spec_controller};
+use crate::registry::{cache_then, controller, spawn, spec_controller, watch_config};
 use crate::store::{ConfigStore, Event, RouteKind};
 use crate::triggers::{ai_providers_for, backend_tls_policies_for, gateways_for, listener_sets_for, on_events, policies_for, routes_for, traffic_policies_for, PolicyRefs, RouteRefs};
 
@@ -136,8 +136,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels) arrives
     // as store events.
     let gw_ctrl = spec_controller::<Gateway>(&client)
-        .owns(Api::<Service>::all(client.clone()), Default::default())
-        .owns(Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()), Default::default());
+        .owns(Api::<Service>::all(client.clone()), watch_config())
+        .owns(Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()), watch_config());
     let gw_reader_for_cm = gw_ctrl.store();
     let gw_reader_for_secret = gw_ctrl.store();
     let gw_reader_for_events = gw_ctrl.store();
@@ -771,9 +771,9 @@ impl PruneReaders {
         pruned += prune_map(&store.ai_providers, &live_names(&self.ai_providers), "AIProvider");
         pruned += prune_map(&store.ai_routes, &live_names(&self.ai_routes), "AIRoute");
         pruned += prune_map(&store.ai_usage_policies, &live_names(&self.ai_usage_policies), "AIUsagePolicy");
-        // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory.
-        pruned += prune_map(&store.secrets, &live_names(&self.secrets.names), "Secret");
-        pruned += prune_map(&store.config_maps, &live_names(&self.config_maps.names), "ConfigMap");
+        // Secret and ConfigMap data is dropped by their watch only (a delete,
+        // a relist, or nothing referencing it), which tells the state built
+        // from it; the name store may also lag an `ensure` that just fetched.
         pruned += self.secrets.prune_unreferenced(store);
         pruned += self.config_maps.prune_unreferenced(store);
         pruned += prune_endpoint_slices(store, &live_names(&self.endpoint_slices));
@@ -910,5 +910,65 @@ mod health_tests {
         let answer = super::health_response("GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n", &|| String::new());
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert!(answer.contains("\nportus_controller_compile_panics_total "), "{answer}");
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use crate::store::{NamespacedName, SecretState};
+
+    fn empty<K: kube::Resource<DynamicType = ()> + Clone + 'static>() -> kube::runtime::reflector::Store<K> {
+        kube::runtime::reflector::store().0
+    }
+
+    /// Secret and ConfigMap data is the watch's to drop: the periodic prune
+    /// leaves a referenced object alone even when the name store has not
+    /// listed it (an `ensure` just fetched it). Only the watch's drops clear
+    /// the state built from the data (a BackendTLSPolicy's PEM).
+    #[test]
+    fn the_periodic_prune_leaves_referenced_data_to_its_watch() {
+        let store = ConfigStore::new();
+        let key = |name: &str| NamespacedName { namespace: "ns".into(), name: name.into() };
+        store.config_maps.insert(key("ca"), SecretState { data: [("ca.crt".to_string(), "PEM".to_string())].into() });
+        store.secrets.insert(key("cert"), SecretState { data: Default::default() });
+        let referenced = |name: &'static str| -> crate::reconcilers::referenced::References {
+            Arc::new(move |_| std::collections::HashSet::from([NamespacedName { namespace: "ns".into(), name: name.into() }]))
+        };
+        let readers = PruneReaders {
+            http_routes: empty(),
+            gateways: empty(),
+            listener_sets: empty(),
+            reference_grants: empty(),
+            grpc_routes: empty(),
+            tls_routes: empty(),
+            tcp_routes: empty(),
+            udp_routes: empty(),
+            traffic_policies: empty(),
+            circuit_breaker_policies: empty(),
+            connection_policies: empty(),
+            basic_auth_policies: empty(),
+            api_key_auth_policies: empty(),
+            jwt_auth_policies: empty(),
+            ext_auth_policies: empty(),
+            request_filters: empty(),
+            identity_providers: empty(),
+            oidc_clients: empty(),
+            agents: empty(),
+            ip_allowlist_policies: empty(),
+            request_body_size_limit_policies: empty(),
+            health_check_policies: empty(),
+            backend_tls_policies: empty(),
+            ai_providers: empty(),
+            ai_routes: empty(),
+            ai_usage_policies: empty(),
+            secrets: Arc::new(Watched::unwatched(referenced("cert"))),
+            config_maps: Arc::new(Watched::unwatched(referenced("ca"))),
+            gateway_classes: empty(),
+            endpoint_slices: empty(),
+        };
+        readers.prune(&store);
+        assert!(store.config_maps.contains_key(&key("ca")), "the CA stays while it is referenced");
+        assert!(store.secrets.contains_key(&key("cert")), "the certificate too");
     }
 }

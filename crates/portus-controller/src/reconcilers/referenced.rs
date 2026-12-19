@@ -79,7 +79,9 @@ const RETRY_CAP: Duration = Duration::from_secs(30);
 /// and is retried.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// GETs the watch runs at once (a batch's fetches, or the retries due).
+/// GETs the watch runs at once, and at most per loop round (a batch's
+/// fetches, or the retries due): a round lasts at most one [`FETCH_TIMEOUT`],
+/// so watch events interleave with any number of hung keys.
 const FETCH_CONCURRENCY: usize = 8;
 
 /// Dependent controllers' queue of changed objects. A full queue never stalls
@@ -305,7 +307,12 @@ where
             to_fetch.insert(key);
         }
     }
-    changed.extend(fetch_all(store, to_fetch.into_iter().collect(), fetch).await);
+    let mut to_fetch: Vec<NamespacedName> = to_fetch.into_iter().collect();
+    let now = tokio::time::Instant::now();
+    for key in to_fetch.split_off(to_fetch.len().min(FETCH_CONCURRENCY)) {
+        store.fetch_retries.entry((K::KIND, key)).and_modify(|r| r.due = now).or_insert(FetchRetry { attempt: 0, due: now });
+    }
+    changed.extend(fetch_all(store, to_fetch, fetch).await);
     changed
 }
 
@@ -314,7 +321,8 @@ fn next_retry<K: Cached>(store: &ConfigStore) -> Option<tokio::time::Instant> {
     store.fetch_retries.iter().filter(|e| e.key().0 == K::KIND).map(|e| e.due).min()
 }
 
-/// Fetch again every object whose retry is due; drop the retries of objects
+/// Fetch again the [`FETCH_CONCURRENCY`] objects whose retries are most
+/// overdue (the rest wait for the next round); drop the retries of objects
 /// nothing needs any more.
 async fn retry_due<K, F, Fut>(store: &ConfigStore, refs: &HashSet<NamespacedName>, fetch: &F) -> Vec<K>
 where
@@ -323,12 +331,14 @@ where
     Fut: Future<Output = Result<Option<K>, kube::Error>>,
 {
     let now = tokio::time::Instant::now();
-    let due: Vec<NamespacedName> = store.fetch_retries.iter().filter(|e| e.key().0 == K::KIND && e.due <= now).map(|e| e.key().1.clone()).collect();
-    let (keys, unneeded): (Vec<_>, Vec<_>) = due.into_iter().partition(|k| needed::<K>(store, refs, k));
+    let mut due: Vec<(tokio::time::Instant, NamespacedName)> =
+        store.fetch_retries.iter().filter(|e| e.key().0 == K::KIND && e.due <= now).map(|e| (e.due, e.key().1.clone())).collect();
+    due.sort_unstable_by_key(|(at, _)| *at);
+    let (keys, unneeded): (Vec<_>, Vec<_>) = due.into_iter().map(|(_, k)| k).partition(|k| needed::<K>(store, refs, k));
     for key in unneeded {
         store.fetch_retries.remove(&(K::KIND, key));
     }
-    fetch_all(store, keys, fetch).await
+    fetch_all(store, keys.into_iter().take(FETCH_CONCURRENCY).collect(), fetch).await
 }
 
 /// A dependent controller's queue. Objects that do not fit wait, by name, in
@@ -387,6 +397,12 @@ pub struct Watched<K: Cached> {
 }
 
 impl<K: Cached> Watched<K> {
+    /// A watch whose name store is empty and never written, for tests.
+    #[cfg(test)]
+    pub fn unwatched(refs: References) -> Self {
+        Self { names: reflector::store().0, refs }
+    }
+
     /// Forget the data of objects nothing references or wants any more.
     /// Returns how many cached entries were dropped.
     pub fn prune_unreferenced(&self, store: &ConfigStore) -> usize {
@@ -442,7 +458,7 @@ pub fn watch<K: Cached, const N: usize>(client: &kube::Client, store: Arc<Config
     let (names, writer) = reflector::store::<PartialObjectMeta<K>>();
     let events = reflector::reflector(
         writer,
-        watcher(Api::<PartialObjectMeta<K>>::all(client.clone()), watcher::Config::default())
+        watcher(Api::<PartialObjectMeta<K>>::all(client.clone()), crate::registry::watch_config())
             .default_backoff()
             .modify(|m: &mut PartialObjectMeta<K>| {
                 m.metadata = ObjectMeta {
@@ -856,17 +872,17 @@ mod tests {
         assert!(store.fetch_retries.is_empty());
     }
 
-    /// (c) A hung GET costs one timeout, and due retries run a bounded number
-    /// at a time: 16 hung keys take two rounds of the timeout, and the key
-    /// that answers is not held up.
+    /// (c) A hung GET costs one timeout, and a round of retries takes at most
+    /// FETCH_CONCURRENCY keys, all at once, the most overdue first: 16 hung
+    /// keys and one that answers take three rounds of one timeout each, and
+    /// the watch's events get a turn between rounds.
     #[tokio::test(start_paused = true)]
-    async fn hung_fetches_are_cut_and_retries_run_a_few_at_a_time() {
+    async fn hung_fetches_are_cut_and_each_round_takes_a_bounded_few() {
         let store = ConfigStore::new();
         let now = tokio::time::Instant::now();
-        let names: Vec<String> = (0..16).map(|i| format!("hung-{i}")).chain(["ok".to_string()]).collect();
-        for name in &names {
-            store.wanted_data.insert(("Secret", key("ns", name)), Wanted { asked: Instant::now(), watch_wrote: None });
-            store.fetch_retries.insert(("Secret", key("ns", name)), FetchRetry { attempt: 1, due: now });
+        for (name, due) in (0..16).map(|i| (format!("hung-{i}"), now)).chain([("ok".to_string(), now - Duration::from_secs(1))]) {
+            store.wanted_data.insert(("Secret", key("ns", &name)), Wanted { asked: Instant::now(), watch_wrote: None });
+            store.fetch_retries.insert(("Secret", key("ns", &name)), FetchRetry { attempt: 1, due });
         }
         let fetch = |_namespace: String, name: String| async move {
             if name.starts_with("hung") {
@@ -874,10 +890,37 @@ mod tests {
             }
             Ok(Some(secret(&name, "v")))
         };
-        tokio::time::timeout(Duration::from_secs(3600), retry_due::<Secret, _, _>(&store, &HashSet::new(), &fetch)).await.expect("every GET is bounded");
-        assert_eq!(now.elapsed(), FETCH_TIMEOUT * 2, "16 hung GETs, 8 at a time");
-        assert_eq!(value(&store, "ok").as_deref(), Some("v"));
-        assert!((0..16).all(|i| retry_of(&store, &format!("hung-{i}")).is_some_and(|r| r.attempt == 2)), "each hung key retried later");
+        let retried = |store: &ConfigStore| (0..16).filter(|i| retry_of(store, &format!("hung-{i}")).is_some_and(|r| r.attempt >= 2)).count();
+        let nothing = HashSet::new();
+        let round = || tokio::time::timeout(Duration::from_secs(3600), retry_due::<Secret, _, _>(&store, &nothing, &fetch));
+        round().await.expect("every GET is bounded");
+        assert_eq!(now.elapsed(), FETCH_TIMEOUT, "one round: 8 GETs at once, cut at 10 s");
+        assert_eq!(value(&store, "ok").as_deref(), Some("v"), "the most overdue first");
+        assert_eq!(retried(&store), 7, "the other 9 wait for the next round");
+        round().await.expect("bounded");
+        round().await.expect("bounded");
+        assert_eq!(now.elapsed(), FETCH_TIMEOUT * 3);
+        assert_eq!(retried(&store), 16, "every hung key fetched again");
+    }
+
+    /// A batch fetches at most FETCH_CONCURRENCY objects inline; the rest are
+    /// due at once in the next round.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_fetches_a_bounded_few_and_queues_the_rest() {
+        let store = ConfigStore::new();
+        let names: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
+        for name in &names {
+            store.wanted_data.insert(("Secret", key("ns", name)), Wanted { asked: Instant::now(), watch_wrote: None });
+        }
+        let cluster = Cluster::new(names.iter().map(|n| secret(n, "v")).collect());
+        let batch = names.iter().map(|n| Ok(watcher::Event::Apply(meta::<Secret>(n)))).collect();
+        let changed = on_batch(&store, &refs_basic_auth(), &mut None, batch, &cluster.fetch()).await;
+        assert_eq!(changed.len(), FETCH_CONCURRENCY);
+        assert_eq!(store.fetch_retries.len(), 2, "the rest are queued");
+        assert_eq!(next_retry::<Secret>(&store), Some(tokio::time::Instant::now()), "due now");
+        retry_due(&store, &HashSet::new(), &cluster.fetch()).await;
+        assert_eq!(store.secrets.len(), 10);
+        assert!(store.fetch_retries.is_empty());
     }
 
     /// (b) A BackendTLSPolicy whose CA data is dropped loses its PEM: the

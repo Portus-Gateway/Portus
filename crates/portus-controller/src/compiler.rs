@@ -1175,12 +1175,19 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             let btls_snapshot: Vec<_> = store.backend_tls_policies.iter()
                 .map(|e| e.value().clone())
                 .collect();
+            // A policy for this port that was rejected because its CA does not
+            // resolve (it has no PEM; a conflict loser keeps its own).
+            let mut rejected_for_ca = false;
             for policy in &btls_snapshot {
-                if !policy.accepted
-                    || policy.target.kind != "Service"
+                if policy.target.kind != "Service"
                     || policy.target.namespace != key.namespace
                     || policy.target.name != key.name
                 {
+                    continue;
+                }
+                let applies = policy.target.section_name.as_deref().is_none_or(|section| port_name.as_deref() == Some(section));
+                if !policy.accepted {
+                    rejected_for_ca |= applies && policy.ca_cert_pem.is_empty();
                     continue;
                 }
                 if let Some(ref section) = policy.target.section_name {
@@ -1195,9 +1202,10 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             }
             // sectionName match takes precedence over service-wide
             let winner = section_match.or(service_wide);
-            // A policy whose CA data was dropped denies the backend (no
-            // endpoints) until its reconcile fetches the CA again.
-            ca_unresolved = winner.is_some_and(|p| p.ca_cert_pem.is_empty());
+            // A backend whose policy has no usable CA (dropped from the cache,
+            // or the policy rejected for it) is denied (no endpoints) rather
+            // than reached in plaintext.
+            ca_unresolved = winner.map_or(rejected_for_ca, |p| p.ca_cert_pem.is_empty());
             winner.map(|p| BackendTlsConfig {
                 ca_cert_pem: p.ca_cert_pem.clone(),
                 hostname: p.hostname.clone(),
@@ -3970,6 +3978,39 @@ mod tests {
         assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![8080]));
         store.backend_tls_policies.insert(name, policy(""));
         assert_eq!(svc_endpoints(&compile_config(&store)), Some(vec![]), "denied until the CA is fetched again");
+    }
+
+    /// A BackendTLSPolicy that is not accepted because its CA does not
+    /// resolve (deleted, wrong kind) denies the backend: no plaintext to a
+    /// backend that asked for TLS. A conflict loser (a valid CA) does not.
+    #[test]
+    fn a_backend_tls_policy_rejected_for_its_ca_denies_the_backend() {
+        let store = empty_store();
+        route_to_svc(&store);
+        store.endpoints.insert(
+            ServiceKey { namespace: "default".into(), name: "svc".into(), port: 8080 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+        );
+        let policy = |pem: &str, accepted: bool, section: Option<&str>| crate::store::BackendTLSPolicyState {
+            target: PolicyTargetKey { group: String::new(), kind: "Service".into(), namespace: "default".into(), name: "svc".into(), section_name: section.map(Into::into) },
+            ca_cert_pem: pem.into(),
+            ca_refs: vec!["ca".into()],
+            hostname: "svc".into(),
+            subject_alt_names: vec![],
+            generation: 1,
+            creation_timestamp: None,
+            accepted,
+        };
+        let cases = [
+            ("CA unresolved, not accepted", policy("", false, None), Some(vec![])),
+            ("conflict loser with a valid CA", policy("PEM", false, None), Some(vec![8080])),
+            ("unresolved, for another port name", policy("", false, Some("other")), Some(vec![8080])),
+        ];
+        for (case, state, expected) in cases {
+            store.backend_tls_policies.clear();
+            store.backend_tls_policies.insert(NamespacedName { namespace: "default".into(), name: "btls".into() }, state);
+            assert_eq!(svc_endpoints(&compile_config(&store)), expected, "{case}");
+        }
     }
 
     /// A route that names a Service before the Service exists compiles once
