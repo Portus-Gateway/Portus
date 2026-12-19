@@ -6307,6 +6307,12 @@ mod tests {
         let same = config(vec![rule("deepwiki", Some("deepwiki"), None), rule("other", Some("deepwiki"), None)]);
         let warnings = validate_config(&same).expect("Gateway API allows identical matches across routes");
         assert!(warnings.iter().any(|w| w.contains("duplicate route key")), "{warnings:?}");
+
+        let (map, _, _) = build_route_map_from_proto(&same.routes, HashMap::new(), &HashMap::new(), &HashMap::new());
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-mcp-upstream", http::HeaderValue::from_static("deepwiki"));
+        let served = map.get("mcp.example.com").and_then(|hr| hr.match_request("/mcp", "GET", &headers, None));
+        assert_eq!(served.map(|r| r.service_name.to_string()).as_deref(), Some("deepwiki"), "the route earlier in the config serves");
     }
 
     #[test]
