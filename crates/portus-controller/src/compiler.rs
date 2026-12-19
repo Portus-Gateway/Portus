@@ -9601,6 +9601,7 @@ mod tests {
             ),
             ("mirror", "paths: [{path: /, type: Prefix}]\nmirrors: [{address: '10.0.0.9:9000', percent: 50}]\nbackends: [{address: '10.0.0.1:8080'}]"),
             ("retries", "paths: [{path: /, type: Prefix}]\nretries: {max: 3, codes: [502, 503]}\nbackends: [{address: '10.0.0.1:8080'}]"),
+            ("request and backend timeouts", "paths: [{path: /, type: Prefix}]\ntimeouts: {request_ms: 30000, backend_request_ms: 10000}\nbackends: [{address: '10.0.0.1:8080'}]"),
             (
                 "cors",
                 "paths: [{path: /, type: Prefix}]\ncors: {allow_origins: ['https://a.example.com'], allow_methods: [GET], allow_credentials: true, max_age: 60}\nbackends: [{address: '10.0.0.1:8080'}]",
@@ -9706,8 +9707,8 @@ mod tests {
                             BackendRefState { namespace: "default".into(), name, port, weight: b.weight, filters: vec![] }
                         })
                         .collect(),
-                    request_timeout_ms: None,
-                    backend_request_timeout_ms: None,
+                    request_timeout_ms: route.timeouts.as_ref().and_then(|t| t.request_ms),
+                    backend_request_timeout_ms: route.timeouts.as_ref().and_then(|t| t.backend_request_ms),
                     retry: route.retries.as_ref().map(|r| RouteRetryState { attempts: r.max.unwrap_or(0), codes: r.codes.clone() }),
                 }],
                 generation: 1,

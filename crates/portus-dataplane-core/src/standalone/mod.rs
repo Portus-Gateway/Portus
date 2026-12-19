@@ -745,10 +745,11 @@ pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<C
                 if let Some(protocol) = &route.protocol {
                     base.protocol = protocol.clone();
                 }
-                base.timeouts = route.timeouts.as_ref().map(|t| portus_types::TimeoutConfig {
-                    connect_timeout_ms: t.connect_ms.unwrap_or(0),
-                    read_timeout_ms: t.request_ms.unwrap_or(0),
-                    write_timeout_ms: 0,
+                // `request_ms` and `backend_request_ms` are lowered with the
+                // rule, as the controller lowers HTTPRoute timeouts.
+                base.timeouts = route.timeouts.as_ref().and_then(|t| t.connect_ms).map(|connect_timeout_ms| portus_types::TimeoutConfig {
+                    connect_timeout_ms,
+                    ..Default::default()
                 });
                 base.rate_limit = route.rate_limit.as_ref().map(|rl| portus_types::RateLimitConfig {
                     requests_per_second: rl.requests_per_second,
