@@ -282,11 +282,34 @@ On SIGTERM (a rollout, a scale-down, a node drain) a Rama-stack pod stops accept
 
 On cold start, the dataplane waits up to 60 seconds for the first config from the controller. If no config arrives within that deadline, the process exits with an error. This prevents the dataplane from starting with an empty route table.
 
+## RBAC
+
+The controller's ClusterRole (`deploy/helm/templates/controller-rbac.yaml`) grants only the verbs the controller calls. A watch needs `list` and `watch`; status is written by server-side apply (`patch` on `/status`); an apply that creates its object needs `create` as well. The controller deletes nothing: the objects it creates carry owner references, and Kubernetes garbage-collects them with their owner.
+
+| API group | Resources | Verbs | Why (code) |
+|---|---|---|---|
+| `gateway.networking.k8s.io` | gatewayclasses, gateways, listenersets, httproutes, grpcroutes, tlsroutes, tcproutes, udproutes, referencegrants, backendtlspolicies | list, watch | each kind's controller (`main.rs`, `registry::controller`/`spec_controller`) |
+| `gateway.networking.k8s.io` | the same kinds' `/status`, except referencegrants | patch | `status::patch_status` from each kind's reconciler |
+| `gateway.networking.k8s.io` | httproutes | create, patch | the HTTPRoute that routes an IdentityProvider's issuer URL to portus-idp (`identity_provider.rs`, server-side apply) |
+| `portus-gateway.dev` | the 17 Portus kinds (policies, RequestFilter, AIProvider, AIRoute, AIUsagePolicy, IdentityProvider, OIDCClient, Agent) | list, watch | each kind's controller (`main.rs`) |
+| `portus-gateway.dev` | their `/status` | patch | `policy_status.rs`, `ai_provider.rs`, `ai_route.rs`, `request_filter.rs`, `identity_provider.rs`, `oidc_client.rs`, `agent.rs` |
+| `""` | services | list, watch, create, patch | the Service controller and the Gateway controller's owned Services; the provisioner applies each Gateway's dataplane Service (`provisioner.rs`) |
+| `apps` | deployments | list, watch, create, patch | the Gateway controller's owned Deployments; the provisioner applies each dataplane Deployment |
+| `policy` | poddisruptionbudgets | create, patch | the provisioner applies each dataplane PDB (nothing watches them) |
+| `""` | secrets | get, list, watch, create, patch, update | list/watch: names only, cluster-wide (`reconcilers/referenced.rs`); get: the data of referenced Secrets, the gRPC TLS source the provisioner copies, IdentityProvider and OIDCClient Secrets; create/update: IdentityProvider signing keys and OIDCClient credentials; patch: the provisioner's per-Gateway gRPC TLS copy and portus-idp's config Secret |
+| `""` | configmaps | get, list, watch | list/watch: names only, cluster-wide; get: the CA bundles a Gateway, BackendTLSPolicy or IdentityProvider names |
+| `certificates.k8s.io` | clustertrustbundles | get | an IdentityProvider's workload CAs (`identity_provider.rs`) |
+| `""` | namespaces | get, list, watch | namespace labels for `allowedRoutes`/`allowedListeners` selectors (Namespace controller); get: `oidc_client.rs` when the label cache has not seen the namespace |
+| `discovery.k8s.io` | endpointslices | list, watch | backend endpoints (EndpointSlice controller) and dataplane address publication (Gateway controller) |
+| `coordination.k8s.io` (Role, release namespace) | leases | get, create, patch | leader election (`leader_election.rs`) |
+
 ## Monitoring
 
 ### Prometheus Metrics
 
 The dataplane exposes Prometheus metrics on port 9090 (configurable via `dataplane.metricsPort`). The dataplane pods are annotated with `prometheus.io/scrape: "true"` and `prometheus.io/port` for automatic discovery.
+
+The controller serves its own metrics on `:8082/metrics`: per-kind reconcile counters, `portus_controller_compiles_total` and `portus_controller_compile_panics_total`, `portus_controller_slice_sends_total{gateway}` (config slices sent to a Gateway's data planes; one per change of that Gateway's slice), and `portus_controller_{secrets,configmaps}_cached` / `_referenced` (objects whose data the controller holds, and existing objects something references; equal once every reference resolved).
 
 #### Available Metrics
 

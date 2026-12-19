@@ -115,7 +115,7 @@ rules:
       - secrets
     verbs: ["get", "list", "watch", "create", "patch", "update"]
   # ConfigMaps: names watched cluster-wide (metadata only), data read only for
-  # referenced CA bundles.
+  # the CA bundles a Gateway, BackendTLSPolicy or IdentityProvider names.
   - apiGroups: [""]
     resources:
       - configmaps

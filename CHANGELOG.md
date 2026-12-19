@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - CI (`.github/workflows/ci.yml`): `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every pull request and push to `main`. A release tag builds no image until it passes.
 - Released images carry an SBOM and a provenance attestation, and each image's manifest list is signed with cosign (keyless, the release workflow's GitHub OIDC identity); `release.yml` shows the `cosign verify` command. The attestations sit in each image index as extra `unknown/unknown` platform entries (the way buildx stores them); container runtimes skip them, and they show in `docker buildx imagetools inspect` and on the GHCR package page.
 - `portus_controller_compile_panics_total` on the controller's `/metrics`.
+- Controller metrics `portus_controller_compiles_total`, `portus_controller_slice_sends_total{gateway}`, and `portus_controller_{secrets,configmaps}_cached` / `_referenced`.
+- `docs/deployment.md` RBAC: every rule of the controller's role and the call that needs it.
 
 ### Changed
 - Release builds unwind on panic instead of aborting. A panic while compiling the config is logged and counted, and the data planes keep the last config; a panic while serving a request answers 500, a panic while its response body streams ends that response with an error, a panic while its body is sent upstream answers 502, and the data plane keeps serving. Any other panic still aborts the process (controller, data plane, ledger, portus-idp), so the pod restarts rather than run on without the thread or task that panicked.
@@ -19,6 +21,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Every Dockerfile in `deploy/docker` needs `--build-arg WORKTREE="$PWD"` (`make build` passes it): each checkout gets its own cargo target cache, so a build from one worktree can no longer ship another worktree's binary.
 - An ExtAuthPolicy whose `extAuth.path`, or a listener `ExternalAuth` filter whose `http.path`, is not a valid URI path is refused when applied (`Accepted: False`, reason `Invalid` or `InvalidListenerFilter`) instead of failing every request.
 - A BackendTLSPolicy with `subjectAltNames` whose CA certificates cannot be used refuses every connection to the backend; before, the connection was verified against the CA and SNI only, without the subjectAltNames check.
+- The controller holds the data only of the Secrets and ConfigMaps a Gateway, ListenerSet, policy, AIProvider or the chart references. It watches every Secret's and ConfigMap's name (metadata only) and fetches the data of a referenced one; creating, changing or deleting any other Secret, ConfigMap, or an EndpointSlice of a Service no route uses no longer recompiles the config.
+- Each Gateway's slice of the config is computed once per compile, and its data planes receive it only when the slice changed: a change on one Gateway no longer sends anything to the others.
+- A data plane whose certificates did not change keeps its TLS resolver instead of rebuilding it on every config push.
+- The config fingerprint covers every `CompiledConfig` field (the schema version too), each seeded by its field, so a TCP and a UDP route with the same content no longer cancel out.
+
+### Migration
+- The controller's ClusterRole drops the verbs it never called: `get` on watched kinds, `update` on `/status` and on several kinds, `delete` on Services, Deployments, PodDisruptionBudgets and Secrets, `get`/`list`/`watch` on PodDisruptionBudgets, `update` on Leases, and all access to Events. A role managed outside the chart can drop the same; one cut further breaks the controller.
 
 ### Fixed
 - An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.
