@@ -9538,6 +9538,45 @@ mod tests {
         assert_ne!(config_fingerprint(&config(["a", "b"])), config_fingerprint(&config(["b", "a"])));
     }
 
+    /// ff0bddf: a lone backendRef whose filters change no request header
+    /// used to compile as a weighted split of one; it now compiles direct.
+    /// Through the dataplane both reach the same backend and port with the
+    /// same request and response header changes.
+    #[test]
+    fn a_lone_backend_with_non_header_filters_serves_as_before() {
+        use portus_dataplane_core::plan::{lookup_routes, pick_upstream, RouteLookup};
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        let mut route = http_route("default", vec!["app.example.com"], vec![parent], "/", "app");
+        let headers = |add: &str| (vec![(add.to_string(), "1".to_string())], vec![], vec![]);
+        let (add, set, remove) = headers("x-rule");
+        route.rules[0].filters = vec![HTTPFilterState::RequestHeaderModifier { add, set, remove }];
+        let (add, set, remove) = headers("x-backend-response");
+        route.rules[0].backend_refs[0].filters = vec![HTTPFilterState::ResponseHeaderModifier { add, set, remove }];
+        store.routes.http.insert(nn("default", "app"), route);
+
+        let now = compile_config(&store).routes.remove(0);
+        assert!(now.weighted_backends.is_empty(), "compiled direct");
+        let before = RouteConfig {
+            weighted_backends: vec![WeightedBackend { service_name: now.service_name.clone(), port: now.port, weight: 1, request_headers: None }],
+            ..now.clone()
+        };
+        type Served = (String, u16, Vec<String>, Vec<String>);
+        let serve = |r: &RouteConfig| -> Served {
+            let (by_port, any_port) = portus_dataplane_core::config_receiver::build_listener_buckets_from_proto(
+                std::slice::from_ref(r), &Default::default(), &[], &Default::default(), &Default::default(),
+            );
+            let snap = portus_dataplane_core::router::ProxySnapshot { listeners_by_port: by_port, any_port_listeners: any_port, ..Default::default() };
+            let RouteLookup::Found { host_routes: Some(hr), .. } = lookup_routes(&snap, "app.example.com", 80, false, None) else { panic!("host routes") };
+            let pr = hr.match_request("/", "GET", &http::HeaderMap::new(), None).expect("matched");
+            let (service, port, request) = pick_upstream(pr);
+            let names = |v: &[(http::HeaderName, http::HeaderValue)]| v.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>();
+            (service.to_string(), port, names(&request.add), names(&pr.response_headers_add))
+        };
+        assert_eq!(serve(&now), serve(&before));
+        assert_eq!(serve(&now), ("default/app".to_string(), 8080, vec!["x-rule".to_string()], vec![]));
+    }
+
     /// R-44: standalone mode and the controller lower a rule the same way.
     /// Each case is a standalone YAML route; the controller gets the HTTPRoute
     /// that says the same thing. Both compile, and the routes must be equal

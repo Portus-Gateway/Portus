@@ -659,27 +659,7 @@ async fn plan_matched<H: RequestHeaders + ?Sized>(
         }
     }
 
-    // Weighted backend selection; per-backend request headers override the
-    // rule's when present.
-    let (service_name, port, request_headers) =
-        match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
-            Some(selected) => {
-                let own_headers = !selected.request_headers_add.is_empty()
-                    || !selected.request_headers_set.is_empty()
-                    || !selected.request_headers_remove.is_empty();
-                let mutations = if own_headers {
-                    HeaderMutations {
-                        add: Arc::clone(&selected.request_headers_add),
-                        set: Arc::clone(&selected.request_headers_set),
-                        remove: Arc::clone(&selected.request_headers_remove),
-                    }
-                } else {
-                    route_request_headers(pr)
-                };
-                (Arc::clone(&selected.service_name), selected.port, mutations)
-            }
-            None => (Arc::clone(&pr.service_name), pr.port, route_request_headers(pr)),
-        };
+    let (service_name, port, request_headers) = pick_upstream(pr);
 
     // A route with no valid backends (e.g. a cross-namespace ref without a
     // ReferenceGrant) compiles to an empty service name: 500.
@@ -807,6 +787,30 @@ async fn plan_matched<H: RequestHeaders + ?Sized>(
         ai: pr.ai.clone(),
         trace,
     }))
+}
+
+/// The backend (service, port) a request matching `pr` goes to and the
+/// request header changes made on the way: a weighted pick when the route
+/// splits, whose own header changes override the rule's when it has any.
+pub fn pick_upstream(pr: &PathRoute) -> (Arc<str>, u16, HeaderMutations) {
+    match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
+        Some(selected) => {
+            let own_headers = !selected.request_headers_add.is_empty()
+                || !selected.request_headers_set.is_empty()
+                || !selected.request_headers_remove.is_empty();
+            let mutations = if own_headers {
+                HeaderMutations {
+                    add: Arc::clone(&selected.request_headers_add),
+                    set: Arc::clone(&selected.request_headers_set),
+                    remove: Arc::clone(&selected.request_headers_remove),
+                }
+            } else {
+                route_request_headers(pr)
+            };
+            (Arc::clone(&selected.service_name), selected.port, mutations)
+        }
+        None => (Arc::clone(&pr.service_name), pr.port, route_request_headers(pr)),
+    }
 }
 
 fn route_request_headers(pr: &PathRoute) -> HeaderMutations {
