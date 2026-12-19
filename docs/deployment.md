@@ -253,10 +253,11 @@ make clean       # alias for k3d-down
 | `RUST_LOG` | `info` | Log level. Supports `env_logger` filter syntax. |
 | `GATEWAY_CLASS_NAME` | `portus-gateway` | Name of the GatewayClass this controller manages. Only Gateways referencing this class are reconciled. |
 | `CONTROLLER_NAME` | `github.com/Portus-Gateway/Portus` | Controller name string set in the GatewayClass spec. |
+| `PORTUS_GRPC_PORT` | `50051` | Port the config stream listens on. The chart sets it from `controller.grpcPort`. |
 
 The dataplane template the provisioner uses comes from `PORTUS_DATAPLANE_*` variables plus `PORTUS_CONTROLLER_ADDR`, `PORTUS_GRPC_TLS_SECRET` and `PORTUS_NAMESPACE` (downward API), all rendered by the chart from the `dataplane.*` and `grpcTls.*` values; they are not meant to be set by hand.
 
-The controller hardcodes the gRPC listen address to `[::]:50051`. This is not configurable via environment variable -- change `controller.grpcPort` in the Helm values if you need a different port (though you'd also need to update the Dockerfile `EXPOSE` directive and the source).
+The controller listens for the config stream on `[::]:$PORTUS_GRPC_PORT` (default 50051); the chart sets it from `controller.grpcPort`, along with the Service port and the address the dataplanes dial.
 
 ### Dataplane
 
@@ -268,6 +269,10 @@ The controller hardcodes the gRPC listen address to `[::]:50051`. This is not co
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
 | `PORTUS_DRAIN_SECONDS` | `25` | Rama stack: how long a pod keeps serving requests already in flight after SIGTERM. The provisioner sets the pod's `terminationGracePeriodSeconds` to 30, so raise both together. |
+
+## Reserved ports
+
+Every dataplane binds health on 8081 and metrics on 9090, whatever its Gateway asks for. A listener on either port is not served: it reports `Accepted: False` with reason `PortUnavailable`. Pick any other port.
 
 ## Health Checks
 
@@ -286,7 +291,7 @@ On cold start, the dataplane waits up to 60 seconds for the first config from th
 
 ### Prometheus Metrics
 
-The dataplane exposes Prometheus metrics on port 9090 (configurable via `dataplane.metricsPort`). The dataplane pods are annotated with `prometheus.io/scrape: "true"` and `prometheus.io/port` for automatic discovery.
+The dataplane exposes Prometheus metrics on port 9090. The dataplane pods are annotated with `prometheus.io/scrape: "true"` and `prometheus.io/port` for automatic discovery.
 
 #### Available Metrics
 

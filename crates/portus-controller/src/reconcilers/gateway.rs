@@ -450,6 +450,17 @@ fn evaluate_gateway(
                 }
             }
 
+            if accepted && [super::provisioner::HEALTH_PORT, super::provisioner::METRICS_PORT].contains(&i32::from(l.port)) {
+                accepted = false;
+                conditions.push(status::build_condition(
+                    "Accepted",
+                    false,
+                    "PortUnavailable",
+                    &format!("Port {} is reserved for the dataplane's health and metrics servers; use another port", l.port),
+                    generation,
+                ));
+            }
+
             if accepted && let Some((reason, message)) = &filter_resolution.rejected {
                 accepted = false;
                 conditions.push(status::build_condition("Accepted", false, reason, message, generation));
@@ -1864,6 +1875,24 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let (_, conds, _) = &conditions[0];
         let accepted_cond = conds.iter().find(|c| c.type_ == "Accepted").unwrap();
         assert_eq!(accepted_cond.reason, "UnsupportedProtocol");
+    }
+
+    #[test]
+    fn a_listener_on_a_reserved_dataplane_port_is_port_unavailable() {
+        let store = make_store_with_class();
+        let listeners = vec![
+            make_listener_spec("health", 8081, "HTTP", None),
+            make_listener_spec("metrics", 9090, "UDP", None),
+            make_listener_spec("web", 8080, "HTTP", None),
+        ];
+        let (state, conditions, _) =
+            evaluate_gateway("my-gw", "default", 1, "my-class", &listeners, &GatewayTlsState::default(), None, Vec::new(), &store);
+        for (i, (expect_accepted, expect_reason)) in [(false, "PortUnavailable"), (false, "PortUnavailable"), (true, "Accepted")].into_iter().enumerate() {
+            let (name, conds, kinds) = &conditions[i];
+            let c = conds.iter().find(|c| c.type_ == "Accepted").unwrap();
+            assert_eq!((state.listeners[i].accepted, c.reason.as_str()), (expect_accepted, expect_reason), "{name}");
+            assert_eq!(kinds.is_empty(), !expect_accepted, "{name}: a rejected listener supports no route kinds");
+        }
     }
 
     #[test]

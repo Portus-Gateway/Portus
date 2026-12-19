@@ -480,6 +480,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Start gRPC server on a dedicated tokio runtime so reconciler bursts
     // cannot starve h2 keepalive processing (which caused KeepAliveTimedOut
     // errors and broken-pipe disconnects under heavy resource churn).
+    let grpc_addr = grpc_listen_addr(std::env::var("PORTUS_GRPC_PORT").ok().as_deref())?;
     let grpc_store = Arc::clone(&store);
     // The gRPC thread runs for the life of the process; nothing joins it.
     let _grpc_handle = std::thread::spawn(move || {
@@ -490,7 +491,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build()
             .expect("failed to build gRPC runtime");
         rt.block_on(async move {
-            let addr: std::net::SocketAddr = "[::]:50051".parse().unwrap();
             let server = grpc_server::ConfigServer {
                 tx,
                 store: grpc_store,
@@ -532,13 +532,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log::error!("gRPC server running WITHOUT TLS — TLS private keys and auth credentials will transit in plaintext. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable.");
             }
 
-            log::info!("controller gRPC server listening on {} (dedicated runtime)", addr);
+            log::info!("controller gRPC server listening on {} (dedicated runtime)", grpc_addr);
             builder
                 .add_service(
                     ConfigDistributionServer::new(server)
                         .max_encoding_message_size(64 * 1024 * 1024) // 64MB — compiled config can include TLS certs
                 )
-                .serve(addr)
+                .serve(grpc_addr)
                 .await
                 .expect("gRPC server failed");
         });
@@ -650,6 +650,29 @@ struct PruneReaders {
 }
 
 /// Live (namespace, name) pairs from a reflector store.
+/// The config stream's listen address: `[::]:<PORTUS_GRPC_PORT>`, default 50051.
+fn grpc_listen_addr(port: Option<&str>) -> Result<std::net::SocketAddr, String> {
+    let port = match port {
+        None => 50051,
+        Some(p) => p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| format!("PORTUS_GRPC_PORT={p:?} is not a port (1-65535); set controller.grpcPort"))?,
+    };
+    Ok(std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_grpc_listen_port_comes_from_portus_grpc_port() {
+        for (port, want) in [(None, Ok("[::]:50051")), (Some("6000"), Ok("[::]:6000")), (Some("0"), Err(())), (Some("70000"), Err(())), (Some("grpc"), Err(()))] {
+            let got = super::grpc_listen_addr(port);
+            match want {
+                Ok(addr) => assert_eq!(got, Ok(addr.parse().unwrap()), "{port:?}"),
+                Err(()) => assert!(got.unwrap_err().contains("PORTUS_GRPC_PORT"), "{port:?}"),
+            }
+        }
+    }
+}
+
 fn live_names<K>(reader: &kube::runtime::reflector::Store<K>) -> std::collections::HashSet<(String, String)>
 where
     K: kube::Resource<DynamicType = ()> + Clone + 'static,

@@ -42,8 +42,9 @@ pub const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const LABEL_GATEWAY_API_NAME: &str = "gateway.networking.k8s.io/gateway-name";
 pub const LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 
-const HEALTH_PORT: i32 = 8081;
-const METRICS_PORT: i32 = 9090;
+/// Dataplane health and metrics ports: never a listener's.
+pub(crate) const HEALTH_PORT: i32 = 8081;
+pub(crate) const METRICS_PORT: i32 = 9090;
 
 /// Everything the provisioner needs to know that does not come from the
 /// Gateway itself. Populated from the controller's environment (rendered by
