@@ -18,9 +18,10 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment};
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, PodSecurityContext, PodSpec,
-    PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource, SecurityContext, Service,
-    ServicePort, ServiceSpec, Volume, VolumeMount,
+    Affinity, Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, HTTPGetAction, PodAffinityTerm, PodAntiAffinity,
+    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource,
+    SecurityContext, Service, ServicePort, ServiceSpec, TopologySpreadConstraint, Volume, VolumeMount,
+    WeightedPodAffinityTerm,
 };
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -89,6 +90,23 @@ pub struct DataplaneTemplate {
     pub cpu_request: String,
     pub memory_request: String,
     pub memory_limit: String,
+    /// Seconds a pod keeps accepting after SIGTERM while unready, so load
+    /// balancers stop sending first (`PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS`).
+    pub drain_delay_seconds: u64,
+}
+
+/// `PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS`, or the default when it is unset or
+/// not a whole number of seconds (the chart refuses such a value first).
+fn drain_delay_from(raw: Option<&str>) -> u64 {
+    let default = portus_types::drain::DELAY_SECONDS;
+    match raw.map(|v| v.trim().parse::<u64>()) {
+        None => default,
+        Some(Ok(secs)) => secs,
+        Some(Err(e)) => {
+            log::error!("PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS={raw:?} is not a whole number of seconds ({e}); using {default}");
+            default
+        }
+    }
 }
 
 /// Where the dataplane pods export spans and how they sample, passed to them
@@ -145,6 +163,7 @@ impl DataplaneTemplate {
             cpu_request: var("PORTUS_DATAPLANE_CPU_REQUEST").unwrap_or_else(|| "250m".into()),
             memory_request: var("PORTUS_DATAPLANE_MEMORY_REQUEST").unwrap_or_else(|| "256Mi".into()),
             memory_limit: var("PORTUS_DATAPLANE_MEMORY_LIMIT").unwrap_or_else(|| "512Mi".into()),
+            drain_delay_seconds: drain_delay_from(var("PORTUS_DATAPLANE_DRAIN_DELAY_SECONDS").as_deref()),
         }
     }
 
@@ -410,18 +429,26 @@ fn http_probe(path: &str, initial: i32, period: i32) -> Probe {
     }
 }
 
+/// Where a dataplane keeps its last applied config (a memory-backed emptyDir).
+const CONFIG_CACHE_DIR: &str = "/var/cache/portus";
+
 /// The dedicated dataplane Deployment for a Gateway.
 pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deployment {
     let selector = pod_selector(gw);
     let mut pod_labels = common_labels(gw);
     pod_labels.extend(selector.clone());
 
+    // The dataplane refuses to start with a drain that does not fit the
+    // grace period it is told, which is the pod's own.
+    let grace = portus_types::drain::termination_grace_seconds(tpl.drain_delay_seconds);
     let mut envs = vec![
         env("RUST_LOG", &tpl.log_level),
         env("PORTUS_ACCESS_LOG", if tpl.access_log { "true" } else { "false" }),
         env("CONTROLLER_ADDR", &tpl.controller_addr),
         env("GATEWAY_NAMESPACE", &gw.namespace),
         env("GATEWAY_NAME", &gw.name),
+        env("PORTUS_DRAIN_DELAY_SECONDS", &tpl.drain_delay_seconds.to_string()),
+        env("PORTUS_TERMINATION_GRACE_SECONDS", &grace.to_string()),
     ];
     if let Some(threads) = tpl.threads {
         envs.push(env("DATAPLANE_THREADS", &threads.to_string()));
@@ -467,6 +494,25 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     } else {
         envs.push(env("GRPC_TLS_INSECURE", "true"));
     }
+    // The last applied config, so a container restarted while the controller
+    // is unreachable serves it instead of crash-looping. Memory-backed: it
+    // carries TLS private keys and must not reach the node's disk.
+    envs.push(env("PORTUS_CONFIG_CACHE", &format!("{CONFIG_CACHE_DIR}/config.pb")));
+    volumes.push(Volume {
+        name: "config-cache".into(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            medium: Some("Memory".into()),
+            // The file and its replacement while one is renamed over the other.
+            size_limit: Some(Quantity(format!("{}Mi", 2 * portus_types::CONFIG_CACHE_MAX_BYTES / (1 << 20) + 4))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    mounts.push(VolumeMount {
+        name: "config-cache".into(),
+        mount_path: CONFIG_CACHE_DIR.into(),
+        ..Default::default()
+    });
 
     let mut container_ports: Vec<ContainerPort> = service_ports(gw)
         .into_iter()
@@ -496,7 +542,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         image_pull_policy: Some(tpl.image_pull_policy.clone()),
         ports: Some(container_ports),
         env: Some(envs),
-        volume_mounts: if mounts.is_empty() { None } else { Some(mounts) },
+        volume_mounts: Some(mounts),
         // Poll readiness once a second from one second in. A dataplane serves
         // traffic within ~1 s of its first config, and the conformance suite
         // gates every test on *all* pods in the Gateway's namespace being
@@ -526,6 +572,36 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         ..Default::default()
     };
 
+    // Preferred, never required: a Gateway with more replicas than nodes or
+    // zones still schedules every pod.
+    let (affinity, topology_spread_constraints) = if tpl.replicas >= 2 {
+        let pods = Some(LabelSelector { match_labels: Some(selector.clone()), ..Default::default() });
+        let affinity = Affinity {
+            pod_anti_affinity: Some(PodAntiAffinity {
+                preferred_during_scheduling_ignored_during_execution: Some(vec![WeightedPodAffinityTerm {
+                    weight: 100,
+                    pod_affinity_term: PodAffinityTerm {
+                        topology_key: "kubernetes.io/hostname".into(),
+                        label_selector: pods.clone(),
+                        ..Default::default()
+                    },
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spread = TopologySpreadConstraint {
+            max_skew: 1,
+            topology_key: "topology.kubernetes.io/zone".into(),
+            when_unsatisfiable: "ScheduleAnyway".into(),
+            label_selector: pods,
+            ..Default::default()
+        };
+        (Some(affinity), Some(vec![spread]))
+    } else {
+        (None, None)
+    };
+
     let mut pod_annotations = gw.infra_annotations.clone();
     pod_annotations.insert("prometheus.io/scrape".into(), "true".into());
     pod_annotations.insert("prometheus.io/port".into(), METRICS_PORT.to_string());
@@ -552,10 +628,9 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
-                    // Long enough for the dataplane to drain in-flight
-                    // requests (it stops accepting at once and waits up to
-                    // 25 s for responses, LLM streams included).
-                    termination_grace_period_seconds: Some(30),
+                    termination_grace_period_seconds: Some(i64::try_from(grace).unwrap_or(i64::MAX)),
+                    affinity,
+                    topology_spread_constraints,
                     service_account_name: tpl.service_account.clone(),
                     automount_service_account_token: Some(false),
                     security_context: Some(PodSecurityContext {
@@ -565,7 +640,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                         ..Default::default()
                     }),
                     containers: vec![container],
-                    volumes: if volumes.is_empty() { None } else { Some(volumes) },
+                    volumes: Some(volumes),
                     ..Default::default()
                 }),
             },
@@ -774,6 +849,7 @@ mod tests {
             cpu_request: "250m".into(),
             memory_request: "256Mi".into(),
             memory_limit: "512Mi".into(),
+            drain_delay_seconds: 5,
         }
     }
 
@@ -882,6 +958,28 @@ mod tests {
     }
 
     #[test]
+    fn the_drain_delay_is_set_on_the_pods_and_the_grace_period_follows_it() {
+        // (chart delay, PORTUS_DRAIN_DELAY_SECONDS, PORTUS_TERMINATION_GRACE_SECONDS and the pod's grace)
+        for (delay, want_delay, want_grace) in [(5, "5", 35), (0, "0", 30), (12, "12", 42)] {
+            let dep = desired_deployment(&gw(), &DataplaneTemplate { drain_delay_seconds: delay, ..tpl() });
+            let pod = dep.spec.template.spec.unwrap();
+            let envs: BTreeMap<String, String> =
+                pod.containers[0].env.clone().unwrap().into_iter().map(|e| (e.name, e.value.unwrap_or_default())).collect();
+            assert_eq!(envs["PORTUS_DRAIN_DELAY_SECONDS"], want_delay, "delay {delay}");
+            assert_eq!(envs["PORTUS_TERMINATION_GRACE_SECONDS"], want_grace.to_string(), "delay {delay}: the dataplane checks its drain against this");
+            assert_eq!(pod.termination_grace_period_seconds, Some(want_grace), "delay {delay}");
+            assert!(!envs.contains_key("PORTUS_DRAIN_SECONDS"), "the drain limit stays the default");
+        }
+    }
+
+    #[test]
+    fn a_malformed_drain_delay_falls_back_to_the_default() {
+        for (raw, want) in [(None, 5), (Some("12"), 12), (Some(" 7 "), 7), (Some("5s"), 5), (Some("-1"), 5)] {
+            assert_eq!(drain_delay_from(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn deployment_pins_the_gateway_and_talks_tls_to_the_controller() {
         let dep = desired_deployment(&gw(), &tpl());
         let spec = dep.spec;
@@ -890,7 +988,6 @@ mod tests {
         assert_eq!(ru.max_unavailable, Some(IntOrString::Int(0)));
         let pod = spec.template.spec.unwrap();
         assert_eq!(pod.automount_service_account_token, Some(false));
-        assert_eq!(pod.termination_grace_period_seconds, Some(30));
         assert_eq!(pod.service_account_name.as_deref(), Some("portus-dataplane"));
         let c = &pod.containers[0];
         let readiness = c.readiness_probe.as_ref().unwrap();
@@ -911,11 +1008,21 @@ mod tests {
         assert_eq!(envs["PORTUS_ACCESS_LOG"], "false", "access log off by default");
         assert_eq!(envs["GRPC_TLS_CA"], "/etc/grpc-tls/ca.crt");
         assert!(!envs.contains_key("GRPC_TLS_INSECURE"));
+        let volumes = pod.volumes.clone().unwrap();
         assert_eq!(
-            pod.volumes.unwrap()[0].secret.as_ref().unwrap().secret_name.as_deref(),
+            volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
             Some("portus-same-namespace-uid123"),
             "mounts the Gateway-owned copy in its own namespace, not the controller's Secret"
         );
+        // The last applied config survives a container restart, in memory
+        // only: it carries TLS private keys.
+        let cache = volumes.iter().find(|v| v.name == "config-cache").expect("config cache volume");
+        let empty_dir = cache.empty_dir.as_ref().expect("emptyDir");
+        assert_eq!(empty_dir.medium.as_deref(), Some("Memory"));
+        assert_eq!(empty_dir.size_limit, Some(Quantity("20Mi".into())), "two copies at the 8 MiB cache cap while one replaces the other");
+        let mount = c.volume_mounts.as_ref().unwrap().iter().find(|m| m.name == "config-cache").expect("mounted");
+        assert_eq!(envs["PORTUS_CONFIG_CACHE"], format!("{}/config.pb", mount.mount_path));
+        assert_ne!(mount.read_only, Some(true));
         let names: Vec<String> = c.ports.clone().unwrap().into_iter().filter_map(|p| p.name).collect();
         assert_eq!(names, vec!["tcp-80", "tcp-443", "tcp-8080", "health", "metrics"]);
         let sc = c.security_context.as_ref().unwrap();
@@ -929,6 +1036,32 @@ mod tests {
     }
 
     #[test]
+    fn two_or_more_replicas_spread_across_nodes_and_zones() {
+        for (replicas, spread) in [(1, false), (2, true), (3, true)] {
+            let mut t = tpl();
+            t.replicas = replicas;
+            let pod = desired_deployment(&gw(), &t).spec.template.spec.unwrap();
+            if !spread {
+                assert!(pod.affinity.is_none() && pod.topology_spread_constraints.is_none(), "replicas={replicas}");
+                continue;
+            }
+            let selector = Some(LabelSelector { match_labels: Some(pod_selector(&gw())), ..Default::default() });
+            let anti = pod.affinity.and_then(|a| a.pod_anti_affinity).expect("pod anti-affinity");
+            assert!(anti.required_during_scheduling_ignored_during_execution.is_none(), "preferred, never required");
+            let preferred = anti.preferred_during_scheduling_ignored_during_execution.expect("preferred terms");
+            assert_eq!(preferred.len(), 1);
+            assert_eq!(preferred[0].pod_affinity_term.topology_key, "kubernetes.io/hostname");
+            assert_eq!(preferred[0].pod_affinity_term.label_selector, selector);
+            let spread = pod.topology_spread_constraints.expect("topology spread");
+            assert_eq!(spread.len(), 1);
+            assert_eq!(spread[0].topology_key, "topology.kubernetes.io/zone");
+            assert_eq!(spread[0].when_unsatisfiable, "ScheduleAnyway");
+            assert_eq!(spread[0].max_skew, 1);
+            assert_eq!(spread[0].label_selector, selector);
+        }
+    }
+
+    #[test]
     fn deployment_without_tls_secret_opts_into_plaintext_explicitly() {
         let mut t = tpl();
         t.grpc_tls_secret = None;
@@ -937,7 +1070,8 @@ mod tests {
         let envs: Vec<String> = pod.containers[0].env.clone().unwrap().into_iter().map(|e| e.name).collect();
         assert!(envs.contains(&"GRPC_TLS_INSECURE".to_string()));
         assert!(!envs.contains(&"GRPC_TLS_CA".to_string()));
-        assert!(pod.volumes.is_none());
+        let volumes: Vec<String> = pod.volumes.unwrap().into_iter().map(|v| v.name).collect();
+        assert_eq!(volumes, vec!["config-cache"], "no TLS Secret mounted");
     }
 
     fn source_secret(data: &[(&str, &str)]) -> Secret {

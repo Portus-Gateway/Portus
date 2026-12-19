@@ -3189,6 +3189,7 @@ dependencies = [
  "notify",
  "portus-types",
  "prometheus",
+ "prost",
  "rand",
  "rcgen",
  "regex",

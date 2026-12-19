@@ -130,6 +130,7 @@ The stream between controller and dataplanes carries the compiled routing config
 - To bring your own, set `grpcTls.secretName` to a Secret in the release namespace with `ca.crt`, `tls.crt` and `tls.key`. The certificate must be valid for the host the dataplanes dial: the controller Service name, or `dataplane.controllerUrl` when set. The dataplanes present the same certificate as their client identity, so it needs the `clientAuth` extended key usage as well as `serverAuth`.
 - A pod can only mount Secrets from its own namespace, so the controller copies the three keys into a Gateway-owned Secret (named like the Deployment) in each Gateway's namespace and mounts that. Changing the source Secret re-provisions every Gateway; the controller itself reads its certificate at start, so restart it after rotating.
 - `grpcTls.enabled: false` sends the stream in plaintext. Local development only.
+- Restrict `pods/exec` (and `pods/attach`, `pods/portforward` to the health port is harmless) on dataplane pods to cluster operators. A dataplane pod holds its Gateway's credentials: the mounted client certificate and key, and the cached config in `/var/cache/portus`, with every TLS private key and Basic or API-key credential its routes use, including those another namespace granted it through a ReferenceGrant. Exec into the pod reads all of them.
 
 ### Cloud LoadBalancers
 
@@ -153,7 +154,8 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `dataplane.image.pullPolicy` | `IfNotPresent` | Image pull policy |
 | `dataplane.replicasPerGateway` | `2` | Pods per Gateway; the PDB keeps one available |
-| `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit |
+| `dataplane.drainDelaySeconds` | `5` | Seconds a pod keeps accepting after SIGTERM while reporting unready, so load balancers stop sending to it first. Raise it for load balancers slow to deregister a target. The pod's `terminationGracePeriodSeconds` is this plus 30. A value that is not a whole number from 0 to 300 fails the install |
+| `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit. The config cache (a memory-backed emptyDir of up to 20 MiB) counts against the memory limit |
 | `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
 | `dataplane.accessLog` | `false` | One line per request on the `portus_dataplane::access` target (`PORTUS_ACCESS_LOG`) |
@@ -268,7 +270,12 @@ The controller listens for the config stream on `[::]:$PORTUS_GRPC_PORT` (defaul
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
-| `PORTUS_DRAIN_SECONDS` | `25` | Rama stack: how long a pod keeps serving requests already in flight after SIGTERM. The provisioner sets the pod's `terminationGracePeriodSeconds` to 30, so raise both together. |
+| `PORTUS_DRAIN_DELAY_SECONDS` | `5` | How long the data plane keeps accepting new connections after SIGTERM while reporting unready, so the Service and load balancers drop it before it stops accepting. The provisioner sets it from `dataplane.drainDelaySeconds`. |
+| `PORTUS_DRAIN_SECONDS` | `25` | Standalone mode. How long it then waits for requests and TCP sessions already in flight. |
+| `PORTUS_TERMINATION_GRACE_SECONDS` | `35` | The pod's `terminationGracePeriodSeconds`; the provisioner sets both to the delay plus 30. The data plane refuses to start unless delay + drain is less than this, or if any of the three is not a whole number of seconds. |
+| `PORTUS_CONFIG_CACHE` | unset | File that keeps the last applied config (up to 8 MiB encoded; 1,000 routes and 100 certificates take about 1 MiB), so a container restarted while the controller is unreachable serves it. The provisioner sets it to `/var/cache/portus/config.pb` on a memory-backed emptyDir (20 MiB limit, which counts against the pod's memory limit); the file holds TLS private keys, so keep it off disk. A larger config is served but not cached. |
+
+On provisioned dataplanes the delay comes from `dataplane.drainDelaySeconds` and the drain limit is the default; `PORTUS_DRAIN_SECONDS` applies to standalone mode only.
 
 ## Reserved ports
 
@@ -279,11 +286,13 @@ Every dataplane binds health on 8081 and metrics on 9090, whatever its Gateway a
 The dataplane exposes health and readiness endpoints on port 8081:
 
 - **`/healthz`** -- always returns 200. The process is alive.
-- **`/readyz`** -- returns 200 if the dataplane has received at least one config from the controller AND either the gRPC stream is connected or the last config was received within the last 120 seconds (stale grace period). Returns 503 otherwise.
+- **`/readyz`** -- returns 200 once the dataplane has applied its first config, until it starts draining on SIGTERM. Returns 503 before the first config and while draining.
 
-The readiness probe has a 120-second grace period for gRPC disconnects. This means a brief controller restart or network blip won't cause the dataplane to go unready and stop receiving traffic -- it will keep serving with its last known config. If the stream stays down for more than 2 minutes, the pod goes unready.
+Readiness does not depend on the controller. A dataplane whose stream to the controller is down keeps serving its last config, Ready, for as long as the controller is away; the stream reconnects on its own. A controller outage therefore shows only in the metrics (`grpc_stream_connected`, see [Key Metrics to Alert On](#key-metrics-to-alert-on)), never as a Gateway leaving its Service. A dataplane container that restarts in that time (an OOM kill, a liveness failure) serves the last config it applied, kept in its pod's memory-backed `PORTUS_CONFIG_CACHE`, when the controller cannot be reached or answers without a config for 10 s; a new pod has no cache and waits for the controller. A dataplane the controller refuses (`PermissionDenied` or `Unauthenticated`) never serves the cache. If it has no config from the controller yet (a fresh start, or serving the cache), it deletes the cache, goes unready and exits 1 after the drain delay. If it does, it keeps serving that config, stays Ready, logs the refusal and retries; `proxy_watcher_errors_total{watcher="grpc_config_refused"}` counts refusals. A config that cannot be cached (over 8 MiB, a write error) removes the cache file, so a restart never serves an older config.
 
-On SIGTERM (a rollout, a scale-down, a node drain) a Rama-stack pod stops accepting connections, reports 503 on `/readyz` so the Service stops sending it new ones, lets idle keep-alive connections close and requests in flight finish, and exits 0 once they have, or 1 after `PORTUS_DRAIN_SECONDS`. Rollouts therefore lose no requests that had already reached the pod.
+On SIGTERM (a rollout, a scale-down, a node drain) a pod reports 503 on `/readyz` at once but keeps accepting new connections for 5 s (`dataplane.drainDelaySeconds`), while the Service and load balancers stop sending it traffic. It then closes its listening sockets, so a late client is refused and retries elsewhere; a connection the kernel had queued but the pod had not yet accepted may be reset instead. It closes its UDP ports at the same moment (a UDPRoute session has no end to wait for, so its client's next datagram goes to another pod), lets idle keep-alive connections close and requests, TCPRoute and TLSRoute connections in flight finish, and exits 0 once they have, or 1 after 25 s more. Rollouts therefore neither refuse new connections nor lose requests that had already reached the pod; a TCP session longer than the drain is cut.
+
+With `dataplane.replicasPerGateway` of 2 or more, a Gateway's pods prefer different nodes (pod anti-affinity on `kubernetes.io/hostname`) and spread across zones (`topology.kubernetes.io/zone`, `ScheduleAnyway`). Both are preferences: pods still schedule when there are fewer nodes or zones than replicas.
 
 On cold start, the dataplane waits up to 60 seconds for the first config from the controller. If no config arrives within that deadline, the process exits with an error. This prevents the dataplane from starting with an empty route table.
 
@@ -316,7 +325,7 @@ The dataplane exposes Prometheus metrics on port 9090. The dataplane pods are an
 
 #### Key Metrics to Alert On
 
-The two most important operational metrics are `grpc_stream_connected` and `config_last_update_timestamp`. If `grpc_stream_connected` drops to 0 and stays there, the dataplane is running on stale config. If `config_last_update_timestamp` stops advancing, the compilation loop in the controller may have stalled (see Troubleshooting below).
+The two most important operational metrics are `grpc_stream_connected` and `config_last_update_timestamp`. Alert on `grpc_stream_connected == 0` for more than 5 minutes: the dataplane keeps serving and stays Ready, but runs on its last config and sees no route, endpoint or certificate change until the stream is back. If `config_last_update_timestamp` stops advancing, the compilation loop in the controller may have stalled (see Troubleshooting below).
 
 With the AI gateway on, also alert on `proxy_ledger_connected{stream="keys"} == 0` and on a growing `proxy_ledger_pending_records`. A ledger outage does not fail requests (usage is buffered, then the oldest is dropped and counted in `proxy_ledger_records_discarded_total`), so the metrics are where it shows. Keys issued while the ledger is unreachable do not reach the data plane.
 

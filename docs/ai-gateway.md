@@ -394,9 +394,9 @@ Allow lists, budgets and usage rows see the namespaced name: a key with
 rows carry `github.search` in the tool column. Members keep their own credentials, TLS and
 Host. Two members that both offer `echo` no longer clash.
 
-A server-to-client stream is a request in flight: on a pod drain it is cut after
-`PORTUS_DRAIN_SECONDS` (25) and the client resumes with `Last-Event-ID` on the new pod,
-which the affinity hash sends to the same server.
+A server-to-client stream is a request in flight: on a pod drain it is cut 25 s after the
+pod stops accepting (30 s after SIGTERM) and the client resumes with `Last-Event-ID` on the
+new pod, which the affinity hash sends to the same server.
 
 Claude Code against a Portus MCP endpoint:
 

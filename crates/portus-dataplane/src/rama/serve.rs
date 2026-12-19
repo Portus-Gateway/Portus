@@ -4,30 +4,20 @@
 
 use log::{debug, info};
 use rama::extensions::ExtensionsRef;
-use rama::graceful::ShutdownGuard;
 use rama::net::stream::SocketInfo;
 use rama::rt::Executor;
 use rama::tcp::TcpStream;
 use rama::Service;
 
-/// Accept handed-off connections until the shutdown guard is cancelled:
-/// new connections stop being taken, the ones in flight finish under the
-/// executor's guard.
-pub async fn handoff_loop<S>(mut rx: tokio::sync::mpsc::Receiver<std::net::TcpStream>, service: S, exec: Executor, guard: ShutdownGuard)
+/// Serve handed-off connections until the listener manager closes the
+/// channel, which it does once the drain delay is over and its listening
+/// sockets are closed; every connection already accepted is still served.
+/// The connections run on `exec`, under its shutdown guard.
+pub async fn handoff_loop<S>(mut rx: tokio::sync::mpsc::Receiver<std::net::TcpStream>, service: S, exec: Executor)
 where
     S: Service<TcpStream, Error: std::fmt::Debug> + Clone,
 {
-    loop {
-        let std_stream = tokio::select! {
-            next = rx.recv() => match next {
-                Some(s) => s,
-                None => break,
-            },
-            () = guard.cancelled() => {
-                info!("rama: shutdown signalled, no longer accepting connections");
-                break;
-            }
-        };
+    while let Some(std_stream) = rx.recv().await {
         let stream = match tokio::net::TcpStream::from_std(std_stream) {
             Ok(s) => s,
             Err(e) => {
@@ -60,12 +50,16 @@ where
             }
         });
     }
+    info!("rama: the listener manager closed the hand-off channel; no longer accepting connections");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use portus_dataplane_core::l4_proxy::L4Drain;
+    use portus_dataplane_core::readiness::Readiness;
     use rama::graceful::Shutdown;
+    use std::sync::Arc;
     use rama::http::server::HttpServer;
     use rama::http::{Request, Response};
     use std::time::Duration;
@@ -115,9 +109,10 @@ mod tests {
         let shutdown = Shutdown::new(async move { let _ = signal.await; });
         let exec = Executor::graceful(shutdown.guard());
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        exec.spawn_task(handoff_loop(rx, slow_ok(exec.clone(), Duration::ZERO), exec.clone(), shutdown.guard()));
+        exec.spawn_task(handoff_loop(rx, slow_ok(exec.clone(), Duration::ZERO), exec.clone()));
 
         let mut client = connected(&tx).await;
+        drop(tx);
         client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
         assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"));
         // The connection stays open and idle; shutdown must not wait for it.
@@ -135,9 +130,10 @@ mod tests {
         let shutdown = Shutdown::new(async move { let _ = signal.await; });
         let exec = Executor::graceful(shutdown.guard());
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        exec.spawn_task(handoff_loop(rx, slow_ok(exec.clone(), Duration::from_millis(700)), exec.clone(), shutdown.guard()));
+        exec.spawn_task(handoff_loop(rx, slow_ok(exec.clone(), Duration::from_millis(700)), exec.clone()));
 
         let mut client = connected(&tx).await;
+        drop(tx);
         client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(exec);
@@ -313,7 +309,7 @@ mod tests {
             let shutdown = Shutdown::new(async move { let _ = signal.await; });
             let exec = Executor::graceful(shutdown.guard());
             let (tx, rx) = tokio::sync::mpsc::channel(4);
-            exec.spawn_task(handoff_loop(rx, crate::rama::proxy_server(exec.clone(), panicky()), exec.clone(), shutdown.guard()));
+            exec.spawn_task(handoff_loop(rx, crate::rama::proxy_server(exec.clone(), panicky()), exec.clone()));
 
             // HTTP/1.1: a handler panic is a 500, a body whose drop panics is
             // delivered whole; the same connection serves the next request.
@@ -403,5 +399,25 @@ mod tests {
         for injected in ["injected handler panic", "injected body panic", "injected hint panic", "injected end panic", "injected drop panic"] {
             assert!(stderr.matches(injected).count() >= 2, "{injected} once per protocol:\n{stderr}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_handed_off_during_the_drain_delay_is_served() {
+        let (fire, signal) = tokio::sync::oneshot::channel::<()>();
+        let readiness = Arc::new(Readiness::default());
+        readiness.mark_configured();
+        let l4 = L4Drain::default();
+        let shutdown = super::super::drain::graceful_shutdown(signal, Duration::from_secs(60), readiness.clone(), l4.clone());
+        let exec = Executor::graceful(shutdown.guard());
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        exec.spawn_task(handoff_loop(rx, slow_ok(exec.clone(), Duration::ZERO), exec.clone()));
+
+        fire.send(()).expect("signal");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!readiness.is_ready(), "unready once signalled");
+        let mut client = connected(&tx).await;
+        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
+        assert!(read_response(&mut client).await.starts_with("HTTP/1.1 200"), "a new connection during the delay is served");
+        assert!(!l4.is_stopped(), "the listening sockets stay open during the delay");
     }
 }
