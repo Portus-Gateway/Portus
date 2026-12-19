@@ -681,6 +681,7 @@ async fn issue_code(app: &App, p: &ProviderRt, req: &AuthRequest, session: &Sess
         expires: now() + CODE_TTL,
         upstream_refresh: session.upstream_refresh.clone(),
         sid: Some(public_sid(session_id)),
+        session_hash: Some(sha256_hex(session_id)),
     };
     if let Err(e) = app.store.put_code(&code, &grant).await {
         log::error!("{}: {e}", p.cfg.key);
@@ -880,8 +881,8 @@ async fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
     }
     // Recorded before any token exists, and only while the session lives,
     // so a logout always reaches a client holding tokens from this session.
-    if let Some(sid) = &grant.sid {
-        match app.store.add_session_client(sid, client_id, now + p.cfg.session_ttl_secs, now).await {
+    if let (Some(sid), Some(session_hash)) = (&grant.sid, &grant.session_hash) {
+        match app.store.add_session_client(session_hash, sid, client_id, now + p.cfg.session_ttl_secs, now).await {
             Ok(true) => {}
             Ok(false) => return token_error(StatusCode::BAD_REQUEST, "invalid_grant", &format!("the browser session {sid} this code was issued in has ended; sign in again")),
             Err(e) => return server_error(p, &e),
@@ -2277,6 +2278,31 @@ mod tests {
         assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{err}");
         assert!(err["error_description"].as_str().unwrap().contains(&sid), "{err}");
         assert!(h.app.store.take_session_clients(&sid).await.unwrap().is_empty(), "no client recorded on the ended session");
+    }
+
+    /// A session written before sessions were keyed by `sid` (by an older
+    /// replica, or before the upgrade) still completes its exchange, and
+    /// still ends at logout.
+    #[tokio::test]
+    async fn a_session_from_before_the_upgrade_still_signs_in_and_still_ends() {
+        let db = std::env::temp_dir().join(format!("portus-idp-pre-sid-{}.db", random_token()));
+        let h = Harness::with_store(Box::new(crate::store::Sqlite::open(&db).unwrap()), |_| {}).await;
+        let (_, session) = login(&h, &authorize_path(""), alice()).await;
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let (hash, body, expires): (String, String, i64) =
+            raw.query_row("SELECT id_hash, body, expires FROM sessions", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        raw.execute("DELETE FROM sessions", []).unwrap();
+        raw.execute("INSERT INTO sessions (id_hash, body, expires) VALUES (?1, ?2, ?3)", rusqlite::params![hash, body, expires]).unwrap();
+
+        let first = query_of(&location(&h.get(&authorize_path(""), &session).await.1))["code"].clone();
+        let later = query_of(&location(&h.get(&authorize_path(""), &session).await.1))["code"].clone();
+        let (status, tokens) = exchange(&h, &first, "").await;
+        assert_eq!(status, StatusCode::OK, "{tokens}");
+        let (status, _, _) = h.get("/logout", &session).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, err) = exchange(&h, &later, "").await;
+        let _ = std::fs::remove_file(&db);
+        assert_eq!((status, err["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{err}");
     }
 
     /// D-12: the login goes through one replica, the logout through another
