@@ -47,6 +47,8 @@ Dataplanes are not chart objects. For every accepted Gateway the controller prov
 
 `helm upgrade` upgrades the controller, the chart's objects and Portus's CRDs; the controller then rolls every Gateway's dataplane. Pass your values with `-f` on every upgrade rather than `--reuse-values`, which ignores new chart defaults.
 
+**From 0.9.0 to 0.10.0**: follow [`upgrade-0.10.md`](upgrade-0.10.md). Some objects change with the controller stopped; a plain `helm upgrade` leaves AIProviders without a type and AIRoutes without auth unserved.
+
 **From 0.2.12 or earlier**, once: those charts installed the CRDs from `crds/`, which Helm never upgrades and does not own, so hand them to the release first or the upgrade fails with `invalid ownership metadata`:
 
 ```bash
