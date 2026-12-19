@@ -149,8 +149,12 @@ pub trait Store: Send + Sync {
     /// Use a code. Only the first use returns the grant; a second returns
     /// the tokens the first produced, so they can be revoked (RFC 6749 §4.1.2).
     async fn use_code(&self, code: &str, now: u64) -> R<CodeUse>;
-    /// Remember which tokens a code produced.
-    async fn code_issued(&self, code: &str, jtis: &[String], family: Option<&str>) -> R<()>;
+    /// Remember which tokens a code produced. True when the code was
+    /// presented again before this was recorded: the replay could not name
+    /// these tokens, so the caller must revoke them itself.
+    async fn code_issued(&self, code: &str, jtis: &[String], family: Option<&str>) -> R<bool>;
+    /// Record an issued access token. One for a family that is revoked (or
+    /// is being revoked) is stored revoked.
     async fn put_grant(&self, jti: &str, g: &Grant, family: Option<&str>) -> R<()>;
     async fn grant(&self, jti: &str, now: u64) -> R<Option<Grant>>;
     async fn revoke(&self, jtis: &[String]) -> R<()>;
@@ -159,7 +163,8 @@ pub trait Store: Send + Sync {
     /// What `token` is, without using it up.
     async fn peek_refresh(&self, token: &str, now: u64) -> R<RefreshState>;
     /// Replace `old` with `new` in its family, at most once: false when `old`
-    /// was used meanwhile (two refreshes racing, one of them a thief's).
+    /// was used meanwhile (two refreshes racing, one of them a thief's) or
+    /// its family was revoked.
     /// A new upstream refresh token replaces the family's.
     async fn rotate_refresh(&self, old: &str, new: &str, family: &str, grant: &RefreshGrant, upstream_refresh: Option<&str>) -> R<bool>;
     /// The family and client of a refresh token, used or not (for revocation).
@@ -226,7 +231,7 @@ impl Sqlite {
         )
         .map_err(e)?;
         // Columns added after the first release of these tables.
-        for alter in ["ALTER TABLE codes ADD COLUMN family TEXT", "ALTER TABLE grants ADD COLUMN family TEXT"] {
+        for alter in ["ALTER TABLE codes ADD COLUMN family TEXT", "ALTER TABLE grants ADD COLUMN family TEXT", "ALTER TABLE codes ADD COLUMN replayed INTEGER NOT NULL DEFAULT 0"] {
             if let Err(err) = db.execute(alter, [])
                 && !err.to_string().contains("duplicate column")
             {
@@ -281,8 +286,9 @@ impl Store for Sqlite {
             if let Some(body) = fresh {
                 return Ok(serde_json::from_str(&body).map(|c| CodeUse::Fresh(Box::new(c))).unwrap_or(CodeUse::Unknown));
             }
-            let used: Option<(String, Option<String>)> =
-                db.query_row("SELECT jtis, family FROM codes WHERE code_hash = ?1 AND used = 1", params![hash], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let used: Option<(String, Option<String>)> = db
+                .query_row("UPDATE codes SET replayed = 1 WHERE code_hash = ?1 AND used = 1 RETURNING jtis, family", params![hash], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
             Ok(match used {
                 Some((jtis, family)) => CodeUse::Reused { jtis: serde_json::from_str(&jtis).unwrap_or_default(), family },
                 None => CodeUse::Unknown,
@@ -290,14 +296,23 @@ impl Store for Sqlite {
         })
     }
 
-    async fn code_issued(&self, code: &str, jtis: &[String], family: Option<&str>) -> R<()> {
+    async fn code_issued(&self, code: &str, jtis: &[String], family: Option<&str>) -> R<bool> {
         let list = serde_json::to_string(jtis).map_err(e)?;
-        self.with(|db| db.execute("UPDATE codes SET jtis = ?2, family = ?3 WHERE code_hash = ?1", params![sha256_hex(code), list, family]).map(drop))
+        let replayed: Option<bool> = self.with(|db| {
+            db.query_row("UPDATE codes SET jtis = ?2, family = ?3 WHERE code_hash = ?1 RETURNING replayed", params![sha256_hex(code), list, family], |r| r.get(0)).optional()
+        })?;
+        Ok(replayed.unwrap_or(false))
     }
 
     async fn put_grant(&self, jti: &str, g: &Grant, family: Option<&str>) -> R<()> {
         let body = serde_json::to_string(g).map_err(e)?;
-        self.with(|db| db.execute("INSERT INTO grants (jti, body, expires, family) VALUES (?1, ?2, ?3, ?4)", params![jti, body, g.expires as i64, family]).map(drop))
+        self.with(|db| {
+            db.execute(
+                "INSERT INTO grants (jti, body, expires, family, revoked) VALUES (?1, ?2, ?3, ?4, COALESCE((SELECT revoked FROM families WHERE family = ?4), 0))",
+                params![jti, body, g.expires as i64, family],
+            )
+            .map(drop)
+        })
     }
 
     async fn delete_session(&self, id: &str) -> R<()> {
@@ -336,7 +351,10 @@ impl Store for Sqlite {
     async fn rotate_refresh(&self, old: &str, new: &str, family: &str, grant: &RefreshGrant, upstream_refresh: Option<&str>) -> R<bool> {
         let body = serde_json::to_string(grant).map_err(e)?;
         self.with(|db| {
-            let used = db.execute("UPDATE refresh SET used = 1 WHERE token_hash = ?1 AND used = 0", params![sha256_hex(old)])?;
+            let used = db.execute(
+                "UPDATE refresh SET used = 1 WHERE token_hash = ?1 AND used = 0 AND NOT EXISTS (SELECT 1 FROM families f WHERE f.family = refresh.family AND f.revoked = 1)",
+                params![sha256_hex(old)],
+            )?;
             if used == 0 {
                 return Ok(false);
             }
@@ -463,10 +481,84 @@ mod tests {
                 $(#[tokio::test]
                 #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
                 async fn $case() {
-                    super::$case(&super::super::postgres::tests::fresh().await).await
+                    let db = super::super::postgres::tests::shared(1).await;
+                    super::$case(&db.stores[0]).await
                 })*
             }
         };
+    }
+
+    /// Races two replicas (two stores on one Postgres database) on the same
+    /// single-use things: exactly one may win each.
+    mod races {
+        use super::*;
+        use crate::store::postgres::tests::shared;
+
+        const ROUNDS: usize = 50;
+
+        #[tokio::test]
+        #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+        async fn a_code_is_used_once_across_replicas() {
+            let db = shared(2).await;
+            let (a, b) = (&db.stores[0], &db.stores[1]);
+            for i in 0..ROUNDS {
+                let c = format!("code{i}");
+                a.put_code(&c, &code()).await.unwrap();
+                let (x, y) = tokio::join!(a.use_code(&c, 50), b.use_code(&c, 50));
+                let fresh = [x.unwrap(), y.unwrap()].into_iter().filter(|u| matches!(u, CodeUse::Fresh(_))).count();
+                assert_eq!(fresh, 1, "round {i}");
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+        async fn a_refresh_token_rotates_once_across_replicas() {
+            let db = shared(2).await;
+            let (a, b) = (&db.stores[0], &db.stores[1]);
+            for i in 0..ROUNDS {
+                let (fam, old) = (format!("fam{i}"), format!("rt{i}"));
+                a.put_family(&fam, 100, None, &old, &rgrant()).await.unwrap();
+                let (new_a, new_b, g) = (format!("{old}a"), format!("{old}b"), rgrant());
+                let (x, y) = tokio::join!(a.rotate_refresh(&old, &new_a, &fam, &g, None), b.rotate_refresh(&old, &new_b, &fam, &g, None));
+                assert_eq!([x.unwrap(), y.unwrap()].iter().filter(|w| **w).count(), 1, "round {i}");
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+        async fn an_assertion_is_used_once_across_replicas() {
+            let db = shared(2).await;
+            let (a, b) = (&db.stores[0], &db.stores[1]);
+            for i in 0..ROUNDS {
+                let key = format!("https://okta/|j{i}");
+                let (x, y) = tokio::join!(a.use_assertion(&key, 100), b.use_assertion(&key, 100));
+                assert_eq!([x.unwrap(), y.unwrap()].iter().filter(|w| **w).count(), 1, "round {i}");
+            }
+        }
+
+        /// A refresh racing a revocation either loses, or wins before it and
+        /// has what it made revoked with the family.
+        #[tokio::test]
+        #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+        async fn a_refresh_racing_a_revocation_leaves_nothing_live() {
+            let db = shared(2).await;
+            let (a, b) = (&db.stores[0], &db.stores[1]);
+            let g = Grant { provider: "p".into(), scope: "openid".into(), claims: serde_json::json!({}), expires: 100 };
+            for i in 0..ROUNDS {
+                let (fam, old, new, jti) = (format!("fam{i}"), format!("rt{i}"), format!("rt{i}n"), format!("j{i}"));
+                a.put_family(&fam, 100, None, &old, &rgrant()).await.unwrap();
+                let rg = rgrant();
+                let refresh = async {
+                    if a.rotate_refresh(&old, &new, &fam, &rg, None).await.unwrap() {
+                        a.put_grant(&jti, &g, Some(&fam)).await.unwrap();
+                    }
+                };
+                let (_, revoked) = tokio::join!(refresh, b.revoke_family(&fam));
+                revoked.unwrap();
+                assert_eq!(a.peek_refresh(&new, 10).await.unwrap(), RefreshState::Unknown, "round {i}");
+                assert_eq!(a.grant(&jti, 10).await.unwrap(), None, "round {i}");
+            }
+        }
     }
 
     suite!(
@@ -479,7 +571,36 @@ mod tests {
         revoking_a_family_stops_its_refresh_tokens_and_access_tokens,
         refreshes_of_one_family_take_turns,
         purge_drops_what_expired_and_keeps_used_codes_for_late_replays,
+        the_store_answers_a_ping,
+        a_replay_before_the_first_use_records_its_tokens_is_reported_to_it,
+        a_revoked_family_neither_rotates_nor_gets_live_access_tokens,
     );
+
+    async fn the_store_answers_a_ping(s: &dyn Store) {
+        s.ping().await.unwrap();
+    }
+
+    async fn a_replay_before_the_first_use_records_its_tokens_is_reported_to_it(s: &dyn Store) {
+        s.put_code("once", &code()).await.unwrap();
+        s.use_code("once", 50).await.unwrap();
+        assert!(!s.code_issued("once", &["j1".into()], None).await.unwrap(), "no replay yet");
+        s.put_code("raced", &code()).await.unwrap();
+        s.use_code("raced", 50).await.unwrap();
+        assert_eq!(s.use_code("raced", 50).await.unwrap(), CodeUse::Reused { jtis: vec![], family: None }, "too early to name the tokens");
+        assert!(s.code_issued("raced", &["j2".into()], Some("fam")).await.unwrap(), "so the first use is told");
+    }
+
+    async fn a_revoked_family_neither_rotates_nor_gets_live_access_tokens(s: &dyn Store) {
+        s.put_family("fam", 100, None, "rt1", &rgrant()).await.unwrap();
+        s.revoke_family("fam").await.unwrap();
+        assert!(!s.rotate_refresh("rt1", "rt2", "fam", &rgrant(), None).await.unwrap());
+        assert_eq!(s.peek_refresh("rt2", 10).await.unwrap(), RefreshState::Unknown);
+        let g = Grant { provider: "p".into(), scope: "openid".into(), claims: serde_json::json!({}), expires: 100 };
+        s.put_grant("j1", &g, Some("fam")).await.unwrap();
+        assert_eq!(s.grant("j1", 10).await.unwrap(), None, "stored revoked");
+        s.put_grant("j2", &g, None).await.unwrap();
+        assert!(s.grant("j2", 10).await.unwrap().is_some(), "a grant without a family is live");
+    }
 
     fn code() -> Code {
         Code {

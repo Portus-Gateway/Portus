@@ -430,7 +430,8 @@ async fn authorize(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) ->
 
     let now = now();
     let sid = cookie(headers, &session_cookie_name(p)).unwrap_or_default();
-    let session = match if sid.is_empty() { None } else { Some(app.store.session(sid, &p.cfg.key, now).await) } {
+    let session = if sid.is_empty() { None } else { Some(app.store.session(sid, &p.cfg.key, now).await) };
+    let session = match session {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -480,7 +481,11 @@ async fn callback(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> 
         Err(e) => return error_page(StatusCode::BAD_REQUEST, &e),
     };
     let now = now();
-    let pending = match match q.get("state") { Some(s) => Some(app.store.take_pending(s, now).await), None => None } {
+    let pending = match q.get("state") {
+        Some(state) => Some(app.store.take_pending(state, now).await),
+        None => None,
+    };
+    let pending = match pending {
         Some(Ok(Some(pending))) if pending.provider == p.cfg.key => pending,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -601,7 +606,11 @@ fn consent_page(p: &ProviderRt, meta: &MetadataClient, req: &AuthRequest, id: &s
 async fn consent(app: &App, p: &ProviderRt, body: &str, headers: &HeaderMap) -> Response {
     let Ok(form) = params(body) else { return error_page(StatusCode::BAD_REQUEST, "Malformed consent.") };
     let now = now();
-    let pending = match match form.get("id") { Some(id) => Some(app.store.take_consent_pending(id, now).await), None => None } {
+    let pending = match form.get("id") {
+        Some(id) => Some(app.store.take_consent_pending(id, now).await),
+        None => None,
+    };
+    let pending = match pending {
         Some(Ok(Some(c))) if c.provider == p.cfg.key => c,
         Some(Err(e)) => {
             log::error!("{}: {e}", p.cfg.key);
@@ -868,8 +877,23 @@ async fn code_grant(app: &App, p: &ProviderRt, form: &HashMap<String, String>, c
         }
         response["refresh_token"] = json!(token);
     }
-    if let Err(e) = app.store.code_issued(code, std::slice::from_ref(&jti), family.as_deref()).await {
-        return server_error(p, &e);
+    match app.store.code_issued(code, std::slice::from_ref(&jti), family.as_deref()).await {
+        Ok(false) => {}
+        // Replayed while these tokens were being made: the replay could not
+        // name them, so they are revoked here.
+        Ok(true) => {
+            METRICS.code_replays.inc();
+            log::warn!("{}: authorization code replayed during its first exchange; revoking the tokens it produced", p.cfg.key);
+            let revoked = match (app.store.revoke(std::slice::from_ref(&jti)).await, family.as_deref()) {
+                (Ok(()), Some(f)) => app.store.revoke_family(f).await.map(drop),
+                (r, _) => r,
+            };
+            if let Err(e) = revoked {
+                log::error!("{}: {e}", p.cfg.key);
+            }
+            return token_error(StatusCode::BAD_REQUEST, "invalid_grant", "the code was already used");
+        }
+        Err(e) => return server_error(p, &e),
     }
     METRICS.tokens.inc();
     json_response(StatusCode::OK, &response)
@@ -1750,25 +1774,60 @@ mod tests {
     }
 
     /// R-2: replicas share the store, so they also share the family lock.
+    /// The upstream sees its token once; the loser presented a spent token,
+    /// which can't be told from theft, so the family ends, winner's new
+    /// token included.
     #[tokio::test]
     #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
     async fn two_replicas_refreshing_one_family_at_once_ask_the_upstream_once() {
-        let mut stores = crate::store::postgres::tests::shared(2).await;
-        let a = Harness::with_store(Box::new(stores.remove(0)), |_| {}).await;
-        let b = a.replica(Box::new(stores.remove(0)));
+        let mut db = crate::store::postgres::tests::shared(2).await;
+        let a = Harness::with_store(Box::new(db.stores.remove(0)), |_| {}).await;
+        let b = a.replica(Box::new(db.stores.remove(0)));
         let tokens = offline_tokens(&a, alice()).await;
         a.ctl.lock().unwrap().delay = Some(std::time::Duration::from_millis(500));
         let body = format!("grant_type=refresh_token&refresh_token={}", rt(&tokens));
         let (ra, rb) = tokio::join!(post_form(&a, "/token", Some("notes.notes:s3cret"), &body), post_form(&b, "/token", Some("notes.notes:s3cret"), &body));
         let calls = a.ctl.lock().unwrap().seen.len();
-        let error = |body: &str| serde_json::from_str::<Value>(body).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_default();
-        println!("upstream refresh calls: {calls}; replica a: {} {}; replica b: {} {}", ra.0, error(&ra.2), rb.0, error(&rb.2));
-        assert_eq!(calls, 1, "the upstream saw its refresh token once");
-        let mut outcomes = [(ra.0, ra.2), (rb.0, rb.2)];
+        let mut outcomes: Vec<(StatusCode, Value)> = [ra, rb].into_iter().map(|(status, _, body)| (status, serde_json::from_str(&body).unwrap())).collect();
         outcomes.sort_by_key(|o| o.0);
-        assert_eq!(outcomes[0].0, StatusCode::OK, "{outcomes:?}");
-        let second: Value = serde_json::from_str(&outcomes[1].1).unwrap();
-        assert!(outcomes[1].0 == StatusCode::OK || (outcomes[1].0 == StatusCode::BAD_REQUEST && second["error"] == "invalid_grant"), "{outcomes:?}");
+        let (winner, loser) = (&outcomes[0], &outcomes[1]);
+        let (status, after) = refresh(&a, &rt(&winner.1), "").await;
+        println!("upstream refresh calls: {calls}; winner: {}; loser: {} {}; winner's new refresh token: {status} {}", winner.0, loser.0, loser.1["error"], after["error"]);
+        assert_eq!(calls, 1, "the upstream saw its refresh token once");
+        assert_eq!(winner.0, StatusCode::OK, "{outcomes:?}");
+        assert_eq!((loser.0, loser.1["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{outcomes:?}");
+        assert_eq!((status, after["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "the winner's new token went with the family");
+    }
+
+    /// 40 refreshes at once on one replica (20 families, two each) with a
+    /// slow upstream: a refresh holding its family's lock never waits on the
+    /// same pool for a statement, so none starves, and readiness still
+    /// answers.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn forty_refreshes_at_once_on_one_replica_neither_starve_nor_block_readiness() {
+        let mut db = crate::store::postgres::tests::shared(1).await;
+        let h = Harness::with_store(Box::new(db.stores.remove(0)), |_| {}).await;
+        let mut tokens = Vec::new();
+        for _ in 0..20 {
+            tokens.push(rt(&offline_tokens(&h, alice()).await));
+        }
+        h.ctl.lock().unwrap().delay = Some(std::time::Duration::from_millis(200));
+        let storm = futures::future::join_all(tokens.iter().flat_map(|t| [t, t]).map(|t| refresh(&h, t, "")));
+        let ping = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            h.app.store.ping().await
+        };
+        let started = std::time::Instant::now();
+        let (results, ping) = tokio::time::timeout(std::time::Duration::from_secs(30), async { tokio::join!(storm, ping) }).await.expect("done within 30 s");
+        let statuses: Vec<u16> = results.iter().map(|(s, _)| s.as_u16()).collect();
+        println!("40 refreshes in {:?}; statuses: {statuses:?}; ping mid-storm: {ping:?}", started.elapsed());
+        assert!(ping.is_ok(), "readiness answers mid-storm: {ping:?}");
+        for (family, pair) in results.chunks(2).enumerate() {
+            let won = pair.iter().filter(|(s, _)| *s == StatusCode::OK).count();
+            let lost = pair.iter().filter(|(s, v)| *s == StatusCode::BAD_REQUEST && v["error"] == "invalid_grant").count();
+            assert_eq!((won, lost), (1, 1), "family {family}: {pair:?}");
+        }
     }
 
     #[tokio::test]

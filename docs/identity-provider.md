@@ -246,6 +246,12 @@ again. This fails closed:
 Turn it off and refresh tokens live their `refreshTTL` regardless of the
 upstream.
 
+A refresh token presented a second time ends its whole family, including the
+token the first presentation got: two presentations of one token cannot be
+told apart from theft. That holds for two requests at the same moment too, so
+a client must send one refresh at a time per family (one in flight, then use
+the token it returns), even across its own tabs or workers.
+
 ## Revocation and logout
 
 `/revoke` (RFC 7009) takes the client's credentials and a refresh token (its
@@ -675,14 +681,20 @@ idp:
   upstream never sees its refresh token twice.
 - A deleted pod goes on serving for 5 s while the Service stops sending it
   requests, then finishes the requests in flight.
-- Each replica opens at most 16 connections. A request waits at most 5 s for
-  one, a statement runs at most 10 s, and a refresh waits at most 30 s for
+- Each replica opens at most 24 connections: 16 for statements and 8 for
+  refresh locks (a refresh holds one of those across its upstream call). A
+  request waits at most 5 s for one, a statement runs at most 10 s, and a refresh waits at most 30 s for
   another replica's refresh of the same family. When Postgres cannot be
   reached, requests that need it fail with a server error and `/readyz`
   reports not ready.
 
 Moving from SQLite to Postgres copies nothing: users log in again, and refresh
 tokens issued before stop working.
+
+`portus-idp` reads the CA file at start only. After rotating the CA in
+`tls.caSecret`, restart it (`kubectl rollout restart deployment -n <release
+namespace> -l app.kubernetes.io/component=idp`); until then its new
+connections fail and `/readyz` reports not ready.
 
 ## Operating
 

@@ -9,6 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 NS=portus
 WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT  # holds the CA private keys
 fail() { echo "FAIL: $*"; exit 1; }
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=login.ha.test -addext subjectAltName=DNS:login.ha.test \
@@ -43,7 +44,11 @@ kubectl wait -n $NS pod/browser --for=condition=Ready --timeout=120s >/dev/null
 GW=$(kubectl get svc -n ha-test -l gateway.networking.k8s.io/gateway-name=login -o jsonpath='{.items[0].spec.clusterIP}')
 CID=$(kubectl get secret -n ha-test app-oidc -o jsonpath='{.data.client_id}' | base64 -d)
 CSECRET=$(kubectl get secret -n ha-test app-oidc -o jsonpath='{.data.client_secret}' | base64 -d)
-until kubectl exec -n $NS browser -- curl -skf --max-time 5 --resolve login.ha.test:443:$GW https://login.ha.test/.well-known/openid-configuration >/dev/null 2>&1; do sleep 2; done
+for i in $(seq 60); do
+  kubectl exec -n $NS browser -- curl -skf --max-time 5 --resolve login.ha.test:443:$GW https://login.ha.test/.well-known/openid-configuration >/dev/null 2>&1 && break
+  [[ $i == 60 ]] && fail "the issuer never answered through the Gateway"
+  sleep 2
+done
 
 # A request from the browser pod to the Gateway (gw), the upstream (up) or
 # straight to one idp pod's IP, as the Gateway would forward it. Prints the

@@ -15,8 +15,15 @@ use sha2::{Digest, Sha256};
 use super::{e, Code, CodeUse, ConsentPending, FamilyLock, Grant, Pending, RefreshGrant, RefreshRecord, RefreshState, Session, Store, R};
 use crate::oidc::sha256_hex;
 
-/// Connections per replica. A refresh holds one across its upstream call.
+/// Connections per replica for statements. Each is held for one statement
+/// (or one short transaction) only, so a request never waits on one while
+/// holding another.
 const POOL_SIZE: usize = 16;
+/// Connections per replica for refresh-family locks, apart from the
+/// statement pool: a refresh holds its lock connection across the upstream
+/// call and meanwhile needs statement connections, which would starve if
+/// both came from one pool.
+const LOCK_POOL_SIZE: usize = 8;
 /// How long a request waits for a connection, or to open one.
 const POOL_WAIT: Duration = Duration::from_secs(5);
 /// Server-side bound on any one statement.
@@ -34,7 +41,7 @@ BEGIN;
 SELECT pg_advisory_xact_lock(hashtext('portus-idp/schema'));
 CREATE TABLE IF NOT EXISTS pending (state_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS codes (code_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires BIGINT NOT NULL, used BOOLEAN NOT NULL DEFAULT FALSE, jtis TEXT NOT NULL DEFAULT '[]', family TEXT);
+CREATE TABLE IF NOT EXISTS codes (code_hash TEXT PRIMARY KEY, body TEXT NOT NULL, expires BIGINT NOT NULL, used BOOLEAN NOT NULL DEFAULT FALSE, jtis TEXT NOT NULL DEFAULT '[]', family TEXT, replayed BOOLEAN NOT NULL DEFAULT FALSE);
 CREATE TABLE IF NOT EXISTS grants (jti TEXT PRIMARY KEY, body TEXT NOT NULL, expires BIGINT NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, family TEXT);
 CREATE INDEX IF NOT EXISTS grants_family ON grants (family);
 CREATE TABLE IF NOT EXISTS families (family TEXT PRIMARY KEY, expires BIGINT NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE, upstream_refresh TEXT);
@@ -48,6 +55,7 @@ COMMIT;
 
 pub struct Postgres {
     pool: Pool,
+    locks: Pool,
 }
 
 /// How the connection to Postgres is protected.
@@ -73,32 +81,24 @@ impl Postgres {
             .connect_timeout(POOL_WAIT)
             .keepalives_idle(Duration::from_secs(30))
             .options(format!("-c statement_timeout={STATEMENT_TIMEOUT}"));
-        let recycling = ManagerConfig { recycling_method: RecyclingMethod::Fast };
-        let manager = match transport {
+        let managers = match transport {
             Transport::Tls { ca_pem } => {
                 // Require, whatever sslmode the URL names: a server that
                 // declines TLS is refused rather than spoken to in plain text.
                 cfg.ssl_mode(SslMode::Require);
-                Manager::from_config(cfg, tls_connector(&ca_pem)?, recycling)
+                let tls = tls_connector(&ca_pem)?;
+                [manager(&cfg, tls.clone()), manager(&cfg, tls)]
             }
             Transport::Plaintext => {
                 cfg.ssl_mode(SslMode::Disable);
-                Manager::from_config(cfg, NoTls, recycling)
+                [manager(&cfg, NoTls), manager(&cfg, NoTls)]
             }
         };
-        Self::with_manager(manager).await
+        Self::with_managers(managers).await
     }
 
-    async fn with_manager(manager: Manager) -> R<Self> {
-        let pool = Pool::builder(manager)
-            .max_size(POOL_SIZE)
-            .wait_timeout(Some(POOL_WAIT))
-            .create_timeout(Some(POOL_WAIT))
-            .recycle_timeout(Some(POOL_WAIT))
-            .runtime(Runtime::Tokio1)
-            .build()
-            .map_err(pe)?;
-        let store = Self { pool };
+    async fn with_managers([statements, locks]: [Manager; 2]) -> R<Self> {
+        let store = Self { pool: pool(statements, POOL_SIZE)?, locks: pool(locks, LOCK_POOL_SIZE)? };
         store.conn().await?.batch_execute(SCHEMA).await.map_err(pe)?;
         Ok(store)
     }
@@ -106,6 +106,27 @@ impl Postgres {
     async fn conn(&self) -> R<Object> {
         self.pool.get().await.map_err(pe)
     }
+}
+
+fn manager<T>(cfg: &tokio_postgres::Config, tls: T) -> Manager
+where
+    T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> + Clone + Sync + Send + 'static,
+    T::Stream: Sync + Send,
+    T::TlsConnect: Sync + Send,
+    <T::TlsConnect as tokio_postgres::tls::TlsConnect<tokio_postgres::Socket>>::Future: Send,
+{
+    Manager::from_config(cfg.clone(), tls, ManagerConfig { recycling_method: RecyclingMethod::Fast })
+}
+
+fn pool(manager: Manager, size: usize) -> R<Pool> {
+    Pool::builder(manager)
+        .max_size(size)
+        .wait_timeout(Some(POOL_WAIT))
+        .create_timeout(Some(POOL_WAIT))
+        .recycle_timeout(Some(POOL_WAIT))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(pe)
 }
 
 /// A TLS connector that trusts only the CA certificates in `ca_pem`.
@@ -232,21 +253,36 @@ impl Store for Postgres {
         if let Some(r) = fresh {
             return Ok(serde_json::from_str(r.get(0)).map(|cd| CodeUse::Fresh(Box::new(cd))).unwrap_or(CodeUse::Unknown));
         }
-        let used = c.query_opt("SELECT jtis, family FROM codes WHERE code_hash = $1 AND used", &[&hash]).await.map_err(pe)?;
+        // Marked, so a first use still recording its tokens learns of the replay.
+        let used = c.query_opt("UPDATE codes SET replayed = TRUE WHERE code_hash = $1 AND used RETURNING jtis, family", &[&hash]).await.map_err(pe)?;
         Ok(match used {
             Some(r) => CodeUse::Reused { jtis: serde_json::from_str(r.get(0)).unwrap_or_default(), family: r.get(1) },
             None => CodeUse::Unknown,
         })
     }
 
-    async fn code_issued(&self, code: &str, jtis: &[String], family: Option<&str>) -> R<()> {
+    async fn code_issued(&self, code: &str, jtis: &[String], family: Option<&str>) -> R<bool> {
         let c = self.conn().await?;
-        c.execute("UPDATE codes SET jtis = $2, family = $3 WHERE code_hash = $1", &[&sha256_hex(code), &json(&jtis)?, &family]).await.map(drop).map_err(pe)
+        let row = c
+            .query_opt("UPDATE codes SET jtis = $2, family = $3 WHERE code_hash = $1 RETURNING replayed", &[&sha256_hex(code), &json(&jtis)?, &family])
+            .await
+            .map_err(pe)?;
+        Ok(row.is_some_and(|r| r.get(0)))
     }
 
     async fn put_grant(&self, jti: &str, g: &Grant, family: Option<&str>) -> R<()> {
         let c = self.conn().await?;
-        c.execute("INSERT INTO grants (jti, body, expires, family) VALUES ($1, $2, $3, $4)", &[&jti, &json(g)?, &(g.expires as i64), &family]).await.map(drop).map_err(pe)
+        // The family row is locked (shared) so a revoke_family in flight
+        // either finishes first (and this grant is stored revoked) or waits
+        // for this insert (and revokes it).
+        c.execute(
+            "WITH fam AS (SELECT revoked FROM families WHERE family = $4 FOR SHARE)
+             INSERT INTO grants (jti, body, expires, family, revoked) VALUES ($1, $2, $3, $4, COALESCE((SELECT revoked FROM fam), FALSE))",
+            &[&jti, &json(g)?, &(g.expires as i64), &family],
+        )
+        .await
+        .map(drop)
+        .map_err(pe)
     }
 
     async fn grant(&self, jti: &str, now: u64) -> R<Option<Grant>> {
@@ -299,10 +335,13 @@ impl Store for Postgres {
     async fn rotate_refresh(&self, old: &str, new: &str, family: &str, grant: &RefreshGrant, upstream_refresh: Option<&str>) -> R<bool> {
         let c = self.conn().await?;
         // One statement: the old token is spent, the new one stored and the
-        // upstream token replaced only if this statement spent it.
+        // upstream token replaced only if this statement spent it, and only
+        // while the family is live (its row locked against a revoke_family
+        // in flight, as in put_grant).
         let row = c
             .query_one(
-                "WITH spent AS (UPDATE refresh SET used = TRUE WHERE token_hash = $1 AND NOT used RETURNING family),
+                "WITH live AS (SELECT family FROM families WHERE family = $3 AND NOT revoked FOR SHARE),
+                      spent AS (UPDATE refresh SET used = TRUE WHERE token_hash = $1 AND NOT used AND family IN (SELECT family FROM live) RETURNING family),
                       added AS (INSERT INTO refresh (token_hash, family, body) SELECT $2, $3, $4 FROM spent),
                       upstream AS (UPDATE families SET upstream_refresh = $5 WHERE family = $3 AND $5::TEXT IS NOT NULL AND EXISTS (SELECT 1 FROM spent))
                  SELECT count(*) FROM spent",
@@ -331,7 +370,7 @@ impl Store for Postgres {
     }
 
     async fn lock_family(&self, family: &str) -> R<FamilyLock> {
-        let mut held = Held { conn: Some(self.conn().await?), locked: false };
+        let mut held = Held { conn: Some(self.locks.get().await.map_err(pe)?), locked: false };
         let conn = held.conn.as_ref().ok_or("store: no connection")?;
         conn.batch_execute(&format!("BEGIN; SET LOCAL statement_timeout = '{FAMILY_LOCK_WAIT}'")).await.map_err(pe)?;
         conn.execute("SELECT pg_advisory_xact_lock($1)", &[&family_key(family)]).await.map_err(pe)?;
@@ -417,15 +456,17 @@ impl Store for Postgres {
 pub mod tests {
     use super::*;
 
-    /// A store in a schema of its own on the Postgres named by
-    /// `IDP_TEST_POSTGRES_URL` (e.g. `postgres://postgres:pw@localhost:5432/postgres`),
-    /// so tests never see each other's rows.
-    pub async fn fresh() -> Postgres {
-        shared(1).await.remove(0)
+    /// `n` stores on one new schema of the Postgres named by
+    /// `IDP_TEST_POSTGRES_URL` (e.g. `postgres://postgres:pw@localhost:5432/postgres`):
+    /// `n` replicas sharing a database, apart from every other test. The
+    /// schema is dropped with this.
+    pub struct TestDb {
+        pub stores: Vec<Postgres>,
+        url: String,
+        schema: String,
     }
 
-    /// `n` stores on one new schema: `n` replicas sharing a database.
-    pub async fn shared(n: usize) -> Vec<Postgres> {
+    pub async fn shared(n: usize) -> TestDb {
         let url = std::env::var("IDP_TEST_POSTGRES_URL").expect("IDP_TEST_POSTGRES_URL names the Postgres these tests use");
         let schema = format!("t{}", crate::oidc::random_token().to_lowercase().replace(['-', '_'], ""));
         let mut cfg: tokio_postgres::Config = url.parse().unwrap();
@@ -435,9 +476,29 @@ pub mod tests {
         cfg.options(format!("-c search_path={schema}"));
         let mut stores = Vec::new();
         for _ in 0..n {
-            let manager = Manager::from_config(cfg.clone(), NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
-            stores.push(Postgres::with_manager(manager).await.unwrap());
+            stores.push(Postgres::with_managers([manager(&cfg, NoTls), manager(&cfg, NoTls)]).await.unwrap());
         }
-        stores
+        TestDb { stores, url, schema }
+    }
+
+    impl Drop for TestDb {
+        /// On a thread of its own: the test's runtime may be shutting down.
+        fn drop(&mut self) {
+            self.stores.clear();
+            let (url, schema) = (self.url.clone(), self.schema.clone());
+            let dropped = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                rt.block_on(async {
+                    let (client, conn) = url.parse::<tokio_postgres::Config>()?.connect(NoTls).await?;
+                    tokio::spawn(conn);
+                    client.batch_execute(&format!("DROP SCHEMA {schema} CASCADE")).await
+                })
+                .map_err(std::io::Error::other)
+            })
+            .join();
+            if !matches!(dropped, Ok(Ok(()))) {
+                eprintln!("test schema {} was not dropped: {dropped:?}", self.schema);
+            }
+        }
     }
 }

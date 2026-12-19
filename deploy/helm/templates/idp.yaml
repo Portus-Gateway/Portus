@@ -8,7 +8,7 @@ reads one Secret, the configuration the controller writes
 belongs to (TokenReview) when an Agent logs in.
 */ -}}
 {{- /* Defaults here too: `helm upgrade --reuse-values` from a release without these values passes none. */ -}}
-{{- $replicas := int (.Values.idp.replicas | default 1) }}
+{{- $replicas := ternary (int .Values.idp.replicas) 1 (hasKey .Values.idp "replicas") }}
 {{- $pg := .Values.idp.storage.postgres | default dict }}
 {{- $pgPassword := $pg.passwordSecret | default dict }}
 {{- $pgTLS := $pg.tls | default dict }}
