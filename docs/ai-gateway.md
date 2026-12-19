@@ -274,7 +274,9 @@ Routes with `auth.jwt` accept bearer JWTs without any call-out on the request pa
   rules in [policies: JWTAuthPolicy](policies.md#jwtauthpolicy) (https, at most 1 MiB, at most
   3 redirects, never link-local or metadata addresses). The route's `ResolvedRefs` is
   `False` with reason `JWKSUnavailable` until keys arrive; meanwhile every token is refused.
-  An `identityProviderRef` issuer's keys come from the controller without a fetch;
+  An `identityProviderRef` issuer's keys come from the controller without a fetch.
+  The ref may name an IdentityProvider in the release namespace with no ReferenceGrant:
+  IdentityProviders are there to be referenced, and the route's owner opts in;
   an `issuer` that a Portus IdentityProvider serves is fetched like any other unless
   the route lives in the IdentityProvider's namespace.
 - The data plane verifies signature, `exp`, `iss` and `aud` against those keys (RS*, PS*,

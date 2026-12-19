@@ -103,12 +103,15 @@ pub fn forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local() || v4 == ALIBABA_METADATA || v4 == OCI_METADATA,
         IpAddr::V6(v6) => {
-            let s = v6.segments();
-            // NAT64 (64:ff9b::/96) reaches the IPv4 address in its last 32 bits.
-            let nat64 = (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]).then(|| Ipv4Addr::from(u128::from(v6) as u32));
-            match v6.to_ipv4_mapped().or(nat64) {
-                Some(v4) => forbidden_ip(IpAddr::V4(v4)),
-                None => (s[0] & 0xffc0) == 0xfe80 || v6 == AWS_METADATA_V6 || v6 == GCP_METADATA_V6,
+            let o = v6.octets();
+            let embeds_forbidden = |at: &[[usize; 4]]| at.iter().any(|i| forbidden_ip(IpAddr::V4(Ipv4Addr::new(o[i[0]], o[i[1]], o[i[2]], o[i[3]]))));
+            // IPv4 inside IPv6 reaches the IPv4 address: mapped (::ffff:0:0/96),
+            // compatible (::/96), NAT64 (64:ff9b::/96), and local-use NAT64
+            // (64:ff9b:1::/48) at each RFC 6052 prefix length (byte 8 is skipped).
+            match v6.segments() {
+                [0, 0, 0, 0, 0, 0 | 0xffff, ..] | [0x64, 0xff9b, 0, 0, 0, 0, ..] => embeds_forbidden(&[[12, 13, 14, 15]]),
+                [0x64, 0xff9b, 1, ..] => embeds_forbidden(&[[6, 7, 9, 10], [7, 9, 10, 11], [9, 10, 11, 12], [12, 13, 14, 15]]),
+                s => (s[0] & 0xffc0) == 0xfe80 || v6 == AWS_METADATA_V6 || v6 == GCP_METADATA_V6,
             }
         }
     }
@@ -340,7 +343,13 @@ mod tests {
             ("64:ff9b::a9fe:a9fe", true),
             ("64:ff9b::6464:64c8", true),
             ("64:ff9b::808:808", false),
-            ("64:ff9b:1::a9fe:a9fe", false),
+            ("64:ff9b:1::a9fe:a9fe", true),
+            ("64:ff9b:1:a9fe:a9:fe00::", true),
+            ("64:ff9b:1:a9:fe:a9fe::", true),
+            ("64:ff9b:1::808:808", false),
+            ("::a9fe:a9fe", true),
+            ("::ffff:a9fe:a9fe", true),
+            ("::1", false),
         ];
         for (ip, bad) in ips {
             assert_eq!(forbidden_ip(ip.parse().unwrap()), *bad, "{ip}");

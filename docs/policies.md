@@ -237,10 +237,12 @@ The issuer and `jwksUri` come from users, so every fetch is limited: https only 
 http only to a Service name ending in `.svc` or `.svc.cluster.local`), at most 1 MiB
 read, at most 3 redirects and each to https, never a link-local or cloud metadata address
 (`169.254.0.0/16`, `fe80::/10`, `100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`,
-`fd20:ce::254`, and these through `::ffff:0:0/96` and NAT64 `64:ff9b::/96`), 10 s per
-fetch. The controller holds at most 256 key sets, at most 32 for the objects of one
-namespace; a set past a cap is not fetched, its tokens are refused, and `ResolvedRefs`
-says which cap.
+`fd20:ce::254`, and these inside IPv6: `::ffff:0:0/96`, `::/96`, NAT64 `64:ff9b::/96`
+and `64:ff9b:1::/48`), 10 s per fetch. The controller holds at most 256 key sets, at most
+32 for the objects of one namespace. When all 256 are named, a namespace holding fewer
+than its fair share (256 over the namespaces holding sets) takes the least recently
+fetched set of the namespace holding the most; otherwise a set past a cap is not
+fetched, its tokens are refused, and `ResolvedRefs` says which cap.
 
 A route has one authentication policy: when several target it, BasicAuthPolicy wins over
 ApiKeyAuthPolicy, which wins over JWTAuthPolicy. AIRoutes take OAuth tokens through their

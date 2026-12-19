@@ -49,6 +49,9 @@ pub struct ConfigStore {
     /// Issuer URL -> the IdentityProvider serving it. These issuers' keys
     /// come from the IdentityProvider, never from a fetch.
     pub idp_issuers: DashMap<String, NamespacedName>,
+    /// Held while an IdentityProvider claims or releases an issuer, so two
+    /// reconciles cannot both serve one.
+    pub idp_claims: std::sync::Mutex<()>,
     /// Signalled when what portus-idp serves changed (providers or clients).
     pub idp_changed: Notify,
     /// JWT key sets, by key set id (`reconcilers::jwt_auth_policy::key_set`):
@@ -246,6 +249,7 @@ impl ConfigStore {
             oidc_clients: DashMap::new(),
             agents: DashMap::new(),
             idp_issuers: DashMap::new(),
+            idp_claims: std::sync::Mutex::new(()),
             idp_changed: Notify::new(),
             issuer_keys: DashMap::new(),
             ip_allowlist_policies: DashMap::new(),

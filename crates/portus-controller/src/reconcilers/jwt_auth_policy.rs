@@ -13,14 +13,16 @@
 //! only objects in its own namespace (and AIRoutes that name it by
 //! `identityProviderRef`); elsewhere its issuer is fetched like any other.
 //! Each namespace holds at most [`MAX_KEY_SETS_PER_NAMESPACE`] sets and the
-//! controller [`MAX_KEY_SETS`], so one namespace cannot starve the rest.
+//! controller [`MAX_KEY_SETS`], so one namespace cannot starve the rest; when
+//! the store is full, a namespace below its fair share takes a set from the
+//! namespace holding the most.
 //!
 //! A JWKS that cannot be fetched does not un-accept the policy: the route
 //! stays protected and refuses every token until keys arrive (fail closed),
 //! and `ResolvedRefs=False` says why, by class only (the detail is logged).
 //! A failed fetch is retried after 10 s, doubling to five minutes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -257,7 +259,35 @@ fn make_room(store: &ConfigStore, namespace: &str) -> Result<(), String> {
     }
     let wanted = referenced_key_sets(store);
     store.issuer_keys.retain(|id, _| id.starts_with("IdentityProvider ") || wanted.contains(id));
+    if store.issuer_keys.len() >= MAX_KEY_SETS {
+        evict_for_fair_share(store, namespace);
+    }
     cap_reached(store, namespace).map_or(Ok(()), Err)
+}
+
+/// The store is full of sets objects name. A namespace holding fewer than
+/// its fair share (the cap over the namespaces holding sets, itself
+/// included) takes the stalest set of the namespace holding the most.
+fn evict_for_fair_share(store: &ConfigStore, namespace: &str) {
+    let fetched_in = |id: &str| id.split_once(' ').map(|(ns, _)| ns.to_string()).filter(|_| !id.starts_with("IdentityProvider "));
+    let mut held: HashMap<String, usize> = HashMap::new();
+    for e in store.issuer_keys.iter() {
+        if let Some(ns) = fetched_in(e.key()) {
+            *held.entry(ns).or_default() += 1;
+        }
+    }
+    let mine = held.get(namespace).copied().unwrap_or(0);
+    let namespaces = held.len() + usize::from(mine == 0);
+    if mine >= MAX_KEY_SETS / namespaces {
+        return;
+    }
+    let Some(most) = held.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(ns, _)| ns.clone()) else { return };
+    let stalest = store.issuer_keys.iter().filter(|e| fetched_in(e.key()).as_ref() == Some(&most)).min_by_key(|e| e.fetched_at).map(|e| e.key().clone());
+    if let Some(id) = stalest {
+        log::warn!("key store full: dropping key set {id:?} of namespace {most} (holding the most) for namespace {namespace}; its tokens are refused until it fits again");
+        store.issuer_keys.remove(&id);
+        store.notify_change();
+    }
 }
 
 /// `ResolvedRefs`: whether every source an object in `namespace` names has keys.
@@ -618,11 +648,11 @@ mod tests {
             name(&store, &namespace, &format!("p{i}"), &issuer);
             store.issuer_keys.insert(format!("{namespace} {issuer} "), held(Some(JWKS), None));
         }
-        name(&store, "default", "late", "https://one-too-many.example.com");
-        record_fetch(&store, "default", "default https://one-too-many.example.com ", "https://one-too-many.example.com", Ok(JWKS.into()));
-        assert!(!store.issuer_keys.contains_key("default https://one-too-many.example.com "), "full of named sets: refused");
+        name(&store, "ns-0", "late", "https://one-too-many.example.com");
+        record_fetch(&store, "ns-0", "ns-0 https://one-too-many.example.com ", "https://one-too-many.example.com", Ok(JWKS.into()));
+        assert!(!store.issuer_keys.contains_key("ns-0 https://one-too-many.example.com "), "full of named sets, at its fair share: refused");
         assert!(store.issuer_keys.len() <= MAX_KEY_SETS + 2);
-        let missing = keys_condition(&store, "default", &[("https://one-too-many.example.com", None)], 1);
+        let missing = keys_condition(&store, "ns-0", &[("https://one-too-many.example.com", None)], 1);
         assert!(missing.message.contains("the global cap"), "{}", missing.message);
     }
 
@@ -645,6 +675,35 @@ mod tests {
         name(&store, "modest", "p", "https://dex.example.com");
         record_fetch(&store, "modest", "modest https://dex.example.com ", "https://dex.example.com", Ok(JWKS.into()));
         assert!(store.issuer_keys.contains_key("modest https://dex.example.com "), "another namespace still gets its keys");
+    }
+
+    /// The review of S-3 (round 2): eight namespaces at their own cap fill
+    /// the global one with named sets; a ninth still gets keys, taking the
+    /// stalest set of the namespace holding the most, and that namespace
+    /// cannot take it back while it holds more than its fair share.
+    #[test]
+    fn a_namespace_below_its_fair_share_gets_a_set_when_the_store_is_full() {
+        let store = ConfigStore::new();
+        for n in 0..MAX_KEY_SETS / MAX_KEY_SETS_PER_NAMESPACE {
+            for i in 0..MAX_KEY_SETS_PER_NAMESPACE {
+                let (namespace, issuer) = (format!("ns-{n}"), format!("https://named-{i}.example.com"));
+                name(&store, &namespace, &format!("p{i}"), &issuer);
+                store.issuer_keys.insert(format!("{namespace} {issuer} "), held(Some(JWKS), None));
+            }
+        }
+        let stalest = "ns-0 https://named-5.example.com ";
+        store.issuer_keys.get_mut(stalest).unwrap().fetched_at = Instant::now().checked_sub(Duration::from_secs(3_600)).unwrap();
+        assert_eq!(store.issuer_keys.len(), MAX_KEY_SETS);
+
+        name(&store, "ninth", "p", "https://dex.example.com");
+        record_fetch(&store, "ninth", "ninth https://dex.example.com ", "https://dex.example.com", Ok(JWKS.into()));
+        assert!(store.issuer_keys.contains_key("ninth https://dex.example.com "), "the ninth namespace gets its keys");
+        assert!(!store.issuer_keys.contains_key(stalest), "the stalest set of the namespace holding the most went");
+        assert_eq!(store.issuer_keys.len(), MAX_KEY_SETS);
+
+        record_fetch(&store, "ns-0", stalest, "https://named-5.example.com", Ok(JWKS.into()));
+        assert!(!store.issuer_keys.contains_key(stalest), "31 is over 256 / 9: no taking it back");
+        assert!(store.issuer_keys.contains_key("ninth https://dex.example.com "));
     }
 
     /// R-6 (review): an IdentityProvider's keys serve only its own
