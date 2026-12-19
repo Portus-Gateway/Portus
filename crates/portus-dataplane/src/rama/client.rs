@@ -227,8 +227,9 @@ impl Pool {
 
     /// Drop the idle connection that has waited longest, whichever target
     /// it belongs to, from the list the last sweep made; once that is used
-    /// up, the list is rebuilt, a pass over every shard at most once per
-    /// `MAX_IDLE_TOTAL` evictions. Runs only when the pod's budget is full,
+    /// up, the list is rebuilt with a pass over every shard. An eviction
+    /// uses up an entry and a take leaves one stale, so that is at most once
+    /// per `MAX_IDLE_TOTAL` evictions plus takes. Runs only when the pod's budget is full,
     /// so a connection that just finished a request displaces a stale one.
     fn evict_oldest(&self) -> bool {
         let mut oldest = self.oldest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
