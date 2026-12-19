@@ -71,7 +71,7 @@ pub struct KeyRow {
     pub tenant: String,
     pub name: String,
     pub allowed_models: Vec<String>,
-    /// MCP tools a `tools/call` may name, exact or `prefix.*`; empty: any.
+    /// MCP tools a `tools/call` may name, exact or `prefix.*`; `*`: any; empty: none.
     pub allowed_tools: Vec<String>,
     pub external: bool,
     pub created_unix_micros: u64,
@@ -147,15 +147,15 @@ pub fn validate_labels(labels: &Labels) -> Result<(), String> {
     Ok(())
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     now_micros() / 1_000_000
 }
 
-fn expiry(expires_in_secs: Option<u64>) -> Option<u64> {
+pub(crate) fn expiry(expires_in_secs: Option<u64>) -> Option<u64> {
     expires_in_secs.filter(|s| *s > 0).map(|s| now_secs() + s)
 }
 
-fn limit(v: Option<u64>) -> Option<u64> {
+pub(crate) fn limit(v: Option<u64>) -> Option<u64> {
     v.filter(|b| *b > 0)
 }
 
@@ -175,15 +175,15 @@ pub fn generate_key() -> String {
     s
 }
 
-fn now_micros() -> u64 {
+pub(crate) fn now_micros() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
 }
 
-fn labels_json(labels: &Labels) -> String {
+pub(crate) fn labels_json(labels: &Labels) -> String {
     serde_json::to_string(labels).unwrap_or_else(|_| "{}".to_string())
 }
 
-fn labels_from(text: &str) -> Labels {
+pub(crate) fn labels_from(text: &str) -> Labels {
     serde_json::from_str(text).unwrap_or_default()
 }
 
@@ -232,12 +232,9 @@ pub fn issue(conn: &Connection, new: &NewKey) -> rusqlite::Result<(KeyRow, Strin
     Ok((row, key))
 }
 
-/// Change a live key in place. The plaintext and hash never change, so
-/// clients keep working; the data planes get the change in the next
-/// snapshot. `None` when there is no live key with that id.
-pub fn update(conn: &Connection, id: u64, patch: &KeyPatch) -> rusqlite::Result<Option<KeyRow>> {
-    let Some(current) = list(conn)?.into_iter().find(|k| k.id == id && k.revoked_unix_micros.is_none()) else { return Ok(None) };
-    let next = KeyRow {
+/// `current` with `patch` applied.
+pub(crate) fn patched(current: KeyRow, patch: &KeyPatch) -> KeyRow {
+    KeyRow {
         tenant: patch.tenant.as_deref().map(str::trim).map(str::to_string).unwrap_or_else(|| current.tenant.clone()),
         name: patch.name.as_deref().map(str::trim).map(str::to_string).unwrap_or_else(|| current.name.clone()),
         allowed_models: patch.allowed_models.clone().unwrap_or_else(|| current.allowed_models.clone()),
@@ -256,7 +253,15 @@ pub fn update(conn: &Connection, id: u64, patch: &KeyPatch) -> rusqlite::Result<
         },
         labels: patch.labels.clone().unwrap_or_else(|| current.labels.clone()),
         ..current
-    };
+    }
+}
+
+/// Change a live key in place. The plaintext and hash never change, so
+/// clients keep working; the data planes get the change in the next
+/// snapshot. `None` when there is no live key with that id.
+pub fn update(conn: &Connection, id: u64, patch: &KeyPatch) -> rusqlite::Result<Option<KeyRow>> {
+    let Some(current) = list(conn)?.into_iter().find(|k| k.id == id && k.revoked_unix_micros.is_none()) else { return Ok(None) };
+    let next = patched(current, patch);
     conn.execute(
         "UPDATE api_keys SET tenant = ?2, name = ?3, allowed_models = ?4, allowed_tools = ?5, expires_unix_secs = ?6,
                              token_limit = ?7, call_limit = ?8, labels = ?9
@@ -293,7 +298,7 @@ pub fn revoke(conn: &Connection, id: u64) -> rusqlite::Result<bool> {
     Ok(n > 0)
 }
 
-fn split_models(s: &str) -> Vec<String> {
+pub(crate) fn split_models(s: &str) -> Vec<String> {
     s.split(',').filter(|m| !m.is_empty()).map(str::to_string).collect()
 }
 

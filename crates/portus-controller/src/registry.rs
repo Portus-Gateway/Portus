@@ -144,6 +144,16 @@ pub fn is_not_found(err: &ReconcileError) -> bool {
     matches!(err, ReconcileError::Kube(kube::Error::Api(resp)) if resp.code == 404)
 }
 
+/// Every watch's config: the API server ends each watch call after 60 s and
+/// the client gives up 5 s later. A connection that died without a reset (a
+/// network cut) is noticed within about a minute instead of kube's default
+/// 295 s, and the watch resumes or relists.
+pub fn watch_config() -> watcher::Config {
+    watcher::Config::default().timeout(WATCH_TIMEOUT_SECS)
+}
+
+const WATCH_TIMEOUT_SECS: u32 = 60;
+
 /// The controller for a kind, fed by a watch that includes deletions.
 ///
 /// `Controller::new` reconciles on applied objects only: a deleted object
@@ -158,7 +168,7 @@ where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
     let (reader, writer) = reflector::store::<K>();
-    let stream = reflector::reflector(writer, watcher(Api::<K>::all(client.clone()), watcher::Config::default()))
+    let stream = reflector::reflector(writer, watcher(Api::<K>::all(client.clone()), watch_config()))
         .default_backoff()
         .touched_objects();
     Controller::for_stream(stream, reader)
@@ -185,7 +195,7 @@ where
 {
     let (reader, writer) = reflector::store::<K>();
     let stream = spec_changes(
-        reflector::reflector(writer, watcher(Api::<K>::all(client.clone()), watcher::Config::default()))
+        reflector::reflector(writer, watcher(Api::<K>::all(client.clone()), watch_config()))
             .default_backoff(),
     )
     .touched_objects();
@@ -571,6 +581,7 @@ mod tests {
     #[test]
     fn cache_then_stores_the_object_before_naming_dependents() {
         use crate::gateway_types::BackendTLSPolicy;
+        use crate::store::NamespacedName;
         use k8s_openapi::api::core::v1::ConfigMap;
         use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
@@ -578,7 +589,11 @@ mod tests {
         let seen_by_dependents = Arc::clone(&store);
         let mapper = cache_then::<ConfigMap, BackendTLSPolicy, _>(
             Arc::clone(&store),
-            crate::reconcilers::configmap::reconcile_configmap_inner,
+            |cm: &ConfigMap, store: &ConfigStore| {
+                use crate::reconcilers::referenced::Cached;
+                store.config_maps.insert(NamespacedName { namespace: "ns".into(), name: "ca".into() }, cm.data());
+                Ok(())
+            },
             move |cm: &ConfigMap| {
                 let key = crate::store::NamespacedName { namespace: "ns".into(), name: "ca".into() };
                 let cached = seen_by_dependents.config_maps.get(&key).expect("cached before fan-out");

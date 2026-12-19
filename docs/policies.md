@@ -43,7 +43,7 @@ printer columns.
 | [JWTAuthPolicy](#jwtauthpolicy) | HTTPRoute, GRPCRoute, Gateway | Bearer JWTs verified against an issuer's published keys; claims to headers |
 | [ExtAuthPolicy](#extauthpolicy) | HTTPRoute, GRPCRoute, Gateway | Ask an authorization service (forward-auth: oauth2-proxy, Authelia, Authentik) |
 | [AIUsagePolicy](ai-gateway.md#aiusagepolicy) | AIRoute | Token or call budgets per key, tenant or route |
-| BackendTLSPolicy | Service | Gateway API v1: CA bundle and SANs for TLS to a backend |
+| BackendTLSPolicy | Service | Gateway API v1: CA bundle and SANs for TLS to a backend. A policy whose CA does not resolve (ConfigMap missing, deleted or of the wrong kind) answers 5xx for the backend; it never falls back to plaintext. |
 
 ## TrafficPolicy
 

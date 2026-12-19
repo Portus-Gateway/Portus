@@ -7,9 +7,8 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use deadpool_postgres::tokio_postgres::config::SslMode;
-use deadpool_postgres::tokio_postgres::{self, NoTls};
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::tokio_postgres;
+use deadpool_postgres::{Manager, Object, Pool};
 use sha2::{Digest, Sha256};
 
 use super::{e, Code, StoreError, CodeUse, ConsentPending, FamilyLock, Grant, Pending, RefreshGrant, RefreshRecord, RefreshState, Session, Store, R};
@@ -84,47 +83,23 @@ pub struct Postgres {
     locks: Pool,
 }
 
-/// How the connection to Postgres is protected.
-pub enum Transport {
-    /// TLS, required, with the server's certificate verified (chain and host
-    /// name) against these PEM CA certificates only.
-    Tls { ca_pem: Vec<u8> },
-    /// Plain TCP: only when the operator asks for it (in-cluster test databases).
-    Plaintext,
-}
+pub use portus_pg::Transport;
 
 impl Postgres {
     /// Connect to `url` (`postgres://user@host:5432/db`) with `password`,
-    /// and create the tables. The password never comes in the URL, which
-    /// sits in the Deployment for anyone who can read it.
+    /// and create the tables.
     pub async fn connect(url: &str, password: &str, transport: Transport) -> R<Self> {
-        let mut cfg: tokio_postgres::Config =
-            url.parse().map_err(|err| format!("store: IDP_POSTGRES_URL is not a Postgres URL ({err}); expected postgres://user@host:5432/database"))?;
-        if cfg.get_password().is_some() {
-            return Err("store: IDP_POSTGRES_URL carries a password; put it in the Secret named by idp.storage.postgres.passwordSecret instead".into());
-        }
-        cfg.password(password)
-            .connect_timeout(POOL_WAIT)
-            .keepalives_idle(Duration::from_secs(30))
-            .options(format!("-c statement_timeout={STATEMENT_TIMEOUT}"));
-        let managers = match transport {
-            Transport::Tls { ca_pem } => {
-                // Require, whatever sslmode the URL names: a server that
-                // declines TLS is refused rather than spoken to in plain text.
-                cfg.ssl_mode(SslMode::Require);
-                let tls = tls_connector(&ca_pem)?;
-                [manager(&cfg, tls.clone()), manager(&cfg, tls)]
-            }
-            Transport::Plaintext => {
-                cfg.ssl_mode(SslMode::Disable);
-                [manager(&cfg, NoTls), manager(&cfg, NoTls)]
-            }
-        };
-        Self::with_managers(managers).await
+        let names = portus_pg::Names { url_env: "IDP_POSTGRES_URL", password_value: "idp.storage.postgres.passwordSecret", ca_value: "idp.storage.postgres.tls.caSecret" };
+        let managers = portus_pg::managers(url, password, transport, STATEMENT_TIMEOUT, POOL_WAIT, &names, 2).map_err(e)?;
+        let [statements, locks]: [Manager; 2] = managers.try_into().map_err(|_| e("two connection managers expected"))?;
+        Self::with_managers([statements, locks]).await
     }
 
     async fn with_managers([statements, locks]: [Manager; 2]) -> R<Self> {
-        let store = Self { pool: pool(statements, POOL_SIZE)?, locks: pool(locks, LOCK_POOL_SIZE)? };
+        let store = Self {
+            pool: portus_pg::pool(statements, POOL_SIZE, POOL_WAIT).map_err(e)?,
+            locks: portus_pg::pool(locks, LOCK_POOL_SIZE, POOL_WAIT).map_err(e)?,
+        };
         store.conn().await?.batch_execute(SCHEMA).await.map_err(pe)?;
         Ok(store)
     }
@@ -134,76 +109,10 @@ impl Postgres {
     }
 }
 
-fn manager<T>(cfg: &tokio_postgres::Config, tls: T) -> Manager
-where
-    T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> + Clone + Sync + Send + 'static,
-    T::Stream: Sync + Send,
-    T::TlsConnect: Sync + Send,
-    <T::TlsConnect as tokio_postgres::tls::TlsConnect<tokio_postgres::Socket>>::Future: Send,
-{
-    Manager::from_config(cfg.clone(), tls, ManagerConfig { recycling_method: RecyclingMethod::Fast })
-}
-
-fn pool(manager: Manager, size: usize) -> R<Pool> {
-    Pool::builder(manager)
-        .max_size(size)
-        .wait_timeout(Some(POOL_WAIT))
-        .create_timeout(Some(POOL_WAIT))
-        .recycle_timeout(Some(POOL_WAIT))
-        .runtime(Runtime::Tokio1)
-        .build()
-        .map_err(pe)
-}
-
-/// A TLS connector that trusts only the CA certificates in `ca_pem`.
-fn tls_connector(ca_pem: &[u8]) -> R<tokio_postgres_rustls::MakeRustlsConnect> {
-    use rustls::pki_types::{pem::PemObject as _, CertificateDer};
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(ca_pem) {
-        let cert = cert.map_err(|err| format!("store: the Postgres CA file is not PEM ({err})"))?;
-        roots.add(cert).map_err(|err| format!("store: the Postgres CA file holds a certificate rustls cannot use ({err})"))?;
-    }
-    if roots.is_empty() {
-        return Err("store: the Postgres CA file holds no certificate; check idp.storage.postgres.tls.caSecret".into());
-    }
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(e)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
-}
-
-/// A Postgres error with every cause under it: its Display alone is "db
-/// error" or "error performing TLS handshake", which says nothing of why.
+/// A Postgres or pool error with its causes; `Unavailable` when a retry may help.
 fn pe(err: impl std::error::Error + 'static) -> StoreError {
-    let mut out = format!("store: {err}");
-    let mut cause = err.source();
-    while let Some(c) = cause {
-        let msg = c.to_string();
-        if !out.ends_with(&msg) {
-            out = format!("{out}: {msg}");
-        }
-        cause = c.source();
-    }
-    if unavailable(&err) { StoreError::Unavailable(out) } else { StoreError::Failed(out) }
-}
-
-/// No connection within its bound, the server unreachable or going away, or
-/// a statement (a lock wait included) cancelled by its timeout: retrying later
-/// may work. Anything else is a fault in the request or in portus-idp.
-fn unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
-    use deadpool_postgres::PoolError;
-    if let Some(p) = err.downcast_ref::<PoolError>() {
-        return matches!(p, PoolError::Timeout(_) | PoolError::Backend(_) | PoolError::Closed);
-    }
-    let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() else { return false };
-    match pg.code() {
-        // Classes 08 connection exception, 53 insufficient resources, 57
-        // operator intervention (57014: statement or lock timeout).
-        Some(state) => ["08", "53", "57"].iter().any(|class| state.code().starts_with(class)),
-        None => pg.is_closed() || std::error::Error::source(pg).is_some_and(|s| s.is::<std::io::Error>()),
-    }
+    let out = format!("store: {}", portus_pg::describe(&err));
+    if portus_pg::is_unavailable(&err) { StoreError::Unavailable(out) } else { StoreError::Failed(out) }
 }
 
 fn json<T: serde::Serialize>(v: &T) -> R<String> {
@@ -511,6 +420,7 @@ impl Store for Postgres {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use deadpool_postgres::tokio_postgres::NoTls;
 
     /// `n` stores on one new schema of the Postgres named by
     /// `IDP_TEST_POSTGRES_URL` (e.g. `postgres://postgres:pw@localhost:5432/postgres`):
@@ -532,7 +442,7 @@ pub mod tests {
         cfg.options(format!("-c search_path={schema}"));
         let mut stores = Vec::new();
         for _ in 0..n {
-            stores.push(Postgres::with_managers([manager(&cfg, NoTls), manager(&cfg, NoTls)]).await.unwrap());
+            stores.push(Postgres::with_managers([portus_pg::plaintext_manager(&cfg), portus_pg::plaintext_manager(&cfg)]).await.unwrap());
         }
         TestDb { stores, url, schema }
     }

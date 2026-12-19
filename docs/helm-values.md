@@ -115,7 +115,14 @@ AI and MCP gateway (AIProvider, AIRoute, AIUsagePolicy). Off by default. When en
 | `aiGateway.ledger.webhook.secretKey` | `secret` | Key in secretName that holds the HMAC key. |
 | `aiGateway.ledger.webhook.thresholds` | `[80, 100]` | Percent of a subject's limit; each fires once per subject and window. |
 | `aiGateway.ledger.webhook.refusals` | `[model_not_allowed, tool_not_allowed, budget_exhausted]` | Refusal kinds that become events: unauthenticated, model_not_allowed, tool_not_allowed, budget_exhausted, upstream_credential_unavailable. [none] for no refusal events. |
-| `aiGateway.ledger.storage` | `{size: 1Gi, storageClassName: ""}` | Persistent volume for the SQLite ledger. Empty storageClassName uses the cluster default. |
+| `aiGateway.ledger.retention` | `90d` | Usage rows older than this many days are deleted daily ("&lt;n&gt;d"). |
+| `aiGateway.ledger.replicas` | `1` | Ledger replicas. More than 1 needs storage.postgres: SQLite has one writer. With 2 or more, a PodDisruptionBudget keeps one of them up and they prefer different nodes. |
+| `aiGateway.ledger.storage` |  | Keys, budgets and usage: SQLite on a volume unless postgres.url is set. |
+| `aiGateway.ledger.storage.size` | `1Gi` | Size of the SQLite volume, kept when the release is uninstalled (helm.sh/resource-policy: keep). Unused with postgres.url. |
+| `aiGateway.ledger.storage.storageClassName` | `""` | StorageClass of the SQLite volume; empty uses the cluster default. |
+| `aiGateway.ledger.storage.postgres.url` | `""` | postgres://USER@HOST:5432/DATABASE, without the password. The ledger creates its tables on start. |
+| `aiGateway.ledger.storage.postgres.passwordSecret` | `{name: "", key: password}` | The Secret (in the release namespace) holding USER's password. |
+| `aiGateway.ledger.storage.postgres.tls` | `{caSecret: {name: "", key: ca.crt}, plaintext: false}` | TLS is required: set caSecret to the CA that signed the server's certificate (verified with its host name). plaintext: true is only for a test database on a network you trust. |
 | `aiGateway.ledger.resources` | `{requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 512Mi}}` | Resources of the ledger pod. |
 
 ## `idp`

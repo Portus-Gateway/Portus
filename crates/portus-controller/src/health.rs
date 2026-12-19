@@ -12,7 +12,7 @@
 //! - `/metrics`: Prometheus text.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -35,7 +35,13 @@ pub struct Health {
     compiled: AtomicBool,
     /// When the running compile cycle started; None between cycles.
     cycle_started: Mutex<Option<Instant>>,
+    /// The Secret and ConfigMap cache gauges, set once the leader's watches
+    /// exist (a standby has none).
+    cache_metrics: OnceLock<CacheMetrics>,
 }
+
+/// Renders Prometheus text for the referenced-object caches.
+pub type CacheMetrics = Box<dyn Fn() -> String + Send + Sync>;
 
 impl Default for Health {
     fn default() -> Self {
@@ -45,6 +51,7 @@ impl Default for Health {
             synced: tokio::sync::watch::Sender::new(false),
             compiled: AtomicBool::new(false),
             cycle_started: Mutex::new(None),
+            cache_metrics: OnceLock::new(),
         }
     }
 }
@@ -54,6 +61,13 @@ impl Health {
     /// container, so the controller Service cannot send it data planes.
     pub fn set_label_cleared(&self) {
         self.label_cleared.store(true, Ordering::Release);
+    }
+
+    /// Serve `render`'s gauges on `/metrics` from now on.
+    pub fn set_cache_metrics(&self, render: CacheMetrics) {
+        if self.cache_metrics.set(render).is_err() {
+            log::error!("BUG: cache metrics set twice; keeping the first");
+        }
     }
 
     pub fn set_leader(&self) {
@@ -177,6 +191,8 @@ fn respond(request: &str, health: &Health, store: &ConfigStore, server_not_after
             + &crate::reconcilers::ai_credential::render_metrics()
             + &crate::compiler::render_metrics()
             + &cert_expiry_metric("server", server_not_after)
+            + &health.cache_metrics.get().map_or_else(String::new, |render| render())
+            + &store.render_slice_metrics()
             + &format!(
                 "# HELP portus_dataplanes_behind Data planes not running their Gateway's current config\n\
                  # TYPE portus_dataplanes_behind gauge\nportus_dataplanes_behind {}\n",

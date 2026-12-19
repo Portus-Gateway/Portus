@@ -216,6 +216,122 @@ spec:
 
 Every value, its default and what it does: [`helm-values.md`](helm-values.md), generated from the comments in `deploy/helm/values.yaml` (`make values-reference`; CI fails while the two differ).
 
+### The ledger's data
+
+With `aiGateway.enabled`, portus-ledger holds API keys, budget counters and usage rows.
+Usage rows older than `aiGateway.ledger.retention` (default `90d`) are deleted at start
+and daily after that.
+
+**SQLite (default).** One replica on a PVC (`<release>-portus-gateway-ledger`). The PVC,
+like portus-idp's, carries `helm.sh/resource-policy: keep`: `helm uninstall` leaves it,
+and a reinstall under the same release name uses it again. Delete it by hand to drop the
+data. Nothing to do on upgrade.
+
+Back up and restore (the image has no shell, so copy the files through a helper pod).
+Copy the write-ahead log with the database: a stopped ledger can leave recent writes in
+`ledger.db-wal`, and the database file alone misses them.
+
+```bash
+NS=portus; PVC=portus-portus-gateway-ledger   # <release>-portus-gateway-ledger
+helper() {
+  kubectl run ledger-backup -n $NS --image=alpine:3.21 --restart=Never \
+    --overrides='{"spec":{"securityContext":{"runAsUser":1000,"fsGroup":1000},"volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"'$PVC'"}}],"containers":[{"name":"c","image":"alpine:3.21","command":["sleep","600"],"volumeMounts":[{"name":"d","mountPath":"/data"}]}]}}'
+  kubectl wait -n $NS pod/ledger-backup --for=condition=Ready
+}
+# Back up: stop writes, copy the database and its log, start again.
+kubectl scale deploy -n $NS $PVC --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+helper
+kubectl exec -n $NS ledger-backup -- sh -c 'cd /data && tar -cf - ledger.db*' > ledger-backup.tar
+kubectl delete pod -n $NS ledger-backup
+kubectl scale deploy -n $NS $PVC --replicas=1
+# Restore: the same with the files going the other way.
+kubectl scale deploy -n $NS $PVC --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+helper
+kubectl exec -i -n $NS ledger-backup -- sh -c 'cd /data && rm -f ledger.db* && tar -xf - && rm -f ledger.db-shm' < ledger-backup.tar
+kubectl delete pod -n $NS ledger-backup
+kubectl scale deploy -n $NS $PVC --replicas=1
+```
+
+**Postgres (two or more replicas).** Set `aiGateway.ledger.storage.postgres.url`
+(`postgres://USER@HOST:5432/DATABASE`, no password), `.passwordSecret` (a Secret in the
+release namespace) and either `.tls.caSecret` (the CA that signed the server's
+certificate) or `.tls.plaintext: true` (test databases only), then
+`aiGateway.ledger.replicas: 2`. The ledger creates its tables on start; the replicas
+share keys, budget counters and usage, a PodDisruptionBudget keeps one up and they prefer
+different nodes. The chart refuses more than one replica without Postgres. Back up with
+your database's tools (`pg_dump -Fc`, `pg_restore --clean`, or your operator's backups);
+the ledger's tables are in the user's default schema (`public` unless you changed it), so
+give the ledger a database of its own.
+
+Requirements for more than one replica:
+- **Synchronous replication if Postgres fails over.** The ledger trusts what Postgres
+  acknowledged. A failover to an asynchronous standby loses the writes it had not received:
+  a revoke there makes a revoked key live again, and budget spend and usage rows go missing.
+  The ledger logs an error and counts `ledger_key_version_regressions_total` when the stored
+  key version goes backwards, and keeps serving the newer snapshot it holds until a key
+  changes; revoke the affected keys again after such a failover.
+- **Synchronised clocks (NTP) on every node.** Budget windows end at the replica's clock, so
+  replicas that disagree split spend near a window boundary between two windows, and the key
+  version is taken from the clock.
+
+A replica that cannot reach Postgres for three key refreshes (3 s) ends its key streams and
+refuses new ones, so data planes move to a replica that sees revokes made elsewhere; it fails
+`/readyz` meanwhile (probed every 2 s, out of the Service after two failures). A revoke made
+through another replica then reaches every data plane within about 13 s: 3 s for the cut
+replica to give up on the store, up to 4 s for it to leave the Service (a data plane that
+reconnects to it before then is refused and tries again), a reconnect within 5 s and the
+next refresh. Measured on k3d: 3.1 and 3.3 s (9.2 s with a 10 s readiness probe).
+
+Restore with the ledger scaled to 0, then scale it back:
+
+```bash
+kubectl scale deploy -n $NS portus-portus-gateway-ledger --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+pg_restore --clean --if-exists -d "$DATABASE" ledger.dump    # your database's own tooling
+kubectl scale deploy -n $NS portus-portus-gateway-ledger --replicas=2
+```
+
+A ledger left running through a restore keeps writing over the restored rows, and it
+publishes only key versions newer than the one it holds, so its data planes would keep the
+pre-restore keys until the restored version caught up. Started after the restore, the
+replicas read the restored keys, and each data plane takes the first snapshot of its new
+stream whatever its version; the next key change moves the version past the clock.
+
+**From SQLite to Postgres.** `portus-ledger migrate` copies a SQLite ledger into an
+empty Postgres database in one transaction: API keys (by hash, so issued keys keep
+working), budget policies and counters, usage rows and undelivered webhook events. It
+refuses a database that already holds ledger data, and a failure leaves Postgres as it
+was. It opens the SQLite file read-only; a file from an older ledger is refused with the
+step it needs (start this version's ledger on it once, which brings it up to date). Stop the ledger, run it once in a pod that mounts the SQLite PVC and has the
+Postgres settings, then upgrade the release to Postgres:
+
+```bash
+NS=portus; LEDGER=portus-portus-gateway-ledger; IMAGE=$(kubectl get deploy -n $NS $LEDGER -o jsonpath='{.spec.template.spec.containers[0].image}')
+kubectl scale deploy -n $NS $LEDGER --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+# The password comes from its Secret, never the command line. With a CA Secret instead of
+# plaintext, mount it and set LEDGER_POSTGRES_CA_FILE in place of LEDGER_POSTGRES_PLAINTEXT.
+kubectl run ledger-migrate -n $NS --image="$IMAGE" --restart=Never --overrides='{"spec":{
+  "securityContext":{"runAsUser":1000,"fsGroup":1000},
+  "volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"'$LEDGER'"}}],
+  "containers":[{"name":"m","image":"'$IMAGE'","args":["migrate","/data/ledger.db"],
+    "volumeMounts":[{"name":"d","mountPath":"/data"}],
+    "env":[{"name":"LEDGER_POSTGRES_URL","value":"postgres://ledger@postgres:5432/ledger"},
+           {"name":"LEDGER_POSTGRES_PASSWORD","valueFrom":{"secretKeyRef":{"name":"ledger-pg","key":"password"}}},
+           {"name":"LEDGER_POSTGRES_PLAINTEXT","value":"true"}]}]}}'
+kubectl wait -n $NS pod/ledger-migrate --for=jsonpath='{.status.phase}'=Succeeded --timeout=10m
+kubectl logs -n $NS ledger-migrate          # rows copied per table
+kubectl delete pod -n $NS ledger-migrate
+helm upgrade portus deploy/helm -n $NS --reuse-values \
+  --set aiGateway.ledger.storage.postgres.url=postgres://ledger@postgres:5432/ledger \
+  --set aiGateway.ledger.storage.postgres.passwordSecret.name=ledger-pg \
+  --set aiGateway.ledger.storage.postgres.tls.plaintext=true --set aiGateway.ledger.replicas=2
+```
+
+The SQLite PVC stays (it is kept on uninstall too) until you delete it.
+
 ## Building Images
 
 Each image builds from `rust:1.98-alpine` with musl. `deploy/docker/Dockerfile.{controller,dataplane,ledger,idp}` are the release builds (a `FROM scratch` final stage: no shell, no libc, the binary running as UID 1000); the `.dev` variants build the debug profile on Alpine for fast iteration. BuildKit cache mounts keep the cargo registry and target directory between builds, one target cache per checkout, so every build needs `--build-arg WORKTREE="$PWD"`.
@@ -343,11 +459,47 @@ With `dataplane.replicasPerGateway` of 2 or more, a Gateway's pods prefer differ
 
 On cold start, the dataplane waits up to 60 seconds for the first config from the controller. If no config arrives within that deadline, the process exits with an error. This prevents the dataplane from starting with an empty route table.
 
+## What the controller reads from Secrets and ConfigMaps
+
+The controller watches every Secret's and ConfigMap's name (metadata only) and holds the data only of those a Gateway, ListenerSet, policy, AIProvider, IdentityProvider or the chart references. A change to any other Secret or ConfigMap costs no fetch and no recompile. `portus_controller_{secrets,configmaps}_cached` and `_referenced` on the controller's `/metrics` count them.
+
+- A referenced object's data is fetched when its watch reports a change, each GET cut at 10 s and at most 8 at a time. A fetch that fails keeps the last copy and is retried with backoff (1 s doubling to 30 s) until it succeeds or nothing references the object.
+- Every watch call lasts at most 60 s. A connection cut without a reset (a network partition) is noticed within about a minute, and the watch resumes or relists. After a relist, the data of every object the list no longer returns is dropped, as a delete would be: a credential deleted while the controller was cut off stops working once it reconnects.
+- A BackendTLSPolicy whose CA ConfigMap is missing or was dropped denies its backend (5xx) until the CA can be read again.
+- The leader also gives up its Lease after 10 s without a renewal (see Which controller replica leads), so a partition longer than that hands over to the standby, which lists everything afresh.
+
+## RBAC
+
+The controller's ClusterRole (`deploy/helm/templates/controller-rbac.yaml`) grants only the verbs the controller calls. A watch needs `list` and `watch`; status is written by server-side apply (`patch` on `/status`); an apply that creates its object needs `create` as well. The objects the controller creates carry owner references, and Kubernetes garbage-collects them with their owner; it deletes only a Gateway's HPA when the Gateway leaves autoscaling and an IdentityProvider's issuer HTTPRoute.
+
+| API group | Resources | Verbs | Why (code) |
+|---|---|---|---|
+| `gateway.networking.k8s.io` | gatewayclasses, gateways, listenersets, httproutes, grpcroutes, tlsroutes, tcproutes, udproutes, referencegrants, backendtlspolicies | list, watch | each kind's controller (`main.rs`, `registry::controller`/`spec_controller`) |
+| `gateway.networking.k8s.io` | the same kinds' `/status`, except referencegrants | patch | `status::patch_status` from each kind's reconciler |
+| `gateway.networking.k8s.io` | gateways/finalizers | update | the provisioner's Deployment, Service, PDB, HPA and data plane certificate Secret carry an owner reference to their Gateway with `blockOwnerDeletion: true`; where the OwnerReferencesPermissionEnforcement admission plugin is on (OpenShift), setting one needs `update` on the owner's finalizers (`provisioner.rs`) |
+| `portus-gateway.dev` | identityproviders/finalizers, oidcclients/finalizers | update | the same, for an IdentityProvider's Secrets and HTTPRoute (`identity_provider.rs`) and an OIDCClient's Secret (`oidc_client.rs`) |
+| `gateway.networking.k8s.io` | httproutes | create, patch, delete | the HTTPRoute that routes an IdentityProvider's issuer URL to portus-idp (`identity_provider.rs`, server-side apply; deleted with its issuer) |
+| `portus-gateway.dev` | the 18 Portus kinds (policies, RequestFilter, GatewayParameters, AIProvider, AIRoute, AIUsagePolicy, IdentityProvider, OIDCClient, Agent) | list, watch | each kind's controller (`main.rs`) |
+| `portus-gateway.dev` | their `/status` | patch | `policy_status.rs`, `ai_provider.rs`, `ai_route.rs`, `request_filter.rs`, `identity_provider.rs`, `oidc_client.rs`, `agent.rs` |
+| `""` | services | list, watch, create, patch | the Service controller and the Gateway controller's owned Services; the provisioner applies each Gateway's dataplane Service (`provisioner.rs`) |
+| `apps` | deployments | get, list, watch, create, patch | the Gateway controller's owned Deployments; the provisioner reads and applies each dataplane Deployment |
+| `autoscaling` | horizontalpodautoscalers | create, patch, delete | the provisioner applies a Gateway's HPA, and deletes it when the Gateway leaves autoscaling (`provisioner.rs`) |
+| `policy` | poddisruptionbudgets | create, patch | the provisioner applies each dataplane PDB (nothing watches them) |
+| `""` | secrets | get, list, watch, create, patch, update | list/watch: names only, cluster-wide (`reconcilers/referenced.rs`); get: the data of referenced Secrets, the gRPC TLS source the data plane certificates are issued from, each Gateway's data plane certificate (`dataplane_identity.rs`), IdentityProvider and OIDCClient Secrets; create/update: IdentityProvider signing keys and OIDCClient credentials; patch: the provisioner's per-Gateway data plane certificate and portus-idp's config Secret |
+| `""` | configmaps | get, list, watch | list/watch: names only, cluster-wide; get: the CA bundles a Gateway, BackendTLSPolicy or IdentityProvider names |
+| `certificates.k8s.io` | clustertrustbundles | get | an IdentityProvider's workload CAs (`identity_provider.rs`) |
+| `""` | namespaces | get, list, watch | namespace labels for `allowedRoutes`/`allowedListeners` selectors (Namespace controller); get: `oidc_client.rs` when the label cache has not seen the namespace |
+| `discovery.k8s.io` | endpointslices | list, watch | backend endpoints (EndpointSlice controller) and dataplane address publication (Gateway controller) |
+| `coordination.k8s.io` (Role, release namespace) | leases | get, create, patch | leader election (`leader_election.rs`) |
+| `""` (Role, release namespace) | pods | patch | the leader label on the controller's own pod (`leader_election.rs`) |
+
 ## Monitoring
 
 ### Prometheus Metrics
 
 The dataplane exposes Prometheus metrics on port 9090. The dataplane pods are annotated with `prometheus.io/scrape: "true"` and `prometheus.io/port` for automatic discovery.
+
+The controller serves its own metrics on `:8082/metrics`: per-kind reconcile counters, `portus_controller_compiles_total` and `portus_controller_compile_panics_total`, `portus_controller_slice_sends_total{gateway}` (config slices sent to a Gateway's data planes; one per change of that Gateway's slice), and `portus_controller_{secrets,configmaps}_cached` / `_referenced` (objects whose data the controller holds, and existing objects something references; equal once every reference resolved).
 
 #### Available Metrics
 

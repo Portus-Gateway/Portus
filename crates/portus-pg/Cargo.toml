@@ -1,0 +1,16 @@
+[package]
+name = "portus-pg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/Portus-Gateway/Portus"
+publish = false
+description = "Postgres connections for portus-ledger and portus-idp: verified TLS, a bounded pool, errors with their causes"
+
+[dependencies]
+# The pool both stores use: tokio-postgres behind a bounded pool that reconnects after a database restart.
+deadpool-postgres = "0.15"
+# TLS to Postgres with rustls (already our TLS stack), so the server certificate is verified against the chart's CA.
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
+rustls = { workspace = true }
