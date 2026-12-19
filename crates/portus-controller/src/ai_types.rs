@@ -27,6 +27,9 @@ pub struct AIProviderSpec {
     /// HTTP) or `mcp-federation` (several MCP providers behind one endpoint
     /// with namespaced tool names). Decides the default credential header
     /// and how usage is read from responses.
+    // Defaulted so an object without it is refused on its own, not by
+    // failing the list of every AIProvider.
+    #[serde(default)]
     pub r#type: String,
     /// Base URL: scheme and host, optional port, no path
     /// (`https://api.anthropic.com`). Not used by `mcp-federation`.

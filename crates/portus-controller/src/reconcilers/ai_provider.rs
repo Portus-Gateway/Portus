@@ -516,13 +516,18 @@ mod tests {
         let state = store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).unwrap().clone();
         assert!(state.session_affinity, "type mcp decides the default affinity");
 
-        let old: Result<AIProvider, _> = serde_saphyr::from_str(
+        // An object still carrying spec.kind must fail on its own: a parse
+        // error would fail the controller's list of every AIProvider.
+        let old: AIProvider = serde_saphyr::from_str(
             "apiVersion: portus-gateway.dev/v1beta1\nkind: AIProvider\nmetadata: {name: tools, namespace: llm}\nspec: {kind: mcp, url: 'http://tools.llm:8080'}\n",
-        );
-        assert!(old.is_err(), "spec.kind has no alias");
-
-        let c = reconcile_inner(&provider("grpc", "http://x:1", None), &store).unwrap();
-        assert!(c[0].message.contains("type must be one of"), "{}", c[0].message);
+        )
+        .unwrap();
+        for p in [old, provider("grpc", "http://x:1", None)] {
+            let c = reconcile_inner(&p, &store).unwrap();
+            assert_eq!(c[0].status, "False");
+            assert!(c[0].message.contains("type must be one of"), "{}", c[0].message);
+        }
+        assert!(store.ai_providers.get(&NamespacedName { namespace: "llm".into(), name: "tools".into() }).is_none(), "spec.kind has no alias");
     }
 
     #[test]

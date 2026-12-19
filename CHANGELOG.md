@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `controller.grpcPort` sets the port the controller listens on for the config stream (`PORTUS_GRPC_PORT`). Before, the controller always listened on 50051, so any other value broke the stream.
 
 ### Migration
-- **AIProvider:** after `helm upgrade`, re-apply every AIProvider with `type:` in place of `kind:` under `spec` (`kubectl get aiproviders -A` lists them). Until then the new CRD drops `spec.kind` from every read, the controller cannot read the provider, and its AIRoutes have no backend. The `migrate-storage` Job fails on each AIProvider that still lacks `spec.type`; once they are re-applied, run `helm upgrade` again to finish it. Update the source manifests too (Git, Helm values, anything that re-applies AIProviders).
+- **AIProvider:** after `helm upgrade`, re-apply every AIProvider with `type:` in place of `kind:` under `spec` (`kubectl get aiproviders -A` lists them). Until then the new CRD drops `spec.kind` from every read, so the provider is `Accepted: False` (`type must be one of …`) and its AIRoutes have no backend. Update the source manifests too (Git, Helm values, anything that re-applies AIProviders).
 
 ## [0.9.0] - 2026-12-19
 
