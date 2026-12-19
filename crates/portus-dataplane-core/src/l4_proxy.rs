@@ -370,8 +370,9 @@ pub struct TlsPassthroughListener {
     pub routes: HashMap<String, (String, u16)>,
     /// TLS mode: Passthrough (forward encrypted) or Terminate (decrypt then proxy).
     pub tls_mode: TlsMode,
-    /// For Terminate mode: the TLS certificate for termination.
-    pub cert: Option<Arc<rustls::sign::CertifiedKey>>,
+    /// For Terminate mode: the TLS server config holding the listener's
+    /// certificate, built once per config and shared by every connection.
+    pub cert: Option<Arc<rustls::ServerConfig>>,
     /// Gateway listener port (used to determine which port to bind).
     pub listener_port: u16,
 }
@@ -396,7 +397,7 @@ pub enum MuxDecision {
     /// Forward the connection to the network stack's HTTPS listener (TLS termination for HTTPS/HTTPRoutes).
     Terminate,
     /// TLS Terminate mode for TLSRoute: decrypt TLS at the proxy and TCP-proxy to backend.
-    TlsTerminate { service: String, port: u16, cert: Arc<rustls::sign::CertifiedKey> },
+    TlsTerminate { service: String, port: u16, cert: Arc<rustls::ServerConfig> },
     /// Reject the connection (drop it). Used when SNI matches a TLS Passthrough listener
     /// hostname but no passthrough route exists for it.
     Reject,
@@ -623,29 +624,25 @@ impl Drop for SessionGuard {
     }
 }
 
+/// The server config TLSRoute Terminate accepts with: `cert`, and no ALPN
+/// (rustls' default), since it decrypts and forwards TCP.
+pub fn terminate_config(cert: Arc<rustls::sign::CertifiedKey>) -> Arc<rustls::ServerConfig> {
+    Arc::new(rustls::ServerConfig::builder().with_no_client_auth().with_cert_resolver(Arc::new(SingleCertResolver(cert))))
+}
+
 /// Perform TLS termination on a raw TCP stream and proxy to a backend.
 ///
-/// 1. Build a rustls ServerConfig with the provided cert
-/// 2. Accept the TLS handshake on the incoming stream
-/// 3. Connect to the backend: plain TCP, or TLS when a BackendTLSPolicy
+/// 1. Accept the TLS handshake on the incoming stream with `config`
+/// 2. Connect to the backend: plain TCP, or TLS when a BackendTLSPolicy
 ///    targets it (`upstream_tls`)
-/// 4. Copy bidirectionally between the decrypted TLS stream and the backend
+/// 3. Copy bidirectionally between the decrypted TLS stream and the backend
 async fn handle_tls_terminate(
     stream: tokio::net::TcpStream,
-    cert: Arc<rustls::sign::CertifiedKey>,
+    config: Arc<rustls::ServerConfig>,
     backend_addr: &str,
     upstream_tls: Option<&L4UpstreamTls>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use tokio_rustls::TlsAcceptor;
-
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertResolver(cert)));
-
-    // No ALPN for raw TCP proxy (TLSRoute Terminate just decrypts and forwards TCP)
-    server_config.alpn_protocols = Vec::new();
-
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let tls_stream = acceptor.accept(stream).await?;
     let upstream = connect_upstream(backend_addr).await?;
     match upstream_tls {
@@ -1137,7 +1134,7 @@ mod tests {
         let gateway_addr = gateway.local_addr().unwrap();
         tokio::spawn(async move {
             let (tcp, _) = gateway.accept().await.unwrap();
-            let _ = handle_tls_terminate(tcp, front_cert, &backend.to_string(), upstream.as_deref()).await;
+            let _ = handle_tls_terminate(tcp, terminate_config(front_cert), &backend.to_string(), upstream.as_deref()).await;
         });
         let mut roots = rustls::RootCertStore::empty();
         use rustls_pki_types::pem::PemObject;
@@ -1951,7 +1948,7 @@ mod tests {
                 ("app.terminate.com".to_string(), ("terminate-backend".to_string(), 9443)),
             ]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(Arc::new(ck)),
+            cert: Some(terminate_config(Arc::new(ck))),
             listener_port: 8443,
         });
 
@@ -1966,6 +1963,14 @@ mod tests {
             assert_eq!(service, "terminate-backend");
             assert_eq!(*port, 9443);
         }
+        // Every connection for the certificate gets the one server config.
+        let config_of = |d: MuxDecision| match d {
+            MuxDecision::TlsTerminate { cert, .. } => cert,
+            other => panic!("expected TlsTerminate, got {other:?}"),
+        };
+        let first = config_of(sni_mux_decision(&cfg, Some("app.terminate.com")));
+        let second = config_of(sni_mux_decision(&cfg, Some("app.terminate.com")));
+        assert!(Arc::ptr_eq(&first, &second), "a ServerConfig was built per connection");
 
         // SNI matches terminate listener but no route → Reject
         let decision = sni_mux_decision(&cfg, Some("other.terminate.com"));
@@ -2031,7 +2036,7 @@ mod tests {
                 ("app.terminate.com".to_string(), ("term-backend".to_string(), 9443)),
             ]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(Arc::new(ck)),
+            cert: Some(terminate_config(Arc::new(ck))),
             listener_port: 8443,
         });
 
@@ -2069,7 +2074,7 @@ mod tests {
                 ("tls.example.com".to_string(), ("tcp-backend".to_string(), 3000)),
             ]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(Arc::new(ck)),
+            cert: Some(terminate_config(Arc::new(ck))),
             listener_port: 8883,
         });
         cfg.tls_listeners.push(TlsPassthroughListener {
@@ -2232,7 +2237,7 @@ mod tests {
                 ("tls.example.com".to_string(), ("tcp-backend".to_string(), 3000)),
             ]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(Arc::new(ck)),
+            cert: Some(terminate_config(Arc::new(ck))),
             listener_port: 8883,
         });
 

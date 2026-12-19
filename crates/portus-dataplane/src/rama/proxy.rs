@@ -1059,6 +1059,13 @@ pub(super) fn status_response(status: StatusCode) -> Response {
     resp
 }
 
+/// The process's one `ProxyMetrics` for tests: its metrics register globally, once.
+#[cfg(test)]
+pub(super) fn test_metrics() -> Arc<ProxyMetrics> {
+    static METRICS: std::sync::OnceLock<Arc<ProxyMetrics>> = std::sync::OnceLock::new();
+    Arc::clone(METRICS.get_or_init(|| Arc::new(ProxyMetrics::new())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,8 +1211,7 @@ mod tests {
         }
 
         fn metrics() -> Arc<ProxyMetrics> {
-            static METRICS: std::sync::OnceLock<Arc<ProxyMetrics>> = std::sync::OnceLock::new();
-            Arc::clone(METRICS.get_or_init(|| Arc::new(ProxyMetrics::new())))
+            super::super::test_metrics()
         }
 
         /// One proxy and the state its config is applied to, so a test can

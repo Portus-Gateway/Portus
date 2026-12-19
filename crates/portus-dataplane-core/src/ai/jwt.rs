@@ -5,7 +5,8 @@
 //! A verified token is cached by its hash for its remaining lifetime, so the
 //! hot path is the same hash lookup a Portus key costs.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
@@ -263,12 +264,17 @@ fn cache_key(token: &str, policy: &JwtPolicy, keys: Option<[u8; 32]>) -> [u8; 32
 /// Verified tokens by token, route policy and issuer keys, until they expire.
 pub struct TokenCache {
     entries: DashMap<[u8; 32], Verified>,
+    /// Entries held, kept beside the map: `DashMap::len` locks every shard.
+    count: AtomicUsize,
     cap: usize,
+    /// Held by the one caller making room; the value is the first key byte
+    /// its eviction starts from, so successive evictions move through the keys.
+    room: Mutex<u8>,
 }
 
 impl TokenCache {
     pub fn new(cap: usize) -> Self {
-        Self { entries: DashMap::new(), cap }
+        Self { entries: DashMap::new(), count: AtomicUsize::new(0), cap, room: Mutex::new(0) }
     }
 
     /// The subject for `token` presented on a connection that showed
@@ -283,24 +289,62 @@ impl TokenCache {
                 return usable.then(|| hit.info.clone());
             }
             drop(hit);
-            self.entries.remove(&hash);
+            if self.entries.remove(&hash).is_some() {
+                self.count.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         let verified = verify_chain(token, policy, jwks, now_unix_secs)?;
         let info = verified.binding.holds(client_cert).then(|| verified.info.clone());
-        if self.entries.len() >= self.cap {
-            // Simple and rare: forget everything rather than track recency.
-            self.entries.clear();
+        if self.len() >= self.cap && !self.make_room(now_unix_secs) {
+            return info; // another caller is making room: answer, uncached
         }
-        self.entries.insert(hash, verified);
+        if self.entries.insert(hash, verified).is_none() {
+            self.count.fetch_add(1, Ordering::Relaxed);
+        }
         info
     }
 
+    /// Evicts down to seven eighths of the cap or a little below, so the next
+    /// eighth of misses insert without a pass over every shard: expired
+    /// entries, and every live one whose key starts in a window of the key
+    /// space sized to what must go, starting where the last window ended. One caller at a time:
+    /// false, having done nothing, while another is at it.
+    fn make_room(&self, now_unix_secs: u64) -> bool {
+        let mut from = match self.room.try_lock() {
+            Ok(from) => from,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        let low = self.cap - self.cap.div_ceil(8);
+        // Windows advance through the 256 first-byte values, so this many
+        // passes have covered every key.
+        for _ in 0..256 {
+            let count = self.len();
+            if count <= low {
+                break;
+            }
+            // Every key in the window goes, whatever order the map visits
+            // them in, so each entry is evicted once the windows reach it.
+            let width = (256 * (count - low) / count).clamp(1, 256);
+            let start = *from;
+            let mut dropped = 0;
+            self.entries.retain(|key, v| {
+                let keep = v.exp > now_unix_secs && usize::from(key[0].wrapping_sub(start)) >= width;
+                dropped += usize::from(!keep);
+                keep
+            });
+            self.count.fetch_sub(dropped, Ordering::Relaxed);
+            *from = start.wrapping_add(width as u8);
+        }
+        true
+    }
+
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 }
 
@@ -547,5 +591,96 @@ mod tests {
             cache.get_or_verify(&t, None, &policy(), &set, now());
         }
         assert!(cache.len() <= 2);
+    }
+
+    /// A full cache evicts down to a low-water mark, so a steady trickle of
+    /// expiries does not send every miss through a pass over all shards;
+    /// and while one caller makes room, the others neither evict nor overfill.
+    #[test]
+    fn a_full_cache_evicts_to_a_low_water_mark_one_caller_at_a_time() {
+        let (key, jwks) = issuer_keys("k1");
+        let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
+        let start = now();
+        let mint = |i: usize, exp: u64| token(&key, "k1", serde_json::json!({"aud":"portus","iss":"https://dex.example.com","sub":format!("u{i}"),"exp":exp}));
+        let cache = TokenCache::new(64);
+        let originals: Vec<String> = (0..64).map(|i| mint(i, start + 100 + i as u64)).collect();
+        for t in &originals {
+            assert!(cache.get_or_verify(t, None, &policy(), &set, start).is_some());
+        }
+        // Two entries have expired: the miss evicts down to 56, not just those two.
+        assert!(cache.get_or_verify(&mint(1000, start + 600), None, &policy(), &set, start + 102).is_some());
+        assert!(cache.len() <= 57, "evicted to the low-water mark: {}", cache.len());
+
+        // Full again, and another caller is making room: this one skips it.
+        let mut i = 2000;
+        while cache.len() < 64 {
+            cache.get_or_verify(&mint(i, start + 600), None, &policy(), &set, start + 102);
+            i += 1;
+        }
+        {
+            let _busy = cache.room.lock().unwrap();
+            assert!(cache.get_or_verify(&mint(i, start + 600), None, &policy(), &set, start + 102).is_some(), "still answered");
+            assert_eq!(cache.len(), 64, "neither evicted nor overfilled");
+        }
+        assert_eq!(cache.len(), cache.entries.len(), "the count matches the map");
+    }
+
+    /// Successive evictions take successive windows of the key space, so
+    /// every entry is evicted within one lap, and each eviction keeps most of
+    /// the cache. Keys are fixed, so the outcome does not depend on the
+    /// order the map visits them in.
+    #[test]
+    fn evictions_rotate_through_the_keys_and_keep_most_entries() {
+        let (key, jwks) = issuer_keys("k1");
+        let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
+        let start = now();
+        let t = token(&key, "k1", serde_json::json!({"aud":"portus","iss":"https://dex.example.com","sub":"u","exp":start + 600}));
+        let cache = TokenCache::new(256);
+        let put = |k: [u8; 32]| {
+            if cache.len() >= cache.cap {
+                assert!(cache.make_room(start));
+                assert!((128..=224).contains(&cache.len()), "most entries kept: {}", cache.len());
+            }
+            if cache.entries.insert(k, verify_chain(&t, &policy(), &set, start).unwrap()).is_none() {
+                cache.count.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let originals: Vec<[u8; 32]> = (0..=255u8).map(|i| { let mut k = [0; 32]; k[0] = i; k }).collect();
+        originals.iter().copied().for_each(&put);
+        // Two caps' worth of new keys: more than the eight evictions of 32
+        // a lap of the key space takes.
+        for j in 0..512usize {
+            let mut k = [0; 32];
+            (k[0], k[1]) = ((j * 7 % 256) as u8, 1 + (j / 256) as u8);
+            put(k);
+        }
+        let left = originals.iter().filter(|k| cache.entries.contains_key(*k)).count();
+        assert_eq!(left, 0, "originals survived a lap of evictions");
+        assert_eq!(cache.len(), cache.entries.len(), "the count matches the map");
+    }
+
+    #[test]
+    fn a_full_cache_keeps_most_entries_and_counts_without_locking_every_shard() {
+        let (key, jwks) = issuer_keys("k1");
+        let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
+        let cache = TokenCache::new(16);
+        let mint = |i: usize| token(&key, "k1", serde_json::json!({"aud":"portus","iss":"https://dex.example.com","sub":format!("u{i}"),"exp":now()+600}));
+        let tokens: Vec<String> = (0..17).map(mint).collect();
+        for t in &tokens {
+            assert!(cache.get_or_verify(t, None, &policy(), &set, now()).is_some());
+        }
+        assert!((1..=15).contains(&cache.len()), "room was made, not by emptying: {}", cache.len());
+        assert_eq!(cache.len(), cache.entries.len(), "the count matches the map");
+
+        // A writer holding one shard does not block a size read.
+        let held = *cache.entries.iter().next().unwrap().key();
+        let _shard = cache.entries.get_mut(&held).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| tx.send(cache.len()).unwrap());
+            let read = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(_shard);
+            assert!(read.is_ok(), "len() waited on a held shard");
+        });
     }
 }
