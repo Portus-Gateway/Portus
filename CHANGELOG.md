@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - CI (`.github/workflows/ci.yml`): `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every pull request and push to `main`. A release tag builds no image until it passes.
 - Released images carry an SBOM and a provenance attestation, and each image's manifest list is signed with cosign (keyless, the release workflow's GitHub OIDC identity); `release.yml` shows the `cosign verify` command. The attestations sit in each image index as extra `unknown/unknown` platform entries (the way buildx stores them); container runtimes skip them, and they show in `docker buildx imagetools inspect` and on the GHCR package page.
 - `portus_controller_compile_panics_total` on the controller's `/metrics`.
+- `docs/api-policy.md`: what an upgrade may change in the `portus-gateway.dev` kinds. Alpha may change; beta changes only additively or with conversion; a deprecated field lives one minor release; no upgrade may remove protection from a route. 0.10.0 is the last release that breaks a beta kind without conversion.
+- A post-upgrade Job (`portus-controller migrate-storage`) rewrites every stored object of the multi-version Portus CRDs at `v1beta1` and trims each CRD's `status.storedVersions` to `["v1beta1"]`, so the next release can stop serving `v1alpha1`. An object it cannot rewrite fails the Job and the upgrade, is named in the Job's log, and keeps its CRD's `storedVersions`.
 
 ### Changed
 - Release builds unwind on panic instead of aborting. A panic while compiling the config is logged and counted, and the data planes keep the last config; a panic while serving a request answers 500, a panic while its response body streams ends that response with an error, a panic while its body is sent upstream answers 502, and the data plane keeps serving. Any other panic still aborts the process (controller, data plane, ledger, portus-idp), so the pod restarts rather than run on without the thread or task that panicked.
@@ -19,11 +21,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Every Dockerfile in `deploy/docker` needs `--build-arg WORKTREE="$PWD"` (`make build` passes it): each checkout gets its own cargo target cache, so a build from one worktree can no longer ship another worktree's binary.
 - An ExtAuthPolicy whose `extAuth.path`, or a listener `ExternalAuth` filter whose `http.path`, is not a valid URI path is refused when applied (`Accepted: False`, reason `Invalid` or `InvalidListenerFilter`) instead of failing every request.
 - A BackendTLSPolicy with `subjectAltNames` whose CA certificates cannot be used refuses every connection to the backend; before, the connection was verified against the CA and SNI only, without the subjectAltNames check.
+- **Breaking: `AIProvider.spec.kind` is `spec.type`**, so it no longer shadows the resource's `kind`. The values are unchanged. See Migration.
+- A Gateway or ListenerSet listener on 8081 or 9090, the ports every dataplane keeps for health and metrics, is `Accepted: False` and `Programmed: False` with reason `PortUnavailable`. Before, it was accepted and never served. Every refused Gateway listener now reports `Programmed: False` with its refusal's reason, as ListenerSet listeners already did.
+- `controller.grpcPort` sets the port the controller listens on for the config stream (`PORTUS_GRPC_PORT`). Before, the controller always listened on 50051, so any other value broke the stream.
 
 ### Fixed
 - An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.
 - A data plane whose clock read before 1970 panicked while applying a config; it now logs the error and keeps the last config time it recorded.
 - Errors that were dropped are logged: a backend CA certificate rustls refuses, a connection that ends with an error, and metric registration failures.
+
+### Migration
+- **AIProvider:** `spec.kind` is `spec.type`. The new CRD drops `spec.kind` from every read and the 0.9.0 CRD drops `spec.type`, so neither field can be set ahead. Upgrade in this order: apply the new AIProvider CRD, re-apply every AIProvider with `spec.type`, then `helm upgrade`. Release `portus` in namespace `portus`, `<new>` the chart version:
+  ```bash
+  CHART=oci://ghcr.io/portus-gateway/charts/portus-gateway
+  # 1. Record each AIProvider's kind (gone once the new CRD is in place), then apply the new AIProvider CRD.
+  kubectl get aiproviders -A -o jsonpath='{range .items[*]}{.metadata.namespace} {.metadata.name} {.spec.kind}{"\n"}{end}' > provider-types.txt
+  helm template portus $CHART --version <new> --show-only templates/crds/aiprovider.yaml | kubectl apply --server-side --force-conflicts -f -
+  # 2. Re-apply every AIProvider with spec.type.
+  while read -r ns name type; do
+    kubectl patch aiprovider -n "$ns" "$name" --type merge -p "{\"spec\":{\"type\":\"$type\"}}"
+  done < provider-types.txt
+  # 3. Upgrade.
+  helm upgrade portus $CHART --version <new> -n portus -f my-values.yaml
+  ```
+  Between steps 1 and 3 the provider's AIRoutes may have no backend. An AIProvider without `spec.type` is `Accepted: False` (`spec.type is not set: set it to one of …`). On a cluster whose `aiproviders` CRD still lists `v1alpha1` in `status.storedVersions`, the post-upgrade `migrate-storage` Job fails on every such AIProvider and names it: re-apply each with `spec.type`, then run `helm upgrade` again. Update the source manifests too (Git, Helm values, anything that re-applies AIProviders).
 
 ## [0.9.0] - 2026-12-19
 

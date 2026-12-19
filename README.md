@@ -154,7 +154,7 @@ apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: anthropic, namespace: llm}
 spec:
-  kind: anthropic
+  type: anthropic
   url: https://api.anthropic.com
   credential: {secretRef: {name: anthropic-key}}
 ---
@@ -207,14 +207,14 @@ spec:
 
 ## MCP gateway
 
-An MCP server is a provider of `kind: mcp`; the transport is Streamable HTTP.
+An MCP server is a provider of `type: mcp`; the transport is Streamable HTTP.
 
 ```yaml
 apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: github-mcp, namespace: tools}
 spec:
-  kind: mcp
+  type: mcp
   url: http://github-mcp.tools.svc.cluster.local:3001
 ---
 apiVersion: portus-gateway.dev/v1beta1
@@ -423,7 +423,8 @@ helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway
 Full reference: [`docs/deployment.md`](docs/deployment.md). Policies: [`docs/policies.md`](docs/policies.md).
 AI gateway and MCP: [`docs/ai-gateway.md`](docs/ai-gateway.md). What is supported, planned and not
 planned: [`docs/compliance-matrix.md`](docs/compliance-matrix.md). Without Kubernetes (a YAML file,
-hot reload, ACME certificates): [`docs/standalone.md`](docs/standalone.md).
+hot reload, ACME certificates): [`docs/standalone.md`](docs/standalone.md). What an upgrade may
+change in the `portus-gateway.dev` kinds: [`docs/api-policy.md`](docs/api-policy.md).
 
 ## Building from Source
 

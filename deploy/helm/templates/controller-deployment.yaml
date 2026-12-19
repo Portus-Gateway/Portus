@@ -47,6 +47,8 @@ spec:
               value: {{ .Values.controller.gatewayClassName }}
             - name: CONTROLLER_NAME
               value: {{ .Values.controller.controllerName }}
+            - name: PORTUS_GRPC_PORT
+              value: {{ .Values.controller.grpcPort | quote }}
             # Per-Gateway dataplane provisioning template (see dataplane in values.yaml)
             - name: PORTUS_NAMESPACE
               valueFrom:

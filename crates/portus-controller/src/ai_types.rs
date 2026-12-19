@@ -27,7 +27,10 @@ pub struct AIProviderSpec {
     /// HTTP) or `mcp-federation` (several MCP providers behind one endpoint
     /// with namespaced tool names). Decides the default credential header
     /// and how usage is read from responses.
-    pub kind: String,
+    // Defaulted so an object without it is refused on its own, not by
+    // failing the list of every AIProvider.
+    #[serde(default)]
+    pub r#type: String,
     /// Base URL: scheme and host, optional port, no path
     /// (`https://api.anthropic.com`). Not used by `mcp-federation`.
     #[serde(default)]
@@ -50,7 +53,7 @@ pub struct AIProviderSpec {
 pub struct AIFederationMemberSpec {
     /// Tool-name prefix (letters, digits, `-`, `_`); unique in the federation.
     pub name: String,
-    /// The member AIProvider (kind `mcp`, same namespace); default: `name`.
+    /// The member AIProvider (type `mcp`, same namespace); default: `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Where the member serves MCP; default `/mcp`.
@@ -68,11 +71,11 @@ pub struct AICredentialSpec {
     /// grant and refreshes before it expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth2: Option<AIOAuth2Spec>,
-    /// Header the key is sent in. Defaults per kind: `x-api-key` for
+    /// Header the key is sent in. Defaults per type: `x-api-key` for
     /// anthropic, `authorization` for openai and openai-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
-    /// Text placed before the key in the header value. Defaults per kind:
+    /// Text placed before the key in the header value. Defaults per type:
     /// empty for anthropic, `Bearer ` for openai and openai-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,

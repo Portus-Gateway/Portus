@@ -18,7 +18,7 @@ metadata:
   name: anthropic
   namespace: llm
 spec:
-  kind: anthropic
+  type: anthropic
   url: https://api.anthropic.com
   credential:
     secretRef:

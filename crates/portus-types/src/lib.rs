@@ -1,3 +1,11 @@
+/// The dataplane's health port: `/healthz`, `/readyz`.
+pub const DATAPLANE_HEALTH_PORT: u16 = 8081;
+/// The dataplane's metrics port: `/metrics`.
+pub const DATAPLANE_METRICS_PORT: u16 = 9090;
+/// Ports every dataplane binds for itself. A Gateway listener on one is
+/// refused (`PortUnavailable`) and the listener manager never binds one.
+pub const DATAPLANE_RESERVED_PORTS: [u16; 2] = [DATAPLANE_HEALTH_PORT, DATAPLANE_METRICS_PORT];
+
 pub mod panic;
 
 #[cfg(feature = "jwks")]

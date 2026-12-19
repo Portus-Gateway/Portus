@@ -26,7 +26,7 @@ pub enum Dialect {
 }
 
 impl Dialect {
-    /// From an `AIProvider.spec.kind`; `openai-compatible` is OpenAI-shaped.
+    /// From an `AIProvider.spec.type`; `openai-compatible` is OpenAI-shaped.
     pub fn parse(kind: &str) -> Option<Self> {
         match kind {
             "anthropic" => Some(Self::Anthropic),

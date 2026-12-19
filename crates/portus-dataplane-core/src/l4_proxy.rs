@@ -662,9 +662,6 @@ pub async fn hand_off_to_stack(
     })
 }
 
-/// Ports the network stack itself binds (health, metrics); the listener manager must
-/// never try to bind them even if a Gateway asks.
-const RESERVED_PORTS: [u16; 2] = [8081, 9090];
 
 /// TCP ports the listener manager should be bound to for a given config: every
 /// stream listener port the controller has programmed - HTTP, HTTPS, TLS and
@@ -683,7 +680,7 @@ pub fn desired_l4_ports(cfg: &L4Config) -> std::collections::BTreeSet<u16> {
             .map(|l| l.listener_port)
             .filter(|p| *p > 0),
     );
-    desired.retain(|p| *p != 0 && !RESERVED_PORTS.contains(p));
+    desired.retain(|p| *p != 0 && !portus_types::DATAPLANE_RESERVED_PORTS.contains(p));
     desired
 }
 

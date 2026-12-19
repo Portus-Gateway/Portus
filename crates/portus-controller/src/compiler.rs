@@ -979,7 +979,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             continue;
         };
         if let Some(provider) = store.ai_providers.get(&NamespacedName { namespace: ns.to_string(), name: name.to_string() }) {
-            route.ai_dialect = match provider.kind.as_str() {
+            route.ai_dialect = match provider.r#type.as_str() {
                 "anthropic" => "anthropic".to_string(),
                 "mcp" | "mcp-federation" => "mcp".to_string(),
                 _ => "openai".to_string(),
@@ -987,7 +987,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             route.ai_provider = provider.name.clone();
             route.ai_session_affinity = provider.session_affinity;
             (route.ai_upstream_unavailable, route.ai_upstream_client) = provider_minted_credential(store, &provider);
-            if provider.kind == "mcp-federation" {
+            if provider.r#type == "mcp-federation" {
                 route.ai_federation = format!("{}/{}", provider.namespace, provider.name);
             }
             if provider.tls {
@@ -1969,7 +1969,7 @@ fn compile_mcp_federations(store: &ConfigStore, backend_keys: &mut std::collecti
     let mut out: Vec<portus_types::McpFederation> = store
         .ai_providers
         .iter()
-        .filter(|e| e.value().kind == "mcp-federation")
+        .filter(|e| e.value().r#type == "mcp-federation")
         .map(|e| {
             let fed = e.value();
             let members = fed
@@ -2011,7 +2011,7 @@ fn ai_routes_as_http_routes(store: &ConfigStore) -> Vec<(NamespacedName, HTTPRou
                     // A federation has no host of its own: the gateway sets
                     // each member's headers when it fans out.
                     let set: Vec<(String, String)> = match store.ai_providers.get(&rule.provider) {
-                        Some(provider) if provider.kind != "mcp-federation" => provider_request_headers(store, &provider),
+                        Some(provider) if provider.r#type != "mcp-federation" => provider_request_headers(store, &provider),
                         _ => Vec::new(),
                     };
                     // The provider is resolved here, at compile time, so a
@@ -2659,7 +2659,7 @@ mod tests {
         let provider = AIProviderState {
             namespace: "default".into(),
             name: "mcp".into(),
-            kind: "MCP".into(),
+            r#type: "MCP".into(),
             host: "mcp.internal.example.com".into(),
             port: 443,
             tls: true,
@@ -2747,7 +2747,7 @@ mod tests {
         use crate::store::AIProviderState;
         let store = empty_store();
         setup_default_gateway(&store);
-        let provider = AIProviderState { namespace: "default".into(), name: "tools".into(), kind: "mcp".into(), tls: false, host: "tools.default".into(), port: 8080, credential: None, session_affinity: false, members: Vec::new(), generation: 1 };
+        let provider = AIProviderState { namespace: "default".into(), name: "tools".into(), r#type: "mcp".into(), tls: false, host: "tools.default".into(), port: 8080, credential: None, session_affinity: false, members: Vec::new(), generation: 1 };
         store.endpoints.insert(provider.service_key(), vec![BackendEndpoint { address: "10.0.0.7".into(), port: 8080 }]);
         store.ai_providers.insert(NamespacedName { namespace: "default".into(), name: "tools".into() }, provider);
         let compiled = |auth: &str| {
@@ -2789,7 +2789,7 @@ mod tests {
         let provider = AIProviderState {
             namespace: "default".into(),
             name: "anthropic".into(),
-            kind: "anthropic".into(),
+            r#type: "anthropic".into(),
             tls: true,
             host: "api.anthropic.com".into(),
             port: 443,
@@ -2854,7 +2854,7 @@ mod tests {
         let member = |name: &str, host: &str| AIProviderState {
             namespace: "default".into(),
             name: name.into(),
-            kind: "mcp".into(),
+            r#type: "mcp".into(),
             tls: false,
             host: host.into(),
             port: 3001,
@@ -2871,7 +2871,7 @@ mod tests {
         store.ai_providers.insert(
             NamespacedName { namespace: "default".into(), name: "fed".into() },
             AIProviderState {
-                kind: "mcp-federation".into(),
+                r#type: "mcp-federation".into(),
                 host: String::new(),
                 port: 0,
                 members: vec![
@@ -2987,7 +2987,7 @@ mod tests {
         let tools = AIProviderState {
             namespace: "default".into(),
             name: "tools".into(),
-            kind: "mcp".into(),
+            r#type: "mcp".into(),
             tls: true,
             host: "tools.example.com".into(),
             port: 443,
@@ -3003,7 +3003,7 @@ mod tests {
             NamespacedName { namespace: "default".into(), name: "fed".into() },
             AIProviderState {
                 name: "fed".into(),
-                kind: "mcp-federation".into(),
+                r#type: "mcp-federation".into(),
                 host: String::new(),
                 port: 0,
                 credential: None,
