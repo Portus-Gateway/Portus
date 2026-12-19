@@ -238,12 +238,22 @@ fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
     out
 }
 
+/// The Gateways and ListenerSets a compile resolves parentRefs against,
+/// copied out of the store once.
+type GatewayMap = HashMap<NamespacedName, GatewayState>;
+type ListenerSetMap = HashMap<NamespacedName, crate::store::ListenerSetState>;
+
+/// What the HTTP and gRPC route compilers add to: the routes, the source of
+/// each (for policy matching), and the Services the config needs pools for.
+#[derive(Default)]
+struct RouteOutput {
+    routes: Vec<RouteConfig>,
+    sources: Vec<RouteSource>,
+    backend_keys: std::collections::HashSet<ServiceKey>,
+}
+
 pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     let version: u64 = 0; // Version is set by compilation_loop after fingerprinting
-    let mut routes = Vec::new();
-    let mut listeners = Vec::new();
-    let mut backend_keys = std::collections::HashSet::new();
-    let mut route_sources: Vec<RouteSource> = Vec::new();
 
     // Snapshot DashMaps into owned collections at the start of compilation.
     // This bounds shard lock hold time to O(n) copies instead of holding
@@ -251,7 +261,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     let gateways: Vec<(NamespacedName, GatewayState)> = store.gateways.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let gw_map: HashMap<NamespacedName, GatewayState> = gateways.iter()
+    let gw_map: GatewayMap = gateways.iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     // Snapshot ListenerSets so the HTTP/gRPC compile paths can resolve
@@ -261,7 +271,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let ls_map: HashMap<NamespacedName, crate::store::ListenerSetState> = listener_sets
+    let ls_map: ListenerSetMap = listener_sets
         .iter()
         .cloned()
         .collect();
@@ -286,12 +296,66 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
 
-    // Compile Listeners from gateways AND attached ListenerSets. Both feed
-    // into the dataplane's listener registry so that ports bound by
-    // ListenerSet-contributed listeners are opened.
-    // Every emitted listener is attributed to its owning Gateway (ListenerSet
-    // listeners to their parent Gateway) so per-Gateway data planes can be
-    // given exactly their slice of the config.
+    let listeners = compile_listeners(store, &gateways, &listener_sets);
+
+    let mut out = RouteOutput::default();
+    for (route_key, hr) in &http_routes {
+        compile_http_route(store, route_key, hr, &gw_map, &ls_map, &mut out);
+    }
+    for (route_key, gr) in &grpc_routes {
+        compile_grpc_route(store, route_key, gr, &gw_map, &ls_map, &mut out);
+    }
+    let RouteOutput { mut routes, sources: route_sources, mut backend_keys } = out;
+
+    // Apply policies to compiled routes
+    apply_policies(store, &mut routes, &route_sources);
+    // ExtAuthPolicy and listener ExternalAuth Services need endpoint pools like any backend.
+    let listener_ext_auths = listeners.iter().flat_map(listener_ext_auths);
+    for ext in routes.iter().filter_map(|r| r.ext_auth.as_ref()).chain(listener_ext_auths).filter(|e| !e.service_name.is_empty()) {
+        let name = service_of(&ext.service_name).map_or(ext.service_name.as_str(), |(_, name)| name);
+        backend_keys.insert(ServiceKey { namespace: ext.service_namespace.clone(), name: name.to_string(), port: ext.port as u16 });
+    }
+    apply_app_protocols(store, &mut routes);
+    apply_ai_route_auth(store, &mut routes, &route_sources);
+    apply_ai_providers(store, &mut routes);
+
+    let tls_passthrough_routes = compile_tls_routes(store, &tls_routes, &gw_map, &ls_map, &mut backend_keys);
+    let tcp_proxy_routes = compile_l4_routes("TCP", &tcp_routes, &gw_map, &mut backend_keys);
+    let udp_proxy_routes = compile_l4_routes("UDP", &udp_routes, &gw_map, &mut backend_keys);
+
+    // MCP federations: every member's Service needs a pool even when no rule
+    // names the member directly.
+    let mcp_federations = compile_mcp_federations(store, &mut backend_keys);
+
+    let backends = backend_keys.iter().map(|key| compile_backend(store, key)).collect();
+
+    let issuer_keys = compile_issuer_keys(store, &routes, &listeners);
+    CompiledConfig {
+        schema_version: portus_types::SCHEMA_VERSION.to_string(),
+        version,
+        routes,
+        backends,
+        listeners,
+        tls_passthrough_routes,
+        tcp_proxy_routes,
+        udp_proxy_routes,
+        gateway_backend_tls: compile_gateway_backend_tls(store),
+        mcp_federations,
+        issuer_keys,
+        ..Default::default()
+    }
+}
+
+/// Listeners from Gateways AND attached ListenerSets. Both feed into the
+/// dataplane's listener registry so that ports bound by ListenerSet-contributed
+/// listeners are opened. Every emitted listener is attributed to its owning
+/// Gateway (ListenerSet listeners to their parent Gateway) so per-Gateway data
+/// planes can be given exactly their slice of the config.
+fn compile_listeners(
+    store: &ConfigStore,
+    gateways: &[(NamespacedName, GatewayState)],
+    listener_sets: &[(NamespacedName, crate::store::ListenerSetState)],
+) -> Vec<Listener> {
     let gateway_listener_iter = gateways.iter().flat_map(|(k, gw)| {
         let owner = (k.namespace.clone(), k.name.clone());
         gw.listeners.iter().map(move |l| (owner.clone(), l.clone()))
@@ -306,554 +370,431 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     }).flat_map(|(owner, listeners)| {
         listeners.into_iter().map(move |l| (owner.clone(), l))
     });
+    let mut listeners = Vec::new();
     for ((gw_ns, gw_name), listener) in gateway_listener_iter.chain(listener_set_listener_iter) {
+        if !listener.accepted {
+            continue;
+        }
+        // For HTTPS/TLS Terminate listeners, resolve cert data from Secrets
+        let tls_cert_ref = if matches!(listener.protocol.as_str(), "HTTPS" | "TLS")
+            && !listener.tls_cert_refs.is_empty()
         {
-            let listener = &listener;
-            if listener.accepted {
-                // For HTTPS/TLS Terminate listeners, resolve cert data from Secrets
-                let tls_cert_ref = if matches!(listener.protocol.as_str(), "HTTPS" | "TLS")
-                    && !listener.tls_cert_refs.is_empty()
-                {
-                    // Use the first certificate reference (primary cert)
-                    let (ref ns, ref name) = listener.tls_cert_refs[0];
-                    let secret_key = NamespacedName {
-                        namespace: ns.clone(),
-                        name: name.clone(),
-                    };
-                    store.secrets.get(&secret_key).and_then(|secret| {
-                        let cert_pem = secret.data.get("tls.crt")?;
-                        let key_pem = secret.data.get("tls.key")?;
-                        Some(TlsCertRef {
-                            cert_pem: cert_pem.clone(),
-                            key_pem: key_pem.clone(),
-                        })
-                    })
-                } else {
-                    None
-                };
+            // Use the first certificate reference (primary cert)
+            let (ref ns, ref name) = listener.tls_cert_refs[0];
+            let secret_key = NamespacedName {
+                namespace: ns.clone(),
+                name: name.clone(),
+            };
+            store.secrets.get(&secret_key).and_then(|secret| {
+                let cert_pem = secret.data.get("tls.crt")?;
+                let key_pem = secret.data.get("tls.key")?;
+                Some(TlsCertRef {
+                    cert_pem: cert_pem.clone(),
+                    key_pem: key_pem.clone(),
+                })
+            })
+        } else {
+            None
+        };
 
-                // Frontend client certificate validation (Gateway spec.tls.frontend)
-                // for HTTPS listeners: per-port override, else the default. CA PEMs
-                // are inlined from the referenced ConfigMaps' `ca.crt` keys.
-                let client_validation = if listener.protocol == "HTTPS" {
-                    client_validation_for_listener(store, &gw_ns, &gw_name, listener.port)
-                } else {
-                    None
-                };
+        // Frontend client certificate validation (Gateway spec.tls.frontend)
+        // for HTTPS listeners: per-port override, else the default. CA PEMs
+        // are inlined from the referenced ConfigMaps' `ca.crt` keys.
+        let client_validation = if listener.protocol == "HTTPS" {
+            client_validation_for_listener(store, &gw_ns, &gw_name, listener.port)
+        } else {
+            None
+        };
 
-                listeners.push(Listener {
-                    name: listener.name.clone(),
-                    port: listener.port as u32,
-                    protocol: listener.protocol.clone(),
-                    hostname: listener.hostname.clone().unwrap_or_default(),
-                    tls_cert_ref,
-                    gateway_namespace: gw_ns.clone(),
-                    gateway_name: gw_name.clone(),
-                    client_validation,
-                    request_filters: compile_listener_filters(store, &listener.filters),
-                });
-            }
+        listeners.push(Listener {
+            name: listener.name.clone(),
+            port: listener.port as u32,
+            protocol: listener.protocol.clone(),
+            hostname: listener.hostname.clone().unwrap_or_default(),
+            tls_cert_ref,
+            gateway_namespace: gw_ns.clone(),
+            gateway_name: gw_name.clone(),
+            client_validation,
+            request_filters: compile_listener_filters(store, &listener.filters),
+        });
+    }
+    listeners
+}
+
+/// Record the Services a route's backendRefs name, once per route however
+/// many listeners it binds to; a cross-namespace one only with a
+/// ReferenceGrant.
+fn track_backend_refs(
+    store: &ConfigStore,
+    route_kind: &str,
+    route_ns: &str,
+    backend_refs: &[crate::store::BackendRefState],
+    backend_keys: &mut std::collections::HashSet<ServiceKey>,
+) {
+    for backend_ref in backend_refs {
+        let is_cross_ns = backend_ref.namespace != route_ns;
+        let grant_ok = !is_cross_ns
+            || crate::reconcilers::is_reference_allowed(
+                &store.reference_grants,
+                route_ns,
+                route_kind,
+                &backend_ref.namespace,
+                "Service",
+                Some(&backend_ref.name),
+            );
+        if grant_ok {
+            backend_keys.insert(ServiceKey {
+                namespace: backend_ref.namespace.clone(),
+                name: backend_ref.name.clone(),
+                port: backend_ref.port,
+            });
         }
     }
+}
 
-    // Compile Routes from HTTP routes.
-    //
-    // We iterate per (accepted parent_ref, matching listener) so each compiled
-    // RouteConfig is tagged with the exact listener_hostname it belongs to.
-    // This is required for GatewayHTTPListenerIsolation: the dataplane scopes
-    // route lookup to the single most-specific listener claiming the request
-    // host, so a route's listener must be authoritatively known at compile time.
-    //
-    // NOTE: Routes with unresolved backend refs (resolved_refs=false) are still
-    // compiled. The invalid backends are simply omitted from the BackendGroup
-    // by resolve_backend_refs, so the data plane returns HTTP 500 naturally
-    // when no endpoints exist.
-    for (route_key, hr) in &http_routes {
+/// One HTTP or HTTPS listener a route is bound to, with what its compiled
+/// routes carry.
+struct Binding {
+    listener_name: String,
+    listener_port: u16,
+    listener_hostname: String,
+    /// The Gateway that serves the listener (a ListenerSet's parent).
+    owner: (String, String),
+    /// The Gateway and, for a Gateway listener, its name, for policy targets.
+    policy_gateway: (String, String, Option<String>),
+    /// The route's hostnames intersected with the listener's.
+    hosts: Vec<String>,
+}
 
-        // Track backend keys and cross-namespace namespace mapping ONCE per
-        // HTTPRoute, regardless of how many listeners it binds to. Otherwise
-        // we would insert the same keys repeatedly.
+/// Every (accepted parentRef, HTTP/HTTPS listener it selects) pair of a
+/// route of `route_kind` in `route_ns`, Gateway and ListenerSet parents
+/// alike, whose listener admits the route and shares a hostname with it.
+///
+/// Each compiled RouteConfig is tagged with the exact listener it belongs
+/// to: GatewayHTTPListenerIsolation scopes route lookup on the dataplane to
+/// the single most-specific listener claiming the request host.
+fn bindings(
+    store: &ConfigStore,
+    route_kind: &str,
+    route_ns: &str,
+    hostnames: &[String],
+    parent_refs: &[crate::store::ParentRefState],
+    gw_map: &GatewayMap,
+    ls_map: &ListenerSetMap,
+) -> Vec<Binding> {
+    let mut out = Vec::new();
+    for parent_ref in parent_refs.iter().filter(|pr| pr.accepted) {
+        let parent_key = NamespacedName {
+            namespace: parent_ref.gateway_namespace.clone(),
+            name: parent_ref.gateway_name.clone(),
+        };
+        let parent_listeners: Vec<crate::store::ListenerState> = match parent_ref.parent_kind {
+            crate::store::ParentKind::Gateway => match gw_map.get(&parent_key) {
+                Some(gw) => gw.listeners.clone(),
+                None => continue,
+            },
+            crate::store::ParentKind::ListenerSet => match ls_map.get(&parent_key) {
+                Some(ls) if ls.accepted => ls.listeners.clone(),
+                _ => continue,
+            },
+        };
+
+        for listener in &parent_listeners {
+            if !listener.accepted {
+                continue;
+            }
+            if !matches!(listener.protocol.as_str(), "HTTP" | "HTTPS") {
+                continue;
+            }
+            if let Some(ref sn) = parent_ref.section_name
+                && listener.name != *sn {
+                    continue;
+                }
+            if let Some(p) = parent_ref.port
+                && listener.port != p {
+                    continue;
+                }
+
+            // Per-listener namespace filter. A route bound to the parent
+            // may only compile onto listeners whose allowedRoutes permit
+            // the route's namespace. Without this, a Same/Selector
+            // listener would serve cross-namespace routes that the route
+            // reconciler accepted against a sibling All/Selector listener.
+            // For a ListenerSet parent, `namespaces.from: Same` means the
+            // ListenerSet's own namespace, not its Gateway's (matches the
+            // route and ListenerSet reconcilers).
+            let gateway_ns = match parent_ref.parent_kind {
+                crate::store::ParentKind::Gateway => parent_ref.gateway_namespace.as_str(),
+                crate::store::ParentKind::ListenerSet => ls_map
+                    .get(&parent_key)
+                    .map(|ls| ls.namespace.as_str())
+                    .unwrap_or(parent_ref.gateway_namespace.as_str()),
+            };
+            let route_ns_labels = store
+                .namespace_labels
+                .get(route_ns)
+                .map(|v| v.value().clone())
+                .unwrap_or_default();
+            if !crate::reconcilers::http_route::allowed_routes_admit(
+                &listener.allowed_routes,
+                route_kind,
+                route_ns,
+                gateway_ns,
+                &route_ns_labels,
+            ) {
+                continue;
+            }
+
+            // Effective hosts for THIS listener only (intersect route
+            // hostnames with listener hostname, or default to listener
+            // hostname when the route has no hostnames, or "*" when both
+            // are unrestricted).
+            let hosts = compute_effective_hostnames_inner(std::slice::from_ref(&listener.hostname), hostnames);
+            if hosts.is_empty() {
+                continue;
+            }
+            let owner = owner_gateway(
+                &parent_ref.parent_kind,
+                &parent_ref.gateway_namespace,
+                &parent_ref.gateway_name,
+                ls_map,
+            );
+            out.push(Binding {
+                listener_name: parent_ref.section_name.clone().unwrap_or_else(|| listener.name.clone()),
+                listener_port: listener.port,
+                listener_hostname: listener.hostname.clone().unwrap_or_default(),
+                policy_gateway: (
+                    owner.0.clone(),
+                    owner.1.clone(),
+                    matches!(parent_ref.parent_kind, crate::store::ParentKind::Gateway).then(|| listener.name.clone()),
+                ),
+                owner,
+                hosts,
+            });
+        }
+    }
+    out
+}
+
+/// Compile one HTTPRoute (or AIRoute, under its marked key) onto every
+/// listener it binds to.
+///
+/// NOTE: Routes with unresolved backend refs (resolved_refs=false) are still
+/// compiled. The invalid backends are simply omitted from the BackendGroup
+/// by resolve_backend_refs, so the data plane returns HTTP 500 naturally
+/// when no endpoints exist.
+fn compile_http_route(
+    store: &ConfigStore,
+    route_key: &NamespacedName,
+    hr: &HTTPRouteState,
+    gw_map: &GatewayMap,
+    ls_map: &ListenerSetMap,
+    out: &mut RouteOutput,
+) {
+    for rule in &hr.rules {
+        track_backend_refs(store, "HTTPRoute", &hr.namespace, &rule.backend_refs, &mut out.backend_keys);
+    }
+    // AIRoutes travel through this loop under a marked key; their source is
+    // the AIRoute itself, so policies with targetRef kind AIRoute match.
+    let (kind, name) = match route_key.name.strip_prefix(AI_ROUTE_KEY_PREFIX) {
+        Some(ai_name) => ("AIRoute", ai_name.to_string()),
+        None => ("HTTPRoute", route_key.name.clone()),
+    };
+
+    for b in bindings(store, "HTTPRoute", &hr.namespace, &hr.hostnames, &hr.parent_refs, gw_map, ls_map) {
         for rule in &hr.rules {
-            for backend_ref in &rule.backend_refs {
-                let is_cross_ns = backend_ref.namespace != hr.namespace;
-                let grant_ok = !is_cross_ns
-                    || crate::reconcilers::is_reference_allowed(
-                        &store.reference_grants,
-                        &hr.namespace,
-                        "HTTPRoute",
-                        &backend_ref.namespace,
-                        "Service",
-                        Some(&backend_ref.name),
-                    );
-                if grant_ok {
-                    backend_keys.insert(ServiceKey {
-                        namespace: backend_ref.namespace.clone(),
-                        name: backend_ref.name.clone(),
-                        port: backend_ref.port,
+            let placeholder = b.hosts.first().map(|s| s.as_str()).unwrap_or("*");
+            let mut base_configs = compile_http_rule(rule, placeholder, &b.listener_name, b.listener_port, &b.listener_hostname);
+            for rc in base_configs.iter_mut() {
+                rc.gateway_namespace = b.owner.0.clone();
+                rc.gateway_name = b.owner.1.clone();
+            }
+
+            // Mirror backends may not have been declared as top-level
+            // backendRefs; track them too so their endpoints are resolved.
+            for mb in base_configs.iter().flat_map(|rc| &rc.mirror_backends) {
+                if let Some((namespace, name)) = service_of(&mb.service_name) {
+                    out.backend_keys.insert(ServiceKey {
+                        namespace: namespace.to_string(),
+                        name: name.to_string(),
+                        port: u16::try_from(mb.port).unwrap_or(0),
                     });
                 }
             }
-        }
 
-        // Walk every (accepted parent_ref, matching HTTP/HTTPS listener) pair
-        // and emit routes tagged with that listener's hostname. Both Gateway
-        // and ListenerSet parents contribute listeners; resolution depends on
-        // parent_kind.
-        for parent_ref in hr.parent_refs.iter().filter(|pr| pr.accepted) {
-            let parent_key = NamespacedName {
-                namespace: parent_ref.gateway_namespace.clone(),
-                name: parent_ref.gateway_name.clone(),
-            };
-            let parent_listeners: Vec<crate::store::ListenerState> = match parent_ref.parent_kind {
-                crate::store::ParentKind::Gateway => match gw_map.get(&parent_key) {
-                    Some(gw) => gw.listeners.clone(),
-                    None => continue,
-                },
-                crate::store::ParentKind::ListenerSet => match ls_map.get(&parent_key) {
-                    Some(ls) if ls.accepted => ls.listeners.clone(),
-                    _ => continue,
-                },
-            };
-
-            for listener in &parent_listeners {
-                if !listener.accepted {
-                    continue;
-                }
-                if !matches!(listener.protocol.as_str(), "HTTP" | "HTTPS") {
-                    continue;
-                }
-                if let Some(ref sn) = parent_ref.section_name
-                    && listener.name != *sn {
-                        continue;
-                    }
-                if let Some(p) = parent_ref.port
-                    && listener.port != p {
-                        continue;
-                    }
-
-                // Per-listener namespace filter. A route bound to the parent
-                // may only compile onto listeners whose allowedRoutes permit
-                // the route's namespace. Without this, a Same/Selector
-                // listener would serve cross-namespace routes that the route
-                // reconciler accepted against a sibling All/Selector listener.
-                // For a ListenerSet parent, `namespaces.from: Same` means the
-                // ListenerSet's own namespace, not its Gateway's (matches the
-                // route and ListenerSet reconcilers).
-                let gateway_ns = match parent_ref.parent_kind {
-                    crate::store::ParentKind::Gateway => parent_ref.gateway_namespace.as_str(),
-                    crate::store::ParentKind::ListenerSet => ls_map
-                        .get(&parent_key)
-                        .map(|ls| ls.namespace.as_str())
-                        .unwrap_or(parent_ref.gateway_namespace.as_str()),
-                };
-                let route_ns_labels = store
-                    .namespace_labels
-                    .get(&hr.namespace)
-                    .map(|v| v.value().clone())
-                    .unwrap_or_default();
-                if !crate::reconcilers::http_route::allowed_routes_admit(
-                    &listener.allowed_routes,
-                    "HTTPRoute",
-                    &hr.namespace,
-                    gateway_ns,
-                    &route_ns_labels,
-                ) {
-                    continue;
-                }
-
-                let listener_hostname_str =
-                    listener.hostname.clone().unwrap_or_default();
-                let listener_port = listener.port;
-                let listener_name = parent_ref
-                    .section_name
-                    .clone()
-                    .unwrap_or_else(|| listener.name.clone());
-                let (owner_ns, owner_name) = owner_gateway(
-                    &parent_ref.parent_kind,
-                    &parent_ref.gateway_namespace,
-                    &parent_ref.gateway_name,
-                    &ls_map,
-                );
-                let policy_gateway = (
-                    owner_ns.clone(),
-                    owner_name.clone(),
-                    matches!(parent_ref.parent_kind, crate::store::ParentKind::Gateway).then(|| listener.name.clone()),
-                );
-
-                // Effective hosts for THIS listener only (intersect route
-                // hostnames with listener hostname, or default to listener
-                // hostname when the route has no hostnames, or "*" when both
-                // are unrestricted).
-                let effective_hosts =
-                    compute_effective_hostnames_inner(
-                        std::slice::from_ref(&listener.hostname),
-                        &hr.hostnames,
+            for host in &b.hosts {
+                for rc in &base_configs {
+                    let mut route = rc.clone();
+                    route.host = host.clone();
+                    log::debug!(
+                        "compiled route host={} service={} listener_port={} listener_name={} listener_hostname={}",
+                        host, route.service_name, b.listener_port, b.listener_name, b.listener_hostname
                     );
-                if effective_hosts.is_empty() {
-                    continue;
-                }
 
-                for rule in &hr.rules {
-                    let placeholder = effective_hosts
-                        .first()
-                        .map(|s| s.as_str())
-                        .unwrap_or("*");
-                    let mut base_configs = compile_http_rule(
-                        rule,
-                        placeholder,
-                        &listener_name,
-                        listener_port,
-                        &listener_hostname_str,
-                    );
-                    for rc in base_configs.iter_mut() {
-                        rc.gateway_namespace = owner_ns.clone();
-                        rc.gateway_name = owner_name.clone();
+                    // Cross-namespace grant revocation check
+                    let revoked = service_of(&route.service_name).is_some_and(|(backend_ns, backend_name)| {
+                        backend_ns != hr.namespace
+                            && !crate::reconcilers::is_reference_allowed(
+                                &store.reference_grants,
+                                &hr.namespace,
+                                "HTTPRoute",
+                                backend_ns,
+                                "Service",
+                                Some(backend_name),
+                            )
+                    });
+                    if revoked {
+                        route.service_name = String::new();
+                        route.port = 0;
                     }
-
-                    // Mirror backends may not have been declared as top-level
-                    // backendRefs; track them too so their endpoints are
-                    // resolved.
-                    for rc in &base_configs {
-                        for mb in &rc.mirror_backends {
-                            if let Some((namespace, name)) = service_of(&mb.service_name) {
-                                backend_keys.insert(ServiceKey {
-                                    namespace: namespace.to_string(),
-                                    name: name.to_string(),
-                                    port: u16::try_from(mb.port).unwrap_or(0),
-                                });
-                            }
-                        }
-                    }
-
-                    for host in &effective_hosts {
-                        for rc in &base_configs {
-                            let mut route = rc.clone();
-                            route.host = host.clone();
-                            log::debug!(
-                                "compiled route host={} service={} listener_port={} listener_name={} listener_hostname={}",
-                                host, route.service_name, listener_port, listener_name, listener_hostname_str
-                            );
-
-                            // Cross-namespace grant revocation check
-                            let revoked = service_of(&route.service_name).is_some_and(|(backend_ns, backend_name)| {
-                                backend_ns != hr.namespace
-                                    && !crate::reconcilers::is_reference_allowed(
-                                        &store.reference_grants,
-                                        &hr.namespace,
-                                        "HTTPRoute",
-                                        backend_ns,
-                                        "Service",
-                                        Some(backend_name),
-                                    )
-                            });
-                            if revoked {
-                                route.service_name = String::new();
-                                route.port = 0;
-                            }
-                            // AIRoutes travel through this loop under a
-                            // marked key; their source is the AIRoute itself,
-                            // so policies with targetRef kind AIRoute match.
-                            let (kind, name) = match route_key.name.strip_prefix(AI_ROUTE_KEY_PREFIX) {
-                                Some(ai_name) => ("AIRoute", ai_name.to_string()),
-                                None => ("HTTPRoute", route_key.name.clone()),
-                            };
-                            route_sources.push(RouteSource {
-                                kind: kind.to_string(),
-                                namespace: route_key.namespace.clone(),
-                                name,
-                                gateway: policy_gateway.clone(),
-                            });
-                            routes.push(route);
-                        }
-                    }
+                    out.sources.push(RouteSource {
+                        kind: kind.to_string(),
+                        namespace: route_key.namespace.clone(),
+                        name: name.clone(),
+                        gateway: b.policy_gateway.clone(),
+                    });
+                    out.routes.push(route);
                 }
             }
         }
     }
+}
 
-    // Compile Routes from gRPC routes. Same per-(parent_ref, listener) model
-    // as HTTP so each compiled RouteConfig carries its listener's hostname.
-    for (route_key, gr) in &grpc_routes {
+/// Compile one GRPCRoute onto every listener it binds to: one RouteConfig
+/// per (match, host), matching on `/service/method` as a path prefix.
+fn compile_grpc_route(
+    store: &ConfigStore,
+    route_key: &NamespacedName,
+    gr: &GRPCRouteState,
+    gw_map: &GatewayMap,
+    ls_map: &ListenerSetMap,
+    out: &mut RouteOutput,
+) {
+    for rule in &gr.rules {
+        track_backend_refs(store, "GRPCRoute", &gr.namespace, &rule.backend_refs, &mut out.backend_keys);
+    }
 
-        // Track backend keys ONCE per GRPCRoute
+    for b in bindings(store, "GRPCRoute", &gr.namespace, &gr.hostnames, &gr.parent_refs, gw_map, ls_map) {
         for rule in &gr.rules {
-            for backend_ref in &rule.backend_refs {
-                let is_cross_ns = backend_ref.namespace != gr.namespace;
-                let grant_ok = !is_cross_ns
-                    || crate::reconcilers::is_reference_allowed(
-                        &store.reference_grants,
-                        &gr.namespace,
-                        "GRPCRoute",
-                        &backend_ref.namespace,
-                        "Service",
-                        Some(&backend_ref.name),
-                    );
-                if grant_ok {
-                    backend_keys.insert(ServiceKey {
-                        namespace: backend_ref.namespace.clone(),
-                        name: backend_ref.name.clone(),
-                        port: backend_ref.port,
+            // Gateway API OR semantics: each match entry produces its own RouteConfig.
+            // If there are no match entries, produce one RouteConfig with no match criteria.
+            let match_entries: Vec<_> = if rule.matches.is_empty() {
+                vec![None]
+            } else {
+                rule.matches.iter().map(Some).collect()
+            };
+            for match_entry in &match_entries {
+                for host in &b.hosts {
+                    out.routes.push(grpc_route_config(store, gr, rule, *match_entry, host, &b));
+                    out.sources.push(RouteSource {
+                        kind: "GRPCRoute".to_string(),
+                        namespace: route_key.namespace.clone(),
+                        name: route_key.name.clone(),
+                        gateway: b.policy_gateway.clone(),
                     });
                 }
             }
         }
+    }
+}
 
-        for parent_ref in gr.parent_refs.iter().filter(|pr| pr.accepted) {
-            let parent_key = NamespacedName {
-                namespace: parent_ref.gateway_namespace.clone(),
-                name: parent_ref.gateway_name.clone(),
+/// The RouteConfig for one match of a GRPCRoute rule on one host: several
+/// or weighted backends become a weighted split, none a route for matching
+/// only, one a direct route (emptied when its cross-namespace grant is gone).
+fn grpc_route_config(
+    store: &ConfigStore,
+    gr: &GRPCRouteState,
+    rule: &crate::store::GRPCRouteRuleState,
+    match_entry: Option<&crate::store::GRPCRouteMatchState>,
+    host: &str,
+    b: &Binding,
+) -> RouteConfig {
+    let grpc_match = match_entry.map(|m| GrpcRouteMatch {
+        service: m.service.clone().unwrap_or_default(),
+        method: m.method.clone().unwrap_or_default(),
+        match_type: m.match_type.clone(),
+    });
+    let paths = match &grpc_match {
+        Some(gm) => {
+            let path = if !gm.service.is_empty() && !gm.method.is_empty() {
+                format!("/{}/{}", gm.service, gm.method)
+            } else if !gm.service.is_empty() {
+                format!("/{}", gm.service)
+            } else {
+                "/".to_string()
             };
-            let parent_listeners: Vec<crate::store::ListenerState> = match parent_ref.parent_kind {
-                crate::store::ParentKind::Gateway => match gw_map.get(&parent_key) {
-                    Some(gw) => gw.listeners.clone(),
-                    None => continue,
-                },
-                crate::store::ParentKind::ListenerSet => match ls_map.get(&parent_key) {
-                    Some(ls) if ls.accepted => ls.listeners.clone(),
-                    _ => continue,
-                },
-            };
+            vec![PathRule { path, match_type: "Prefix".to_string() }]
+        }
+        None => vec![],
+    };
+    let header_matches: Vec<HeaderMatch> = match_entry
+        .map(|m| {
+            m.headers
+                .iter()
+                .map(|(name, value, match_type)| HeaderMatch {
+                    name: name.clone(),
+                    value: value.clone(),
+                    match_type: match_type.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
-            for listener in &parent_listeners {
-                if !listener.accepted {
-                    continue;
-                }
-                if !matches!(listener.protocol.as_str(), "HTTP" | "HTTPS") {
-                    continue;
-                }
-                if let Some(ref sn) = parent_ref.section_name
-                    && listener.name != *sn {
-                        continue;
-                    }
-                if let Some(p) = parent_ref.port
-                    && listener.port != p {
-                        continue;
-                    }
-
-                // Per-listener namespace filter (same as HTTPRoute path).
-                // For a ListenerSet parent, `namespaces.from: Same` means the
-                // ListenerSet's own namespace, not its Gateway's (matches the
-                // route and ListenerSet reconcilers).
-                let gateway_ns = match parent_ref.parent_kind {
-                    crate::store::ParentKind::Gateway => parent_ref.gateway_namespace.as_str(),
-                    crate::store::ParentKind::ListenerSet => ls_map
-                        .get(&parent_key)
-                        .map(|ls| ls.namespace.as_str())
-                        .unwrap_or(parent_ref.gateway_namespace.as_str()),
-                };
-                let route_ns_labels = store
-                    .namespace_labels
-                    .get(&gr.namespace)
-                    .map(|v| v.value().clone())
-                    .unwrap_or_default();
-                if !crate::reconcilers::http_route::allowed_routes_admit(
-                    &listener.allowed_routes,
-                    "GRPCRoute",
+    let weighted = rule.backend_refs.len() > 1 || rule.backend_refs.iter().any(|b| b.weight != 1);
+    let (service_name, port, weighted_backends) = match rule.backend_refs.first() {
+        None => (String::new(), 0, vec![]),
+        Some(primary) if weighted => (
+            backend_id(&primary.namespace, &primary.name),
+            primary.port as u32,
+            rule.backend_refs
+                .iter()
+                .map(|b| WeightedBackend {
+                    service_name: backend_id(&b.namespace, &b.name),
+                    port: b.port as u32,
+                    weight: b.weight,
+                    request_headers: None,
+                })
+                .collect(),
+        ),
+        Some(backend_ref) => {
+            let revoked = backend_ref.namespace != gr.namespace
+                && !crate::reconcilers::is_reference_allowed(
+                    &store.reference_grants,
                     &gr.namespace,
-                    gateway_ns,
-                    &route_ns_labels,
-                ) {
-                    continue;
-                }
-
-                let listener_hostname: String =
-                    listener.hostname.clone().unwrap_or_default();
-                let listener_port: u16 = listener.port;
-                let listener_name = parent_ref
-                    .section_name
-                    .clone()
-                    .unwrap_or_else(|| listener.name.clone());
-                let (owner_ns, owner_name) = owner_gateway(
-                    &parent_ref.parent_kind,
-                    &parent_ref.gateway_namespace,
-                    &parent_ref.gateway_name,
-                    &ls_map,
+                    "GRPCRoute",
+                    &backend_ref.namespace,
+                    "Service",
+                    Some(&backend_ref.name),
                 );
-                let policy_gateway = (
-                    owner_ns.clone(),
-                    owner_name.clone(),
-                    matches!(parent_ref.parent_kind, crate::store::ParentKind::Gateway).then(|| listener.name.clone()),
-                );
-
-                let effective_hosts = compute_effective_hostnames_inner(
-                    std::slice::from_ref(&listener.hostname),
-                    &gr.hostnames,
-                );
-                if effective_hosts.is_empty() {
-                    continue;
-                }
-
-                for rule in &gr.rules {
-                    // Build weighted backends list (same logic as HTTP)
-                    let weighted_backends: Vec<WeightedBackend> = if rule.backend_refs.len() > 1
-                        || rule.backend_refs.iter().any(|b| b.weight != 1)
-                    {
-                        rule.backend_refs
-                            .iter()
-                            .map(|b| WeightedBackend {
-                                service_name: backend_id(&b.namespace, &b.name),
-                                port: b.port as u32,
-                                weight: b.weight,
-                                request_headers: None,
-                            })
-                            .collect()
-                    } else {
-                        vec![]
-                    };
-
-                    // Gateway API OR semantics: each match entry produces its own RouteConfig.
-                    // If there are no match entries, produce one RouteConfig with no match criteria.
-                    let match_entries: Vec<_> = if rule.matches.is_empty() {
-                        vec![None]
-                    } else {
-                        rule.matches.iter().map(Some).collect()
-                    };
-
-                    for match_entry in &match_entries {
-                        let grpc_match = match_entry.map(|m| GrpcRouteMatch {
-                            service: m.service.clone().unwrap_or_default(),
-                            method: m.method.clone().unwrap_or_default(),
-                            match_type: m.match_type.clone(),
-                        });
-
-                        let paths = if let Some(ref gm) = grpc_match {
-                            let path = if !gm.service.is_empty() && !gm.method.is_empty() {
-                                format!("/{}/{}", gm.service, gm.method)
-                            } else if !gm.service.is_empty() {
-                                format!("/{}", gm.service)
-                            } else {
-                                "/".to_string()
-                            };
-                            vec![PathRule {
-                                path,
-                                match_type: "Prefix".to_string(),
-                            }]
-                        } else {
-                            vec![]
-                        };
-
-                        let header_matches: Vec<HeaderMatch> = match_entry
-                            .map(|m| {
-                                m.headers
-                                    .iter()
-                                    .map(|(name, value, match_type)| HeaderMatch {
-                                        name: name.clone(),
-                                        value: value.clone(),
-                                        match_type: match_type.clone(),
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
-                        for host in &effective_hosts {
-                    if !weighted_backends.is_empty() {
-                        // Multiple weighted backends: single RouteConfig with weighted_backends
-                        let primary = &rule.backend_refs[0];
-                        routes.push(RouteConfig {
-                            host: host.clone(),
-                            paths: paths.clone(),
-                            service_name: backend_id(&primary.namespace, &primary.name),
-                            port: primary.port as u32,
-                            protocol: "GRPC".to_string(),
-                            grpc_match: grpc_match.clone(),
-                            header_matches: header_matches.clone(),
-                            listener_name: listener_name.clone(),
-                            listener_port: listener_port as u32,
-                            listener_hostname: listener_hostname.clone(),
-                            gateway_namespace: owner_ns.clone(),
-                            gateway_name: owner_name.clone(),
-                            weighted_backends: weighted_backends.clone(),
-                            ..Default::default()
-                        });
-                        route_sources.push(RouteSource {
-                            kind: "GRPCRoute".to_string(),
-                            namespace: route_key.namespace.clone(),
-                            name: route_key.name.clone(),
-                            gateway: policy_gateway.clone(),
-                        });
-                    } else if rule.backend_refs.is_empty() {
-                        // No backends — emit route for matching only
-                        routes.push(RouteConfig {
-                            host: host.clone(),
-                            paths: paths.clone(),
-                            service_name: String::new(),
-                            port: 0,
-                            protocol: "GRPC".to_string(),
-                            grpc_match: grpc_match.clone(),
-                            header_matches: header_matches.clone(),
-                            listener_name: listener_name.clone(),
-                            listener_port: listener_port as u32,
-                            listener_hostname: listener_hostname.clone(),
-                            gateway_namespace: owner_ns.clone(),
-                            gateway_name: owner_name.clone(),
-                            ..Default::default()
-                        });
-                        route_sources.push(RouteSource {
-                            kind: "GRPCRoute".to_string(),
-                            namespace: route_key.namespace.clone(),
-                            name: route_key.name.clone(),
-                            gateway: policy_gateway.clone(),
-                        });
-                    } else {
-                        // Single backend
-                        let backend_ref = &rule.backend_refs[0];
-                        // Check if cross-namespace grant was revoked
-                        let (svc_name, svc_port) =
-                            if backend_ref.namespace != gr.namespace
-                                && !crate::reconcilers::is_reference_allowed(
-                                    &store.reference_grants,
-                                    &gr.namespace,
-                                    "GRPCRoute",
-                                    &backend_ref.namespace,
-                                    "Service",
-                                    Some(&backend_ref.name),
-                                )
-                            {
-                                (String::new(), 0u32)
-                            } else {
-                                (backend_id(&backend_ref.namespace, &backend_ref.name), backend_ref.port as u32)
-                            };
-                        routes.push(RouteConfig {
-                            host: host.clone(),
-                            paths: paths.clone(),
-                            service_name: svc_name,
-                            port: svc_port,
-                            protocol: "GRPC".to_string(),
-                            grpc_match: grpc_match.clone(),
-                            header_matches: header_matches.clone(),
-                            listener_name: listener_name.clone(),
-                            listener_port: listener_port as u32,
-                            listener_hostname: listener_hostname.clone(),
-                            gateway_namespace: owner_ns.clone(),
-                            gateway_name: owner_name.clone(),
-                            ..Default::default()
-                        });
-                        route_sources.push(RouteSource {
-                            kind: "GRPCRoute".to_string(),
-                            namespace: route_key.namespace.clone(),
-                            name: route_key.name.clone(),
-                            gateway: policy_gateway.clone(),
-                        });
-                    }
-                        }
-                    }
-                }
+            if revoked {
+                (String::new(), 0, vec![])
+            } else {
+                (backend_id(&backend_ref.namespace, &backend_ref.name), backend_ref.port as u32, vec![])
             }
         }
+    };
+    RouteConfig {
+        host: host.to_string(),
+        paths,
+        service_name,
+        port,
+        protocol: "GRPC".to_string(),
+        grpc_match,
+        header_matches,
+        listener_name: b.listener_name.clone(),
+        listener_port: b.listener_port as u32,
+        listener_hostname: b.listener_hostname.clone(),
+        gateway_namespace: b.owner.0.clone(),
+        gateway_name: b.owner.1.clone(),
+        weighted_backends,
+        ..Default::default()
     }
+}
 
-    // Apply policies to compiled routes
-    apply_policies(store, &mut routes, &route_sources);
-    // ExtAuthPolicy and listener ExternalAuth Services need endpoint pools like any backend.
-    let listener_ext_auths = listeners.iter().flat_map(listener_ext_auths);
-    for ext in routes.iter().filter_map(|r| r.ext_auth.as_ref()).chain(listener_ext_auths).filter(|e| !e.service_name.is_empty()) {
-        let name = service_of(&ext.service_name).map_or(ext.service_name.as_str(), |(_, name)| name);
-        backend_keys.insert(ServiceKey { namespace: ext.service_namespace.clone(), name: name.to_string(), port: ext.port as u16 });
-    }
-
-    // Override backend protocol based on Service appProtocol.
-    // This handles kubernetes.io/h2c and kubernetes.io/ws from backendRefs.
-    for route in &mut routes {
+/// Override backend protocol based on Service appProtocol.
+/// This handles kubernetes.io/h2c and kubernetes.io/ws from backendRefs.
+fn apply_app_protocols(store: &ConfigStore, routes: &mut [RouteConfig]) {
+    for route in routes {
         if route.service_name.is_empty() || route.protocol == "GRPC" {
             continue;
         }
@@ -884,9 +825,12 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             }
         }
     }
+}
 
-    // AI routes that accept Portus API keys: the synthesized routes are
-    // recognised by their source name.
+/// Each AIRoute's own settings on every RouteConfig synthesized from it
+/// (recognised by its source): Portus API keys, its JWT issuer, the keys
+/// trusted to act on behalf of others, and its AIUsagePolicy budget.
+fn apply_ai_route_auth(store: &ConfigStore, routes: &mut [RouteConfig], route_sources: &[RouteSource]) {
     let api_keys: std::collections::HashSet<(String, String)> = store
         .ai_routes
         .iter()
@@ -924,7 +868,31 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             Some(((e.key().namespace.clone(), e.key().name.clone()), portus_types::AiOnBehalfOf { header: o.header.clone(), trusted_keys: o.trusted_keys.clone() }))
         })
         .collect();
-    let jwts: HashMap<(String, String), portus_types::AiJwt> = store
+    let jwts = ai_route_jwts(store);
+    for (route, source) in routes.iter_mut().zip(route_sources.iter()) {
+        if source.kind != "AIRoute" {
+            continue;
+        }
+        let key = (source.namespace.clone(), source.name.clone());
+        if api_keys.contains(&key) {
+            route.ai_api_keys = true;
+        }
+        if let Some(j) = jwts.get(&key) {
+            route.ai_jwt = Some(j.clone());
+        }
+        if let Some(o) = on_behalf_ofs.get(&key) {
+            route.ai_on_behalf_of = Some(o.clone());
+        }
+        if let Some(b) = budgets.get(&key) {
+            route.ai_budget = Some(b.clone());
+        }
+    }
+}
+
+/// Each AIRoute's `auth.jwt`, by AIRoute, with the issuer and key set it
+/// resolves to.
+fn ai_route_jwts(store: &ConfigStore) -> HashMap<(String, String), portus_types::AiJwt> {
+    store
         .ai_routes
         .iter()
         .filter_map(|e| {
@@ -955,29 +923,13 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 },
             ))
         })
-        .collect();
-    for (route, source) in routes.iter_mut().zip(route_sources.iter()) {
-        if source.kind != "AIRoute" {
-            continue;
-        }
-        let key = (source.namespace.clone(), source.name.clone());
-        if api_keys.contains(&key) {
-            route.ai_api_keys = true;
-        }
-        if let Some(j) = jwts.get(&key) {
-            route.ai_jwt = Some(j.clone());
-        }
-        if let Some(o) = on_behalf_ofs.get(&key) {
-            route.ai_on_behalf_of = Some(o.clone());
-        }
-        if let Some(b) = budgets.get(&key) {
-            route.ai_budget = Some(b.clone());
-        }
-    }
+        .collect()
+}
 
-    // AI providers: TLS to the provider host with its name as SNI. The route
-    // carries the provider's synthetic Service name.
-    for route in &mut routes {
+/// AI providers: TLS to the provider host with its name as SNI. The route
+/// carries the provider's synthetic Service name.
+fn apply_ai_providers(store: &ConfigStore, routes: &mut [RouteConfig]) {
+    for route in routes {
         let Some(rest) = route.service_name.strip_prefix(crate::store::AI_PROVIDER_SERVICE_PREFIX) else {
             continue;
         };
@@ -1001,11 +953,19 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             }
         }
     }
+}
 
-    // Compile TLS passthrough routes: one per (accepted parentRef, TLS
-    // listener it selects), Gateway and ListenerSet parents alike.
+/// TLS passthrough (and Terminate) routes: one per (accepted parentRef, TLS
+/// listener it selects), Gateway and ListenerSet parents alike.
+fn compile_tls_routes(
+    store: &ConfigStore,
+    tls_routes: &[(NamespacedName, TLSRouteState)],
+    gw_map: &GatewayMap,
+    ls_map: &ListenerSetMap,
+    backend_keys: &mut std::collections::HashSet<ServiceKey>,
+) -> Vec<TlsPassthroughRoute> {
     let mut tls_passthrough_routes = Vec::new();
-    for (_key, tr) in &tls_routes {
+    for (_key, tr) in tls_routes {
         let backend = tr.backend_refs.first();
         if let Some(b) = backend {
             backend_keys.insert(ServiceKey { namespace: b.namespace.clone(), name: b.name.clone(), port: b.port });
@@ -1087,141 +1047,121 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             }
         }
     }
+    tls_passthrough_routes
+}
 
-    let tcp_proxy_routes = compile_l4_routes("TCP", &tcp_routes, &gw_map, &mut backend_keys);
-    let udp_proxy_routes = compile_l4_routes("UDP", &udp_routes, &gw_map, &mut backend_keys);
-
-    // MCP federations: every member's Service needs a pool even when no rule
-    // names the member directly.
-    let mcp_federations = compile_mcp_federations(store, &mut backend_keys);
-
-    // Compile BackendGroups from endpoints.
-    // Service ports (from HTTPRoute backendRefs) may differ from target ports
-    // (from EndpointSlice). Use service_port_map to translate.
-    let mut backends = Vec::new();
-    for key in &backend_keys {
-        // Translate service port → target port for endpoint lookup
-        let target_port = store.target_port(key);
-        let endpoint_key = ServiceKey {
-            namespace: key.namespace.clone(),
-            name: key.name.clone(),
-            port: target_port,
-        };
-        let endpoints = store
-            .endpoints
-            .get(&endpoint_key)
-            .map(|v| {
-                v.value()
-                    .iter()
-                    .map(|ep| BackendEndpoint {
-                        address: ep.address.clone(),
-                        port: ep.port,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Look up HealthCheckPolicy targeting this Service
-        let health_check = store.health_check_policies.iter().find_map(|entry| {
-            let policy = entry.value();
-            if policy.accepted
-                && policy.target.kind == "Service"
-                && policy.target.namespace == key.namespace
-                && policy.target.name == key.name
-            {
-                Some(HealthCheckConfig {
-                    path: policy.path.clone(),
-                    interval_secs: policy.interval_secs,
-                    timeout_secs: policy.timeout_secs,
-                    healthy_threshold: policy.healthy_threshold,
-                    unhealthy_threshold: policy.unhealthy_threshold,
+/// The BackendGroup for one Service port: its endpoints (looked up by
+/// target port: Service ports in backendRefs may differ from the
+/// EndpointSlice's), health check and BackendTLSPolicy.
+fn compile_backend(store: &ConfigStore, key: &ServiceKey) -> BackendGroup {
+    // Translate service port → target port for endpoint lookup
+    let target_port = store.target_port(key);
+    let endpoint_key = ServiceKey {
+        namespace: key.namespace.clone(),
+        name: key.name.clone(),
+        port: target_port,
+    };
+    let endpoints = store
+        .endpoints
+        .get(&endpoint_key)
+        .map(|v| {
+            v.value()
+                .iter()
+                .map(|ep| BackendEndpoint {
+                    address: ep.address.clone(),
+                    port: ep.port,
                 })
-            } else {
-                None
-            }
-        });
+                .collect()
+        })
+        .unwrap_or_default();
 
-        // Look up BackendTLSPolicy targeting this Service.
-        // Supports sectionName (targets a specific port name) and service-wide (no sectionName).
-        // sectionName match takes precedence; within each scope, oldest policy wins (GEP-713).
-        let port_name = store
-            .service_port_names
-            .get(key)
-            .map(|v| v.value().clone());
-        let ca_unresolved;
-        let backend_tls = {
-            let mut section_match: Option<&crate::store::BackendTLSPolicyState> = None;
-            let mut service_wide: Option<&crate::store::BackendTLSPolicyState> = None;
-            // We need to hold refs across iteration, so snapshot first
-            let btls_snapshot: Vec<_> = store.backend_tls_policies.iter()
-                .map(|e| e.value().clone())
-                .collect();
-            // A policy for this port that was rejected because its CA does not
-            // resolve (it has no PEM; a conflict loser keeps its own).
-            let mut rejected_for_ca = false;
-            for policy in &btls_snapshot {
-                if policy.target.kind != "Service"
-                    || policy.target.namespace != key.namespace
-                    || policy.target.name != key.name
-                {
-                    continue;
-                }
-                let applies = policy.target.section_name.as_deref().is_none_or(|section| port_name.as_deref() == Some(section));
-                if !policy.accepted {
-                    rejected_for_ca |= applies && policy.ca_cert_pem.is_empty();
-                    continue;
-                }
-                if let Some(ref section) = policy.target.section_name {
-                    // sectionName must match this port's name
-                    if port_name.as_deref() == Some(section.as_str()) {
-                        section_match = pick_oldest(section_match, Some(policy));
-                    }
-                } else {
-                    // Service-wide policy (no sectionName)
-                    service_wide = pick_oldest(service_wide, Some(policy));
-                }
-            }
-            // sectionName match takes precedence over service-wide
-            let winner = section_match.or(service_wide);
-            // A backend whose policy has no usable CA (dropped from the cache,
-            // or the policy rejected for it) is denied (no endpoints) rather
-            // than reached in plaintext.
-            ca_unresolved = winner.map_or(rejected_for_ca, |p| p.ca_cert_pem.is_empty());
-            winner.map(|p| BackendTlsConfig {
-                ca_cert_pem: p.ca_cert_pem.clone(),
-                hostname: p.hostname.clone(),
-                subject_alt_names: p.subject_alt_names.iter().map(|san| SubjectAltName {
-                    r#type: san.san_type.clone(),
-                    value: san.value.clone(),
-                }).collect(),
+    // Look up HealthCheckPolicy targeting this Service
+    let health_check = store.health_check_policies.iter().find_map(|entry| {
+        let policy = entry.value();
+        if policy.accepted
+            && policy.target.kind == "Service"
+            && policy.target.namespace == key.namespace
+            && policy.target.name == key.name
+        {
+            Some(HealthCheckConfig {
+                path: policy.path.clone(),
+                interval_secs: policy.interval_secs,
+                timeout_secs: policy.timeout_secs,
+                healthy_threshold: policy.healthy_threshold,
+                unhealthy_threshold: policy.unhealthy_threshold,
             })
-        };
+        } else {
+            None
+        }
+    });
 
-        backends.push(BackendGroup {
-            service_name: backend_id(&key.namespace, &key.name),
-            port: key.port as u32,
-            endpoints: if ca_unresolved { Vec::new() } else { endpoints },
-            health_check,
-            backend_tls,
-        });
+    let (backend_tls, ca_unresolved) = backend_tls(store, key);
+    BackendGroup {
+        service_name: backend_id(&key.namespace, &key.name),
+        port: key.port as u32,
+        endpoints: if ca_unresolved { Vec::new() } else { endpoints },
+        health_check,
+        backend_tls,
     }
+}
 
-
-    let issuer_keys = compile_issuer_keys(store, &routes, &listeners);
-    CompiledConfig {
-        schema_version: portus_types::SCHEMA_VERSION.to_string(),
-        version,
-        routes,
-        backends,
-        listeners,
-        tls_passthrough_routes,
-        tcp_proxy_routes,
-        udp_proxy_routes,
-        gateway_backend_tls: compile_gateway_backend_tls(store),
-        mcp_federations,
-        issuer_keys,
-        ..Default::default()
+/// The BackendTLSPolicy for one Service port, and whether the backend must
+/// be denied because its policy has no usable CA.
+///
+/// Supports sectionName (targets a specific port name) and service-wide (no
+/// sectionName). sectionName match takes precedence; within each scope,
+/// oldest policy wins (GEP-713).
+fn backend_tls(store: &ConfigStore, key: &ServiceKey) -> (Option<BackendTlsConfig>, bool) {
+    let port_name = store
+        .service_port_names
+        .get(key)
+        .map(|v| v.value().clone());
+    let mut section_match: Option<&crate::store::BackendTLSPolicyState> = None;
+    let mut service_wide: Option<&crate::store::BackendTLSPolicyState> = None;
+    // We need to hold refs across iteration, so snapshot first
+    let btls_snapshot: Vec<_> = store.backend_tls_policies.iter()
+        .map(|e| e.value().clone())
+        .collect();
+    // A policy for this port that was rejected because its CA does not
+    // resolve (it has no PEM; a conflict loser keeps its own).
+    let mut rejected_for_ca = false;
+    for policy in &btls_snapshot {
+        if policy.target.kind != "Service"
+            || policy.target.namespace != key.namespace
+            || policy.target.name != key.name
+        {
+            continue;
+        }
+        let applies = policy.target.section_name.as_deref().is_none_or(|section| port_name.as_deref() == Some(section));
+        if !policy.accepted {
+            rejected_for_ca |= applies && policy.ca_cert_pem.is_empty();
+            continue;
+        }
+        if let Some(ref section) = policy.target.section_name {
+            // sectionName must match this port's name
+            if port_name.as_deref() == Some(section.as_str()) {
+                section_match = pick_oldest(section_match, Some(policy));
+            }
+        } else {
+            // Service-wide policy (no sectionName)
+            service_wide = pick_oldest(service_wide, Some(policy));
+        }
     }
+    // sectionName match takes precedence over service-wide
+    let winner = section_match.or(service_wide);
+    // A backend whose policy has no usable CA (dropped from the cache,
+    // or the policy rejected for it) is denied (no endpoints) rather
+    // than reached in plaintext.
+    let ca_unresolved = winner.map_or(rejected_for_ca, |p| p.ca_cert_pem.is_empty());
+    let config = winner.map(|p| BackendTlsConfig {
+        ca_cert_pem: p.ca_cert_pem.clone(),
+        hostname: p.hostname.clone(),
+        subject_alt_names: p.subject_alt_names.iter().map(|san| SubjectAltName {
+            r#type: san.san_type.clone(),
+            value: san.value.clone(),
+        }).collect(),
+    });
+    (config, ca_unresolved)
 }
 
 /// Oldest first; a route without a timestamp sorts last.
