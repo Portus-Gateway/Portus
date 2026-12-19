@@ -129,6 +129,10 @@ pub fn validate_api_key(
 ) -> Result<(), u16> {
     let header = key_header.ok_or(401u16)?;
     let key = header.to_str().map_err(|_| 401u16)?;
+    // An empty value is never a key, whatever the Secret holds.
+    if key.is_empty() {
+        return Err(401);
+    }
 
     // Constant-time comparison to prevent timing attacks.
     // We iterate ALL valid keys so timing doesn't reveal which key matched
@@ -239,6 +243,14 @@ mod tests {
     fn test_validate_api_key_constant_time_missing() {
         let keys = HashSet::new();
         assert_eq!(validate_api_key(None, &keys), Err(401));
+    }
+
+    /// An empty value is never a key, even if a Secret holds one.
+    #[test]
+    fn test_validate_api_key_refuses_an_empty_key() {
+        let keys: HashSet<String> = ["".to_string(), "key-aaa".to_string()].into_iter().collect();
+        assert_eq!(validate_api_key(Some(&HeaderValue::from_static("")), &keys), Err(401));
+        assert!(validate_api_key(Some(&HeaderValue::from_static("key-aaa")), &keys).is_ok());
     }
 
     #[test]

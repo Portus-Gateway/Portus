@@ -6,7 +6,7 @@
 //! every request (401) and `ResolvedRefs` says why. The compiler re-checks
 //! the Secret and the grant on every compile.
 
-use super::policy_common::{find_winner_key, resolve_conflicts, secret_condition};
+use super::policy_common::{auth_secret, find_winner_key, resolve_conflicts, secret_condition};
 use super::{ReconcileContext, ReconcileError};
 use crate::policy_types::APIKeyAuthPolicy;
 use crate::status;
@@ -89,7 +89,16 @@ pub fn reconcile_inner(
         status::build_condition("Accepted", false, "Conflicted", &winner, generation)
     };
     store.notify_change();
-    Ok(vec![accepted_condition, secret_condition(store, "APIKeyAuthPolicy", namespace, secret_ns, secret_name, generation)])
+    let mut refs = secret_condition(store, "APIKeyAuthPolicy", namespace, secret_ns, secret_name, generation);
+    if let Ok(data) = auth_secret(store, "APIKeyAuthPolicy", namespace, secret_ns, secret_name) {
+        // Named by data key: the values are the keys themselves.
+        let mut empty: Vec<&str> = data.iter().filter(|(_, v)| v.is_empty()).map(|(k, _)| k.as_str()).collect();
+        if !empty.is_empty() {
+            empty.sort_unstable();
+            refs.message = format!("{}; skipped empty keys (never accepted): {}", refs.message, empty.join(", "));
+        }
+    }
+    Ok(vec![accepted_condition, refs])
 }
 
 /// Main reconcile function for APIKeyAuthPolicy resources.

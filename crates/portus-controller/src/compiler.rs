@@ -1781,7 +1781,10 @@ fn apply_policies(
             let p = &api_key_auths[idx];
             route.auth = Some(AuthConfig {
                 auth_type: Some(auth_config::AuthType::ApiKey(ApiKeyAuthConfig {
-                    valid_keys: secret_of("APIKeyAuthPolicy", &p.target.namespace, &p.secret_namespace, &p.secret_name).into_values().collect(),
+                    valid_keys: secret_of("APIKeyAuthPolicy", &p.target.namespace, &p.secret_namespace, &p.secret_name)
+                        .into_values()
+                        .filter(|key| !key.is_empty())
+                        .collect(),
                     header_name: p.header_name.clone(),
                 })),
             });
@@ -8564,6 +8567,37 @@ mod tests {
                 accepted: true,
             },
         );
+    }
+
+    /// An empty value in an API key Secret is never a key; the policy's
+    /// status names the skipped entry by its data key, never its value.
+    #[test]
+    fn test_empty_api_key_values_are_skipped_and_reported() {
+        use crate::policy_types::{APIKeyAuthPolicy, APIKeyAuthPolicySpec, ApiKeySpec, PolicyTargetRef, SecretRef};
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        insert_prefix_route(&store, &parent, "api", "api.example.com");
+        let data = HashMap::from([("alice".to_string(), "sk-alice".to_string()), ("blank".to_string(), String::new())]);
+        store.secrets.insert(NamespacedName { namespace: "default".into(), name: "keys".into() }, SecretState { data });
+        let policy = APIKeyAuthPolicy {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta { name: Some("ak".into()), namespace: Some("default".into()), generation: Some(1), ..Default::default() },
+            spec: APIKeyAuthPolicySpec {
+                target_ref: PolicyTargetRef { group: "gateway.networking.k8s.io".into(), kind: "HTTPRoute".into(), name: "api".into(), section_name: None },
+                api_key: ApiKeySpec { secret_ref: SecretRef { name: "keys".into(), namespace: None }, header_name: None },
+            },
+            status: None,
+        };
+        let conditions = crate::reconcilers::api_key_auth_policy::reconcile_inner(&policy, &store).unwrap();
+        let refs = conditions.iter().find(|c| c.type_ == "ResolvedRefs").unwrap();
+        assert_eq!(refs.status, "True");
+        assert!(refs.message.contains("blank"), "names the skipped entry: {}", refs.message);
+        assert!(!refs.message.contains("sk-alice"), "never a key value: {}", refs.message);
+
+        let config = compile_config(&store);
+        match config.routes[0].auth.as_ref().and_then(|a| a.auth_type.as_ref()) {
+            Some(auth_config::AuthType::ApiKey(ak)) => assert_eq!(ak.valid_keys, vec!["sk-alice".to_string()]),
+            other => panic!("expected API key auth, got {other:?}"),
+        }
     }
 
     /// A Gateway policy naming a listener covers a route attached to the
