@@ -7,20 +7,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- portus-ledger can run as two or more replicas sharing Postgres: `aiGateway.ledger.replicas` and `aiGateway.ledger.storage.postgres` (`url` without a password, `passwordSecret`, and `tls.caSecret` or `tls.plaintext: true`). Keys, budget counters and usage are shared; a budget counter is one Postgres row every replica adds to, so the overrun bound is the same as with one replica (one sync interval of spend across data planes), and threshold events fire once per subject and window. A key change on one replica reaches data planes on the others within about two seconds. The chart refuses more than one replica without Postgres, and with two or more adds a PodDisruptionBudget and a preferred anti-affinity. One replica on SQLite stays the default.
+- portus-ledger can run as two or more replicas sharing Postgres: `aiGateway.ledger.replicas` and `aiGateway.ledger.storage.postgres` (`url` without a password, `passwordSecret`, and `tls.caSecret` or `tls.plaintext: true`). Keys, budget counters and usage are shared; a budget counter is one Postgres row every replica adds to, so ledger replicas add nothing to the overrun bound (see Fixed), and threshold events fire once per subject and window. A key change on one replica reaches data planes on the others within about two seconds. The chart refuses more than one replica without Postgres, and with two or more adds a PodDisruptionBudget and a preferred anti-affinity. One replica on SQLite stays the default.
 - Usage rows older than `aiGateway.ledger.retention` (default `90d`) are deleted at start and daily.
 - The ledger's `/readyz` fails while its database cannot be reached.
+- `portus-ledger migrate [sqlite path]` copies a SQLite ledger (keys by hash, budget policies and counters, usage, undelivered events) into an empty Postgres in one transaction: [`docs/deployment.md`](docs/deployment.md#the-ledgers-data).
+- On SIGTERM the ledger fails `/readyz` and keeps serving for 5 s, then finishes calls in flight (up to 15 s), ends the key streams so data planes reconnect to another replica, and closes its store (SQLite folds its write-ahead log into the database file).
 
 ### Changed
 - The ledger and portus-idp PVCs carry `helm.sh/resource-policy: keep`: `helm uninstall` no longer deletes keys, usage, sessions or refresh tokens, and a reinstall under the same release name picks them up. Delete the PVC to drop the data. Backup and restore: [`docs/deployment.md`](docs/deployment.md#the-ledgers-data).
-- A data plane syncs every budget subject it holds in one call per second, not one call per subject, and drops counters for windows that have closed.
-- Usage summaries, series and exports no longer hold up budget syncs or usage writes: on SQLite they read through a separate read-only connection.
+- A data plane syncs every budget subject it holds in one call per second, not one call per subject. It drops a counter whose window has closed with nothing left to sync, or that the ledger has not answered for 10 minutes, and never one a request is using.
+- Under `onLedgerUnavailable: Closed`, a data plane stops deciding a budget from its own figures once the ledger has not answered for 3 s (three sync intervals) and refuses until it answers again; before, it kept deciding locally for the whole outage.
+- On Postgres, a budget sync writes a policy's row only when its shape changed or once a minute, and adds all of a call's subjects in one statement: 4 data planes × 1000 subjects syncing together went from p50 418 ms to p50 43 ms.
+- Usage summaries, series and exports no longer hold up budget syncs, usage writes, key reads or `/readyz`: on SQLite they read through their own read-only connection (and key reads, limits and readiness through another), on Postgres at most 4 run at once, leaving the rest of the pool. SQLite writes queue up to 1024 and usage reads up to 64; past that the ledger answers 503.
+- An API key issue, change, revoke or expiry moves the key version in the same transaction, and the version is never lower than the clock in microseconds: a change whose publish failed still reaches every replica's data planes, and a restored older database cannot hold data planes on old keys once a key changes. A replica publishes only a newer version than it holds.
+- `/metrics` counts usage rows and pending events once a minute instead of on every scrape, and leaves out `ledger_records_stored` and `ledger_events_pending` while a count has not been taken or failed (they showed 0).
 - The ledger container runs with a read-only root filesystem, no privilege escalation and no capabilities, as portus-idp does.
+
+### Fixed
+- A data plane could serve past a token budget: spend settled while a budget sync was in flight was subtracted twice, so the data plane forgot it. On k3d a key with `token_limit: 300` (15 tokens a call) served 465 tokens through one data plane; it now serves 300. The bound a budget holds to: one data plane stops at the limit, plus the calls already in flight when it is reached (measured: 300 of 300 with 4 concurrent clients). Each further data plane may also spend, until the next sync tells it (at most 1 s), what it believes is left, so a budget used up within one sync interval can reach the limit times the number of data planes (measured with 2: 480 of 300, the ledger counter agreeing). Ledger replicas do not widen it.
 
 ### Migration
 - **`AIUsagePolicy.onLedgerUnavailable` defaults to `Closed`** (was `Open`): a policy that does not set it now refuses requests while the data plane holds no figure for the subject and cannot reach the ledger. Set `onLedgerUnavailable: Open` on policies that should keep serving through a ledger outage.
 - Budget sync is a new RPC: 0.9 data planes get `UNIMPLEMENTED` from the new ledger and treat it as the ledger being unreachable (`onLedgerUnavailable`) until they are upgraded too. `helm upgrade` replaces both; the gap is the data plane rollout.
-- Moving from SQLite to Postgres copies nothing: see [`docs/deployment.md`](docs/deployment.md#the-ledgers-data).
+- Moving from SQLite to Postgres: stop the ledger, run `portus-ledger migrate`, then upgrade to Postgres storage ([`docs/deployment.md`](docs/deployment.md#the-ledgers-data)). Restore a Postgres backup with the ledger scaled to 0.
 
 ## [0.9.0] - 2026-12-19
 

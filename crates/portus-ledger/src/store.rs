@@ -74,7 +74,9 @@ pub trait Store: Send + Sync {
     async fn prune_usage(&self, before_micros: u64) -> R<usize>;
 
     /// Store a key (generated when `plaintext` is None). Returns the row and
-    /// the plaintext, the only time it is available.
+    /// the plaintext, the only time it is available. This and every other
+    /// key change below move the key version in the same transaction, so a
+    /// change is never stored without a version every replica publishes.
     async fn issue_key(&self, new: NewKey) -> R<(KeyRow, String)>;
     /// `None` when there is no live key with that id.
     async fn update_key(&self, id: u64, patch: KeyPatch) -> R<Option<KeyRow>>;
@@ -84,13 +86,14 @@ pub trait Store: Send + Sync {
     async fn expire_keys(&self, now_unix_secs: u64) -> R<usize>;
     /// Every key, revoked ones included, newest first.
     async fn list_keys(&self) -> R<Vec<KeyRow>>;
-    /// The key snapshot version last published. It is stored, so it never
-    /// goes backwards across restarts or replicas.
+    /// The key snapshot version. It moves to max(last + 1, now in µs) on
+    /// every change, so it never goes backwards: not across restarts or
+    /// replicas, nor after a restore from an older backup.
     async fn key_version(&self) -> R<u64>;
     /// The live keys at `version`.
     async fn key_snapshot(&self, version: u64) -> R<KeySnapshot>;
-    /// Advance the stored version and build the snapshot at it.
-    async fn next_key_snapshot(&self) -> R<KeySnapshot>;
+    /// Move the version with no key change (the OAuth issuers' keys changed).
+    async fn bump_key_version(&self) -> R<u64>;
 
     /// Add each subject's delta to its window's counter and return the new
     /// totals, in order; `None` for an unknown window. With events on, a
@@ -113,6 +116,9 @@ pub trait Store: Send + Sync {
 
     /// Whether the store answers (readiness).
     async fn ping(&self) -> R<()>;
+    /// At shutdown, after the last call: leave the stored state complete on
+    /// its own (SQLite: the write-ahead log folded into the file).
+    async fn close(&self) -> R<()>;
 }
 
 /// The outbox events a sync's crossings become.
@@ -419,9 +425,20 @@ pub struct Sqlite {
     inner: Arc<SqliteInner>,
 }
 
+/// Calls that may wait for the writer, and usage reads that may wait for the
+/// usage reader, before more are refused as busy: the queue bound the ledger
+/// had when one thread owned the file (1024 writes).
+const WRITE_QUEUE: usize = 1024;
+const USAGE_READ_QUEUE: usize = 64;
+
 struct SqliteInner {
     writer: Mutex<Connection>,
+    /// Usage reads (export, summary, series), which can scan for seconds.
     reader: Mutex<Connection>,
+    /// Short reads (keys, limits, readiness), so a long scan never holds them up.
+    light: Mutex<Connection>,
+    writes: Arc<tokio::sync::Semaphore>,
+    usage_reads: Arc<tokio::sync::Semaphore>,
     /// Set when a webhook is configured: which crossings and refusals
     /// become outbox events.
     events: Option<EventConfig>,
@@ -441,6 +458,13 @@ impl Drop for SqliteInner {
     }
 }
 
+/// A queue slot, or Unavailable (503 at the API) when `bound` calls already wait.
+fn busy(queue: &Arc<tokio::sync::Semaphore>, what: &str, bound: usize) -> R<tokio::sync::OwnedSemaphorePermit> {
+    Arc::clone(queue)
+        .try_acquire_owned()
+        .map_err(|_| StoreError::Unavailable(format!("store: {bound} {what} are already queued; retry shortly")))
+}
+
 fn sqlite_err(err: rusqlite::Error) -> StoreError {
     if let rusqlite::Error::SqliteFailure(f, _) = &err
         && f.code == rusqlite::ErrorCode::ConstraintViolation
@@ -454,12 +478,18 @@ impl Sqlite {
     pub fn open(path: &Path, events: Option<EventConfig>) -> R<Self> {
         let writer = Connection::open(path).map_err(sqlite_err)?;
         migrate(&writer).map_err(sqlite_err)?;
-        let reader = Connection::open(path).map_err(sqlite_err)?;
-        reader.pragma_update(None, "query_only", true).map_err(sqlite_err)?;
+        let read_only = || -> R<Connection> {
+            let c = Connection::open(path).map_err(sqlite_err)?;
+            c.pragma_update(None, "query_only", true).map_err(sqlite_err)?;
+            Ok(c)
+        };
         Ok(Self {
             inner: Arc::new(SqliteInner {
                 writer: Mutex::new(writer),
-                reader: Mutex::new(reader),
+                reader: Mutex::new(read_only()?),
+                light: Mutex::new(read_only()?),
+                writes: Arc::new(tokio::sync::Semaphore::new(WRITE_QUEUE)),
+                usage_reads: Arc::new(tokio::sync::Semaphore::new(USAGE_READ_QUEUE)),
                 events,
                 #[cfg(test)]
                 temp: None,
@@ -479,8 +509,10 @@ impl Sqlite {
     }
 
     async fn write<T: Send + 'static>(&self, f: impl FnOnce(&mut Connection, Option<&EventConfig>) -> rusqlite::Result<T> + Send + 'static) -> R<T> {
+        let permit = busy(&self.inner.writes, "writes", WRITE_QUEUE)?;
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut conn = inner.writer.lock().map_err(|_| failed("the writer connection lock is poisoned"))?;
             f(&mut conn, inner.events.as_ref()).map_err(sqlite_err)
         })
@@ -488,10 +520,24 @@ impl Sqlite {
         .map_err(failed)?
     }
 
+    /// A usage read: export, summary, series.
     async fn read<T: Send + 'static>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> R<T> {
+        let permit = busy(&self.inner.usage_reads, "usage reads", USAGE_READ_QUEUE)?;
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let conn = inner.reader.lock().map_err(|_| failed("the reader connection lock is poisoned"))?;
+            f(&conn).map_err(sqlite_err)
+        })
+        .await
+        .map_err(failed)?
+    }
+
+    /// A short read on its own connection.
+    async fn light<T: Send + 'static>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> R<T> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.light.lock().map_err(|_| failed("the light reader connection lock is poisoned"))?;
             f(&conn).map_err(sqlite_err)
         })
         .await
@@ -571,6 +617,28 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     conn.execute_batch(events::SCHEMA)?;
     Ok(())
+}
+
+/// Run a key write and, when `changed` says it changed something, move the
+/// key version in the same transaction.
+fn key_change<T>(conn: &mut Connection, write: impl FnOnce(&Connection) -> rusqlite::Result<T>, changed: impl FnOnce(&T) -> bool) -> rusqlite::Result<T> {
+    let tx = conn.transaction()?;
+    let out = write(&tx)?;
+    if changed(&out) {
+        bump_key_version(&tx)?;
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+/// See [`Store::key_version`].
+fn bump_key_version(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "INSERT INTO meta (key, value) VALUES ('key_version', ?1) ON CONFLICT(key) DO UPDATE SET value = MAX(value + 1, excluded.value) RETURNING value",
+        params![keys::now_micros() as i64],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v as u64)
 }
 
 fn sqlite_key_version(conn: &Connection) -> rusqlite::Result<u64> {
@@ -740,43 +808,35 @@ impl Store for Sqlite {
     }
 
     async fn issue_key(&self, new: NewKey) -> R<(KeyRow, String)> {
-        self.write(move |c, _| keys::issue(c, &new)).await
+        self.write(move |c, _| key_change(c, |tx| keys::issue(tx, &new), |_| true)).await
     }
 
     async fn update_key(&self, id: u64, patch: KeyPatch) -> R<Option<KeyRow>> {
-        self.write(move |c, _| keys::update(c, id, &patch)).await
+        self.write(move |c, _| key_change(c, |tx| keys::update(tx, id, &patch), Option::is_some)).await
     }
 
     async fn revoke_key(&self, id: u64) -> R<bool> {
-        self.write(move |c, _| keys::revoke(c, id)).await
+        self.write(move |c, _| key_change(c, |tx| keys::revoke(tx, id), |found| *found)).await
     }
 
     async fn expire_keys(&self, now_unix_secs: u64) -> R<usize> {
-        self.write(move |c, _| keys::expire(c, now_unix_secs)).await
+        self.write(move |c, _| key_change(c, |tx| keys::expire(tx, now_unix_secs), |n| *n > 0)).await
     }
 
     async fn list_keys(&self) -> R<Vec<KeyRow>> {
-        self.read(keys::list).await
+        self.light(keys::list).await
     }
 
     async fn key_version(&self) -> R<u64> {
-        self.read(sqlite_key_version).await
+        self.light(sqlite_key_version).await
     }
 
     async fn key_snapshot(&self, version: u64) -> R<KeySnapshot> {
-        self.read(move |c| keys::snapshot(c, version)).await
+        self.light(move |c| keys::snapshot(c, version)).await
     }
 
-    async fn next_key_snapshot(&self) -> R<KeySnapshot> {
-        self.write(|c, _| {
-            let tx = c.transaction()?;
-            let next = sqlite_key_version(&tx)? + 1;
-            tx.execute("INSERT INTO meta (key, value) VALUES ('key_version', ?1) ON CONFLICT(key) DO UPDATE SET value = ?1", params![next as i64])?;
-            let snapshot = keys::snapshot(&tx, next)?;
-            tx.commit()?;
-            Ok(snapshot)
-        })
-        .await
+    async fn bump_key_version(&self) -> R<u64> {
+        self.write(|c, _| bump_key_version(c)).await
     }
 
     async fn sync_spend(&self, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>> {
@@ -798,6 +858,21 @@ impl Store for Sqlite {
                 out.push(synced);
             }
             tx.commit()?;
+            // A subject named twice in one batch: every entry gets the final total.
+            let mut last: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
+            for (i, s) in syncs.iter().enumerate() {
+                if out[i].is_some() {
+                    last.insert((s.policy.as_str(), s.subject.as_str()), i);
+                }
+            }
+            for (i, s) in syncs.iter().enumerate() {
+                if let (Some(&j), Some(mine)) = (last.get(&(s.policy.as_str(), s.subject.as_str())), out[i].as_ref())
+                    && j != i
+                {
+                    let total = out[j].as_ref().map_or(mine.spent_total, |t| t.spent_total);
+                    out[i] = Some(Synced { spent_total: total, ..mine.clone() });
+                }
+            }
             Ok(out)
         })
         .await
@@ -808,7 +883,7 @@ impl Store for Sqlite {
     }
 
     async fn limits(&self, now_micros: u64) -> R<Vec<PolicyLimits>> {
-        self.read(move |c| budget::limits(c, now_micros)).await
+        self.light(move |c| budget::limits(c, now_micros)).await
     }
 
     async fn prune_spend(&self, now_micros: u64) -> R<usize> {
@@ -828,11 +903,15 @@ impl Store for Sqlite {
     }
 
     async fn events_pending(&self) -> R<u64> {
-        self.read(events::pending).await
+        self.light(events::pending).await
     }
 
     async fn ping(&self) -> R<()> {
-        self.read(|c| c.query_row("SELECT 1", [], |_| Ok(()))).await
+        self.light(|c| c.query_row("SELECT 1", [], |_| Ok(()))).await
+    }
+
+    async fn close(&self) -> R<()> {
+        self.write(|c, _| c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))).await
     }
 }
 
@@ -911,6 +990,7 @@ mod tests {
         an_event_is_claimed_by_one_delivery_at_a_time,
         usage_older_than_the_retention_is_deleted_in_chunks,
         a_long_summary_does_not_hold_up_budget_syncs,
+        a_batch_naming_a_subject_twice_adds_both_deltas,
     );
 
     const NOW: u64 = 1_789_673_548_000_000; // 2026-09-17T19:32:28Z
@@ -923,16 +1003,26 @@ mod tests {
         s.as_ref().map(|s| s.spent_total).expect("a known window")
     }
 
+    async fn a_batch_naming_a_subject_twice_adds_both_deltas(b: Backend) {
+        let store = b.open(None).await;
+        let shape = Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
+        let got = store.sync_spend(vec![spend("p", "a", "DAILY", 10, Some(&shape)), spend("p", "b", "DAILY", 1, Some(&shape)), spend("p", "a", "DAILY", 5, Some(&shape))], NOW).await.unwrap();
+        assert_eq!(got.iter().map(total).collect::<Vec<_>>(), vec![15, 1, 15]);
+    }
+
     async fn keys_are_issued_patched_revoked_expired_and_snapshotted(b: Backend) {
         let store = b.open(None).await;
         let v0 = store.key_version().await.unwrap();
+        let before = keys::now_micros();
         let (ci, plaintext) = store.issue_key(NewKey { allowed_models: vec!["claude-haiku-4-5".into()], labels: [("owner".to_string(), "alice".to_string())].into_iter().collect(), ..keys::new_key("team-a", "ci") }).await.unwrap();
         let (ext, _) = store.issue_key(NewKey { plaintext: Some("sk-external-0123456789".into()), token_limit: Some(500), ..keys::new_key("team-b", "ext") }).await.unwrap();
         assert!(matches!(store.issue_key(NewKey { plaintext: Some("sk-external-0123456789".into()), ..keys::new_key("x", "again") }).await, Err(StoreError::Conflict(_))), "the same plaintext twice");
 
-        let snap = store.next_key_snapshot().await.unwrap();
-        assert_eq!(snap.version, v0 + 1);
-        assert_eq!(store.key_version().await.unwrap(), v0 + 1, "the version is stored");
+        // Every change moves the version in its own write, past both the last
+        // version and the clock: a restored older backup cannot pull it back.
+        let v1 = store.key_version().await.unwrap();
+        assert!(v1 > v0 && v1 >= before, "issuing moved the version to {v1} (was {v0}, clock {before})");
+        let snap = store.key_snapshot(v1).await.unwrap();
         let mine = snap.keys.iter().find(|k| k.id == ci.id).unwrap();
         assert_eq!((mine.hash_sha256.clone(), mine.allowed_models.clone()), (keys::hash_key(&plaintext).to_vec(), vec!["claude-haiku-4-5".to_string()]));
         assert_eq!(mine.labels.get("owner").map(String::as_str), Some("alice"));
@@ -940,17 +1030,27 @@ mod tests {
 
         let patched = store.update_key(ci.id, KeyPatch { name: Some(" ci-2 ".into()), call_limit: Some(9), expires_in_secs: Some(3600), ..Default::default() }).await.unwrap().unwrap();
         assert_eq!((patched.name.as_str(), patched.call_limit, patched.allowed_models.len()), ("ci-2", Some(9), 1), "untouched fields stay");
+        let v2 = store.key_version().await.unwrap();
+        assert!(v2 > v1, "a patch moves the version");
         assert_eq!(store.update_key(12345, KeyPatch::default()).await.unwrap(), None);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let clock = keys::now_micros();
         assert!(store.revoke_key(ext.id).await.unwrap());
+        let v3 = store.key_version().await.unwrap();
+        assert!(v3 > v2 && v3 >= clock, "a revoke moves the version past the clock: {v3} (was {v2}, clock {clock})");
         assert!(!store.revoke_key(ext.id).await.unwrap(), "already revoked");
         assert_eq!(store.update_key(ext.id, KeyPatch::default()).await.unwrap(), None, "a revoked key cannot be edited");
-        let snap = store.next_key_snapshot().await.unwrap();
-        assert_eq!((snap.version, snap.keys.iter().map(|k| k.id).collect::<Vec<_>>()), (v0 + 2, vec![ci.id]));
-        assert_eq!(store.key_snapshot(snap.version).await.unwrap(), snap, "rebuilt at a version: the same");
+        assert_eq!(store.key_version().await.unwrap(), v3, "no change, no new version");
+        let snap = store.key_snapshot(v3).await.unwrap();
+        assert_eq!((snap.version, snap.keys.iter().map(|k| k.id).collect::<Vec<_>>()), (v3, vec![ci.id]));
 
         let exp = patched.expires_unix_secs.unwrap();
         assert_eq!(store.expire_keys(exp - 10).await.unwrap(), 0);
+        assert_eq!(store.key_version().await.unwrap(), v3);
         assert_eq!(store.expire_keys(exp).await.unwrap(), 1);
+        assert!(store.key_version().await.unwrap() > v3, "an expiry moves the version");
+        let v4 = store.bump_key_version().await.unwrap();
+        assert!(v4 > v3, "a bump with no key change (new JWKS) moves it too");
         let listed = store.list_keys().await.unwrap();
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|k| k.revoked_unix_micros.is_some()));
@@ -1025,40 +1125,33 @@ mod tests {
         for chunk in rows.chunks(10_000) {
             store.insert_batch("pod".into(), chunk.to_vec()).await.unwrap();
         }
-        // Twenty syncs and usage writes, timed: the slowest of each, and when the last ended.
-        let timed = |round: u64| {
-            let store = Arc::clone(&store);
-            async move {
-                let (mut sync, mut write, mut last) = (Duration::ZERO, Duration::ZERO, std::time::Instant::now());
-                for i in round * 100..round * 100 + 20 {
-                    let t = std::time::Instant::now();
-                    store.sync_spend(vec![spend("llm/daily", &i.to_string(), "DAILY", 10, None)], NOW).await.unwrap();
-                    let synced = std::time::Instant::now();
-                    store.insert_batch("pod".into(), vec![record(400_000 + i, "m", None)]).await.unwrap();
-                    last = std::time::Instant::now();
-                    (sync, write) = (sync.max(synced - t), write.max(last - synced));
-                }
-                (sync, write, last)
-            }
-        };
-        // Once without a summary: it absorbs the bulk load's checkpoint and is the baseline.
-        let (base_sync, base_write, _) = timed(0).await;
-        let reader = Arc::clone(&store);
-        let summary = tokio::spawn(async move {
-            let rows = reader.series(0, 1, GroupBy::Tool).await.unwrap();
-            (rows.len(), std::time::Instant::now())
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let (slowest_sync, slowest_write, last) = timed(1).await;
-        let (groups, summary_done) = summary.await.unwrap();
-        println!(
-            "{groups} summary groups; slowest sync {slowest_sync:?} and usage write {slowest_write:?} during it (without it: {base_sync:?} and {base_write:?}); the summary ended {:?} after the last of them",
-            summary_done.saturating_duration_since(last)
-        );
-        assert!(summary_done > last, "the summary must still run when the syncs finish, or this test proves nothing");
-        assert!(slowest_sync < Duration::from_millis(50), "a sync took {slowest_sync:?} during a summary");
-        assert!(slowest_write < Duration::from_millis(50), "a usage write took {slowest_write:?} during a summary");
+        // More long summaries than Postgres has pooled connections (16).
+        let summaries: Vec<_> = (0..20)
+            .map(|_| {
+                let reader = Arc::clone(&store);
+                tokio::spawn(async move { reader.series(0, 1, GroupBy::Tool).await.map(|r| r.len()) })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // While they run: budget syncs, usage writes, and the short reads
+        // readiness and the key stream make.
+        let shape = crate::budget::Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
+        for i in 0..20u64 {
+            store.sync_spend(vec![spend("llm/daily", &i.to_string(), "DAILY", 10, Some(&shape))], NOW).await.unwrap();
+            store.insert_batch("pod".into(), vec![record(400_000 + i, "m", None)]).await.unwrap();
+        }
+        store.ping().await.unwrap();
+        let version = store.key_version().await.unwrap();
+        store.key_snapshot(version).await.unwrap();
+        assert_eq!(store.limits(NOW).await.unwrap()[0].subjects.len(), 20);
+        let running = summaries.iter().filter(|s| !s.is_finished()).count();
+        println!("syncs, usage writes, ping, key version, key snapshot and limits done with {running} of 20 summaries still running");
+        assert!(running > 0, "every summary finished first, so this proves nothing: make them longer");
+        for s in summaries {
+            s.abort();
+        }
     }
+
 
     use std::time::Duration;
 
@@ -1303,6 +1396,80 @@ mod tests {
         assert!(line.contains("\"requested_model\":\"claude-opus-5\""), "{line}");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn short_reads_answer_while_a_usage_read_holds_its_connection() {
+        let store = Arc::new(Sqlite::temp(None).unwrap());
+        store.issue_key(keys::new_key("t", "k")).await.unwrap();
+        let held = Arc::clone(&store);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // A usage read in progress, for as long as the test needs.
+        let holder = std::thread::spawn(move || {
+            let _reader = held.inner.reader.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let short = async {
+            store.ping().await.unwrap();
+            let version = store.key_version().await.unwrap();
+            assert_eq!(store.key_snapshot(version).await.unwrap().keys.len(), 1);
+            store.limits(NOW).await.unwrap();
+            store.list_keys().await.unwrap();
+            store.events_pending().await.unwrap();
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(5), short).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(answered.is_ok(), "readiness, keys and limits waited for the usage read");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn writes_queued_past_the_bound_are_refused_as_busy() {
+        let store = Arc::new(Sqlite::temp(None).unwrap());
+        let held = Arc::clone(&store);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // Hold the writer so every write queues behind it.
+        let holder = std::thread::spawn(move || {
+            let _writer = held.writer();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        let queued: Vec<_> = (0..WRITE_QUEUE)
+            .map(|i| {
+                let s = Arc::clone(&store);
+                tokio::spawn(async move { s.insert_batch("pod".into(), vec![record(i as u64, "m", None)]).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let refused = tokio::time::timeout(Duration::from_secs(5), store.insert_batch("pod".into(), vec![record(1, "m", None)])).await.expect("refused at once, not queued");
+        assert!(matches!(refused, Err(StoreError::Unavailable(_))), "the {}th queued write: {refused:?}", WRITE_QUEUE + 1);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        for q in queued {
+            q.await.unwrap().unwrap();
+        }
+        assert_eq!(store.count().await.unwrap(), WRITE_QUEUE as u64, "the queued ones all landed");
+    }
+
+    #[tokio::test]
+    async fn after_close_the_sqlite_file_alone_holds_every_row() {
+        let dir = std::env::temp_dir().join(format!("portus-ledger-close-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Sqlite::open(&dir.join("ledger.db"), None).unwrap();
+        store.insert_batch("pod".into(), (0..500).map(|i| record(i, "m", None)).collect()).await.unwrap();
+        store.issue_key(keys::new_key("t", "k")).await.unwrap();
+        store.close().await.unwrap();
+        // A backup that copies the database file alone, as a careless one would.
+        std::fs::copy(dir.join("ledger.db"), dir.join("copy.db")).unwrap();
+        let copy = Sqlite::open(&dir.join("copy.db"), None).unwrap();
+        assert_eq!((copy.count().await.unwrap(), copy.list_keys().await.unwrap().len()), (500, 1));
+        drop((store, copy));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn the_key_version_survives_reopening_the_store() {
         let dir = std::env::temp_dir().join(format!("portus-ledger-test-{}", std::process::id()));
@@ -1311,12 +1478,12 @@ mod tests {
         {
             let store = Sqlite::open(&path, None).unwrap();
             assert_eq!(store.key_version().await.unwrap(), 1);
-            assert_eq!(store.next_key_snapshot().await.unwrap().version, 2);
-            assert_eq!(store.next_key_snapshot().await.unwrap().version, 3);
+            store.issue_key(keys::new_key("t", "k")).await.unwrap();
         }
         let store = Sqlite::open(&path, None).unwrap();
-        assert_eq!(store.key_version().await.unwrap(), 3, "a restart continues the count");
-        assert_eq!(store.next_key_snapshot().await.unwrap().version, 4);
+        let v = store.key_version().await.unwrap();
+        assert!(v > 1, "a restart keeps the version");
+        assert!(store.bump_key_version().await.unwrap() > v);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1431,6 +1598,40 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
+        async fn migrate_copies_a_sqlite_ledger_into_postgres_whole_and_only_into_an_empty_one() {
+            let dir = std::env::temp_dir().join(format!("portus-ledger-migrate-{:016x}", rand::random::<u64>()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("ledger.db");
+            let src = Sqlite::open(&path, Some(EventConfig::parse("50", "none").unwrap())).unwrap();
+            let (kept, _) = src.issue_key(keys::new_key("team-a", "kept")).await.unwrap();
+            let (gone, _) = src.issue_key(keys::new_key("team-a", "gone")).await.unwrap();
+            src.revoke_key(gone.id).await.unwrap();
+            let shape = Shape { limit: 100, unit: "TOKENS".into(), per: "KEY".into(), fail_open: true, subject_limit: 0 };
+            src.sync_spend(vec![spend("llm/daily", &kept.id.to_string(), "DAILY", 60, Some(&shape))], NOW).await.unwrap();
+            src.insert_batch("pod".into(), (0..1_234).map(|i| record(NOW + i, "m", Some((1, 2)))).collect()).await.unwrap();
+            let version = src.key_version().await.unwrap();
+            let want = (src.key_snapshot(version).await.unwrap().keys, src.list_keys().await.unwrap(), src.limits(NOW).await.unwrap(), src.export(0, None, 5_000).await.unwrap(), src.events_pending().await.unwrap());
+            src.close().await.unwrap();
+            drop(src);
+
+            let db = shared(1, None).await;
+            let pg = &db.stores[0];
+            let copied = pg.migrate_from_sqlite(&path).await.unwrap();
+            assert_eq!(copied, vec![("api_keys", 2), ("policies", 1), ("spend", 1), ("usage", 1_234), ("outbox", 1)]);
+            let moved = pg.key_version().await.unwrap();
+            assert!(moved > version, "data planes must take the new snapshot: {moved} after {version}");
+            let got = (pg.key_snapshot(moved).await.unwrap().keys, pg.list_keys().await.unwrap(), pg.limits(NOW).await.unwrap(), pg.export(0, None, 5_000).await.unwrap(), pg.events_pending().await.unwrap());
+            assert_eq!(got, want);
+            pg.insert_batch("pod".into(), vec![record(NOW + 10_000, "m", None)]).await.unwrap();
+            let last = pg.export(0, None, 5_000).await.unwrap().last().unwrap().id;
+            assert!(last > 1_234, "new rows number after the copied ones: {last}");
+            let again = pg.migrate_from_sqlite(&path).await;
+            assert!(matches!(&again, Err(StoreError::Failed(m)) if m.contains("not empty")), "{again:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
         async fn two_replicas_add_to_one_counter_and_report_each_threshold_once() {
             let db = shared(2, Some(EventConfig::parse("50,100", "none").unwrap())).await;
             let (a, b) = (&db.stores[0], &db.stores[1]);
@@ -1451,17 +1652,89 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
+        async fn a_policy_row_is_rewritten_only_when_its_shape_changes_or_once_a_minute() {
+            let db = shared(1, None).await;
+            let store = &db.stores[0];
+            let shape = Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
+            let updated = |now| async move { store.limits(now).await.unwrap()[0].updated_unix_micros };
+            store.sync_spend(vec![spend("p", "a", "DAILY", 1, Some(&shape))], NOW).await.unwrap();
+            store.sync_spend(vec![spend("p", "a", "DAILY", 1, Some(&shape))], NOW + 30_000_000).await.unwrap();
+            assert_eq!(updated(NOW + 30_000_000).await, NOW, "same shape within a minute: not rewritten");
+            store.sync_spend(vec![spend("p", "a", "DAILY", 1, Some(&Shape { limit: 2_000, ..shape.clone() }))], NOW + 40_000_000).await.unwrap();
+            assert_eq!((updated(NOW + 40_000_000).await, store.limits(NOW + 40_000_000).await.unwrap()[0].limit), (NOW + 40_000_000, 2_000), "a new limit is written at once");
+            store.sync_spend(vec![spend("p", "a", "DAILY", 1, Some(&Shape { limit: 2_000, ..shape.clone() }))], NOW + 101_000_000).await.unwrap();
+            assert_eq!(updated(NOW + 101_000_000).await, NOW + 101_000_000, "touched after a minute so /v1/limits keeps it");
+        }
+
+        /// Not a pass/fail test: the latency of one tick's sync from each of
+        /// four data planes holding 1000 subjects of one policy, all at once,
+        /// as `cargo test … -- --ignored --nocapture sync_latency` prints it.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "measurement; needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
+        async fn sync_latency_with_four_data_planes_of_1000_subjects() {
+            let db = shared(4, None).await;
+            let shape = Shape { limit: 1_000_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
+            let batch = |pod: usize| (0..1000).map(|i| spend("llm/daily", &format!("{}", i * 7 + pod), "DAILY", 10, Some(&shape))).collect::<Vec<_>>();
+            let mut all = Vec::new();
+            for _ in 0..20 {
+                let ticks = db.stores.iter().enumerate().map(|(pod, store)| {
+                    let b = batch(pod);
+                    async move {
+                        let t = std::time::Instant::now();
+                        store.sync_spend(b, NOW).await.unwrap();
+                        t.elapsed()
+                    }
+                });
+                all.extend(futures::future::join_all(ticks).await);
+            }
+            all.sort();
+            let pct = |p: usize| all[(all.len() * p / 100).min(all.len() - 1)];
+            println!("4 data planes x 1000 subjects, 20 ticks: p50 {:?}, p90 {:?}, max {:?}", pct(50), pct(90), all[all.len() - 1]);
+        }
+
+        /// Usage inserts take one advisory lock (USAGE_INSERT_LOCK), so ids
+        /// commit in order; this is the ceiling that puts on ingest, as
+        /// `cargo test … -- --ignored --nocapture insert_throughput` prints it.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "measurement; needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
+        async fn insert_throughput_under_the_usage_insert_lock() {
+            let db = shared(4, None).await;
+            for (batch, writers) in [(1, 16), (64, 16), (512, 8)] {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let started = std::time::Instant::now();
+                let runs = (0..writers).map(|w| {
+                    let store = &db.stores[w % db.stores.len()];
+                    async move {
+                        let mut batches = 0u64;
+                        while std::time::Instant::now() < deadline {
+                            let rows = (0..batch).map(|i| record(NOW + (w * 1_000_000_000 + batches as usize * batch + i) as u64, "m", Some((1, 1)))).collect();
+                            store.insert_batch(format!("pod-{w}"), rows).await.unwrap();
+                            batches += 1;
+                        }
+                        batches
+                    }
+                });
+                let batches: u64 = futures::future::join_all(runs).await.into_iter().sum();
+                let secs = started.elapsed().as_secs_f64();
+                println!("{writers} writers on 4 replicas, {batch} rows a batch: {:.0} batches/s, {:.0} rows/s", batches as f64 / secs, (batches * batch as u64) as f64 / secs);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs Postgres: set LEDGER_TEST_POSTGRES_URL"]
         async fn a_key_change_on_one_replica_is_the_other_replicas_snapshot() {
             let db = shared(2, None).await;
             let (a, b) = (&db.stores[0], &db.stores[1]);
             let (row, _) = a.issue_key(keys::new_key("t", "k")).await.unwrap();
-            let published = a.next_key_snapshot().await.unwrap();
-            assert_eq!(b.key_version().await.unwrap(), published.version);
-            assert_eq!(b.key_snapshot(published.version).await.unwrap(), published, "the same version names the same keys");
+            let issued = a.key_version().await.unwrap();
+            assert_eq!(b.key_version().await.unwrap(), issued);
+            assert_eq!(b.key_snapshot(issued).await.unwrap(), a.key_snapshot(issued).await.unwrap(), "the same version names the same keys");
+            // The revoke alone, nothing published after it: the other
+            // replica still sees a newer version without the key.
             assert!(b.revoke_key(row.id).await.unwrap());
-            let after = b.next_key_snapshot().await.unwrap();
-            assert_eq!((after.version, after.keys.len()), (published.version + 1, 0));
-            assert_eq!(a.key_version().await.unwrap(), after.version);
+            let revoked = a.key_version().await.unwrap();
+            assert!(revoked > issued);
+            assert!(a.key_snapshot(revoked).await.unwrap().keys.is_empty());
         }
     }
 }

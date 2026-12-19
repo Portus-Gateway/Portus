@@ -217,10 +217,52 @@ your database's tools (`pg_dump -Fc`, `pg_restore --clean`, or your operator's b
 the ledger's tables are in the user's default schema (`public` unless you changed it), so
 give the ledger a database of its own.
 
-Moving from SQLite to Postgres is not automatic: keys can be issued again, or imported
-with `POST /v1/keys` and `"key"` if you kept the plaintexts. Budget counters restart with
-the next window and usage history stays in the SQLite file (export it first with
-`/export.jsonl`).
+Restore with the ledger scaled to 0, then scale it back:
+
+```bash
+kubectl scale deploy -n $NS portus-portus-gateway-ledger --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+pg_restore --clean --if-exists -d "$DATABASE" ledger.dump    # your database's own tooling
+kubectl scale deploy -n $NS portus-portus-gateway-ledger --replicas=2
+```
+
+A ledger left running through a restore keeps writing over the restored rows, and it
+publishes only key versions newer than the one it holds, so its data planes would keep the
+pre-restore keys until the restored version caught up. Started after the restore, the
+replicas read the restored keys, and each data plane takes the first snapshot of its new
+stream whatever its version; the next key change moves the version past the clock.
+
+**From SQLite to Postgres.** `portus-ledger migrate` copies a SQLite ledger into an
+empty Postgres database in one transaction: API keys (by hash, so issued keys keep
+working), budget policies and counters, usage rows and undelivered webhook events. It
+refuses a database that already holds ledger data, and a failure leaves Postgres as it
+was. Stop the ledger, run it once in a pod that mounts the SQLite PVC and has the
+Postgres settings, then upgrade the release to Postgres:
+
+```bash
+NS=portus; LEDGER=portus-portus-gateway-ledger; IMAGE=$(kubectl get deploy -n $NS $LEDGER -o jsonpath='{.spec.template.spec.containers[0].image}')
+kubectl scale deploy -n $NS $LEDGER --replicas=0
+kubectl wait pod -n $NS -l app.kubernetes.io/component=ledger --for=delete
+# The password comes from its Secret, never the command line. With a CA Secret instead of
+# plaintext, mount it and set LEDGER_POSTGRES_CA_FILE in place of LEDGER_POSTGRES_PLAINTEXT.
+kubectl run ledger-migrate -n $NS --image="$IMAGE" --restart=Never --overrides='{"spec":{
+  "securityContext":{"runAsUser":1000,"fsGroup":1000},
+  "volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"'$LEDGER'"}}],
+  "containers":[{"name":"m","image":"'$IMAGE'","args":["migrate","/data/ledger.db"],
+    "volumeMounts":[{"name":"d","mountPath":"/data"}],
+    "env":[{"name":"LEDGER_POSTGRES_URL","value":"postgres://ledger@postgres:5432/ledger"},
+           {"name":"LEDGER_POSTGRES_PASSWORD","valueFrom":{"secretKeyRef":{"name":"ledger-pg","key":"password"}}},
+           {"name":"LEDGER_POSTGRES_PLAINTEXT","value":"true"}]}]}}'
+kubectl wait -n $NS pod/ledger-migrate --for=jsonpath='{.status.phase}'=Succeeded --timeout=10m
+kubectl logs -n $NS ledger-migrate          # rows copied per table
+kubectl delete pod -n $NS ledger-migrate
+helm upgrade portus deploy/helm -n $NS --reuse-values \
+  --set aiGateway.ledger.storage.postgres.url=postgres://ledger@postgres:5432/ledger \
+  --set aiGateway.ledger.storage.postgres.passwordSecret.name=ledger-pg \
+  --set aiGateway.ledger.storage.postgres.tls.plaintext=true --set aiGateway.ledger.replicas=2
+```
+
+The SQLite PVC stays (it is kept on uninstall too) until you delete it.
 
 ## Building Images
 

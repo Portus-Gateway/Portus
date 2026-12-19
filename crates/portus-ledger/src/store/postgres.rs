@@ -8,10 +8,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use deadpool_postgres::tokio_postgres::config::SslMode;
 use deadpool_postgres::tokio_postgres::error::SqlState;
-use deadpool_postgres::tokio_postgres::{self, NoTls};
-use deadpool_postgres::{GenericClient, Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::tokio_postgres;
+use deadpool_postgres::{GenericClient, Manager, Object, Pool};
 
 use portus_types::proto::portus::ledger::v1::{KeyEntry, KeySnapshot, UsageRecord};
 
@@ -117,61 +116,37 @@ CREATE INDEX IF NOT EXISTS outbox_due ON outbox (next_attempt_unix_micros);
 COMMIT;
 ";
 
+/// Usage reads (export, summary, series) holding a connection at once. They
+/// can scan for seconds; capping them leaves the rest of the pool to syncs,
+/// ingest, keys and readiness however many reads arrive.
+const USAGE_READS: usize = 4;
+
 pub struct Postgres {
     pool: Pool,
+    usage_reads: tokio::sync::Semaphore,
     /// Set when a webhook is configured: which crossings and refusals
     /// become outbox events.
     events: Option<EventConfig>,
 }
 
-/// How the connection to Postgres is protected.
-pub enum Transport {
-    /// TLS, required, with the server's certificate verified (chain and host
-    /// name) against these PEM CA certificates only.
-    Tls { ca_pem: Vec<u8> },
-    /// Plain TCP: only when the operator asks for it (in-cluster test databases).
-    Plaintext,
-}
+pub use portus_pg::Transport;
 
 impl Postgres {
     /// Connect to `url` (`postgres://user@host:5432/db`) with `password`,
-    /// and create the tables. The password never comes in the URL, which
-    /// sits in the Deployment for anyone who can read it.
+    /// and create the tables.
     pub async fn connect(url: &str, password: &str, transport: Transport, events: Option<EventConfig>) -> R<Self> {
-        let mut cfg: tokio_postgres::Config =
-            url.parse().map_err(|err| failed(format!("LEDGER_POSTGRES_URL is not a Postgres URL ({err}); expected postgres://user@host:5432/database")))?;
-        if cfg.get_password().is_some() {
-            return Err(failed("LEDGER_POSTGRES_URL carries a password; put it in the Secret named by aiGateway.ledger.storage.postgres.passwordSecret instead"));
-        }
-        cfg.password(password)
-            .connect_timeout(POOL_WAIT)
-            .keepalives_idle(Duration::from_secs(30))
-            .options(format!("-c statement_timeout={STATEMENT_TIMEOUT}"));
-        let manager = match transport {
-            Transport::Tls { ca_pem } => {
-                // Require, whatever sslmode the URL names: a server that
-                // declines TLS is refused rather than spoken to in plain text.
-                cfg.ssl_mode(SslMode::Require);
-                manager(&cfg, tls_connector(&ca_pem)?)
-            }
-            Transport::Plaintext => {
-                cfg.ssl_mode(SslMode::Disable);
-                manager(&cfg, NoTls)
-            }
+        let names = portus_pg::Names {
+            url_env: "LEDGER_POSTGRES_URL",
+            password_value: "aiGateway.ledger.storage.postgres.passwordSecret",
+            ca_value: "aiGateway.ledger.storage.postgres.tls.caSecret",
         };
+        let manager = portus_pg::managers(url, password, transport, STATEMENT_TIMEOUT, POOL_WAIT, &names, 1).map_err(failed)?.pop().ok_or_else(|| failed("no connection manager"))?;
         Self::with_manager(manager, events).await
     }
 
     async fn with_manager(manager: Manager, events: Option<EventConfig>) -> R<Self> {
-        let pool = Pool::builder(manager)
-            .max_size(POOL_SIZE)
-            .wait_timeout(Some(POOL_WAIT))
-            .create_timeout(Some(POOL_WAIT))
-            .recycle_timeout(Some(POOL_WAIT))
-            .runtime(Runtime::Tokio1)
-            .build()
-            .map_err(pe)?;
-        let store = Self { pool, events };
+        let pool = portus_pg::pool(manager, POOL_SIZE, POOL_WAIT).map_err(failed)?;
+        let store = Self { pool, usage_reads: tokio::sync::Semaphore::new(USAGE_READS), events };
         store.conn().await?.batch_execute(SCHEMA).await.map_err(pe)?;
         Ok(store)
     }
@@ -179,66 +154,116 @@ impl Postgres {
     async fn conn(&self) -> R<Object> {
         self.pool.get().await.map_err(pe)
     }
-}
 
-fn manager<T>(cfg: &tokio_postgres::Config, tls: T) -> Manager
-where
-    T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> + Clone + Sync + Send + 'static,
-    T::Stream: Sync + Send,
-    T::TlsConnect: Sync + Send,
-    <T::TlsConnect as tokio_postgres::tls::TlsConnect<tokio_postgres::Socket>>::Future: Send,
-{
-    Manager::from_config(cfg.clone(), tls, ManagerConfig { recycling_method: RecyclingMethod::Fast })
-}
-
-/// A TLS connector that trusts only the CA certificates in `ca_pem`.
-fn tls_connector(ca_pem: &[u8]) -> R<tokio_postgres_rustls::MakeRustlsConnect> {
-    use rustls::pki_types::{pem::PemObject as _, CertificateDer};
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(ca_pem) {
-        let cert = cert.map_err(|err| failed(format!("the Postgres CA file is not PEM ({err})")))?;
-        roots.add(cert).map_err(|err| failed(format!("the Postgres CA file holds a certificate rustls cannot use ({err})")))?;
+    /// A connection for a usage read, one of at most [`USAGE_READS`]; waits
+    /// up to [`POOL_WAIT`] for a turn, then reports the store busy.
+    async fn usage_conn(&self) -> R<(tokio::sync::SemaphorePermit<'_>, Object)> {
+        let permit = tokio::time::timeout(POOL_WAIT, self.usage_reads.acquire())
+            .await
+            .map_err(|_| StoreError::Unavailable(format!("store: {USAGE_READS} usage reads are running and none finished within {} s; retry shortly", POOL_WAIT.as_secs())))?
+            .map_err(failed)?;
+        Ok((permit, self.conn().await?))
     }
-    if roots.is_empty() {
-        return Err(failed("the Postgres CA file holds no certificate; check aiGateway.ledger.storage.postgres.tls.caSecret"));
-    }
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(failed)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
 }
 
-/// A Postgres error with every cause under it: its Display alone is "db
-/// error" or "error performing TLS handshake", which says nothing of why.
-fn pe(err: impl std::error::Error + 'static) -> StoreError {
-    let mut out = format!("store: {err}");
-    let mut cause = err.source();
-    while let Some(c) = cause {
-        let msg = c.to_string();
-        if !out.ends_with(&msg) {
-            out = format!("{out}: {msg}");
+/// Tables `migrate` copies from SQLite, with their columns; the booleans
+/// SQLite keeps as integers are named apart. Everything a running ledger
+/// needs: keys (by hash, so issued keys keep working), budget policies and
+/// spend, usage, and undelivered events.
+const MIGRATED: [(&str, &str, &[&str]); 5] = [
+    ("api_keys", "id, hash, tenant, name, allowed_models, allowed_tools, external, created_unix_micros, revoked_unix_micros, expires_unix_secs, token_limit, call_limit, labels", &["external"]),
+    ("policies", "policy, limit_units, unit, \"window\", per, fail_open, updated_unix_micros", &["fail_open"]),
+    ("spend", "policy, subject, window_end_unix_micros, spent, subject_limit, alerted", &[]),
+    (
+        "usage",
+        "id, node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host, requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, request_bytes, response_bytes, key_id, request_id, refusal, tenant, subject, rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client",
+        &["stream", "has_usage"],
+    ),
+    ("outbox", "id, created_unix_micros, body, attempts, next_attempt_unix_micros", &[]),
+];
+/// Rows read from SQLite and sent to Postgres at a time.
+const MIGRATE_CHUNK: usize = 500;
+
+impl Postgres {
+    /// Copy a SQLite ledger into this (empty) database, in one transaction:
+    /// a failure leaves Postgres as it was. Returns the rows copied per table.
+    /// The key version moves past both stores' so data planes take the new
+    /// snapshot.
+    pub async fn migrate_from_sqlite(&self, path: &std::path::Path) -> R<Vec<(&'static str, u64)>> {
+        // Opening it as the ledger does brings an older file's schema up to date.
+        drop(super::Sqlite::open(path, None)?);
+        use rusqlite::OptionalExtension as _;
+        let src = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(failed)?;
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await.map_err(pe)?;
+        for (table, _, _) in MIGRATED {
+            if tx.query_opt(&format!("SELECT 1 FROM {table} LIMIT 1"), &[]).await.map_err(pe)?.is_some() {
+                return Err(failed(format!("the Postgres database already holds ledger data ({table} is not empty); migrate into an empty database")));
+            }
         }
-        cause = c.source();
+        let mut copied = Vec::new();
+        for (table, columns, booleans) in MIGRATED {
+            let names: Vec<&str> = columns.split(", ").collect();
+            let mut after = i64::MIN;
+            let mut total = 0u64;
+            loop {
+                let (rowids, rows) = read_chunk(&src, table, columns, after).map_err(failed)?;
+                let Some(&last) = rowids.last() else { break };
+                after = last;
+                let params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = rows
+                    .into_iter()
+                    .flat_map(|row| row.into_iter().zip(&names).map(|(v, name)| pg_value(v, booleans.contains(name))).collect::<Vec<_>>())
+                    .collect::<Result<_, _>>()?;
+                let placeholders: Vec<String> = (0..rowids.len()).map(|r| format!("({})", (1..=names.len()).map(|i| format!("${}", r * names.len() + i)).collect::<Vec<_>>().join(", "))).collect();
+                let sql = format!("INSERT INTO {table} ({columns}) VALUES {}", placeholders.join(", "));
+                let refs: Vec<Param> = params.iter().map(|p| p.as_ref() as Param).collect();
+                tx.execute(&sql, &refs).await.map_err(pe)?;
+                total += rowids.len() as u64;
+            }
+            copied.push((table, total));
+        }
+        for table in ["usage", "outbox"] {
+            tx.execute(&format!("SELECT setval(pg_get_serial_sequence('{table}', 'id'), COALESCE(MAX(id), 0) + 1, false) FROM {table}"), &[]).await.map_err(pe)?;
+        }
+        let version: Option<i64> = src.query_row("SELECT value FROM meta WHERE key = 'key_version'", [], |r| r.get(0)).optional().map_err(failed)?;
+        tx.execute("INSERT INTO meta (key, value) VALUES ('key_version', $1) ON CONFLICT (key) DO UPDATE SET value = GREATEST(meta.value, EXCLUDED.value)", &[&version.unwrap_or(0)]).await.map_err(pe)?;
+        bump_key_version(&tx).await?;
+        tx.commit().await.map_err(pe)?;
+        Ok(copied)
     }
-    if unavailable(&err) { StoreError::Unavailable(out) } else { StoreError::Failed(out) }
 }
 
-/// No connection within its bound, the server unreachable or going away, or
-/// a statement cancelled by its timeout: retrying later may work.
-fn unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
-    use deadpool_postgres::PoolError;
-    if let Some(p) = err.downcast_ref::<PoolError>() {
-        return matches!(p, PoolError::Timeout(_) | PoolError::Backend(_) | PoolError::Closed);
+/// Up to [`MIGRATE_CHUNK`] rows of `table` after rowid `after`, in rowid order.
+fn read_chunk(src: &rusqlite::Connection, table: &str, columns: &str, after: i64) -> rusqlite::Result<(Vec<i64>, Vec<Vec<rusqlite::types::Value>>)> {
+    let width = columns.split(", ").count();
+    let mut stmt = src.prepare(&format!("SELECT rowid, {} FROM {table} WHERE rowid > ?1 ORDER BY rowid LIMIT {MIGRATE_CHUNK}", columns.replace('"', "")))?;
+    let mut rowids = Vec::new();
+    let mut rows = Vec::new();
+    let mut q = stmt.query([after])?;
+    while let Some(r) = q.next()? {
+        rowids.push(r.get(0)?);
+        rows.push((1..=width).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect::<Result<_, _>>()?);
     }
-    let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() else { return false };
-    match pg.code() {
-        // Classes 08 connection exception, 53 insufficient resources, 57
-        // operator intervention (57014: statement timeout).
-        Some(state) => ["08", "53", "57"].iter().any(|class| state.code().starts_with(class)),
-        None => pg.is_closed() || std::error::Error::source(pg).is_some_and(|s| s.is::<std::io::Error>()),
-    }
+    Ok((rowids, rows))
+}
+
+/// A SQLite value as the Postgres column wants it.
+fn pg_value(v: rusqlite::types::Value, boolean: bool) -> R<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> {
+    use rusqlite::types::Value;
+    Ok(match v {
+        Value::Integer(i) if boolean => Box::new(i != 0),
+        Value::Integer(i) => Box::new(i),
+        Value::Null => Box::new(None::<i64>),
+        Value::Text(t) => Box::new(t),
+        Value::Blob(b) => Box::new(b),
+        Value::Real(r) => return Err(failed(format!("migrate: a REAL value ({r}) where the ledger stores none"))),
+    })
+}
+
+/// A Postgres or pool error with its causes; `Unavailable` when a retry may help.
+fn pe(err: impl std::error::Error + 'static) -> StoreError {
+    let out = format!("store: {}", portus_pg::describe(&err));
+    if portus_pg::is_unavailable(&err) { StoreError::Unavailable(out) } else { StoreError::Failed(out) }
 }
 
 type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);
@@ -282,6 +307,18 @@ async fn enqueue(c: &impl GenericClient, event: &serde_json::Value, now_micros: 
         .map_err(pe)
 }
 
+/// See [`Store::key_version`]: max(last + 1, now in µs), in the caller's transaction.
+async fn bump_key_version(c: &impl GenericClient) -> R<u64> {
+    let row = c
+        .query_one(
+            "INSERT INTO meta (key, value) VALUES ('key_version', $1) ON CONFLICT (key) DO UPDATE SET value = GREATEST(meta.value + 1, EXCLUDED.value) RETURNING value",
+            &[&n(keys::now_micros())],
+        )
+        .await
+        .map_err(pe)?;
+    Ok(u(row.get(0)))
+}
+
 async fn snapshot(c: &impl GenericClient, version: u64) -> R<KeySnapshot> {
     let rows = c
         .query(
@@ -307,6 +344,37 @@ async fn snapshot(c: &impl GenericClient, version: u64) -> R<KeySnapshot> {
         })
         .collect();
     Ok(KeySnapshot { version, keys, issuers: Vec::new() })
+}
+
+/// How often a policy row is rewritten while its shape stays the same, so
+/// `/v1/limits` still sees it as held (it drops policies after ten minutes).
+const POLICY_TOUCH: u64 = 60_000_000;
+
+/// The policies whose stored row differs from what the batch says, or has
+/// not been touched for [`POLICY_TOUCH`]. A plain read, no lock: every
+/// replica's syncs for one policy would otherwise queue on its row.
+async fn policies_to_write<'a>(c: &impl GenericClient, policies: &BTreeMap<&'a str, (&'a str, &'a Shape)>, now_micros: u64) -> R<BTreeMap<&'a str, (&'a str, &'a Shape)>> {
+    if policies.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let names: Vec<&str> = policies.keys().copied().collect();
+    let rows = c
+        .query("SELECT policy, limit_units, unit, \"window\", per, fail_open, updated_unix_micros FROM policies WHERE policy = ANY($1)", &[&names])
+        .await
+        .map_err(pe)?;
+    let stored: std::collections::HashMap<String, (u64, String, String, String, bool, u64)> =
+        rows.iter().map(|r| (r.get(0), (u(r.get(1)), r.get(2), r.get(3), r.get(4), r.get(5), u(r.get(6))))).collect();
+    Ok(policies
+        .iter()
+        .filter(|(policy, (window, s))| match stored.get(**policy) {
+            Some((limit, unit, w, per, fail_open, updated)) => {
+                (*limit, unit.as_str(), w.as_str(), per.as_str(), *fail_open) != (s.limit, s.unit.as_str(), window.to_ascii_uppercase().as_str(), s.per.as_str(), s.fail_open)
+                    || now_micros.saturating_sub(*updated) >= POLICY_TOUCH
+            }
+            None => true,
+        })
+        .map(|(p, v)| (*p, *v))
+        .collect())
 }
 
 async fn upsert_policy(c: &impl GenericClient, policy: &str, window: &str, s: &Shape, now_micros: u64) -> R<()> {
@@ -373,7 +441,7 @@ impl Store for Postgres {
     }
 
     async fn export(&self, since: u64, after_id: Option<i64>, limit: usize) -> R<Vec<Row>> {
-        let c = self.conn().await?;
+        let (_turn, c) = self.usage_conn().await?;
         let sql = export_sql(after_id.is_some(), &|i| format!("${i}"));
         let from = after_id.unwrap_or(n(since));
         let labels = labels_by_id(&c).await?;
@@ -463,8 +531,9 @@ impl Store for Postgres {
             call_limit: keys::limit(new.call_limit),
             labels: new.labels,
         };
-        let c = self.conn().await?;
-        let inserted = c
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await.map_err(pe)?;
+        let inserted = tx
             .execute(
                 "INSERT INTO api_keys (id, hash, tenant, name, allowed_models, allowed_tools, external, created_unix_micros, revoked_unix_micros,
                                        expires_unix_secs, token_limit, call_limit, labels)
@@ -486,10 +555,13 @@ impl Store for Postgres {
             )
             .await;
         match inserted {
-            Ok(_) => Ok((row, key)),
-            Err(err) if err.code() == Some(&SqlState::UNIQUE_VIOLATION) => Err(StoreError::Conflict(format!("store: {err}"))),
-            Err(err) => Err(pe(err)),
+            Ok(_) => {}
+            Err(err) if err.code() == Some(&SqlState::UNIQUE_VIOLATION) => return Err(StoreError::Conflict(format!("store: {err}"))),
+            Err(err) => return Err(pe(err)),
         }
+        bump_key_version(&tx).await?;
+        tx.commit().await.map_err(pe)?;
+        Ok((row, key))
     }
 
     async fn update_key(&self, id: u64, patch: KeyPatch) -> R<Option<KeyRow>> {
@@ -517,28 +589,40 @@ impl Store for Postgres {
         )
         .await
         .map_err(pe)?;
+        bump_key_version(&tx).await?;
         tx.commit().await.map_err(pe)?;
         Ok(Some(next))
     }
 
     async fn revoke_key(&self, id: u64) -> R<bool> {
-        let c = self.conn().await?;
-        let changed = c
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await.map_err(pe)?;
+        let changed = tx
             .execute("UPDATE api_keys SET revoked_unix_micros = $1 WHERE id = $2 AND revoked_unix_micros IS NULL", &[&n(keys::now_micros()), &n(id)])
             .await
             .map_err(pe)?;
+        if changed > 0 {
+            bump_key_version(&tx).await?;
+        }
+        tx.commit().await.map_err(pe)?;
         Ok(changed > 0)
     }
 
     async fn expire_keys(&self, now_unix_secs: u64) -> R<usize> {
-        let c = self.conn().await?;
-        c.execute(
-            "UPDATE api_keys SET revoked_unix_micros = $1 WHERE revoked_unix_micros IS NULL AND expires_unix_secs IS NOT NULL AND expires_unix_secs <= $2",
-            &[&n(now_unix_secs * 1_000_000), &n(now_unix_secs)],
-        )
-        .await
-        .map(|changed| changed as usize)
-        .map_err(pe)
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await.map_err(pe)?;
+        let changed = tx
+            .execute(
+                "UPDATE api_keys SET revoked_unix_micros = $1 WHERE revoked_unix_micros IS NULL AND expires_unix_secs IS NOT NULL AND expires_unix_secs <= $2",
+                &[&n(now_unix_secs * 1_000_000), &n(now_unix_secs)],
+            )
+            .await
+            .map_err(pe)?;
+        if changed > 0 {
+            bump_key_version(&tx).await?;
+        }
+        tx.commit().await.map_err(pe)?;
+        Ok(changed as usize)
     }
 
     async fn list_keys(&self) -> R<Vec<KeyRow>> {
@@ -557,69 +641,82 @@ impl Store for Postgres {
         snapshot(&self.conn().await?, version).await
     }
 
-    async fn next_key_snapshot(&self) -> R<KeySnapshot> {
-        let mut c = self.conn().await?;
-        let tx = c.transaction().await.map_err(pe)?;
-        let row = tx
-            .query_one("INSERT INTO meta (key, value) VALUES ('key_version', 2) ON CONFLICT (key) DO UPDATE SET value = meta.value + 1 RETURNING value", &[])
-            .await
-            .map_err(pe)?;
-        let snap = snapshot(&tx, u(row.get(0))).await?;
-        tx.commit().await.map_err(pe)?;
-        Ok(snap)
+    async fn bump_key_version(&self) -> R<u64> {
+        bump_key_version(&self.conn().await?).await
     }
 
     async fn sync_spend(&self, syncs: Vec<SpendSync>, now_micros: u64) -> R<Vec<Option<Synced>>> {
         let thresholds = self.events.as_ref().map(|e| e.thresholds.as_slice()).unwrap_or(&[]);
         let mut c = self.conn().await?;
-        let tx = c.transaction().await.map_err(pe)?;
-        // Rows are locked in one global order, policies before counters and
-        // each sorted, so two replicas' batches wait for each other instead
-        // of deadlocking.
         let policies: BTreeMap<&str, (&str, &Shape)> = syncs
             .iter()
             .filter(|s| budget::window_end(&s.window, now_micros).is_some())
             .filter_map(|s| s.shape.as_ref().filter(|sh| sh.limit > 0 && !sh.unit.is_empty()).map(|sh| (s.policy.as_str(), (s.window.as_str(), sh))))
             .collect();
-        for (policy, (window, shape)) in &policies {
-            upsert_policy(&tx, policy, window, shape, now_micros).await?;
-        }
-        let mut order: Vec<usize> = (0..syncs.len()).collect();
-        order.sort_by(|a, b| (&syncs[*a].policy, &syncs[*a].subject).cmp(&(&syncs[*b].policy, &syncs[*b].subject)));
-        let mut out: Vec<Option<Synced>> = vec![None; syncs.len()];
-        for i in order {
-            let s = &syncs[i];
+        let stale = policies_to_write(&c, &policies, now_micros).await?;
+        // One counter per (policy, subject, window): a batch naming one twice
+        // adds both deltas, and every entry gets the total.
+        let mut counters: BTreeMap<(&str, &str, u64), (u64, u64)> = BTreeMap::new();
+        for s in &syncs {
             let Some(end) = budget::window_end(&s.window, now_micros) else { continue };
             let subject_limit = s.shape.as_ref().map_or(0, |sh| if sh.subject_limit > 0 { sh.subject_limit } else { sh.limit });
-            let row = tx
-                .query_one(
-                    "INSERT INTO spend (policy, subject, window_end_unix_micros, spent, subject_limit) VALUES ($1, $2, $3, $4, $5)
-                     ON CONFLICT (policy, subject, window_end_unix_micros) DO UPDATE SET spent = spend.spent + $4,
-                         subject_limit = CASE WHEN $5 > 0 THEN $5 ELSE spend.subject_limit END
-                     RETURNING spent, subject_limit, alerted",
-                    &[&s.policy, &s.subject, &n(end), &n(s.delta), &n(subject_limit)],
-                )
-                .await
-                .map_err(pe)?;
-            let (total, limit, alerted) = (u(row.get(0)), u(row.get(1)), u(row.get(2)) as u32);
+            let e = counters.entry((s.policy.as_str(), s.subject.as_str(), end)).or_default();
+            e.0 += s.delta;
+            e.1 = e.1.max(subject_limit);
+        }
+        let tx = c.transaction().await.map_err(pe)?;
+        // Policies, then counters, each in sorted order (the BTreeMaps and
+        // ORDER BY): two replicas' batches wait for each other, never deadlock.
+        for (policy, (window, shape)) in &stale {
+            upsert_policy(&tx, policy, window, shape, now_micros).await?;
+        }
+        let (mut policy, mut subject, mut end, mut delta, mut limit) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for ((p, s, e), (d, l)) in &counters {
+            policy.push(*p);
+            subject.push(*s);
+            end.push(n(*e));
+            delta.push(n(*d));
+            limit.push(n(*l));
+        }
+        let rows = tx
+            .query(
+                "INSERT INTO spend (policy, subject, window_end_unix_micros, spent, subject_limit)
+                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[]) ORDER BY 1, 2, 3
+                 ON CONFLICT (policy, subject, window_end_unix_micros) DO UPDATE SET spent = spend.spent + EXCLUDED.spent,
+                     subject_limit = CASE WHEN EXCLUDED.subject_limit > 0 THEN EXCLUDED.subject_limit ELSE spend.subject_limit END
+                 RETURNING policy, subject, window_end_unix_micros, spent, subject_limit, alerted",
+                &[&policy, &subject, &end, &delta, &limit],
+            )
+            .await
+            .map_err(pe)?;
+        let mut totals: std::collections::HashMap<(String, String, u64), Synced> = std::collections::HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let (p, s, e): (String, String, u64) = (row.get(0), row.get(1), u(row.get(2)));
+            let (total, limit, alerted) = (u(row.get(3)), u(row.get(4)), u(row.get(5)) as u32);
             let crossed = budget::crossings(total, limit, alerted, thresholds);
-            let synced = Synced { spent_total: total, window_end_unix_micros: end, crossed };
-            if let Some(top) = synced.crossed.last() {
-                tx.execute(
-                    "UPDATE spend SET alerted = $4 WHERE policy = $1 AND subject = $2 AND window_end_unix_micros = $3",
-                    &[&s.policy, &s.subject, &n(end), &i64::from(top.threshold_pct)],
-                )
-                .await
-                .map_err(pe)?;
+            if let Some(top) = crossed.last() {
+                tx.execute("UPDATE spend SET alerted = $4 WHERE policy = $1 AND subject = $2 AND window_end_unix_micros = $3", &[&p, &s, &n(e), &i64::from(top.threshold_pct)])
+                    .await
+                    .map_err(pe)?;
+            }
+            totals.insert((p, s, e), Synced { spent_total: total, window_end_unix_micros: e, crossed });
+        }
+        let mut out: Vec<Option<Synced>> = vec![None; syncs.len()];
+        let mut reported = std::collections::HashSet::new();
+        for (i, s) in syncs.iter().enumerate() {
+            let Some(e) = budget::window_end(&s.window, now_micros) else { continue };
+            let Some(synced) = totals.get(&(s.policy.clone(), s.subject.clone(), e)) else { continue };
+            // A subject named twice in the batch crossed its thresholds once.
+            if !synced.crossed.is_empty() && reported.insert((s.policy.as_str(), s.subject.as_str())) {
                 let key = match events::subject_key(&s.subject) {
                     Some(w) => tx.query_opt(&format!("SELECT {KEY_COLUMNS} FROM api_keys WHERE id = $1"), &[&n(w.key_id)]).await.map_err(pe)?.as_ref().map(key_row),
                     None => None,
                 };
-                for event in threshold_events(s, &synced, key.as_ref(), now_micros) {
+                for event in threshold_events(s, synced, key.as_ref(), now_micros) {
                     enqueue(&tx, &event, now_micros).await?;
                 }
             }
-            out[i] = Some(synced);
+            out[i] = Some(synced.clone());
         }
         tx.commit().await.map_err(pe)?;
         Ok(out)
@@ -718,11 +815,16 @@ impl Store for Postgres {
     async fn ping(&self) -> R<()> {
         self.conn().await?.batch_execute("SELECT 1").await.map_err(pe)
     }
+    async fn close(&self) -> R<()> {
+        self.pool.close();
+        Ok(())
+    }
+
 }
 
 impl Postgres {
     async fn aggregate(&self, since: u64, bucket_micros: u64, by: GroupBy) -> R<Vec<Summary>> {
-        let c = self.conn().await?;
+        let (_turn, c) = self.usage_conn().await?;
         let rows = c.query(&aggregate_sql("$1", bucket_micros, by), &[&n(since)]).await.map_err(pe)?;
         let mut out: Vec<Summary> = rows.iter().map(|r| summary_from(|i| u(r.get::<_, Option<i64>>(i).unwrap_or(0)), |i| r.get(i))).collect();
         if by.columns().1 {
@@ -735,6 +837,7 @@ impl Postgres {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use deadpool_postgres::tokio_postgres::NoTls;
 
     /// `n` stores on one new schema of the Postgres named by
     /// `LEDGER_TEST_POSTGRES_URL` (e.g. `postgres://postgres:pw@localhost:5432/postgres`):
@@ -756,7 +859,7 @@ pub mod tests {
         cfg.options(format!("-c search_path={schema}"));
         let mut stores = Vec::new();
         for _ in 0..count {
-            stores.push(Postgres::with_manager(manager(&cfg, NoTls), events.clone()).await.unwrap());
+            stores.push(Postgres::with_manager(portus_pg::plaintext_manager(&cfg), events.clone()).await.unwrap());
         }
         TestDb { stores, url, schema }
     }
