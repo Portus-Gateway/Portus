@@ -75,17 +75,16 @@ dataplane:
 # client certificate (identity: the Gateway's namespace/name) into a Secret in
 # the Gateway's namespace, renews it with a third of its validity left, and
 # serves each dataplane only its own Gateway's config.
+# The controller, the ledger and the dataplanes always talk mutual TLS.
 grpcTls:
-  enabled: true
   # Bring your own Secret instead of the generated one: ca.crt (the CA bundle;
   # two CAs during a rotation), ca.key (the key of the CA in the bundle that
   # signs dataplane certificates), tls.crt and tls.key (a server certificate
   # naming the controller and ledger Services, or dataplane.controllerUrl).
   # Every component re-reads it while running; see docs/deployment.md for CA rotation.
   secretName: ""
-  # How long a dataplane certificate is valid (seconds, at least 120).
+  # How long a dataplane certificate is valid (seconds, at least 600).
   dataplaneCertValiditySeconds: 86400
-  # enabled: false sends everything in plaintext; local development only.
 
 # Portus's own CRDs (policies, AI gateway). The chart installs and upgrades
 # them; they are kept on `helm uninstall`, since deleting a CRD deletes every

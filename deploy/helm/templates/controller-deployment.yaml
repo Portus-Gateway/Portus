@@ -66,13 +66,11 @@ spec:
             {{- end }}
             - name: PORTUS_CONTROLLER_ADDR
               value: {{ .Values.dataplane.controllerUrl | default (printf "%s.%s:%d" (include "portus-gateway.controllerServiceName" .) .Release.Namespace (.Values.controller.grpcPort | int)) | quote }}
-            {{- if .Values.grpcTls.enabled }}
             # The CA each Gateway's dataplane certificate is issued from.
             - name: PORTUS_GRPC_TLS_SECRET
               value: {{ include "portus-gateway.grpcTlsSecretName" . | quote }}
             - name: PORTUS_DATAPLANE_CERT_VALIDITY_SECONDS
               value: {{ .Values.grpcTls.dataplaneCertValiditySeconds | int | quote }}
-            {{- end }}
             - name: PORTUS_DATAPLANE_LOG_LEVEL
               value: {{ .Values.dataplane.logLevel | quote }}
             - name: PORTUS_DATAPLANE_ACCESS_LOG
@@ -113,14 +111,12 @@ spec:
               value: {{ .Values.dataplane.resources.requests.memory | quote }}
             - name: PORTUS_DATAPLANE_MEMORY_LIMIT
               value: {{ .Values.dataplane.resources.limits.memory | quote }}
-            {{- if .Values.grpcTls.enabled }}
             - name: GRPC_TLS_CERT
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY
               value: /etc/grpc-tls/tls.key
             - name: GRPC_TLS_CA
               value: /etc/grpc-tls/ca.crt
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -133,15 +129,12 @@ spec:
               port: health
             initialDelaySeconds: 10
             periodSeconds: 30
-          {{- if .Values.grpcTls.enabled }}
           volumeMounts:
             - name: grpc-tls
               mountPath: /etc/grpc-tls
               readOnly: true
-          {{- end }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
-      {{- if .Values.grpcTls.enabled }}
       volumes:
         # The CA key is not mounted: the controller reads it through the API
         # when it issues a dataplane certificate.
@@ -152,4 +145,3 @@ spec:
               - {key: ca.crt, path: ca.crt}
               - {key: tls.crt, path: tls.crt}
               - {key: tls.key, path: tls.key}
-      {{- end }}

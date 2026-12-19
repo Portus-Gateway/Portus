@@ -19,9 +19,31 @@ use super::budget::Budgets;
 use super::keys::KeySet;
 use super::usage::{UsageRecord, UsageRing};
 
-/// Builds the gRPC endpoint for the ledger's address (TLS per the pod's
-/// settings); a parameter so tests can reach a plain-text address.
+/// Builds the gRPC endpoint for the ledger's address; a parameter so tests
+/// can use their own certificates.
 type EndpointFor = fn(&str) -> Result<crate::config_receiver::GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The controller-signed grant from the latest config message: which other
+/// namespaces' budgets this Gateway may use. Empty until the first config.
+static GRANT: LazyLock<ArcSwap<Vec<u8>>> = LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
+
+/// Hold `grant` for the next Sync, Declare and Report calls.
+pub(crate) fn set_grant(grant: &[u8]) {
+    if GRANT.load().as_slice() != grant {
+        GRANT.store(Arc::new(grant.to_vec()));
+    }
+}
+
+/// `msg` as a ledger call carrying the grant this data plane holds. The
+/// ledger limits a call without one to the Gateway's own namespace.
+pub(crate) fn with_grant<T>(msg: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(msg);
+    let grant = GRANT.load();
+    if !grant.is_empty() {
+        request.metadata_mut().insert_bin(portus_types::mtls::GRANT_METADATA, tonic::metadata::MetadataValue::from_bytes(grant.as_slice()));
+    }
+    request
+}
 
 /// Verified OAuth tokens remembered per pod.
 const TOKEN_CACHE_CAPACITY: usize = 65_536;
@@ -171,7 +193,7 @@ impl LedgerReporter {
                     }
                 }
                 let Some(c) = client.as_mut() else { continue };
-                match c.declare(PolicyDeclaration { node: node.clone(), policies: policies.clone() }).await {
+                match c.declare(with_grant(PolicyDeclaration { node: node.clone(), policies: policies.clone() })).await {
                     Ok(_) => sent = Some((policies, tokio::time::Instant::now())),
                     Err(e) => {
                         log::warn!("declaring budget policies to the ledger failed: {e}");
@@ -268,7 +290,7 @@ async fn drain_loop(addr: String, node: String, ring: Arc<UsageRing>, endpoint_f
             continue;
         };
         let request = UsageBatch { node: node.clone(), records: batch.clone(), dropped_total: ring.dropped() };
-        match c.report(request).await {
+        match c.report(with_grant(request)).await {
             Ok(_) => {
                 let sent = batch.len() as u64;
                 pending.pop_front();
@@ -361,8 +383,15 @@ mod tests {
         addr.to_string()
     }
 
-    fn plain_text(addr: &str) -> Result<crate::config_receiver::GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(crate::config_receiver::GrpcEndpoint { endpoint: tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?, connector: None })
+    fn test_endpoint(addr: &str) -> Result<crate::config_receiver::GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
+        use portus_types::mtls::testing::*;
+        let ca = TestCa::new("ca");
+        let (cert, key) = ca.client_leaf(&portus_types::mtls::gateway_uri("ns", "gw"));
+        let tls = portus_types::mtls::TlsMaterial::load(files(&write_dir("dp", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)])))?;
+        Ok(crate::config_receiver::GrpcEndpoint {
+            endpoint: tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?,
+            connector: portus_types::mtls::Connector::new(tls.client_config(), "ledger")?,
+        })
     }
 
     #[tokio::test]
@@ -393,8 +422,8 @@ mod tests {
             upstream_client: ArrayString::new(),
         });
         let (drain, keys) = (
-            tokio::spawn(drain_loop(dead_ledger(), "n".into(), Arc::clone(&ring), plain_text)),
-            tokio::spawn(watch_keys_loop(dead_ledger(), "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), plain_text)),
+            tokio::spawn(drain_loop(dead_ledger(), "n".into(), Arc::clone(&ring), test_endpoint)),
+            tokio::spawn(watch_keys_loop(dead_ledger(), "n".into(), Arc::new(ArcSwap::from_pointee(KeySet::default())), test_endpoint)),
         );
         let failures = METRICS.send_failures.get();
         tokio::time::sleep(Duration::from_millis(1_500)).await;

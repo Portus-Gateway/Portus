@@ -17,9 +17,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The dataplane template is read from the controller's environment once.
+static TEMPLATE: std::sync::OnceLock<super::provisioner::DataplaneTemplate> = std::sync::OnceLock::new();
+
+/// Read the dataplane template from the environment; the controller calls
+/// this at start and refuses to run when it is wrong.
+pub fn init_dataplane_template() -> Result<(), String> {
+    let template = super::provisioner::DataplaneTemplate::from_env()?;
+    TEMPLATE.set(template).map_err(|_| "the dataplane template was already read".to_string())
+}
+
 pub fn dataplane_template() -> &'static super::provisioner::DataplaneTemplate {
-    static TEMPLATE: std::sync::OnceLock<super::provisioner::DataplaneTemplate> = std::sync::OnceLock::new();
-    TEMPLATE.get_or_init(super::provisioner::DataplaneTemplate::from_env)
+    TEMPLATE.get_or_init(|| {
+        super::provisioner::DataplaneTemplate::from_env().unwrap_or_else(|e| {
+            // main() reads the template before anything else runs, so this
+            // only happens when it was not called (tests).
+            log::error!("dataplane template: {e}");
+            std::process::exit(1)
+        })
+    })
 }
 
 /// Check if two hostnames overlap according to Gateway API rules.
@@ -1688,8 +1703,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
         // A data plane running *other* content does not count.
         store
-            .data_plane_applied
-            .insert("node-1".to_string(), crate::store::AppliedState { gateway: NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() }, fingerprint: 0xbad });
+            .record_applied("node-1", NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() }, 0xbad);
         let (_, conditions, _) =
             evaluate_gateway("my-gw", "default", 1, "my-class", &listeners, &GatewayTlsState::default(), None, Vec::new(), &store);
         let (_, conds, _) = &conditions[0];
@@ -1706,8 +1720,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             0xf00d,
         );
         store
-            .data_plane_applied
-            .insert("node-1".to_string(), crate::store::AppliedState { gateway: NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() }, fingerprint: 0xf00d });
+            .record_applied("node-1", NamespacedName { namespace: "default".to_string(), name: "my-gw".to_string() }, 0xf00d);
         let listeners = vec![make_listener_spec("http", 80, "HTTP", None)];
 
         let (state, conditions, _) =

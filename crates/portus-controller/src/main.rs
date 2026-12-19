@@ -75,6 +75,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("failed to install rustls crypto provider");
     env_logger::init();
 
+    // Configuration errors stop the controller here, before it takes the
+    // lease: the dataplane template, and the gRPC mTLS material (re-read
+    // while running, so renewals and CA rotations need no restart).
+    reconcilers::gateway::init_dataplane_template()?;
+    let grpc_tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+
     // kube-client 4 defaults `read_timeout` to None. Restore the kube 3 safety net
     // so a dead connection cannot hang a request indefinitely; watches are bounded
     // by the 290 s server-side timeout and bookmarks, so a healthy stream never
@@ -478,23 +484,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // gRPC mTLS material, re-read while the controller runs (certificate
-    // renewal and CA rotation need no restart). Unset = plaintext (dev only).
-    let grpc_tls = match portus_types::mtls::TlsFiles::from_env()? {
-        Some(files) => Some(portus_types::mtls::TlsMaterial::load(files)?),
-        None => {
-            log::error!("gRPC server running WITHOUT TLS — TLS private keys and auth credentials will transit in plaintext, and any client can ask for any Gateway's config. Set GRPC_TLS_CA, GRPC_TLS_CERT and GRPC_TLS_KEY.");
-            None
-        }
-    };
-    if let Some(tls) = &grpc_tls {
-        tls.spawn_reloader(|_| {});
-    }
-    let metrics_tls = grpc_tls.clone();
+    grpc_tls.spawn_reloader(|_| {});
+    let metrics_tls = Arc::clone(&grpc_tls);
     let template = reconcilers::gateway::dataplane_template();
-    if let Some(source) = &template.grpc_tls_secret {
-        tokio::spawn(dataplane_identity::renew_loop(client.clone(), template.controller_namespace.clone(), source.clone(), template.cert_validity));
-    }
+    tokio::spawn(dataplane_identity::renew_loop(
+        client.clone(),
+        Arc::clone(&store),
+        template.controller_namespace.clone(),
+        template.grpc_tls_secret.clone(),
+        template.cert_validity,
+    ));
 
     // Start gRPC server on a dedicated tokio runtime so reconciler bursts
     // cannot starve h2 keepalive processing (which caused KeepAliveTimedOut
@@ -513,7 +512,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let server = grpc_server::ConfigServer {
                 tx,
                 store: grpc_store,
-                require_peer_identity: grpc_tls.is_some(),
+                grants: Arc::clone(&grpc_tls),
             };
             let router = tonic::transport::Server::builder()
                 .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
@@ -523,20 +522,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ConfigDistributionServer::new(server)
                         .max_encoding_message_size(64 * 1024 * 1024) // 64MB — compiled config can include TLS certs
                 );
-            let served = match grpc_tls {
-                Some(tls) => match tokio::net::TcpListener::bind(addr).await {
-                    Ok(listener) => {
-                        log::info!("controller gRPC server listening on {addr} (mTLS, client certificates required)");
-                        router.serve_with_incoming(portus_types::mtls::incoming(listener, tls.server_config())).await
-                    }
-                    Err(e) => {
-                        log::error!("failed to bind gRPC server on {addr}: {e}");
-                        std::process::exit(1);
-                    }
-                },
-                None => {
-                    log::info!("controller gRPC server listening on {addr} (plaintext)");
-                    router.serve(addr).await
+            let served = match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    log::info!("controller gRPC server listening on {addr} (mTLS, client certificates required)");
+                    router.serve_with_incoming(portus_types::mtls::incoming(listener, grpc_tls.server_config())).await
+                }
+                Err(e) => {
+                    log::error!("failed to bind gRPC server on {addr}: {e}");
+                    std::process::exit(1);
                 }
             };
             if let Err(e) = served {
@@ -571,9 +564,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
                     } else if req.starts_with("GET /metrics") {
                         let mut body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics();
-                        if let Some(tls) = &metrics_tls {
-                            body += &cert_expiry_metric("server", tls.not_after());
-                        }
+                        body += &cert_expiry_metric("server", metrics_tls.not_after());
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),

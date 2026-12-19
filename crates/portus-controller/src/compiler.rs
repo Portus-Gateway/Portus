@@ -176,6 +176,7 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         gateway_backend_tls,
         mcp_federations,
         issuer_keys,
+        ledger_grant: Vec::new(),
     };
     scoped.fingerprint = config_fingerprint(&scoped);
     scoped

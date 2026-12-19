@@ -1890,27 +1890,13 @@ pub struct AppliedConfig {
     pub version: u64,
 }
 
-/// A gRPC endpoint for `addr` (`host:port`) with the TLS policy the
-/// `GRPC_TLS_*` variables define: all of `GRPC_TLS_CA`, `GRPC_TLS_CERT`,
-/// `GRPC_TLS_KEY` set → mutual TLS with this data plane's certificate, else
-/// plaintext only with `GRPC_TLS_INSECURE=true`. Shared by the config stream
-/// and the ledger clients, which trust the same CA.
+/// A mutual-TLS gRPC endpoint for `addr` (`host:port`), presenting this
+/// data plane's certificate (`GRPC_TLS_CA`, `GRPC_TLS_CERT`, `GRPC_TLS_KEY`,
+/// all required). Shared by the config stream and the ledger clients, which
+/// trust the same CA.
 pub fn grpc_client_endpoint(addr: &str) -> Result<GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
-    // SEC-2: the config stream carries TLS private keys and auth credentials.
     let tls = client_tls()?;
-    let scheme_ok = tls.is_some() || std::env::var("GRPC_TLS_INSECURE").as_deref() == Ok("true");
-    if !scheme_ok {
-        log::error!(
-            "GRPC_TLS_CA, GRPC_TLS_CERT and GRPC_TLS_KEY are not set. The gRPC config stream carries TLS private keys \
-             and auth credentials. Set them to enable mutual TLS, or set GRPC_TLS_INSECURE=true to explicitly allow \
-             plaintext (NOT recommended for production)."
-        );
-        return Err("gRPC TLS is required: set GRPC_TLS_CA, GRPC_TLS_CERT and GRPC_TLS_KEY, or GRPC_TLS_INSECURE=true".into());
-    }
-    if tls.is_none() {
-        log::warn!("gRPC client connecting WITHOUT TLS (GRPC_TLS_INSECURE=true) -- config stream is unencrypted");
-    }
     // TLS runs in our connector (`portus_types::mtls::Connector`), so tonic
     // itself always sees plain http.
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?
@@ -1920,11 +1906,8 @@ pub fn grpc_client_endpoint(addr: &str) -> Result<GrpcEndpoint, Box<dyn std::err
         .http2_adaptive_window(true)
         .connect_timeout(Duration::from_secs(10))
         .tcp_keepalive(Some(Duration::from_secs(30)));
-    let connector = match tls {
-        // The server certificate must name the host we dial.
-        Some(tls) => Some(portus_types::mtls::Connector::new(tls.client_config(), addr.rsplit_once(':').map_or(addr, |(host, _)| host))?),
-        None => None,
-    };
+    // The server certificate must name the host we dial.
+    let connector = portus_types::mtls::Connector::new(tls.client_config(), addr.rsplit_once(':').map_or(addr, |(host, _)| host))?;
     Ok(GrpcEndpoint { endpoint, connector })
 }
 
@@ -1932,16 +1915,12 @@ pub fn grpc_client_endpoint(addr: &str) -> Result<GrpcEndpoint, Box<dyn std::err
 /// certificate and CA bundle (renewals apply to every new connection).
 pub struct GrpcEndpoint {
     pub(crate) endpoint: tonic::transport::Endpoint,
-    /// None: plaintext.
-    pub(crate) connector: Option<portus_types::mtls::Connector>,
+    pub(crate) connector: portus_types::mtls::Connector,
 }
 
 impl GrpcEndpoint {
     pub async fn connect(&self) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-        match &self.connector {
-            Some(connector) => self.endpoint.connect_with_connector(connector.clone()).await,
-            None => self.endpoint.connect().await,
-        }
+        self.endpoint.connect_with_connector(self.connector.clone()).await
     }
 }
 
@@ -1955,18 +1934,28 @@ static CERT_EXPIRY: std::sync::LazyLock<prometheus::IntGaugeVec> = std::sync::La
     .expect("portus_cert_expiry_timestamp_seconds metric registration failed (duplicate?)")
 });
 
-/// This data plane's client TLS material, loaded on first use and re-read
-/// while it runs. None: no `GRPC_TLS_*` variables (plaintext).
-fn client_tls() -> Result<Option<Arc<portus_types::mtls::TlsMaterial>>, String> {
-    static TLS: std::sync::OnceLock<Result<Option<Arc<portus_types::mtls::TlsMaterial>>, String>> = std::sync::OnceLock::new();
-    TLS.get_or_init(|| {
-        let Some(files) = portus_types::mtls::TlsFiles::from_env()? else { return Ok(None) };
-        let tls = portus_types::mtls::TlsMaterial::load(files)?;
+/// This data plane's client TLS material, loaded on first successful use
+/// and re-read while it runs. A failed load is not remembered: the next
+/// connection attempt tries again (the Secret may not be mounted yet).
+fn client_tls() -> Result<Arc<portus_types::mtls::TlsMaterial>, String> {
+    static TLS: std::sync::Mutex<Option<Arc<portus_types::mtls::TlsMaterial>>> = std::sync::Mutex::new(None);
+    cache_success(&TLS, || {
+        let tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
         tls.spawn_reloader(|not_after| CERT_EXPIRY.with_label_values(&["client"]).set(not_after));
         log::info!("gRPC client mTLS enabled (presenting this Gateway's data plane certificate)");
-        Ok(Some(tls))
+        Ok(tls)
     })
-    .clone()
+}
+
+/// What `slot` holds, else the result of `load`, kept only when it succeeded.
+fn cache_success<T: Clone>(slot: &std::sync::Mutex<Option<T>>, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let mut held = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(value) = held.as_ref() {
+        return Ok(value.clone());
+    }
+    let value = load()?;
+    *held = Some(value.clone());
+    Ok(value)
 }
 
 async fn connect_and_stream(
@@ -2018,6 +2007,9 @@ async fn connect_and_stream(
             log::debug!("skipping sentinel config (version 0)");
             continue;
         }
+
+        // The grant comes re-signed with every message, applied or not.
+        crate::ai::ledger::set_grant(&config.ledger_grant);
 
         // Schema version compatibility check (reject incompatible major version)
         if !is_schema_compatible(&config.schema_version) {
@@ -2127,6 +2119,16 @@ async fn connect_and_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed TLS load (Secret not mounted yet) is retried on the next
+    /// connection attempt; a good one is kept.
+    #[test]
+    fn only_a_successful_tls_load_is_kept() {
+        let slot = std::sync::Mutex::new(None);
+        assert!(cache_success(&slot, || Err::<u8, _>("not mounted yet".into())).is_err());
+        assert_eq!(cache_success(&slot, || Ok(7)), Ok(7), "retried after the failure");
+        assert_eq!(cache_success(&slot, || Err("must not be called".into())), Ok(7));
+    }
 
     #[test]
     fn parse_client_cert_key_tells_missing_from_malformed_pem() {

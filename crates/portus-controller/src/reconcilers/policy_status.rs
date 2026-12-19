@@ -437,7 +437,7 @@ mod tests {
         store.compiled_fingerprint.store(7, std::sync::atomic::Ordering::Release);
         store.compiled_gateway_fingerprints.insert(nn("infra", "gw"), 11);
         store.compiled_gateway_fingerprints.insert(nn("infra", "b"), 12);
-        store.data_plane_applied.insert("pod-a".into(), crate::store::AppliedState { gateway: nn("infra", "gw"), fingerprint: 11 });
+        store.record_applied("pod-a", nn("infra", "gw"), 11);
         let out = ancestors(&store, &[accepted(target("Gateway", "infra", "gw")), accepted(target("Gateway", "infra", "b"))], 1);
         let by = |n: &str| condition(out.iter().find(|a| a.ancestor_ref.name == n).unwrap(), "Programmed").status.clone();
         assert_eq!(by("gw"), "True", "its data plane acked its slice");

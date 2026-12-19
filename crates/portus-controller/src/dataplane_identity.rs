@@ -10,8 +10,8 @@
 //!
 //! A certificate is re-issued when a third of its validity is left, when the
 //! CA bundle or the signing CA changed, or when it names another Gateway. The
-//! provisioner checks on every Gateway reconcile; [`renew_loop`] checks every
-//! issued Secret between reconciles.
+//! provisioner checks on every Gateway reconcile; [`renew_loop`] checks the
+//! Secret of every Gateway the controller holds between reconciles.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
@@ -148,14 +148,15 @@ impl Issuer {
     }
 }
 
-/// Check every issued data plane Secret every `validity / 10` (10 s to 10
-/// min) and renew the ones that are due, between Gateway reconciles.
-pub async fn renew_loop(client: kube::Client, source_namespace: String, source_name: String, validity: Duration) {
-    let every = (validity / 10).clamp(Duration::from_secs(10), Duration::from_secs(600));
+/// Check the certificate of every Gateway the controller holds every
+/// `validity / 10` (1 to 10 min) and renew the ones that are due, between
+/// Gateway reconciles.
+pub async fn renew_loop(client: kube::Client, store: std::sync::Arc<crate::store::ConfigStore>, source_namespace: String, source_name: String, validity: Duration) {
+    let every = (validity / 10).clamp(Duration::from_secs(60), Duration::from_secs(600));
     log::info!("data plane certificates: valid {}s, checked every {}s", validity.as_secs(), every.as_secs());
     loop {
         tokio::time::sleep(every).await;
-        match renew_due(&client, &source_namespace, &source_name, validity).await {
+        match renew_due(&client, &store, &source_namespace, &source_name, validity).await {
             Ok(0) => {}
             Ok(n) => log::info!("renewed {n} data plane certificate(s)"),
             Err(e) => log::error!("data plane certificate renewal failed, retrying in {}s: {e}", every.as_secs()),
@@ -163,34 +164,52 @@ pub async fn renew_loop(client: kube::Client, source_namespace: String, source_n
     }
 }
 
-async fn renew_due(client: &kube::Client, source_namespace: &str, source_name: &str, validity: Duration) -> Result<usize, String> {
-    use crate::reconcilers::provisioner::{FIELD_MANAGER, LABEL_COMPONENT, LABEL_MANAGED_BY};
+/// Renew the due certificates of the Gateways in `store`. The Secret is
+/// found by the name the provisioner gives it (from the Gateway's UID, as
+/// the API server reports it), never from labels or owner references a
+/// tenant could write. A Secret that cannot be read or written is logged and
+/// skipped; the others are still renewed.
+async fn renew_due(client: &kube::Client, store: &crate::store::ConfigStore, source_namespace: &str, source_name: &str, validity: Duration) -> Result<usize, String> {
+    use crate::gateway_types::Gateway;
+    use crate::reconcilers::provisioner::{object_name, FIELD_MANAGER};
     use crate::status::with_write_timeout;
     use kube::api::{Api, ListParams, Patch, PatchParams};
     let source = with_write_timeout("gRPC TLS Secret get", Api::<Secret>::namespaced(client.clone(), source_namespace).get(source_name))
         .await
         .map_err(|e| format!("reading {source_namespace}/{source_name}: {e}"))?;
     let issuer = Issuer::from_source(&source, validity).map_err(|e| e.to_string())?;
-    let selector = format!("{LABEL_MANAGED_BY}=portus-gateway,{LABEL_COMPONENT}=dataplane");
-    let issued = with_write_timeout("data plane TLS Secret list", Api::<Secret>::all(client.clone()).list(&ListParams::default().labels(&selector)))
+    let gateways = with_write_timeout("Gateway list", Api::<Gateway>::all(client.clone()).list(&ListParams::default()))
         .await
-        .map_err(|e| format!("listing data plane Secrets: {e}"))?;
+        .map_err(|e| format!("listing Gateways: {e}"))?;
     let mut renewed = 0;
-    for secret in issued {
-        let (Some(namespace), Some(name)) = (secret.metadata.namespace.as_deref(), secret.metadata.name.as_deref()) else { continue };
-        let Some(gateway) = secret.metadata.owner_references.iter().flatten().find(|o| o.kind == "Gateway").map(|o| o.name.as_str()) else {
+    for gw in gateways {
+        let (Some(namespace), Some(gateway), Some(uid)) = (gw.metadata.namespace.as_deref(), gw.metadata.name.as_deref(), gw.metadata.uid.as_deref()) else {
             continue;
         };
-        let data = issuer.secret_data(namespace, gateway, secret.data.as_ref(), SystemTime::now()).map_err(|e| e.to_string())?;
-        if secret.data.as_ref() == Some(&data) {
+        if !store.gateways.contains_key(&crate::store::NamespacedName { namespace: namespace.into(), name: gateway.into() }) {
             continue;
         }
-        let patch = Patch::Merge(serde_json::json!({ "data": data }));
-        let params = PatchParams { field_manager: Some(FIELD_MANAGER.into()), ..Default::default() };
-        with_write_timeout("data plane TLS Secret renew", Api::<Secret>::namespaced(client.clone(), namespace).patch(name, &params, &patch))
-            .await
-            .map_err(|e| format!("renewing {namespace}/{name}: {e}"))?;
-        renewed += 1;
+        let name = object_name(gateway, uid);
+        let secrets = Api::<Secret>::namespaced(client.clone(), namespace);
+        let renew = async {
+            // Not there yet: the provisioner creates it.
+            let Some(secret) = with_write_timeout("data plane TLS Secret get", secrets.get_opt(&name)).await.map_err(|e| e.to_string())? else {
+                return Ok(false);
+            };
+            let data = issuer.secret_data(namespace, gateway, secret.data.as_ref(), SystemTime::now()).map_err(|e| e.to_string())?;
+            if secret.data.as_ref() == Some(&data) {
+                return Ok(false);
+            }
+            let patch = Patch::Merge(serde_json::json!({ "data": data }));
+            let params = PatchParams { field_manager: Some(FIELD_MANAGER.into()), ..Default::default() };
+            with_write_timeout("data plane TLS Secret renew", secrets.patch(&name, &params, &patch)).await.map_err(|e| e.to_string())?;
+            Ok::<bool, String>(true)
+        };
+        match renew.await {
+            Ok(true) => renewed += 1,
+            Ok(false) => {}
+            Err(e) => log::error!("renewing the data plane certificate of Gateway {namespace}/{gateway} (Secret {namespace}/{name}) failed, skipped: {e}"),
+        }
     }
     Ok(renewed)
 }
@@ -277,5 +296,59 @@ mod tests {
         let rotated = Issuer::from_source(&source(&both, &new.key_pem), DAY).unwrap().secret_data("ns", "gw", Some(&overlap), t0).unwrap();
         assert!(signed_by(&leaf(&rotated), &new, t0));
         assert!(!signed_by(&leaf(&rotated), &old, t0));
+    }
+
+    /// One Secret that refuses the write (immutable) is skipped; the other
+    /// Gateway's is still renewed. A Gateway the controller does not hold is
+    /// never touched, whatever its Secret's labels or owner say.
+    #[tokio::test]
+    async fn renewal_skips_a_secret_it_cannot_write_and_renews_the_rest() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+        let ca = TestCa::new("ca");
+        let source = serde_json::to_vec(&source(&ca.pem, &ca.key_pem)).unwrap();
+        let gateway = |ns: &str, uid: &str| serde_json::json!({"metadata": {"name": "gw", "namespace": ns, "uid": uid}, "spec": {"gatewayClassName": "portus"}});
+        let gateways = serde_json::to_vec(&serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayList", "metadata": {},
+            "items": [gateway("good", "aaaaaaaa"), gateway("immutable", "bbbbbbbb"), gateway("not-ours", "cccccccc")],
+        }))
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let (source, gateways, log) = (source.clone(), gateways.clone(), Arc::clone(&log));
+            async move {
+                let (method, path) = (req.method().to_string(), req.uri().path().to_string());
+                log.lock().unwrap().push(format!("{method} {path}"));
+                let ok = |body: Vec<u8>| http::Response::builder().status(200).header("content-type", "application/json").body(Body::from(body)).unwrap();
+                let secret = |ns: &str| serde_json::to_vec(&serde_json::json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "portus-gw-x", "namespace": ns}, "data": {}})).unwrap();
+                let response = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/v1/namespaces/portus/secrets/portus-grpc-tls") => ok(source),
+                    ("GET", "/apis/gateway.networking.k8s.io/v1/gateways") => ok(gateways),
+                    ("GET", p) if p.starts_with("/api/v1/namespaces/good/") => ok(secret("good")),
+                    ("GET", p) if p.starts_with("/api/v1/namespaces/immutable/") => ok(secret("immutable")),
+                    ("PATCH", p) if p.starts_with("/api/v1/namespaces/immutable/") => http::Response::builder()
+                        .status(422)
+                        .header("content-type", "application/json")
+                        .body(Body::from(br#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"Secret is immutable","reason":"Invalid","code":422}"#.to_vec()))
+                        .unwrap(),
+                    ("PATCH", p) if p.starts_with("/api/v1/namespaces/good/") => ok(secret("good")),
+                    _ => http::Response::builder().status(404).body(Body::from(br#"{"kind":"Status","apiVersion":"v1","status":"Failure","code":404,"reason":"NotFound","message":"not found"}"#.to_vec())).unwrap(),
+                };
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let client = kube::Client::new(svc, "default");
+        let store = crate::store::ConfigStore::new();
+        for ns in ["immutable", "good"] {
+            store.gateways.insert(crate::store::NamespacedName { namespace: ns.into(), name: "gw".into() }, Default::default());
+        }
+
+        let renewed = renew_due(&client, &store, "portus", "portus-grpc-tls", DAY).await.unwrap();
+        assert_eq!(renewed, 1, "the writable Secret is renewed despite the immutable one");
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"PATCH /api/v1/namespaces/good/secrets/portus-gw-aaaaaaaa".to_string()), "{seen:?}");
+        assert!(seen.contains(&"PATCH /api/v1/namespaces/immutable/secrets/portus-gw-bbbbbbbb".to_string()), "{seen:?}");
+        assert!(!seen.iter().any(|r| r.contains("not-ours")), "a Gateway the controller does not hold is left alone: {seen:?}");
     }
 }

@@ -68,8 +68,31 @@ message CompiledConfig {
   // fetched by the controller. Routes name issuers in JwtProvider.issuer.
   repeated IssuerKeys issuer_keys = 14;
 
+  // An encoded LedgerGrant for the Gateway this slice is for, signed by the
+  // controller. Not part of the fingerprint: it is re-signed on every send.
+  bytes ledger_grant = 15;
+
   // Phase 9: populated when Policy CRDs are implemented
   // (policies are resolved by controller and inlined into RouteConfig)
+}
+
+// The controller's statement of which namespaces' ledger policies and usage
+// a Gateway's data plane may sync, declare and report. The data plane passes
+// it to the ledger unchanged (metadata `portus-ledger-grant-bin`).
+message LedgerGrant {
+  bytes payload = 1;               // an encoded LedgerGrantPayload
+  uint32 scheme = 2;               // TLS 1.3 SignatureScheme of `signature`
+  bytes signature = 3;
+  repeated bytes signer_chain = 4; // DER: the controller's certificate, then intermediates
+}
+
+message LedgerGrantPayload {
+  string gateway_namespace = 1;
+  string gateway_name = 2;
+  // Namespaces of the AIUsagePolicies on the Gateway's routes; the
+  // Gateway's own namespace is always allowed and need not be listed.
+  repeated string namespaces = 3;
+  int64 not_after = 4;             // seconds since the epoch
 }
 
 message Listener {

@@ -46,3 +46,6 @@ instant-acme = "0.8.5"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
+
+[dev-dependencies]
+portus-types = { path = "../portus-types", features = ["mtls-testing"] }

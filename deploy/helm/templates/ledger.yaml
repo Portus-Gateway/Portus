@@ -120,14 +120,12 @@ spec:
                 secretKeyRef:
                   name: {{ include "portus-gateway.ledgerAdminSecretName" . }}
                   key: token
-            {{- if .Values.grpcTls.enabled }}
             - name: GRPC_TLS_CERT
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY
               value: /etc/grpc-tls/tls.key
             - name: GRPC_TLS_CA
               value: /etc/grpc-tls/ca.crt
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -145,16 +143,13 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-            {{- if .Values.grpcTls.enabled }}
             - name: grpc-tls
               mountPath: /etc/grpc-tls
               readOnly: true
-            {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "portus-gateway.ledgerServiceName" . }}
-        {{- if .Values.grpcTls.enabled }}
         - name: grpc-tls
           secret:
             secretName: {{ include "portus-gateway.grpcTlsSecretName" . }}
@@ -162,5 +157,4 @@ spec:
               - {key: ca.crt, path: ca.crt}
               - {key: tls.crt, path: tls.crt}
               - {key: tls.key, path: tls.key}
-        {{- end }}
 {{- end }}

@@ -30,8 +30,11 @@ use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureS
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(10);
 /// A TLS handshake that has not finished by then is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Handshakes in flight at once; more wait for a slot.
+/// Handshakes in flight at once; a connection arriving when all are taken is
+/// closed at once, so idle connections can never stall the accept loop.
 const MAX_HANDSHAKES: usize = 256;
+/// Handshakes in flight at once from one IP address.
+const MAX_HANDSHAKES_PER_PEER: usize = 16;
 
 const GATEWAY_URI_PREFIX: &str = "spiffe://portus/ns/";
 
@@ -59,14 +62,70 @@ pub fn gateway_of_cert(der: &[u8]) -> Option<(String, String)> {
     found.next().is_none().then_some(first)
 }
 
+/// Who is on the other end of a connection [`incoming`] accepted, read once
+/// from its verified client certificate. `tonic` puts it in every request's
+/// extensions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    /// The Gateway (namespace, name) the certificate names; None when it
+    /// names none.
+    pub gateway: Option<(String, String)>,
+    /// When the certificate expires (seconds since the epoch).
+    pub not_after: i64,
+}
+
+impl Peer {
+    fn of_leaf(leaf: &[u8]) -> Self {
+        Self { gateway: gateway_of_cert(leaf), not_after: not_after(leaf).unwrap_or(0) }
+    }
+}
+
+/// The caller of `request`: the connection's [`Peer`]. Unauthenticated when
+/// the request did not come through [`incoming`].
+pub fn peer<T>(request: &tonic::Request<T>) -> Result<&Peer, tonic::Status> {
+    request
+        .extensions()
+        .get::<Peer>()
+        .ok_or_else(|| tonic::Status::unauthenticated("no client certificate: connect with the data plane certificate the controller issued"))
+}
+
 /// The Gateway the caller's client certificate names. The handshake has
 /// already checked the certificate against the CA bundle.
 pub fn peer_gateway<T>(request: &tonic::Request<T>) -> Result<(String, String), tonic::Status> {
-    let certs = request
-        .peer_certs()
-        .ok_or_else(|| tonic::Status::unauthenticated("no client certificate: connect with the data plane certificate the controller issued"))?;
-    let leaf = certs.first().ok_or_else(|| tonic::Status::unauthenticated("empty client certificate chain"))?;
-    gateway_of_cert(leaf).ok_or_else(|| tonic::Status::permission_denied("the client certificate names no Gateway (URI SAN spiffe://portus/ns/<namespace>/gateway/<name>)"))
+    peer(request)?
+        .gateway
+        .clone()
+        .ok_or_else(|| tonic::Status::permission_denied("the client certificate names no Gateway (URI SAN spiffe://portus/ns/<namespace>/gateway/<name>)"))
+}
+
+/// Lets one log line through per `every`, counting the ones it held back, so
+/// a client retrying a refused call or a broken handshake cannot flood the
+/// log.
+#[derive(Debug)]
+pub struct LogLimit {
+    every_secs: u64,
+    next_at: std::sync::atomic::AtomicU64,
+    held: std::sync::atomic::AtomicU64,
+}
+
+impl LogLimit {
+    pub const fn new(every: Duration) -> Self {
+        Self { every_secs: every.as_secs(), next_at: std::sync::atomic::AtomicU64::new(0), held: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    /// Some(lines held back since the last one let through) when this line
+    /// may be logged; None when it is held back.
+    pub fn allow(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let next = self.next_at.load(Ordering::Relaxed);
+        if now >= next && self.next_at.compare_exchange(next, now + self.every_secs, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            Some(self.held.swap(0, Ordering::Relaxed))
+        } else {
+            self.held.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 /// Seconds since the epoch at which a DER certificate expires.
@@ -85,14 +144,13 @@ pub struct TlsFiles {
 }
 
 impl TlsFiles {
-    /// From `GRPC_TLS_CA`, `GRPC_TLS_CERT` and `GRPC_TLS_KEY`. None when none
-    /// is set (plaintext); an error when only some are.
-    pub fn from_env() -> Result<Option<Self>, String> {
+    /// From `GRPC_TLS_CA`, `GRPC_TLS_CERT` and `GRPC_TLS_KEY`, all required:
+    /// there is no plaintext gRPC.
+    pub fn from_env() -> Result<Self, String> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         match (var("GRPC_TLS_CA"), var("GRPC_TLS_CERT"), var("GRPC_TLS_KEY")) {
-            (None, None, None) => Ok(None),
-            (Some(ca), Some(cert), Some(key)) => Ok(Some(Self { ca: ca.into(), cert: cert.into(), key: key.into() })),
-            _ => Err("set all of GRPC_TLS_CA, GRPC_TLS_CERT and GRPC_TLS_KEY for mutual TLS, or none of them for plaintext".into()),
+            (Some(ca), Some(cert), Some(key)) => Ok(Self { ca: ca.into(), cert: cert.into(), key: key.into() }),
+            _ => Err("gRPC needs mutual TLS: set GRPC_TLS_CA, GRPC_TLS_CERT and GRPC_TLS_KEY (the Helm chart sets them)".into()),
         }
     }
 }
@@ -107,6 +165,7 @@ struct Loaded {
     not_after: i64,
     client_verifier: Arc<dyn ClientCertVerifier>,
     server_verifier: Arc<WebPkiServerVerifier>,
+    roots: Arc<RootCertStore>,
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -136,10 +195,10 @@ fn parse(raw: Raw, files: &TlsFiles) -> Result<Loaded, String> {
     let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), Arc::clone(&provider))
         .build()
         .map_err(|e| format!("{}: {e}", files.ca.display()))?;
-    let server_verifier = WebPkiServerVerifier::builder_with_provider(roots, provider)
+    let server_verifier = WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), provider)
         .build()
         .map_err(|e| format!("{}: {e}", files.ca.display()))?;
-    Ok(Loaded { raw, key: Arc::new(key), not_after, client_verifier, server_verifier })
+    Ok(Loaded { raw, key: Arc::new(key), not_after, client_verifier, server_verifier, roots })
 }
 
 fn read(files: &TlsFiles) -> Result<Raw, String> {
@@ -231,6 +290,88 @@ impl TlsMaterial {
     }
 }
 
+/// The schemes a grant may be signed with (TLS 1.3's).
+const GRANT_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    SignatureScheme::ECDSA_NISTP384_SHA384,
+    SignatureScheme::ED25519,
+    SignatureScheme::RSA_PSS_SHA256,
+];
+
+/// `id-kp-serverAuth`: only a server certificate (the controller's) signs grants.
+const EKU_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+/// gRPC metadata key a data plane sends its grant under.
+pub const GRANT_METADATA: &str = "portus-ledger-grant-bin";
+
+impl TlsMaterial {
+    /// A ledger grant for Gateway `gateway` naming `namespaces`, valid until
+    /// `not_after`, signed with this (the controller's) certificate's key.
+    pub fn sign_grant(&self, gateway: (&str, &str), namespaces: Vec<String>, not_after: i64) -> Result<Vec<u8>, String> {
+        use prost::Message;
+        let payload = crate::LedgerGrantPayload {
+            gateway_namespace: gateway.0.to_string(),
+            gateway_name: gateway.1.to_string(),
+            namespaces,
+            not_after,
+        }
+        .encode_to_vec();
+        let key = Arc::clone(&self.current.load().key);
+        let signer = key.key.choose_scheme(GRANT_SCHEMES).ok_or("the certificate's key supports no TLS 1.3 signature scheme")?;
+        let signature = signer.sign(&payload).map_err(|e| format!("signing a ledger grant: {e}"))?;
+        Ok(crate::LedgerGrant {
+            payload,
+            scheme: u16::from(signer.scheme()).into(),
+            signature,
+            signer_chain: key.cert.iter().map(|c| c.to_vec()).collect(),
+        }
+        .encode_to_vec())
+    }
+
+    /// The namespaces a grant gives Gateway `peer`, after checking that a
+    /// server certificate of this CA bundle signed it, that it names `peer`
+    /// and that it has not expired at `now`. The error says which check failed.
+    pub fn verify_grant(&self, grant: &[u8], peer: &(String, String), now: i64) -> Result<Vec<String>, String> {
+        use prost::Message;
+        let grant = crate::LedgerGrant::decode(grant).map_err(|_| "not a ledger grant")?;
+        let mut chain = grant.signer_chain.into_iter().map(CertificateDer::from);
+        let leaf = chain.next().ok_or("the grant carries no signer certificate")?;
+        let intermediates: Vec<CertificateDer<'static>> = chain.collect();
+        let signer = webpki::EndEntityCert::try_from(&leaf).map_err(|e| format!("the signer certificate: {e}"))?;
+        let algs = provider().signature_verification_algorithms;
+        let material = self.current.load();
+        signer
+            .verify_for_usage(
+                algs.all,
+                &material.roots.roots,
+                &intermediates,
+                UnixTime::since_unix_epoch(Duration::from_secs(now.max(0) as u64)),
+                webpki::KeyUsage::required(EKU_SERVER_AUTH),
+                None,
+                None,
+            )
+            .map_err(|e| format!("the signer is not a server certificate of this CA: {e}"))?;
+        let scheme = SignatureScheme::from(u16::try_from(grant.scheme).map_err(|_| "unknown signature scheme")?);
+        let verified = algs
+            .mapping
+            .iter()
+            .filter(|(s, _)| *s == scheme)
+            .flat_map(|(_, candidates)| candidates.iter())
+            .any(|alg| signer.verify_signature(*alg, &grant.payload, &grant.signature).is_ok());
+        if !verified {
+            return Err("bad signature".into());
+        }
+        let payload = crate::LedgerGrantPayload::decode(grant.payload.as_slice()).map_err(|_| "not a ledger grant payload")?;
+        if (payload.gateway_namespace.as_str(), payload.gateway_name.as_str()) != (peer.0.as_str(), peer.1.as_str()) {
+            return Err(format!("the grant is for Gateway {}/{}", payload.gateway_namespace, payload.gateway_name));
+        }
+        if payload.not_after <= now {
+            return Err("the grant has expired".into());
+        }
+        Ok(payload.namespaces)
+    }
+}
+
 /// Verifiers and resolvers that delegate to whatever material is current.
 #[derive(Debug)]
 struct Reloading(Arc<TlsMaterial>);
@@ -293,39 +434,139 @@ impl ServerCertVerifier for Reloading {
     }
 }
 
+/// A TLS connection [`incoming`] accepted, carrying its [`Peer`].
+pub struct PeerConn {
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    peer: Peer,
+}
+
+impl tonic::transport::server::Connected for PeerConn {
+    type ConnectInfo = Peer;
+
+    fn connect_info(&self) -> Peer {
+        self.peer.clone()
+    }
+}
+
+impl tokio::io::AsyncRead for PeerConn {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tls).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PeerConn {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.tls).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tls).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tls).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.tls).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tls.is_write_vectored()
+    }
+}
+
+/// Handshakes in flight, overall and per IP address.
+#[derive(Default)]
+struct InFlight {
+    total: usize,
+    per_peer: std::collections::HashMap<std::net::IpAddr, usize>,
+}
+
+/// One handshake's place in [`InFlight`], given back when dropped.
+struct HandshakeSlot {
+    in_flight: Arc<std::sync::Mutex<InFlight>>,
+    ip: std::net::IpAddr,
+}
+
+impl HandshakeSlot {
+    /// None when the overall or the per-address limit is reached.
+    fn take(in_flight: &Arc<std::sync::Mutex<InFlight>>, ip: std::net::IpAddr) -> Option<Self> {
+        let mut f = in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mine = f.per_peer.get(&ip).copied().unwrap_or(0);
+        if f.total >= MAX_HANDSHAKES || mine >= MAX_HANDSHAKES_PER_PEER {
+            return None;
+        }
+        f.total += 1;
+        f.per_peer.insert(ip, mine + 1);
+        Some(Self { in_flight: Arc::clone(in_flight), ip })
+    }
+}
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        let mut f = self.in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.total -= 1;
+        if let Some(n) = f.per_peer.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                f.per_peer.remove(&self.ip);
+            }
+        }
+    }
+}
+
+static HANDSHAKE_LOG: LogLimit = LogLimit::new(Duration::from_secs(10));
+
+fn log_handshake(what: std::fmt::Arguments<'_>) {
+    if let Some(held) = HANDSHAKE_LOG.allow() {
+        log::warn!("{what} ({held} similar lines held back)");
+    }
+}
+
 /// TLS connections accepted on `listener`, for `tonic`'s
-/// `serve_with_incoming` (requests then carry the peer's certificates).
-/// Handshakes run concurrently, at most [`MAX_HANDSHAKES`] at once, each
-/// bounded by a timeout; a failed handshake is logged and dropped.
+/// `serve_with_incoming`; each request then carries the connection's
+/// [`Peer`]. Every connection is accepted at once and its handshake runs on
+/// its own task with a timeout; when [`MAX_HANDSHAKES`] are in flight, or
+/// [`MAX_HANDSHAKES_PER_PEER`] from its address, it is closed instead.
+/// Failed handshakes are logged at most once per 10 s.
 pub fn incoming(
     listener: tokio::net::TcpListener,
     config: Arc<rustls::ServerConfig>,
-) -> impl tokio_stream::Stream<Item = Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::io::Error>> {
+) -> impl tokio_stream::Stream<Item = Result<PeerConn, std::io::Error>> {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
+    let in_flight = Arc::new(std::sync::Mutex::new(InFlight::default()));
     tokio::spawn(async move {
         loop {
-            let (tcp, peer) = match listener.accept().await {
+            let (tcp, addr) = match listener.accept().await {
                 Ok(conn) => conn,
                 Err(e) => {
-                    log::warn!("gRPC accept failed: {e}");
+                    log_handshake(format_args!("gRPC accept failed: {e}"));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             };
-            let Ok(slot) = Arc::clone(&slots).acquire_owned().await else { return };
+            let Some(slot) = HandshakeSlot::take(&in_flight, addr.ip()) else {
+                log_handshake(format_args!("closing connection from {addr}: too many TLS handshakes in flight"));
+                continue;
+            };
             let (acceptor, tx) = (acceptor.clone(), tx.clone());
             tokio::spawn(async move {
-                let _slot = slot;
-                match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await;
+                drop(slot);
+                match handshake {
                     Ok(Ok(tls)) => {
-                        if tx.send(Ok(tls)).await.is_err() {
-                            log::debug!("gRPC server gone; dropping connection from {peer}");
+                        // The verifier requires a client certificate, so a
+                        // finished handshake always has one.
+                        let peer = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|leaf| Peer::of_leaf(leaf));
+                        let Some(peer) = peer else { return };
+                        if tx.send(Ok(PeerConn { tls, peer })).await.is_err() {
+                            log::debug!("gRPC server gone; dropping connection from {addr}");
                         }
                     }
-                    Ok(Err(e)) => log::warn!("TLS handshake from {peer} failed: {e}"),
-                    Err(_) => log::warn!("TLS handshake from {peer} timed out"),
+                    Ok(Err(e)) => log_handshake(format_args!("TLS handshake from {addr} failed: {e}")),
+                    Err(_) => log_handshake(format_args!("TLS handshake from {addr} timed out")),
                 }
             });
         }
@@ -412,6 +653,19 @@ pub mod testing {
         }
     }
 
+    impl TestCa {
+        /// (cert PEM, key PEM) for a client-only certificate naming `uri`,
+        /// like the data plane certificates the controller issues.
+        pub fn client_leaf(&self, uri: &str) -> (String, String) {
+            let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
+            params.subject_alt_names.push(SanType::URI(uri.try_into().expect("uri")));
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            let key = KeyPair::generate().expect("key");
+            let cert = params.signed_by(&key, &self.issuer).expect("signed");
+            (cert.pem(), key.serialize_pem())
+        }
+    }
+
     /// Write `files` (name, contents) into a fresh directory; returns its path.
     pub fn write_dir(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -455,5 +709,93 @@ mod tests {
         assert!(err.contains("tls.key") && !err.contains("garbage"), "{err}");
         assert_eq!(material.current.load().key.cert[0].as_ref(), CertificateDer::from_pem_slice(cert2.as_bytes()).unwrap().as_ref(), "last good material kept");
         assert!(material.not_after() >= before);
+    }
+
+    /// Idle connections past the per-address limit are closed at once, so a
+    /// client elsewhere still completes its handshake and gets its Peer.
+    #[tokio::test]
+    async fn idle_connections_cannot_stall_the_listener() {
+        use tokio_stream::StreamExt;
+        let ca = TestCa::new("ca");
+        let (cert, key) = ca.leaf(&["server"], &[]);
+        let server = TlsMaterial::load(files(&write_dir("idle-srv", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+        let (cert, key) = ca.leaf(&[], &[&gateway_uri("ns", "gw")]);
+        let client = TlsMaterial::load(files(&write_dir("idle-cli", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut accepted = Box::pin(incoming(listener, server.server_config()));
+
+        let mut idle = Vec::new();
+        for _ in 0..MAX_HANDSHAKES + 44 {
+            idle.push(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        }
+        let handshake = |from: &'static str| {
+            let config = client.client_config();
+            async move {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.bind(format!("{from}:0").parse().unwrap()).unwrap();
+                let tcp = socket.connect(format!("127.0.0.1:{port}").parse().unwrap()).await.unwrap();
+                let name = ServerName::try_from("server").unwrap();
+                tokio::time::timeout(Duration::from_secs(5), tokio_rustls::TlsConnector::from(config).connect(name, tcp)).await
+            }
+        };
+        let elsewhere = handshake("127.0.0.2").await;
+        assert!(matches!(elsewhere, Ok(Ok(_))), "a client on another address is served");
+        let conn = tokio::time::timeout(Duration::from_secs(5), accepted.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(conn.peer.gateway, Some(("ns".into(), "gw".into())));
+        let same_address = handshake("127.0.0.1").await;
+        assert!(!matches!(same_address, Ok(Ok(_))), "one more handshake from the address holding the idle connections is closed");
+    }
+
+    #[test]
+    fn log_limit_lets_one_line_through_and_counts_the_rest() {
+        let limit = LogLimit::new(Duration::from_secs(3600));
+        assert_eq!(limit.allow(), Some(0));
+        assert_eq!((limit.allow(), limit.allow()), (None, None));
+        limit.next_at.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(limit.allow(), Some(2), "the next line says how many were held back");
+    }
+
+    fn material(ca: &TestCa, dns: &[&str], uris: &[&str]) -> Arc<TlsMaterial> {
+        let (cert, key) = ca.leaf(dns, uris);
+        TlsMaterial::load(files(&write_dir("grant", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap()
+    }
+
+    fn client_only(ca: &TestCa, uri: &str) -> Arc<TlsMaterial> {
+        let (cert, key) = ca.client_leaf(uri);
+        TlsMaterial::load(files(&write_dir("grant-dp", &[("ca.crt", &ca.pem), ("tls.crt", &cert), ("tls.key", &key)]))).unwrap()
+    }
+
+    #[test]
+    fn a_grant_counts_only_when_the_controller_signed_it_for_this_gateway_and_it_is_current() {
+        let ca = TestCa::new("ca");
+        let controller = material(&ca, &["controller"], &[]);
+        let ledger = material(&ca, &["ledger"], &[]);
+        let peer = ("team-a".to_string(), "gw".to_string());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ok = controller.sign_grant(("team-a", "gw"), vec!["apps".into()], now + 3600).unwrap();
+        assert_eq!(ledger.verify_grant(&ok, &peer, now), Ok(vec!["apps".to_string()]));
+
+        let forger = material(&TestCa::new("other"), &["controller"], &[]);
+        let dataplane = client_only(&ca, &gateway_uri("team-a", "gw"));
+        let mut tampered = <crate::LedgerGrant as prost::Message>::decode(ok.as_slice()).unwrap();
+        tampered.payload = prost::Message::encode_to_vec(&crate::LedgerGrantPayload {
+            gateway_namespace: "team-a".into(),
+            gateway_name: "gw".into(),
+            namespaces: vec!["apps".into(), "victim".into()],
+            not_after: now + 3600,
+        });
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("signed by another CA", forger.sign_grant(("team-a", "gw"), vec!["victim".into()], now + 3600).unwrap(), "not a server certificate of this CA"),
+            ("signed by a data plane certificate", dataplane.sign_grant(("team-a", "gw"), vec!["victim".into()], now + 3600).unwrap(), "not a server certificate of this CA"),
+            ("payload changed after signing", prost::Message::encode_to_vec(&tampered), "bad signature"),
+            ("for another Gateway", controller.sign_grant(("team-b", "gw"), vec!["victim".into()], now + 3600).unwrap(), "for Gateway team-b/gw"),
+            ("expired", controller.sign_grant(("team-a", "gw"), vec!["apps".into()], now).unwrap(), "expired"),
+            ("not a grant", b"garbage".to_vec(), "not a ledger grant"),
+        ];
+        for (what, grant, why) in cases {
+            let err = ledger.verify_grant(&grant, &peer, now).expect_err(what);
+            assert!(err.contains(why), "{what}: {err}");
+        }
     }
 }
