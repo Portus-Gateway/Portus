@@ -58,7 +58,7 @@ pub fn normalise(policy: &AIUsagePolicy) -> Result<Normalised, String> {
         "route" => "ROUTE",
         other => return Err(format!("budget.per {other:?} is not Key, Subject, Tenant or Route")),
     };
-    let fail_open = match spec.on_ledger_unavailable.as_deref().unwrap_or("Open").to_ascii_lowercase().as_str() {
+    let fail_open = match spec.on_ledger_unavailable.as_deref().unwrap_or("Closed").to_ascii_lowercase().as_str() {
         "open" => true,
         "closed" => false,
         other => return Err(format!("onLedgerUnavailable {other:?} is not Open or Closed")),
@@ -199,11 +199,12 @@ mod tests {
 
     #[test]
     fn specs_normalise_to_the_data_plane_vocabulary() {
-        assert_eq!(normalise(&policy("a", "Daily", None, None, 10)), Ok(n("TOKENS", 10, "DAILY", "KEY", true)));
+        assert_eq!(normalise(&policy("a", "Daily", None, None, 10)), Ok(n("TOKENS", 10, "DAILY", "KEY", false)), "onLedgerUnavailable defaults to Closed");
         assert_eq!(normalise(&policy("a", "hourly", Some("Tenant"), Some("Closed"), 10)), Ok(n("TOKENS", 10, "HOURLY", "TENANT", false)));
+        assert_eq!(normalise(&policy("a", "Daily", None, Some("Open"), 10)), Ok(n("TOKENS", 10, "DAILY", "KEY", true)));
         let mut calls = policy("a", "Daily", None, None, 1);
         calls.spec.budget = AIBudgetSpec { tokens: None, calls: Some(500), window: "Daily".into(), per: None };
-        assert_eq!(normalise(&calls), Ok(n("CALLS", 500, "DAILY", "KEY", true)));
+        assert_eq!(normalise(&calls), Ok(n("CALLS", 500, "DAILY", "KEY", false)));
         let mut both = calls.clone();
         both.spec.budget.tokens = Some(5);
         assert!(normalise(&both).unwrap_err().contains("cannot both"));
@@ -227,7 +228,7 @@ mod tests {
         let c = reconcile_inner(&first, &store).unwrap();
         assert_eq!((c[0].type_.as_str(), c[0].status.as_str()), ("Accepted", "True"));
         let state = store.ai_usage_policies.get(&NamespacedName { namespace: "llm".into(), name: "cap".into() }).unwrap().clone();
-        assert_eq!((state.limit, state.unit.as_str(), state.window.as_str(), state.per.as_str(), state.fail_open, state.accepted), (500, "TOKENS", "MONTHLY", "KEY", true, true));
+        assert_eq!((state.limit, state.unit.as_str(), state.window.as_str(), state.per.as_str(), state.fail_open, state.accepted), (500, "TOKENS", "MONTHLY", "KEY", false, true));
 
         let mut second = policy("cap2", "Daily", None, None, 900);
         second.metadata.creation_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(k8s_openapi::jiff::Timestamp::from_second(2000).unwrap()));

@@ -78,7 +78,7 @@ spec:
                 onLedgerUnavailable:
                   type: string
                   enum: [Open, Closed]
-                  description: "With no allowance held and the ledger unreachable: Open lets requests through (default), Closed refuses them"
+                  description: "With no allowance held and the ledger unreachable: Closed refuses requests (default), Open lets them through"
                 onExhausted:
                   type: object
                   required: [fallbackModel]
@@ -209,7 +209,7 @@ spec:
                 onLedgerUnavailable:
                   type: string
                   enum: [Open, Closed]
-                  description: "With no allowance held and the ledger unreachable: Open lets requests through (default), Closed refuses them"
+                  description: "With no allowance held and the ledger unreachable: Closed refuses requests (default), Open lets them through"
                 onExhausted:
                   type: object
                   required: [fallbackModel]

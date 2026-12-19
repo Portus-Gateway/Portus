@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The ledger container runs with a read-only root filesystem, no privilege escalation and no capabilities, as portus-idp does.
 
 ### Migration
+- **`AIUsagePolicy.onLedgerUnavailable` defaults to `Closed`** (was `Open`): a policy that does not set it now refuses requests while the data plane holds no figure for the subject and cannot reach the ledger. Set `onLedgerUnavailable: Open` on policies that should keep serving through a ledger outage.
 - Budget sync is a new RPC: 0.9 data planes get `UNIMPLEMENTED` from the new ledger and treat it as the ledger being unreachable (`onLedgerUnavailable`) until they are upgraded too. `helm upgrade` replaces both; the gap is the data plane rollout.
 - Moving from SQLite to Postgres copies nothing: see [`docs/deployment.md`](docs/deployment.md#the-ledgers-data).
 
