@@ -349,6 +349,57 @@ pub enum Plan {
     NeedsBody(BodyNeed),
 }
 
+/// Where a request's routes are.
+pub enum RouteLookup<'a> {
+    /// HTTPS whose Host header claims another listener than its SNI chose:
+    /// answer 421 before any routing.
+    Misdirected,
+    /// The listener claiming the request (if any) and its routes for the
+    /// host (if any).
+    Found { bucket: Option<&'a ListenerBucket>, host_routes: Option<&'a HostRoutes> },
+}
+
+/// Find the routes a request to `host` (lowercase) on `local_port` is
+/// matched against: the most specific listener claiming the host, then its
+/// exact, wildcard or catch-all host routes.
+pub fn lookup_routes<'a>(snap: &'a ProxySnapshot, host: &str, local_port: u16, socket_is_tls: bool, sni: Option<&str>) -> RouteLookup<'a> {
+    // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
+    // compare the listener that the TLS handshake selected (by SNI) with the
+    // listener that the HTTP Host header claims. If they differ, 421 before
+    // any routing.
+    if socket_is_tls {
+        let port_buckets: &[ListenerBucket] =
+            snap.listeners_by_port.get(&local_port).map(|v| v.as_slice()).unwrap_or(&[]);
+        let sni = sni.map(|s| s.trim_end_matches('.'));
+        if detect_misdirected_request(sni, host, port_buckets) {
+            log::debug!("421 Misdirected: sni={sni:?} host={host} port={local_port}");
+            return RouteLookup::Misdirected;
+        }
+    }
+
+    // GatewayHTTPListenerIsolation: resolve the listener claiming this request
+    // first (most-specific listener hostname on the matching port), then match
+    // routes only within that listener.
+    let bucket = snap
+        .listeners_by_port
+        .get(&local_port)
+        .and_then(|bs| select_listener_bucket(host, bs))
+        .or_else(|| select_listener_bucket(host, &snap.any_port_listeners));
+    log::debug!(
+        "route lookup: host={} local_port={} chosen_listener={:?}",
+        host,
+        local_port,
+        bucket.map(|b| b.listener_hostname.as_ref())
+    );
+    let host_routes = bucket.and_then(|b| {
+        b.exact
+            .get(host)
+            .or_else(|| lookup_domain_wildcard_bucket(host, &b.domain_wildcards))
+            .or(b.catch_all.as_ref())
+    });
+    RouteLookup::Found { bucket, host_routes }
+}
+
 /// Decide what to do with one request.
 pub async fn plan_request<H: RequestHeaders + ?Sized>(
     snap: &ProxySnapshot,
@@ -387,40 +438,10 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     };
     let host = facts.host;
 
-    // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
-    // compare the listener that the TLS handshake selected (by SNI) with the
-    // listener that the HTTP Host header claims. If they differ, 421 before
-    // any routing.
-    if facts.socket_is_tls {
-        let port_buckets: &[ListenerBucket] =
-            snap.listeners_by_port.get(&local_port).map(|v| v.as_slice()).unwrap_or(&[]);
-        let sni = facts.sni.map(|s| s.trim_end_matches('.'));
-        if detect_misdirected_request(sni, host, port_buckets) {
-            log::debug!("421 Misdirected: sni={sni:?} host={host} port={local_port}");
-            return Plan::Respond(Reply::empty(421));
-        }
-    }
-
-    // GatewayHTTPListenerIsolation: resolve the listener claiming this request
-    // first (most-specific listener hostname on the matching port), then match
-    // routes only within that listener.
-    let bucket = snap
-        .listeners_by_port
-        .get(&local_port)
-        .and_then(|bs| select_listener_bucket(host, bs))
-        .or_else(|| select_listener_bucket(host, &snap.any_port_listeners));
-    log::debug!(
-        "route lookup: host={} local_port={} chosen_listener={:?}",
-        host,
-        local_port,
-        bucket.map(|b| b.listener_hostname.as_ref())
-    );
-    let host_routes = bucket.and_then(|b| {
-        b.exact
-            .get(host)
-            .or_else(|| lookup_domain_wildcard_bucket(host, &b.domain_wildcards))
-            .or(b.catch_all.as_ref())
-    });
+    let (bucket, host_routes) = match lookup_routes(snap, host, local_port, facts.socket_is_tls, facts.sni) {
+        RouteLookup::Misdirected => return Plan::Respond(Reply::empty(421)),
+        RouteLookup::Found { bucket, host_routes } => (bucket, host_routes),
+    };
     if facts.body_fields.is_none()
         && host_routes.is_some_and(|hr| hr.needs_body)
         && has_request_body(&facts)

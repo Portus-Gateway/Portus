@@ -115,8 +115,8 @@ mod tests {
 
     /// Match a request arriving on `listener_port` (0: the one port `config`
     /// has routes on) the way the dataplane does: build its listener buckets,
-    /// pick the most specific listener claiming the host, then the host's
-    /// routes (exact, wildcard, catch-all), then `HostRoutes::match_request`.
+    /// find the host's routes with the planner's `lookup_routes`, then
+    /// `HostRoutes::match_request`.
     fn match_request_on_port<'a>(
         config: &'a CompiledConfig,
         host: &str,
@@ -125,8 +125,6 @@ mod tests {
         headers: &[(&str, &str)],
         listener_port: u16,
     ) -> Option<MatchedRoute<'a>> {
-        use portus_dataplane_core::router::{lookup_domain_wildcard_bucket, select_listener_bucket};
-
         let port = match listener_port {
             0 => {
                 let mut ports: Vec<u32> = config.routes.iter().map(|r| r.listener_port).collect();
@@ -140,19 +138,37 @@ mod tests {
             }
             p => p,
         };
+        match route_on(config, host, path, method, headers, port, None) {
+            Routed::Matched(m) => m,
+            Routed::Misdirected => unreachable!("plain HTTP is never misdirected"),
+        }
+    }
+
+    enum Routed<'a> {
+        Misdirected,
+        Matched(Option<MatchedRoute<'a>>),
+    }
+
+    /// Route a request as the dataplane's planner does; `sni` is `Some` for
+    /// a request on a TLS connection (the 421 check applies).
+    fn route_on<'a>(
+        config: &'a CompiledConfig,
+        host: &str,
+        path: &str,
+        method: &str,
+        headers: &[(&str, &str)],
+        port: u16,
+        sni: Option<Option<&str>>,
+    ) -> Routed<'a> {
+        use portus_dataplane_core::plan::{lookup_routes, RouteLookup};
+
         let snap = dataplane_snapshot(config);
-        // The dataplane lowercases the host before it picks a listener.
+        // The planner lowercases the host before it looks routes up.
         let host = &host.to_ascii_lowercase();
-        let bucket = snap
-            .listeners_by_port
-            .get(&port)
-            .and_then(|bs| select_listener_bucket(host, bs))
-            .or_else(|| select_listener_bucket(host, &snap.any_port_listeners))?;
-        let host_routes = bucket
-            .exact
-            .get(host)
-            .or_else(|| lookup_domain_wildcard_bucket(host, &bucket.domain_wildcards))
-            .or(bucket.catch_all.as_ref())?;
+        let host_routes = match lookup_routes(&snap, host, port, sni.is_some(), sni.flatten()) {
+            RouteLookup::Misdirected => return Routed::Misdirected,
+            RouteLookup::Found { host_routes, .. } => host_routes,
+        };
         let mut header_map = http::HeaderMap::new();
         for (name, value) in headers {
             header_map.append(
@@ -161,9 +177,10 @@ mod tests {
             );
         }
         let (path, query) = path.split_once('?').map_or((path, None), |(p, q)| (p, Some(q)));
-        let matched = host_routes.match_request(path, method, &header_map, query)?;
-        let index: usize = matched.listener_name.parse().expect("tagged route");
-        Some(MatchedRoute { route: &config.routes[index] })
+        Routed::Matched(host_routes.and_then(|hr| hr.match_request(path, method, &header_map, query)).map(|matched| {
+            let index: usize = matched.listener_name.parse().expect("tagged route");
+            MatchedRoute { route: &config.routes[index] }
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -5662,14 +5679,10 @@ mod tests {
         path: &str,
         port: u16,
     ) -> HttpsResult {
-        let snap = dataplane_snapshot(config);
-        let port_buckets = snap.listeners_by_port.get(&port).map(Vec::as_slice).unwrap_or(&[]);
-        if portus_dataplane_core::router::detect_misdirected_request(sni, host, port_buckets) {
-            return HttpsResult::Misdirected421;
-        }
-        match match_request_on_port(config, host, path, "GET", &[], port) {
-            Some(m) => HttpsResult::Matched(m.service_name().to_string()),
-            None => HttpsResult::NotFound404,
+        match route_on(config, host, path, "GET", &[], port, Some(sni)) {
+            Routed::Misdirected => HttpsResult::Misdirected421,
+            Routed::Matched(Some(m)) => HttpsResult::Matched(m.service_name().to_string()),
+            Routed::Matched(None) => HttpsResult::NotFound404,
         }
     }
 

@@ -1,9 +1,11 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use std::hint::black_box;
-use std::collections::HashMap;
 
 use portus_controller::compiler::compile_config;
 use portus_controller::store::*;
+use portus_dataplane_core::config_receiver::build_listener_buckets_from_proto;
+use portus_dataplane_core::plan::{lookup_routes, RouteLookup};
+use portus_dataplane_core::router::{PathRoute, ProxySnapshot};
 use portus_types::*;
 
 // ---------------------------------------------------------------------------
@@ -129,204 +131,21 @@ fn make_rule(path: &str, match_type: &str, svc: &str, port: u16) -> HTTPRouteRul
 }
 
 // ---------------------------------------------------------------------------
-// Pre-built route map (mirrors dataplane build_route_map_from_proto)
+// The dataplane's router
 // ---------------------------------------------------------------------------
 
-/// Pre-sorted routes for a host, built once at config time.
-struct BuiltHostRoutes<'a> {
-    /// Exact paths → route indices for O(1) lookup.
-    exact_map: HashMap<&'a str, Vec<&'a RouteConfig>>,
-    /// Prefix rules sorted longest-first for linear scan.
-    prefix_rules: Vec<&'a RouteConfig>,
-    /// Catch-all routes (no paths).
-    catch_all: Vec<&'a RouteConfig>,
+fn snapshot(config: &CompiledConfig) -> ProxySnapshot {
+    let (listeners_by_port, any_port_listeners) =
+        build_listener_buckets_from_proto(&config.routes, &Default::default(), &[], &Default::default(), &Default::default());
+    ProxySnapshot { listeners_by_port, any_port_listeners, ..Default::default() }
 }
 
-/// Pre-built route map keyed by host.
-struct BuiltRouteMap<'a> {
-    by_host: HashMap<&'a str, BuiltHostRoutes<'a>>,
-}
-
-impl<'a> BuiltRouteMap<'a> {
-    fn build(config: &'a CompiledConfig) -> Self {
-        let mut by_host_raw: HashMap<&str, Vec<&RouteConfig>> = HashMap::new();
-        for route in &config.routes {
-            let key = if route.listener_port > 0 {
-                // Skip port-specific for now in benchmarks
-                route.host.as_str()
-            } else {
-                route.host.as_str()
-            };
-            by_host_raw.entry(key).or_default().push(route);
-        }
-
-        let mut by_host = HashMap::new();
-        for (host, routes) in by_host_raw {
-            let mut exact_map: HashMap<&str, Vec<&RouteConfig>> = HashMap::new();
-            let mut prefix_rules: Vec<&RouteConfig> = Vec::new();
-            let mut catch_all: Vec<&RouteConfig> = Vec::new();
-
-            for route in routes {
-                if route.paths.is_empty() {
-                    catch_all.push(route);
-                } else {
-                    let first = &route.paths[0];
-                    match first.match_type.as_str() {
-                        "Exact" => exact_map.entry(first.path.as_str()).or_default().push(route),
-                        _ => prefix_rules.push(route),
-                    }
-                }
-            }
-
-            // Sort prefix rules: longest path first, then by specificity
-            prefix_rules.sort_by(|a, b| {
-                let a_len = a.paths.first().map(|p| p.path.len()).unwrap_or(0);
-                let b_len = b.paths.first().map(|p| p.path.len()).unwrap_or(0);
-                b_len.cmp(&a_len)
-                    .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
-            });
-
-            by_host.insert(host, BuiltHostRoutes { exact_map, prefix_rules, catch_all });
-        }
-
-        BuiltRouteMap { by_host }
+/// The route a plain-HTTP GET on port 80 matches, as the planner finds it.
+fn route<'a>(snap: &'a ProxySnapshot, host: &str, path: &str, headers: &http::HeaderMap) -> Option<&'a PathRoute> {
+    match lookup_routes(snap, host, 80, false, None) {
+        RouteLookup::Found { host_routes: Some(hr), .. } => hr.match_request(path, "GET", headers, None),
+        _ => None,
     }
-
-    fn match_request(
-        &self,
-        host: &str,
-        path: &str,
-        method: &str,
-        headers: &[(&str, &str)],
-    ) -> Option<&'a RouteConfig> {
-        let hr = self.by_host.get(host).or_else(|| self.by_host.get("*"))?;
-
-        // O(1) exact path lookup
-        if let Some(routes) = hr.exact_map.get(path) {
-            for route in routes {
-                if extra_matches(route, method, headers) {
-                    return Some(route);
-                }
-            }
-        }
-
-        // Linear scan of prefix rules (sorted longest-first)
-        for route in &hr.prefix_rules {
-            if let Some(pr) = route.paths.first() {
-                let prefix = pr.path.as_str();
-                if path.starts_with(prefix) {
-                    let plen = prefix.len();
-                    let boundary_ok = path.len() == plen
-                        || path.as_bytes().get(plen) == Some(&b'/')
-                        || prefix.ends_with('/');
-                    if boundary_ok && extra_matches(route, method, headers) {
-                        return Some(route);
-                    }
-                }
-            }
-        }
-
-        // Catch-all
-        hr.catch_all.iter().find(|&route| extra_matches(route, method, headers)).map(|v| v as _)
-    }
-}
-
-fn extra_matches(route: &RouteConfig, method: &str, headers: &[(&str, &str)]) -> bool {
-    if !route.method_match.is_empty() && route.method_match != method {
-        return false;
-    }
-    for hm in &route.header_matches {
-        let matched = headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case(&hm.name)
-                && match hm.match_type.as_str() {
-                    "Exact" | "" => *value == hm.value,
-                    _ => false,
-                }
-        });
-        if !matched {
-            return false;
-        }
-    }
-    true
-}
-
-/// Legacy linear-scan matching (for comparison benchmarks).
-fn match_request_linear<'a>(
-    config: &'a CompiledConfig,
-    host: &str,
-    path: &str,
-    method: &str,
-    headers: &[(&str, &str)],
-) -> Option<&'a RouteConfig> {
-    let mut by_key: HashMap<String, Vec<&RouteConfig>> = HashMap::new();
-    for route in &config.routes {
-        by_key.entry(route.host.clone()).or_default().push(route);
-    }
-
-    let candidates = by_key.get(host).or_else(|| by_key.get("*"))?;
-
-    let mut sorted: Vec<&RouteConfig> = candidates.clone();
-    sorted.sort_by(|a, b| {
-        let a_path = a.paths.first();
-        let b_path = b.paths.first();
-        let a_type = a_path.map(|p| p.match_type.as_str()).unwrap_or("");
-        let b_type = b_path.map(|p| p.match_type.as_str()).unwrap_or("");
-        let a_len = a_path.map(|p| p.path.len()).unwrap_or(0);
-        let b_len = b_path.map(|p| p.path.len()).unwrap_or(0);
-        let type_ord = match (a_type, b_type) {
-            ("Exact", "Exact") => std::cmp::Ordering::Equal,
-            ("Exact", _) => std::cmp::Ordering::Less,
-            (_, "Exact") => std::cmp::Ordering::Greater,
-            _ => std::cmp::Ordering::Equal,
-        };
-        if type_ord != std::cmp::Ordering::Equal {
-            return type_ord;
-        }
-        b_len.cmp(&a_len)
-            .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
-    });
-
-    sorted.iter().find(|&route| route_matches_inline(route, path, method, headers)).map(|v| v as _)
-}
-
-fn route_matches_inline(
-    route: &RouteConfig,
-    request_path: &str,
-    method: &str,
-    headers: &[(&str, &str)],
-) -> bool {
-    if !route.paths.is_empty() {
-        let path_matched = route.paths.iter().any(|pr| match pr.match_type.as_str() {
-            "Exact" => request_path == pr.path,
-            "Prefix"
-                if request_path.starts_with(&pr.path) => {
-                    let plen = pr.path.len();
-                    request_path.len() == plen
-                        || request_path.as_bytes().get(plen) == Some(&b'/')
-                        || pr.path.ends_with('/')
-                }
-            _ => false,
-        });
-        if !path_matched {
-            return false;
-        }
-    }
-    if !route.method_match.is_empty() && route.method_match != method {
-        return false;
-    }
-    for hm in &route.header_matches {
-        let header_matched = headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case(&hm.name)
-                && match hm.match_type.as_str() {
-                    "Exact" | "" => *value == hm.value,
-                    _ => false,
-                }
-        });
-        if !header_matched {
-            return false;
-        }
-    }
-    true
 }
 
 // ---------------------------------------------------------------------------
@@ -384,24 +203,25 @@ fn bench_compile_config(c: &mut Criterion) {
 }
 
 fn bench_match_request(c: &mut Criterion) {
-    let mut group = c.benchmark_group("match_request_optimized");
+    let mut group = c.benchmark_group("match_request");
+    let headers = http::HeaderMap::new();
 
     for &(hosts, routes) in &[(1, 10), (10, 10), (10, 100), (50, 100)] {
         let (store, host_list) = populate_store(hosts, routes);
-        let config = compile_config(&store);
-        let route_map = BuiltRouteMap::build(&config);
+        let snap = snapshot(&compile_config(&store));
         let total = hosts * routes;
 
         let host = &host_list[0];
         let mid = routes / 2;
         let path = format!("/api/v1/resource-{}/items/123", mid);
+        assert!(route(&snap, host, &path, &headers).is_some(), "the benchmarked request matches");
 
         group.bench_with_input(
             BenchmarkId::new("routes", total),
-            &(&route_map, host.as_str(), path.as_str()),
-            |b, &(rm, host, path)| {
+            &(&snap, host.as_str(), path.as_str()),
+            |b, &(snap, host, path)| {
                 b.iter(|| {
-                    black_box(rm.match_request(host, path, "GET", &[]));
+                    black_box(route(snap, host, path, &headers));
                 });
             },
         );
@@ -409,33 +229,8 @@ fn bench_match_request(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_match_request_linear(c: &mut Criterion) {
-    let mut group = c.benchmark_group("match_request_linear");
-
-    for &(hosts, routes) in &[(1, 10), (10, 10), (10, 100), (50, 100)] {
-        let (store, host_list) = populate_store(hosts, routes);
-        let config = compile_config(&store);
-        let total = hosts * routes;
-
-        let host = &host_list[0];
-        let mid = routes / 2;
-        let path = format!("/api/v1/resource-{}/items/123", mid);
-
-        group.bench_with_input(
-            BenchmarkId::new("routes", total),
-            &(&config, host.as_str(), path.as_str()),
-            |b, &(config, host, path)| {
-                b.iter(|| {
-                    black_box(match_request_linear(config, host, path, "GET", &[]));
-                });
-            },
-        );
-    }
-    group.finish();
-}
-
-fn bench_build_route_map(c: &mut Criterion) {
-    let mut group = c.benchmark_group("build_route_map");
+fn bench_build_listener_buckets(c: &mut Criterion) {
+    let mut group = c.benchmark_group("build_listener_buckets");
 
     for &(hosts, routes) in &[(1, 10), (10, 10), (10, 100), (50, 100)] {
         let (store, _) = populate_store(hosts, routes);
@@ -447,7 +242,7 @@ fn bench_build_route_map(c: &mut Criterion) {
             &config,
             |b, config| {
                 b.iter(|| {
-                    black_box(BuiltRouteMap::build(config));
+                    black_box(snapshot(config));
                 });
             },
         );
@@ -459,7 +254,6 @@ criterion_group!(
     benches,
     bench_compile_config,
     bench_match_request,
-    bench_match_request_linear,
-    bench_build_route_map,
+    bench_build_listener_buckets,
 );
 criterion_main!(benches);
