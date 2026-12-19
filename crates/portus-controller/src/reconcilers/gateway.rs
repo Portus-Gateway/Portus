@@ -1434,7 +1434,8 @@ mod tests {
     fn static_addresses_become_the_load_balancer_ip_or_say_why_not() {
         use crate::gateway_types::GatewayAddress;
         let addr = |ty: Option<&str>, v: &str| GatewayAddress { type_: ty.map(Into::into), value: v.into() };
-        let cases: [(&[GatewayAddress], Result<Option<&str>, &str>); 7] = [
+        type Want = Result<Option<&'static str>, &'static str>;
+        let cases: [(&[GatewayAddress], Want); 7] = [
             (&[], Ok(None)),
             (&[addr(Some("IPAddress"), "")], Ok(None)),
             (&[addr(Some("IPAddress"), "203.0.113.9")], Ok(Some("203.0.113.9"))),
