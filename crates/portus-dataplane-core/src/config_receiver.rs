@@ -601,7 +601,8 @@ pub fn build_listener_buckets_from_proto(
                         session_affinity: spec.ai_session_affinity,
                         jwt: spec.ai_jwt.as_ref().map(|j| crate::ai::jwt::JwtPolicy {
                             issuer: Arc::from(j.issuer.as_str()),
-                            audience: Some(j.audience.as_str()).filter(|a| !a.is_empty()).map(Arc::from),
+                            key_set: Arc::from(j.key_set.as_str()),
+                            audience: Arc::from(j.audience.as_str()),
                             tenant_claim: Arc::from(j.tenant_claim.as_str()),
                             tools_claim: Some(j.tools_claim.as_str()).filter(|c| !c.is_empty()).map(Arc::from),
                             tools_any: j.tools_any,
@@ -673,20 +674,7 @@ pub fn build_listener_buckets_from_proto(
             exact_map.entry(Arc::clone(&rule.path)).or_default().push(rule);
         }
 
-        let needs_body = exact_map
-            .values()
-            .flatten()
-            .chain(prefix_rules.iter())
-            .chain(catch_all.iter())
-            .any(crate::router::route_needs_body);
-        let oauth = crate::router::oauth_of(exact_map.values().flatten().chain(prefix_rules.iter()).chain(catch_all.iter()));
-        let host_routes = HostRoutes {
-            exact_map,
-            rules: prefix_rules,
-            catch_all,
-            needs_body,
-            oauth,
-        };
+        let host_routes = HostRoutes::new(exact_map, prefix_rules, catch_all);
 
         // Place this HostRoutes into the right bucket slot based on the
         // route's host (not the listener's hostname).
@@ -886,6 +874,7 @@ fn jwt_auth_from_proto(jwt: &portus_types::JwtAuthConfig) -> crate::jwt::JwtAuth
         .iter()
         .map(|p| crate::jwt::Provider {
             issuer: Arc::from(p.issuer.as_str()),
+            key_set: Arc::from(p.key_set.as_str()),
             audiences: p.audiences.clone(),
             claim_headers: p
                 .claim_to_headers
@@ -897,10 +886,10 @@ fn jwt_auth_from_proto(jwt: &portus_types::JwtAuthConfig) -> crate::jwt::JwtAuth
     crate::jwt::JwtAuth::new(providers)
 }
 
-/// Every issuer's keys with its denied subjects and subject cut-offs.
+/// Every key set with its denied subjects and subject cut-offs, by key set.
 pub fn jwks_from_proto(issuer_keys: &[portus_types::IssuerKeys]) -> crate::jwt::Jwks {
     let cutoffs: Vec<Vec<(String, u64)>> = issuer_keys.iter().map(|k| k.revoked_before.iter().map(|c| (c.subject.clone(), c.issued_before)).collect()).collect();
-    crate::jwt::Jwks::from_issuer_rules(issuer_keys.iter().zip(&cutoffs).map(|(k, c)| (k.issuer.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice(), c.as_slice())))
+    crate::jwt::Jwks::from_issuer_rules(issuer_keys.iter().zip(&cutoffs).map(|(k, c)| (k.key_set.as_str(), k.jwks_json.as_str(), k.denied_subjects.as_slice(), c.as_slice())))
 }
 
 /// MCP federations as the stack fans out to them; members keep the pool key
@@ -1236,7 +1225,7 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
     struct ListenerBuild {
         routes: HashMap<String, (String, u16)>,
         tls_mode: TlsMode,
-        cert: Option<Arc<rustls::sign::CertifiedKey>>,
+        cert: Option<Arc<rustls::ServerConfig>>,
     }
     // Keyed by (listener hostname, listener port): the same hostname on two
     // ports is two listeners.
@@ -1262,7 +1251,7 @@ pub fn build_l4_config_from_proto(config: &portus_types::CompiledConfig) -> L4Co
             && !tls_route.key_pem.is_empty()
         {
             match load_certified_key_from_pem(&tls_route.cert_pem, &tls_route.key_pem) {
-                Ok(ck) => Some(Arc::new(ck)),
+                Ok(ck) => Some(crate::l4_proxy::terminate_config(Arc::new(ck))),
                 Err(e) => {
                     warn!("failed to load TLS cert for terminate route: {}", e);
                     None
@@ -1418,7 +1407,7 @@ fn collect_per_ip_limiters(
                 collect_from_route(pr, seen);
             }
         }
-        for pr in &hr.rules {
+        for pr in hr.rules() {
             collect_from_route(pr, seen);
         }
         if let Some(ref ca) = hr.catch_all {
@@ -1465,22 +1454,11 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
     // --- Hard rejections (route-level) ---
     let mut seen_keys = hashbrown::HashSet::new();
     for (i, route) in config.routes.iter().enumerate() {
-        // A route with no service_name *and* no weighted_backends cannot be proxied
-        // (unless it is a redirect-only route).
-        if route.service_name.is_empty()
-            && route.weighted_backends.is_empty()
-            && route.redirect.is_none()
-        {
-            return Err(format!("route[{}]: empty service_name with no weighted_backends and no redirect", i));
-        }
-
-        // Port 0 is never valid for a backend.
-        if route.port == 0 && route.weighted_backends.is_empty() && route.redirect.is_none() {
-            return Err(format!(
-                "route[{}] ({}): port is 0",
-                i,
-                if route.service_name.is_empty() { "<empty>" } else { &route.service_name }
-            ));
+        // A route with no service is how the compiler marks a rule with no
+        // valid backend (the data plane answers 500); a service on port 0 is
+        // a compiler bug.
+        if !route.service_name.is_empty() && route.port == 0 && route.weighted_backends.is_empty() {
+            return Err(format!("route[{}] ({}): port is 0", i, route.service_name));
         }
 
         // Empty hostname with non-empty paths creates unreachable routes
@@ -1495,9 +1473,10 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
             ));
         }
 
-        // Duplicate route key detection (host + path + method + listener_port
-        // + header, query and gRPC matches): rules on one path told apart by
-        // their matches are distinct. Duplicates indicate a compiler bug.
+        // Duplicate route key (host + path + method + listener_port + header,
+        // query and gRPC matches): rules on one path told apart by their
+        // matches are distinct. Gateway API allows identical matches across
+        // routes (the oldest wins), so this is a warning, never a refusal.
         let matches = format!("{:?}{:?}{:?}", route.header_matches, route.query_param_matches, route.grpc_match);
         for path_rule in &route.paths {
             let key = (
@@ -1509,8 +1488,8 @@ pub fn validate_config(config: &portus_types::CompiledConfig) -> Result<Vec<Stri
                 matches.clone(),
             );
             if !seen_keys.insert(key) {
-                return Err(format!(
-                    "route[{}] ({}): duplicate route key host={} path={} method={} listener_port={} -- possible compiler bug",
+                warnings.push(format!(
+                    "route[{}] ({}): duplicate route key host={} path={} method={} listener_port={}; an earlier route takes precedence",
                     i,
                     route.service_name,
                     route.host,
@@ -1769,16 +1748,65 @@ pub fn gateway_identity() -> (String, String) {
     )
 }
 
-/// Calculate next backoff duration, doubling current and capping at 5s.
+/// Longest wait between reconnect attempts, and the most one attempt may
+/// spend connecting. Together they bound how long a data plane takes to reach
+/// a new controller leader once it is reachable: under 10 s.
+const BACKOFF_CAP_MS: u64 = 2_000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Calculate next backoff duration, doubling current and capping at [`BACKOFF_CAP_MS`].
 pub fn next_backoff(current_ms: u64) -> u64 {
-    (current_ms * 2).min(5_000)
+    (current_ms * 2).min(BACKOFF_CAP_MS)
 }
 
-/// Check if a schema version is compatible (major version must be 1).
-pub fn is_schema_compatible(schema_version: &str) -> bool {
-    schema_version
-        .split('.')
-        .next() == Some("1")
+/// How a config's `schema_version` relates to [`portus_types::SCHEMA_VERSION`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum SchemaSkew {
+    Same,
+    /// Same major, another minor: applied, and logged.
+    Minor,
+    /// Another major (or none): refused.
+    Incompatible,
+}
+
+pub fn schema_skew(theirs: &str) -> SchemaSkew {
+    let (mut ours, mut theirs) = (portus_types::SCHEMA_VERSION.split('.'), theirs.split('.'));
+    if theirs.next() != ours.next() {
+        SchemaSkew::Incompatible
+    } else if theirs.next() != ours.next() {
+        SchemaSkew::Minor
+    } else {
+        SchemaSkew::Same
+    }
+}
+
+/// Whether to apply `config`: `Ok(warnings)`, or `Err(why)` when its schema
+/// major differs or it fails critical validation. A refused config is never
+/// applied; the last good one keeps serving.
+pub fn admit(config: &portus_types::CompiledConfig) -> Result<Vec<String>, String> {
+    if schema_skew(&config.schema_version) == SchemaSkew::Incompatible {
+        return Err(format!(
+            "schema version {:?} is incompatible with {}",
+            config.schema_version,
+            portus_types::SCHEMA_VERSION
+        ));
+    }
+    validate_config(config)
+}
+
+/// The `ReportApplied` message: what this data plane serves, and the config
+/// it just refused, if any.
+pub fn applied_report(node_id: &str, (gateway_namespace, gateway_name): (&str, &str), applied: AppliedConfig, refused: Option<(u64, &str)>) -> portus_types::AppliedReport {
+    let (refused_fingerprint, refused_reason) = refused.unwrap_or_default();
+    portus_types::AppliedReport {
+        node_id: node_id.to_string(),
+        fingerprint: applied.fingerprint,
+        version: applied.version,
+        gateway_namespace: gateway_namespace.to_string(),
+        gateway_name: gateway_name.to_string(),
+        refused_fingerprint,
+        refused_reason: refused_reason.to_string(),
+    }
 }
 
 /// Legacy helper kept for the generation-only rule (controllers without
@@ -1831,7 +1859,7 @@ pub fn apply_decision(
 const FIRST_CONFIG_WAIT: Duration = Duration::from_secs(10);
 
 /// Main entry point for the gRPC config receiver loop.
-/// Reconnects with exponential backoff (1s to 30s cap) on error.
+/// Reconnects with exponential backoff (1 s, capped at 2 s) on error.
 /// Resets backoff on clean stream termination.
 /// Returns only when the controller refuses a data plane that has no config
 /// from the stream (none, or the cached one), with the reason: the caller
@@ -1913,9 +1941,9 @@ fn classify(e: &(dyn std::error::Error + 'static)) -> StreamFailure {
 
 /// [`config_stream_loop`] against the endpoint `endpoint` builds for each
 /// attempt (tests connect to a local fake controller).
-async fn stream_until_refused(
+async fn stream_until_refused<E: Dial>(
     controller_addr: &str,
-    endpoint: impl Fn() -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>>,
+    endpoint: impl Fn() -> Result<E, Box<dyn std::error::Error + Send + Sync>>,
     state: &Arc<ProxyState>,
     readiness: &Readiness,
     metrics: &crate::metrics::ProxyMetrics,
@@ -2012,72 +2040,91 @@ pub struct AppliedConfig {
     pub from_stream: bool,
 }
 
-/// A tonic endpoint for `addr` (`host:port`) with the TLS policy the
-/// `GRPC_TLS_*` variables define: CA set → TLS (client cert when
-/// `GRPC_TLS_CERT`/`GRPC_TLS_KEY` are set), else plaintext only with
-/// `GRPC_TLS_INSECURE=true`. Shared by the config stream and the ledger
-/// reporter, which trust the same CA.
-pub fn grpc_client_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+/// A mutual-TLS gRPC endpoint for `addr` (`host:port`), presenting this
+/// data plane's certificate (`GRPC_TLS_CA`, `GRPC_TLS_CERT`, `GRPC_TLS_KEY`,
+/// all required). Shared by the config stream and the ledger clients, which
+/// trust the same CA.
+pub fn grpc_client_endpoint(addr: &str) -> Result<GrpcEndpoint, Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
-    // SEC-2: TLS on gRPC config stream (carries TLS private keys and auth credentials).
-    // Set GRPC_TLS_CA to enable server certificate verification (TLS).
-    // Set GRPC_TLS_CERT and GRPC_TLS_KEY to additionally present a client certificate (mTLS).
-    // Plaintext is only allowed when explicitly opted in via GRPC_TLS_INSECURE=true.
-    let scheme = if std::env::var("GRPC_TLS_CA").is_ok() {
-        "https"
-    } else if std::env::var("GRPC_TLS_INSECURE").as_deref() == Ok("true") {
-        log::warn!(
-            "gRPC client connecting WITHOUT TLS (GRPC_TLS_INSECURE=true) -- config stream is unencrypted"
-        );
-        "http"
-    } else {
-        log::error!(
-            "GRPC_TLS_CA is not set. The gRPC config stream carries TLS private keys and auth \
-             credentials. Set GRPC_TLS_CA to enable TLS, or set GRPC_TLS_INSECURE=true to \
-             explicitly allow plaintext (NOT recommended for production)."
-        );
-        return Err("gRPC TLS is required: set GRPC_TLS_CA or GRPC_TLS_INSECURE=true".into());
-    };
-    let mut endpoint = tonic::transport::Endpoint::from_shared(format!("{}://{}", scheme, addr))?
+    let tls = client_tls()?;
+    // TLS runs in our connector (`portus_types::mtls::Connector`), so tonic
+    // itself always sees plain http.
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?
         .keep_alive_while_idle(true)
         .http2_keep_alive_interval(Duration::from_secs(15))
         .keep_alive_timeout(Duration::from_secs(60))
         .http2_adaptive_window(true)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(30)));
+    // The server certificate must name the host we dial.
+    let connector = portus_types::mtls::Connector::new(tls.client_config(), addr.rsplit_once(':').map_or(addr, |(host, _)| host))?;
+    Ok(GrpcEndpoint { endpoint, connector })
+}
 
-    if let Ok(ca_path) = std::env::var("GRPC_TLS_CA") {
-        let ca_cert = std::fs::read_to_string(&ca_path)
-            .map_err(|e| format!("failed to read GRPC_TLS_CA at {}: {}", ca_path, e))?;
-        let ca = tonic::transport::Certificate::from_pem(ca_cert);
+/// A gRPC endpoint whose TLS handshakes use the data plane's current
+/// certificate and CA bundle (renewals apply to every new connection).
+pub struct GrpcEndpoint {
+    pub(crate) endpoint: tonic::transport::Endpoint,
+    pub(crate) connector: portus_types::mtls::Connector,
+}
 
-        let mut tls_config = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(ca);
-
-        // Optional client cert for mTLS
-        if let (Ok(cert_path), Ok(key_path)) = (
-            std::env::var("GRPC_TLS_CERT"),
-            std::env::var("GRPC_TLS_KEY"),
-        ) {
-            let cert = std::fs::read_to_string(&cert_path)
-                .map_err(|e| format!("failed to read GRPC_TLS_CERT at {}: {}", cert_path, e))?;
-            let key = std::fs::read_to_string(&key_path)
-                .map_err(|e| format!("failed to read GRPC_TLS_KEY at {}: {}", key_path, e))?;
-            let identity = tonic::transport::Identity::from_pem(cert, key);
-            tls_config = tls_config.identity(identity);
-            log::info!("gRPC client mTLS enabled (presenting client cert)");
-        }
-
-        // Use the controller service name as the TLS domain for certificate verification.
-        // The addr is typically "service-name:port", so extract just the host.
-        let domain = addr.split(':').next().unwrap_or(addr);
-        tls_config = tls_config.domain_name(domain);
-
-        endpoint = endpoint.tls_config(tls_config)
-            .map_err(|e| format!("failed to configure gRPC client TLS: {}", e))?;
-        log::info!("gRPC client TLS enabled (verifying server cert)");
+impl GrpcEndpoint {
+    pub async fn connect(&self) -> Result<tonic::transport::Channel, tonic::transport::Error> {
+        self.endpoint.connect_with_connector(self.connector.clone()).await
     }
-    Ok(endpoint)
+}
+
+/// Opens the config stream's channel: over mTLS in production, plain to a
+/// local fake controller in tests.
+trait Dial {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send;
+}
+
+impl Dial for GrpcEndpoint {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send {
+        self.connect()
+    }
+}
+
+#[cfg(test)]
+impl Dial for tonic::transport::Endpoint {
+    fn dial(&self) -> impl std::future::Future<Output = Result<tonic::transport::Channel, tonic::transport::Error>> + Send {
+        self.connect()
+    }
+}
+
+/// When the certificate this data plane presents expires.
+static CERT_EXPIRY: std::sync::LazyLock<prometheus::IntGaugeVec> = std::sync::LazyLock::new(|| {
+    prometheus::register_int_gauge_vec!(
+        "portus_cert_expiry_timestamp_seconds",
+        "When the certificate this process presents expires (Unix seconds)",
+        &["cert"]
+    )
+    .expect("portus_cert_expiry_timestamp_seconds metric registration failed (duplicate?)")
+});
+
+/// This data plane's client TLS material, loaded on first successful use
+/// and re-read while it runs. A failed load is not remembered: the next
+/// connection attempt tries again (the Secret may not be mounted yet).
+fn client_tls() -> Result<Arc<portus_types::mtls::TlsMaterial>, String> {
+    static TLS: std::sync::Mutex<Option<Arc<portus_types::mtls::TlsMaterial>>> = std::sync::Mutex::new(None);
+    cache_success(&TLS, || {
+        let tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+        tls.spawn_reloader(|not_after| CERT_EXPIRY.with_label_values(&["client"]).set(not_after));
+        log::info!("gRPC client mTLS enabled (presenting this Gateway's data plane certificate)");
+        Ok(tls)
+    })
+}
+
+/// What `slot` holds, else the result of `load`, kept only when it succeeded.
+fn cache_success<T: Clone>(slot: &std::sync::Mutex<Option<T>>, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let mut held = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(value) = held.as_ref() {
+        return Ok(value.clone());
+    }
+    let value = load()?;
+    *held = Some(value.clone());
+    Ok(value)
 }
 
 /// Record a config (or heartbeat) as received at `now`. A clock before 1970
@@ -2092,7 +2139,7 @@ fn record_config_time(metrics: &crate::metrics::ProxyMetrics, now: std::time::Sy
 
 #[allow(clippy::too_many_arguments)]
 async fn connect_and_stream(
-    endpoint: tonic::transport::Endpoint,
+    endpoint: impl Dial,
     controller_addr: &str,
     state: &Arc<ProxyState>,
     readiness: &Readiness,
@@ -2102,8 +2149,7 @@ async fn connect_and_stream(
     first_config_wait: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut client =
-        portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient::connect(endpoint)
-            .await?
+        portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient::new(endpoint.dial().await?)
             .max_decoding_message_size(64 * 1024 * 1024); // 64MB — compiled config can include TLS certs
 
     let node_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
@@ -2120,8 +2166,7 @@ async fn connect_and_stream(
     let request = portus_types::ConfigRequest {
         node_id: node_id.clone(),
         last_known_version: applied.version,
-        schema_version: "1.0.0".to_string(),
-        last_applied_version: applied.version,
+        schema_version: portus_types::SCHEMA_VERSION.to_string(),
         last_applied_fingerprint: applied.fingerprint,
         gateway_namespace: gateway_namespace.clone(),
         gateway_name: gateway_name.clone(),
@@ -2149,14 +2194,8 @@ async fn connect_and_stream(
             continue;
         }
 
-        // Schema version compatibility check (reject incompatible major version)
-        if !is_schema_compatible(&config.schema_version) {
-            log::error!(
-                "incompatible config schema version: {} (expected major version 1), keeping last good config",
-                config.schema_version
-            );
-            continue;
-        }
+        // The grant comes re-signed with every message, applied or not.
+        crate::ai::ledger::set_grant(&config.ledger_grant);
 
         match apply_decision(config.fingerprint, config.version, applied.fingerprint, applied.version) {
             ApplyDecision::Apply => {}
@@ -2177,24 +2216,29 @@ async fn connect_and_stream(
             }
         }
 
-        // Content validation: reject configs with critical invariant violations.
-        match validate_config(&config) {
+        match admit(&config) {
             Ok(warnings) => {
                 for w in &warnings {
                     log::warn!("config v{} validation: {}", config.version, w);
                 }
+                if schema_skew(&config.schema_version) == SchemaSkew::Minor {
+                    log::warn!(
+                        "config v{} has schema {}, this data plane speaks {}; applying",
+                        config.version,
+                        config.schema_version,
+                        portus_types::SCHEMA_VERSION
+                    );
+                }
             }
-            Err(e) => {
-                metrics
-                    .watcher_errors_total
-                    .with_label_values(&["config_validation"])
-                    .inc();
-                log::warn!(
-                    "config v{} validation warning (applying anyway): {}",
-                    config.version, e
+            Err(reason) => {
+                metrics.watcher_errors_total.with_label_values(&["config_validation"]).inc();
+                log::error!(
+                    "refused config v{} (fingerprint {:#x}): {}; still serving fingerprint {:#x}",
+                    config.version, config.fingerprint, reason, applied.fingerprint
                 );
-                // Apply despite validation failure -- strict rejection caused
-                // false positives with legitimate conformance test configs.
+                let report = applied_report(&node_id, (&gateway_namespace, &gateway_name), *applied, Some((config.fingerprint, &reason)));
+                report_applied(&mut client, report).await;
+                continue;
             }
         }
 
@@ -2222,22 +2266,9 @@ async fn connect_and_stream(
         apply_config(config, state);
         *applied = AppliedConfig { fingerprint, version, from_stream: true };
 
-        // Programmed ACK. Best effort: the controller also learns what we run
-        // from the next (re)connect request, so a failed report only delays
-        // the Gateway's Programmed condition.
+        // Programmed ACK.
         if fingerprint != 0 {
-            let report = portus_types::AppliedReport {
-                node_id: node_id.clone(),
-                fingerprint,
-                version,
-                gateway_namespace: gateway_namespace.clone(),
-                gateway_name: gateway_name.clone(),
-            };
-            match tokio::time::timeout(Duration::from_secs(5), client.report_applied(report)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => log::warn!("failed to report applied config v{}: {}", version, e),
-                Err(_) => log::warn!("timed out reporting applied config v{}", version),
-            }
+            report_applied(&mut client, applied_report(&node_id, (&gateway_namespace, &gateway_name), *applied, None)).await;
         }
 
         record_config_time(metrics, std::time::SystemTime::now());
@@ -2248,9 +2279,34 @@ async fn connect_and_stream(
     Ok(())
 }
 
+/// Send a `ReportApplied`. Best effort: the controller also learns what we
+/// run from the next (re)connect request, so a failed report only delays the
+/// Gateway's Programmed condition.
+async fn report_applied(
+    client: &mut portus_types::proto::portus::config::v1::config_distribution_client::ConfigDistributionClient<tonic::transport::Channel>,
+    report: portus_types::AppliedReport,
+) {
+    let version = report.version;
+    match tokio::time::timeout(std::time::Duration::from_secs(5), client.report_applied(report)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => log::warn!("failed to report applied config v{}: {}", version, e),
+        Err(_) => log::warn!("timed out reporting applied config v{}", version),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed TLS load (Secret not mounted yet) is retried on the next
+    /// connection attempt; a good one is kept.
+    #[test]
+    fn only_a_successful_tls_load_is_kept() {
+        let slot = std::sync::Mutex::new(None);
+        assert!(cache_success(&slot, || Err::<u8, _>("not mounted yet".into())).is_err());
+        assert_eq!(cache_success(&slot, || Ok(7)), Ok(7), "retried after the failure");
+        assert_eq!(cache_success(&slot, || Err("must not be called".into())), Ok(7));
+    }
 
     #[test]
     fn a_clock_before_1970_keeps_the_last_config_time() {
@@ -2906,7 +2962,7 @@ mod tests {
         let first_rl = first_map
             .get("api.example.com")
             .unwrap()
-            .rules[0]
+            .rules()[0]
             .rate_limiter
             .as_ref()
             .unwrap()
@@ -2918,7 +2974,7 @@ mod tests {
         let second_rl = second_map
             .get("api.example.com")
             .unwrap()
-            .rules[0]
+            .rules()[0]
             .rate_limiter
             .as_ref()
             .unwrap()
@@ -2999,16 +3055,12 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_backoff_doubles() {
+    fn a_new_controller_leader_is_reached_within_10_s_of_becoming_reachable() {
+        assert_eq!(next_backoff(500), 1000);
         assert_eq!(next_backoff(1000), 2000);
-        assert_eq!(next_backoff(2000), 4000);
-    }
-
-    #[test]
-    fn test_backoff_caps_at_5s() {
-        assert_eq!(next_backoff(4000), 5000);
-        assert_eq!(next_backoff(5000), 5000);
-        assert_eq!(next_backoff(10000), 5000);
+        assert_eq!(next_backoff(2000), 2000);
+        let worst = Duration::from_millis(next_backoff(u64::MAX / 4)) + CONNECT_TIMEOUT;
+        assert!(worst < Duration::from_secs(10), "one wait plus one connect: {worst:?}");
     }
 
     // -----------------------------------------------------------------------
@@ -3016,18 +3068,47 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_schema_version_compatible() {
-        assert!(is_schema_compatible("1.0.0"));
-        assert!(is_schema_compatible("1.2.3"));
-        assert!(is_schema_compatible("1.99.0"));
+    fn schema_skew_refuses_another_major_and_accepts_another_minor() {
+        for (theirs, want) in [
+            ("1.1.0", SchemaSkew::Same),
+            ("1.1.7", SchemaSkew::Same),
+            ("1.0.0", SchemaSkew::Minor),
+            ("1.9.0", SchemaSkew::Minor),
+            ("2.1.0", SchemaSkew::Incompatible),
+            ("0.1.0", SchemaSkew::Incompatible),
+            ("", SchemaSkew::Incompatible),
+        ] {
+            assert_eq!(schema_skew(theirs), want, "{theirs:?}");
+        }
     }
 
     #[test]
-    fn test_schema_version_incompatible() {
-        assert!(!is_schema_compatible("2.0.0"));
-        assert!(!is_schema_compatible("3.1.0"));
-        assert!(!is_schema_compatible("0.1.0"));
-        assert!(!is_schema_compatible(""));
+    fn a_config_failing_critical_validation_or_of_another_major_is_refused() {
+        assert_eq!(admit(&valid_config()), Ok(vec![]));
+        // A rule with no valid backend compiles to a route with no service
+        // (the data plane answers 500): not a reason to refuse the config.
+        let mut no_backend = valid_config();
+        no_backend.routes[0].service_name.clear();
+        no_backend.routes[0].port = 0;
+        assert!(admit(&no_backend).is_ok(), "{:?}", admit(&no_backend));
+        let mut bad_listener = valid_config();
+        bad_listener.listeners[0].port = 0;
+        assert!(admit(&bad_listener).unwrap_err().contains("port is 0"));
+        for schema in ["2.0.0", ""] {
+            let mut other = valid_config();
+            other.schema_version = schema.into();
+            assert!(admit(&other).unwrap_err().contains("schema"), "{schema:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_config_is_reported_with_the_config_still_serving() {
+        let applied = AppliedConfig { fingerprint: 0xaa, version: 3, from_stream: true };
+        let r = applied_report("dp-1", ("ns", "gw"), applied, Some((0xbb, "listener[0] (http): port is 0")));
+        assert_eq!((r.fingerprint, r.version, r.refused_fingerprint, r.refused_reason.as_str()), (0xaa, 3, 0xbb, "listener[0] (http): port is 0"));
+        assert_eq!((r.node_id.as_str(), r.gateway_namespace.as_str(), r.gateway_name.as_str()), ("dp-1", "ns", "gw"));
+        let r = applied_report("dp-1", ("ns", "gw"), applied, None);
+        assert_eq!((r.fingerprint, r.refused_fingerprint, r.refused_reason.as_str()), (0xaa, 0, ""));
     }
 
     // -----------------------------------------------------------------------
@@ -3094,7 +3175,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.header_matches.len(), 1);
         assert_eq!(route.header_matches[0].name.as_str(), "x-api-key");
@@ -3118,7 +3199,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.method_match, Some(http::Method::POST));
     }
@@ -3147,7 +3228,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("old.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.has_redirect());
         let redir = route.redirect.as_ref().unwrap();
@@ -3274,7 +3355,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.url_rewrite.is_some());
         let rw = route.url_rewrite.as_ref().unwrap();
@@ -3304,7 +3385,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.query_param_matches.len(), 1);
         assert_eq!(route.query_param_matches[0].name, "version");
@@ -3333,7 +3414,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("grpc.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         // gRPC service/method selection is compiled into the path rule by the
         // controller; the dataplane only needs to know the backend speaks gRPC.
@@ -3357,7 +3438,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.listener_name.as_ref(), "http-listener");
     }
@@ -5622,7 +5703,7 @@ mod tests {
 
         let (route_map, _, _) = build_routes(routes);
         let hr = route_map.get("example.com").unwrap();
-        let route = &hr.rules[0];
+        let route = &hr.rules()[0];
 
         assert_eq!(route.request_headers_add.len(), 1, "should have 1 add header");
         assert_eq!(route.request_headers_add[0].0.as_str(), "x-added");
@@ -6430,7 +6511,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("secure.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.ip_allow_cidrs.len(), 1);
         assert_eq!(route.ip_deny_cidrs.len(), 1);
@@ -6461,7 +6542,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.max_request_body_bytes, 1048576);
     }
@@ -6483,7 +6564,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert_eq!(route.retry_on.len(), 2);
         assert_eq!(route.retry_on[0], "5xx");
@@ -6504,7 +6585,7 @@ mod tests {
             ..Default::default()
         }];
         let (result, _, _) = build_route_map_from_proto(&routes, HashMap::new(), &HashMap::new(), &HashMap::new());
-        let route = &result.get("retry.example.com").unwrap().rules[0];
+        let route = &result.get("retry.example.com").unwrap().rules()[0];
         assert_eq!(route.max_retries, 2);
         assert_eq!(*route.retry_codes, vec![500u16, 502, 503, 504], "out-of-range codes are dropped");
     }
@@ -6525,7 +6606,7 @@ mod tests {
         let existing = HashMap::new();
         let (result, _, _) = build_route_map_from_proto(&routes, existing, &HashMap::new(), &HashMap::new());
         let host_routes = result.get("api.example.com").unwrap();
-        let route = &host_routes.rules[0];
+        let route = &host_routes.rules()[0];
 
         assert!(route.ip_allow_cidrs.is_empty(), "ip_allow_cidrs should be empty by default");
         assert!(route.ip_deny_cidrs.is_empty(), "ip_deny_cidrs should be empty by default");
@@ -6568,7 +6649,7 @@ mod tests {
     /// Helper to build a minimal valid CompiledConfig with one route.
     fn valid_config() -> CompiledConfig {
         CompiledConfig {
-            schema_version: "1.0.0".into(),
+            schema_version: portus_types::SCHEMA_VERSION.into(),
             version: 1,
             routes: vec![RouteConfig {
                 host: "app.example.com".into(),
@@ -6596,31 +6677,6 @@ mod tests {
         let result = validate_config(&config);
         assert!(result.is_ok(), "valid config should pass");
         assert!(result.unwrap().is_empty(), "valid config should have no warnings");
-    }
-
-    #[test]
-    fn test_validate_config_rejects_empty_service_name() {
-        let config = CompiledConfig {
-            schema_version: "1.0.0".into(),
-            version: 1,
-            routes: vec![RouteConfig {
-                host: "app.example.com".into(),
-                paths: vec![PathRule {
-                    path: "/".into(),
-                    match_type: "Prefix".into(),
-                }],
-                service_name: String::new(),
-                port: 8080,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let result = validate_config(&config);
-        assert!(result.is_err(), "empty service_name should be rejected");
-        assert!(
-            result.unwrap_err().contains("empty service_name"),
-            "error should mention empty service_name"
-        );
     }
 
     #[test]
@@ -6694,41 +6750,14 @@ mod tests {
         assert!(validate_config(&distinct).is_ok(), "{:?}", validate_config(&distinct));
 
         let same = config(vec![rule("deepwiki", Some("deepwiki"), None), rule("other", Some("deepwiki"), None)]);
-        assert!(validate_config(&same).unwrap_err().contains("duplicate route key"), "identical matches still collide");
-    }
+        let warnings = validate_config(&same).expect("Gateway API allows identical matches across routes");
+        assert!(warnings.iter().any(|w| w.contains("duplicate route key")), "{warnings:?}");
 
-    #[test]
-    fn test_validate_config_rejects_duplicate_route_keys() {
-        let config = CompiledConfig {
-            schema_version: "1.0.0".into(),
-            version: 1,
-            routes: vec![
-                RouteConfig {
-                    host: "app.example.com".into(),
-                    paths: vec![PathRule {
-                        path: "/api".into(),
-                        match_type: "Exact".into(),
-                    }],
-                    service_name: "svc-a".into(),
-                    port: 8080,
-                    ..Default::default()
-                },
-                RouteConfig {
-                    host: "app.example.com".into(),
-                    paths: vec![PathRule {
-                        path: "/api".into(),
-                        match_type: "Exact".into(),
-                    }],
-                    service_name: "svc-b".into(),
-                    port: 9090,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let result = validate_config(&config);
-        assert!(result.is_err(), "duplicate route keys should be rejected");
-        assert!(result.unwrap_err().contains("duplicate route key"));
+        let (map, _, _) = build_route_map_from_proto(&same.routes, HashMap::new(), &HashMap::new(), &HashMap::new());
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-mcp-upstream", http::HeaderValue::from_static("deepwiki"));
+        let served = map.get("mcp.example.com").and_then(|hr| hr.match_request("/mcp", "GET", &headers, None));
+        assert_eq!(served.map(|r| r.service_name.to_string()).as_deref(), Some("deepwiki"), "the route earlier in the config serves");
     }
 
     #[test]
@@ -7220,6 +7249,7 @@ mod tests {
                         portus_types::JwtClaimHeader { claim: "sub".to_string(), header: "X-User".to_string() },
                         portus_types::JwtClaimHeader { claim: "bad".to_string(), header: "not a header".to_string() },
                     ],
+                    key_set: "default https://dex.example.com ".to_string(),
                 }],
             })),
         };
@@ -7228,21 +7258,22 @@ mod tests {
             version: 1,
             routes: vec![RouteConfig { auth: Some(auth), ..backend_route("gw", "api", 80) }],
             issuer_keys: vec![
-                portus_types::IssuerKeys { issuer: "https://dex.example.com".to_string(), jwks_json: jwks, ..Default::default() },
-                portus_types::IssuerKeys { issuer: "https://down.example.com".to_string(), jwks_json: String::new(), ..Default::default() },
+                portus_types::IssuerKeys { issuer: "https://dex.example.com".to_string(), jwks_json: jwks, key_set: "default https://dex.example.com ".to_string(), ..Default::default() },
+                portus_types::IssuerKeys { issuer: "https://down.example.com".to_string(), jwks_json: String::new(), key_set: "default https://down.example.com ".to_string(), ..Default::default() },
             ],
             ..Default::default()
         };
         apply_config(config, &state);
         let snap = state.snapshot.load();
-        assert_eq!(snap.jwks.issuer_count(), 1, "an issuer the controller could not fetch has no keys");
+        assert!(snap.jwks.fingerprint("default https://down.example.com ").is_none(), "an issuer the controller could not fetch has no keys");
+        assert!(snap.jwks.fingerprint("default https://dex.example.com ").is_some(), "keys are found by key set");
         let routes: Vec<&PathRoute> = snap
             .listeners_by_port
             .values()
             .flatten()
             .chain(snap.any_port_listeners.iter())
             .flat_map(|b| b.exact.values().chain(b.catch_all.iter()))
-            .flat_map(|hr| hr.rules.iter().chain(hr.exact_map.values().flatten()).chain(hr.catch_all.iter()))
+            .flat_map(|hr| hr.rules().iter().chain(hr.exact_map.values().flatten()).chain(hr.catch_all.iter()))
             .collect();
         let jwt = routes
             .iter()

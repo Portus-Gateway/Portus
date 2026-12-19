@@ -21,7 +21,8 @@ futures = { workspace = true }
 tokio = { workspace = true }
 prometheus = { workspace = true }
 log = { workspace = true }
-tracing-subscriber = { workspace = true }
+# json: LOG_FORMAT=json log lines.
+tracing-subscriber = { workspace = true, features = ["json"] }
 tracing-log = { workspace = true }
 mimalloc = { workspace = true }
 bytes = { workspace = true }
@@ -39,4 +40,4 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 # Signs the tokens the proxy's auth.jwt gate verifies in tests; already built for portus-dataplane-core.
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { workspace = true }

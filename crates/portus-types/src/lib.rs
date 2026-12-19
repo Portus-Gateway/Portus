@@ -8,10 +8,21 @@ pub const DATAPLANE_RESERVED_PORTS: [u16; 2] = [DATAPLANE_HEALTH_PORT, DATAPLANE
 
 pub mod panic;
 
+#[cfg(feature = "https-client")]
+pub mod https;
 #[cfg(feature = "jwks")]
 pub mod jwks;
 #[cfg(feature = "idp")]
 pub mod idp;
+#[cfg(feature = "mtls")]
+pub mod mtls;
+#[cfg(feature = "logging")]
+pub mod logging;
+
+/// The `CompiledConfig` schema the controller sends and the data plane
+/// expects. A different major is refused on both ends; a different minor is
+/// logged and accepted.
+pub const SCHEMA_VERSION: &str = "1.1.0";
 
 pub mod proto {
     pub mod portus {

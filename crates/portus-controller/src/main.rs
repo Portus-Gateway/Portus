@@ -1,8 +1,10 @@
 pub mod ai_types;
 pub mod compiler;
+pub mod dataplane_identity;
 #[cfg(test)]
 mod conformance_tests;
 pub mod gateway_types;
+mod health;
 pub mod idp_types;
 mod grpc_server;
 mod triggers;
@@ -29,8 +31,8 @@ use crate::ai_types::{AIProvider, AIRoute, AIUsagePolicy};
 use crate::gateway_types::{GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute, UDPRoute};
 use crate::policy_types::{
     APIKeyAuthPolicy, BasicAuthPolicy, CircuitBreakerPolicy, ConnectionPolicy,
-    ExtAuthPolicy, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RequestBodySizeLimitPolicy, RequestFilter,
-    TrafficPolicy,
+    ExtAuthPolicy, GatewayParameters, HealthCheckPolicy, IPAllowlistPolicy, JWTAuthPolicy, RequestBodySizeLimitPolicy,
+    RequestFilter, TrafficPolicy,
 };
 use crate::gateway_types::BackendTLSPolicy;
 use crate::reconcilers::backend_tls_policy::reconcile_backend_tls_policy;
@@ -74,7 +76,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
-    env_logger::init();
+    portus_types::logging::init("error");
+
+    // Configuration errors stop the controller here, before it takes the
+    // lease: the dataplane template, and the gRPC mTLS material (re-read
+    // while running, so renewals and CA rotations need no restart).
+    reconcilers::gateway::init_dataplane_template()?;
+    let grpc_tls = portus_types::mtls::TlsMaterial::load(portus_types::mtls::TlsFiles::from_env()?)?;
+    let handshakes_per_address = portus_types::mtls::handshakes_per_address()?;
 
     // kube-client 4 defaults `read_timeout` to None. Restore the kube 3 safety net
     // so a dead connection cannot hang a request indefinitely; watches are bounded
@@ -99,16 +108,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let store = Arc::new(ConfigStore::new());
+    let health = Arc::new(health::Health::default());
+    // Probes answer from now on; /readyz stays 503 until the stale label below is gone.
+    tokio::spawn(health::serve(Arc::clone(&health), Arc::clone(&store), Arc::clone(&grpc_tls)));
+
+    // The controller Service selects the leader's pod by label. A restarted
+    // container keeps its pod's labels, so drop ours before anything else.
+    // Retried without limit: the pod stays unready meanwhile, so waiting out
+    // an API outage is safe where exiting would only crash-loop.
+    let pod_name = std::env::var("POD_NAME")
+        .map_err(|_| "POD_NAME is not set: the controller labels its own pod (set it from the downward API, metadata.name)")?;
+    let pod_namespace = std::env::var("PORTUS_NAMESPACE")
+        .map_err(|_| "PORTUS_NAMESPACE is not set: the controller labels its own pod (set it from the downward API, metadata.namespace)")?;
+    while let Err(e) = leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, false).await {
+        log::error!("could not remove the leader label from pod {pod_namespace}/{pod_name}: {e}; staying unready and retrying in 10 s");
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+    health.set_label_cleared();
+
     // --- Leader election: block until this instance holds the lease ---
     let leader_config = leader_election::LeaderElectionConfig::from_env()?;
     leader_election::acquire_lease(client.clone(), &leader_config).await?;
-    let mut leader_lost_rx = leader_election::spawn_renewal_task(client.clone(), &leader_config);
+    // Renew from the moment the Lease is ours, so labelling below (which can
+    // take a while) never lets it lapse to a standby.
+    let leader_lost_rx = leader_election::spawn_renewal_task(client.clone(), &leader_config);
+    health.set_leader();
+    tokio::select! {
+        labelled = leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, true) => {
+            if let Err(e) = labelled {
+                log::error!("could not label pod {pod_namespace}/{pod_name} as leader, so no data plane can reach it: {e}; releasing the lease");
+                leader_election::release_lease(client.clone(), &leader_config).await;
+                return Err(e.into());
+            }
+        }
+        _ = leader_election::lost(leader_lost_rx.clone()) => return Err("lost the lease while labelling this pod as leader".into()),
+    }
 
-    let store = Arc::new(ConfigStore::new());
     let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
-        schema_version: "1.0.0".to_string(),
+        schema_version: portus_types::SCHEMA_VERSION.to_string(),
         ..Default::default()
     });
+
+    // A kind whose CRD is not installed counts as listed and empty (logged
+    // once by `registry::spawn`) instead of being waited for.
+    match registry::discover(&client).await {
+        Ok(served) => registry::set_served(served),
+        Err(e) => log::error!("API discovery failed ({e}); waiting for every watched kind to list, installed or not"),
+    }
 
     let ctx = Arc::new(ReconcileContext {
         store: Arc::clone(&store),
@@ -120,6 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the main runtime's worker threads during heavy resource churn.
     let comp_store = Arc::clone(&store);
     let comp_tx = tx.clone();
+    let comp_health = Arc::clone(&health);
     // Opened once every auth policy Kubernetes has is in the store (spawned
     // below, after the controllers). A dropped sender keeps it shut.
     let (auth_synced_tx, auth_synced_rx) = tokio::sync::oneshot::channel::<()>();
@@ -137,7 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .build()
                 .expect("failed to build compilation runtime");
             rt.block_on(async move {
-                compiler::compilation_loop(comp_store, comp_tx, first_compile).await;
+                compiler::compilation_loop(comp_store, comp_tx, comp_health, first_compile).await;
                 log::error!("BUG: compilation_loop exited — no more configs will be sent to data planes");
             });
         })
@@ -153,9 +201,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the dependency is a Kubernetes object we do not otherwise reconcile in
     // order (ConfigMap, the dataplane's EndpointSlice), wrapped in
     // `cache_then` so the cache is written before the dependent runs.
+    // GatewayClass: re-run when the GatewayParameters its parametersRef names changes.
+    let gc_ctrl = spec_controller::<GatewayClass>(&client);
+    let gc_event_reader = gc_ctrl.store();
+    let gc_ctrl = gc_ctrl.reconcile_on(on_events(&ctx.store, gc_event_reader, |event, reader| match event {
+        Event::GatewayParameters(key) => reader
+            .state()
+            .iter()
+            .filter(|gc| reconcilers::gateway_parameters::class_uses(gc, key))
+            .map(|gc| ObjectRef::from_obj(gc.as_ref()))
+            .collect(),
+        _ => Vec::new(),
+    }));
     let gc_reader = spawn(
         "GatewayClass",
-        spec_controller::<GatewayClass>(&client),
+        gc_ctrl,
         reconcile_gateway_class,
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, _ns: Option<&str>, name: &str| reconcilers::gateway_class::forget(store, name))),
@@ -258,7 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Caches the routes, Gateways and ListenerSets read from: each publishes
     // its own event on change.
-    spawn(
+    let ns_reader = spawn(
         "Namespace",
         controller::<k8s_openapi::api::core::v1::Namespace>(&client),
         reconcile_namespace,
@@ -290,7 +350,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::endpointslice::forget(store, ns.unwrap_or_default(), name))),
     );
-    spawn(
+    let svc_reader = spawn(
         "Service",
         controller::<Service>(&client),
         reconcile_service,
@@ -331,12 +391,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::request_filter::forget(store, ns.unwrap_or_default(), name))),
     );
+    // GatewayParameters: their Gateways re-run through Event::GatewayParameters.
+    let gp_reader = spawn(
+        "GatewayParameters",
+        controller::<GatewayParameters>(&client),
+        reconcilers::gateway_parameters::reconcile_gateway_parameters,
+        ctx.clone(),
+        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::gateway_parameters::forget(store, ns.unwrap_or_default(), name))),
+    );
+    tokio::spawn(reconcilers::gateway_parameters::mark_synced(
+        ctx.store.clone(),
+        gp_reader.clone(),
+        reconcilers::gateway_parameters::SYNC_DEADLINE,
+    ));
     // Portus as an OpenID provider: IdentityProviders (keys, issuer route)
     // and the OIDCClients registered with them; OIDCClients re-run when
     // their IdentityProvider changes. bundle_loop hands portus-idp the result.
+    // An IdentityProvider's delete or issuer change re-runs those waiting for its issuer.
+    let idp_ctrl = controller::<crate::idp_types::IdentityProvider>(&client);
+    let idp_event_reader = idp_ctrl.store();
+    let idp_store = ctx.store.clone();
+    let idp_ctrl = idp_ctrl.reconcile_on(on_events(&ctx.store, idp_event_reader, move |event, reader| match event {
+        Event::IdentityProvider(_) => {
+            let all = reader.state();
+            reconcilers::identity_provider::waiting_for_an_issuer(&idp_store, all.iter().map(AsRef::as_ref)).into_iter().map(ObjectRef::from_obj).collect()
+        }
+        _ => Vec::new(),
+    }));
     let idp_reader = spawn(
         "IdentityProvider",
-        controller::<crate::idp_types::IdentityProvider>(&client),
+        idp_ctrl,
         reconcilers::identity_provider::reconcile_identity_provider,
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::identity_provider::forget(store, ns.unwrap_or_default(), name))),
@@ -444,10 +528,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Periodic store pruning. kube-rs doesn't always emit ObjectNotFound for
-    // deleted objects (e.g. deleted with no requeue pending), so every two
-    // minutes each ConfigStore map is checked against the controllers' own
-    // reflector caches (no LISTs against the API server).
+    // Once every watched kind has listed, the compile loop may start
+    // (`Health::mark_synced`). Then periodic store pruning: kube-rs doesn't
+    // always emit ObjectNotFound for deleted objects (e.g. deleted with no
+    // requeue pending), so every two minutes each ConfigStore map is checked
+    // against the controllers' own reflector caches (no LISTs against the API
+    // server).
     {
         let prune_store = Arc::clone(&store);
         let readers = PruneReaders {
@@ -467,6 +553,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             jwt_auth_policies: jwt_reader,
             ext_auth_policies: eap_reader,
             request_filters: rf_reader,
+            gateway_parameters: gp_reader,
             identity_providers: idp_reader,
             oidc_clients: oc_reader,
             agents: ag_reader,
@@ -482,13 +569,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             gateway_classes: gc_reader,
             endpoint_slices: eps_reader,
         };
+        let sync_health = Arc::clone(&health);
         tokio::spawn(async move {
-            // Never prune against a cache that has not finished its initial
-            // list: an empty store would look like "everything was deleted".
-            if let Err(e) = readers.wait_until_ready().await {
-                log::warn!("prune: reflector store closed before ready ({e}); pruning disabled");
+            // Never compile or prune against a cache that has not finished its
+            // initial list: an empty store would look like "everything was
+            // deleted".
+            let mut waits = readers.list_waits();
+            waits.push(("Namespace", Box::pin(ns_reader.wait_until_ready())));
+            waits.push(("Service", Box::pin(svc_reader.wait_until_ready())));
+            let listed = health::wait_listed(waits, std::time::Duration::from_secs(30), |pending| {
+                log::warn!("still waiting for these kinds to list before compiling: {}; check that their CRDs are installed (the Gateway API experimental bundle and the chart's CRDs) and that the controller can list them", pending.join(", "));
+            });
+            if let Err(e) = listed.await {
+                log::error!("a reflector store closed before its initial list ({e}); not compiling, readiness stays false");
                 return;
             }
+            log::info!("every watched kind has listed; compiling");
+            sync_health.mark_synced(&prune_store);
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(120)).await;
                 let pruned = readers.prune(&prune_store);
@@ -499,6 +596,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+
+    grpc_tls.spawn_reloader(|_| {});
+    let template = reconcilers::gateway::dataplane_template();
+    tokio::spawn(dataplane_identity::renew_loop(
+        client.clone(),
+        Arc::clone(&store),
+        template.controller_namespace.clone(),
+        template.grpc_tls_secret.clone(),
+        template.cert_validity,
+    ));
 
     // Start gRPC server on a dedicated tokio runtime so reconciler bursts
     // cannot starve h2 keepalive processing (which caused KeepAliveTimedOut
@@ -517,81 +624,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let server = grpc_server::ConfigServer {
                 tx,
                 store: grpc_store,
+                grants: Arc::clone(&grpc_tls),
             };
-            let mut builder = tonic::transport::Server::builder()
+            let router = tonic::transport::Server::builder()
+                .max_concurrent_streams(portus_types::mtls::MAX_STREAMS_PER_CONNECTION)
                 .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
                 .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
-                .http2_adaptive_window(Some(true));
-
-            // SEC-1: Optional TLS on gRPC server.
-            // Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable server-side TLS.
-            // Set GRPC_TLS_CA to additionally require client certificates (mTLS / SEC-2).
-            if let (Ok(cert_path), Ok(key_path)) = (
-                std::env::var("GRPC_TLS_CERT"),
-                std::env::var("GRPC_TLS_KEY"),
-            ) {
-                let cert = std::fs::read_to_string(&cert_path)
-                    .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CERT at {}: {}", cert_path, e));
-                let key = std::fs::read_to_string(&key_path)
-                    .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_KEY at {}: {}", key_path, e));
-                let identity = tonic::transport::Identity::from_pem(cert, key);
-
-                let mut tls_config = tonic::transport::ServerTlsConfig::new()
-                    .identity(identity);
-
-                if let Ok(ca_path) = std::env::var("GRPC_TLS_CA") {
-                    let ca_cert = std::fs::read_to_string(&ca_path)
-                        .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CA at {}: {}", ca_path, e));
-                    let ca = tonic::transport::Certificate::from_pem(ca_cert);
-                    tls_config = tls_config.client_ca_root(ca);
-                    log::info!("gRPC server mTLS enabled (client certs required)");
-                }
-
-                builder = builder
-                    .tls_config(tls_config)
-                    .expect("failed to configure gRPC server TLS");
-                log::info!("gRPC server TLS enabled");
-            } else {
-                log::error!("gRPC server running WITHOUT TLS — TLS private keys and auth credentials will transit in plaintext. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable.");
-            }
-
-            log::info!("controller gRPC server listening on {} (dedicated runtime)", grpc_addr);
-            builder
+                .http2_adaptive_window(Some(true))
                 .add_service(
                     ConfigDistributionServer::new(server)
                         .max_encoding_message_size(64 * 1024 * 1024) // 64MB — compiled config can include TLS certs
-                )
-                .serve(grpc_addr)
-                .await
-                .expect("gRPC server failed");
+                );
+            let served = match tokio::net::TcpListener::bind(grpc_addr).await {
+                Ok(listener) => {
+                    log::info!("controller gRPC server listening on {grpc_addr} (mTLS, client certificates required)");
+                    router.serve_with_incoming(portus_types::mtls::incoming(listener, grpc_tls.server_config(), handshakes_per_address)).await
+                }
+                Err(e) => {
+                    log::error!("failed to bind gRPC server on {grpc_addr}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = served {
+                log::error!("gRPC server failed: {e}");
+                std::process::exit(1);
+            }
         });
-    });
-
-    // Minimal HTTP health endpoint for liveness/readiness probes.
-    // /healthz: always 200 (process is alive)
-    // /readyz: 200 only after first config is compiled (compiled_version > 0)
-    // /metrics: per-kind reconcile counters and durations (Prometheus text)
-    tokio::spawn(async {
-        let listener = match tokio::net::TcpListener::bind("[::]:8082").await {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("failed to bind health endpoint on :8082: {}", e);
-                return;
-            }
-        };
-        log::info!("controller health endpoint listening on :8082");
-        loop {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = [0u8; 512];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                    let response = health_response(req);
-                    let _ = stream.write_all(response.as_bytes()).await;
-                });
-            }
-        }
     });
 
     // Wait for shutdown signal OR leadership loss.
@@ -600,6 +658,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Kubernetes stops pods with SIGTERM; SIGINT covers local runs.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut still_leader = true;
+    let mut restart_for: Option<Vec<String>> = None;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             log::info!("received SIGINT, exiting");
@@ -607,22 +666,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = sigterm.recv() => {
             log::info!("received SIGTERM, exiting");
         }
-        _ = async {
-            // Wait until the leader_lost_rx flips to false
-            loop {
-                leader_lost_rx.changed().await.ok();
-                if !*leader_lost_rx.borrow() {
-                    break;
-                }
-            }
-        } => {
+        _ = leader_election::lost(leader_lost_rx) => {
             still_leader = false;
             log::error!("leadership lost, shutting down to allow new leader to take over");
         }
+        // Simpler than starting watchers late: a restart rediscovers, and the
+        // standby takes the released Lease meanwhile.
+        kinds = registry::crds_installed_since_start(client.clone()) => {
+            log::error!("CRDs installed since start: {}; restarting to watch them", kinds.join(", "));
+            restart_for = Some(kinds);
+        }
     }
-    if still_leader {
-        // Hand the lease over now rather than making the successor wait for expiry.
-        leader_election::release_lease(client.clone(), &leader_config).await;
+    if !still_leader {
+        // Drop the label so the Service stops sending data planes here at
+        // once rather than when the pod goes; bounded, the exit matters more.
+        match tokio::time::timeout(std::time::Duration::from_secs(2), leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, false)).await {
+            Ok(Ok(())) => log::info!("removed the leader label from pod {pod_namespace}/{pod_name}"),
+            Ok(Err(e)) => log::warn!("could not remove the leader label from pod {pod_namespace}/{pod_name}: {e}"),
+            Err(_) => log::warn!("removing the leader label from pod {pod_namespace}/{pod_name} took over 2 s; exiting anyway"),
+        }
+        return Err("leadership lost".into());
+    }
+    // The label goes before the Lease, so two pods never carry it at once.
+    if restart_for.is_some()
+        && let Err(e) = leader_election::label_own_pod(client.clone(), &pod_namespace, &pod_name, false).await
+    {
+        log::warn!("could not remove the leader label from pod {pod_namespace}/{pod_name}: {e}");
+    }
+    // Hand the lease over now rather than making the successor wait for expiry.
+    leader_election::release_lease(client.clone(), &leader_config).await;
+    if let Some(kinds) = restart_for {
+        return Err(format!("restarting to watch CRDs installed since start: {}", kinds.join(", ")).into());
     }
     Ok(())
 }
@@ -645,6 +719,7 @@ struct PruneReaders {
     jwt_auth_policies: kube::runtime::reflector::Store<JWTAuthPolicy>,
     ext_auth_policies: kube::runtime::reflector::Store<ExtAuthPolicy>,
     request_filters: kube::runtime::reflector::Store<RequestFilter>,
+    gateway_parameters: kube::runtime::reflector::Store<GatewayParameters>,
     identity_providers: kube::runtime::reflector::Store<crate::idp_types::IdentityProvider>,
     oidc_clients: kube::runtime::reflector::Store<crate::idp_types::OIDCClient>,
     agents: kube::runtime::reflector::Store<crate::idp_types::Agent>,
@@ -772,38 +847,40 @@ fn prune_endpoint_slices(store: &ConfigStore, live: &std::collections::HashSet<(
 }
 
 impl PruneReaders {
-    async fn wait_until_ready(&self) -> Result<(), kube::runtime::reflector::store::WriterDropped> {
-        self.http_routes.wait_until_ready().await?;
-        self.gateways.wait_until_ready().await?;
-        self.listener_sets.wait_until_ready().await?;
-        self.reference_grants.wait_until_ready().await?;
-        self.grpc_routes.wait_until_ready().await?;
-        self.tls_routes.wait_until_ready().await?;
-        self.tcp_routes.wait_until_ready().await?;
-        self.udp_routes.wait_until_ready().await?;
-        self.traffic_policies.wait_until_ready().await?;
-        self.circuit_breaker_policies.wait_until_ready().await?;
-        self.connection_policies.wait_until_ready().await?;
-        self.basic_auth_policies.wait_until_ready().await?;
-        self.api_key_auth_policies.wait_until_ready().await?;
-        self.jwt_auth_policies.wait_until_ready().await?;
-        self.ext_auth_policies.wait_until_ready().await?;
-        self.request_filters.wait_until_ready().await?;
-        self.identity_providers.wait_until_ready().await?;
-        self.oidc_clients.wait_until_ready().await?;
-        self.agents.wait_until_ready().await?;
-        self.ip_allowlist_policies.wait_until_ready().await?;
-        self.request_body_size_limit_policies.wait_until_ready().await?;
-        self.health_check_policies.wait_until_ready().await?;
-        self.backend_tls_policies.wait_until_ready().await?;
-        self.ai_providers.wait_until_ready().await?;
-        self.ai_routes.wait_until_ready().await?;
-        self.ai_usage_policies.wait_until_ready().await?;
-        self.secrets.wait_until_ready().await?;
-        self.config_maps.wait_until_ready().await?;
-        self.gateway_classes.wait_until_ready().await?;
-        self.endpoint_slices.wait_until_ready().await?;
-        Ok(())
+    /// One named wait per watched kind, for [`health::wait_listed`].
+    fn list_waits(&self) -> Vec<health::ListWait<'_, kube::runtime::reflector::store::WriterDropped>> {
+        vec![
+            ("HTTPRoute", Box::pin(self.http_routes.wait_until_ready())),
+            ("Gateway", Box::pin(self.gateways.wait_until_ready())),
+            ("ListenerSet", Box::pin(self.listener_sets.wait_until_ready())),
+            ("ReferenceGrant", Box::pin(self.reference_grants.wait_until_ready())),
+            ("GRPCRoute", Box::pin(self.grpc_routes.wait_until_ready())),
+            ("TLSRoute", Box::pin(self.tls_routes.wait_until_ready())),
+            ("TCPRoute", Box::pin(self.tcp_routes.wait_until_ready())),
+            ("UDPRoute", Box::pin(self.udp_routes.wait_until_ready())),
+            ("TrafficPolicy", Box::pin(self.traffic_policies.wait_until_ready())),
+            ("CircuitBreakerPolicy", Box::pin(self.circuit_breaker_policies.wait_until_ready())),
+            ("ConnectionPolicy", Box::pin(self.connection_policies.wait_until_ready())),
+            ("BasicAuthPolicy", Box::pin(self.basic_auth_policies.wait_until_ready())),
+            ("APIKeyAuthPolicy", Box::pin(self.api_key_auth_policies.wait_until_ready())),
+            ("JWTAuthPolicy", Box::pin(self.jwt_auth_policies.wait_until_ready())),
+            ("ExtAuthPolicy", Box::pin(self.ext_auth_policies.wait_until_ready())),
+            ("RequestFilter", Box::pin(self.request_filters.wait_until_ready())),
+            ("IdentityProvider", Box::pin(self.identity_providers.wait_until_ready())),
+            ("OIDCClient", Box::pin(self.oidc_clients.wait_until_ready())),
+            ("Agent", Box::pin(self.agents.wait_until_ready())),
+            ("IPAllowlistPolicy", Box::pin(self.ip_allowlist_policies.wait_until_ready())),
+            ("RequestBodySizeLimitPolicy", Box::pin(self.request_body_size_limit_policies.wait_until_ready())),
+            ("HealthCheckPolicy", Box::pin(self.health_check_policies.wait_until_ready())),
+            ("BackendTLSPolicy", Box::pin(self.backend_tls_policies.wait_until_ready())),
+            ("AIProvider", Box::pin(self.ai_providers.wait_until_ready())),
+            ("AIRoute", Box::pin(self.ai_routes.wait_until_ready())),
+            ("AIUsagePolicy", Box::pin(self.ai_usage_policies.wait_until_ready())),
+            ("Secret", Box::pin(self.secrets.wait_until_ready())),
+            ("ConfigMap", Box::pin(self.config_maps.wait_until_ready())),
+            ("GatewayClass", Box::pin(self.gateway_classes.wait_until_ready())),
+            ("EndpointSlice", Box::pin(self.endpoint_slices.wait_until_ready())),
+        ]
     }
 
     /// One prune cycle. Returns how many entries were removed.
@@ -829,6 +906,15 @@ impl PruneReaders {
         pruned += prune_map(&store.jwt_auth_policies, &live_names(&self.jwt_auth_policies), "JWTAuthPolicy");
         pruned += prune_map(&store.ext_auth_policies, &live_names(&self.ext_auth_policies), "ExtAuthPolicy");
         pruned += prune_map(&store.request_filters, &live_names(&self.request_filters), "RequestFilter");
+        // Not awaited with the rest: the kind may be unlistable (see
+        // `gateway_parameters::mark_synced`), which must not stop pruning.
+        if reconcilers::gateway_parameters::sync_state(store) == reconcilers::gateway_parameters::SyncState::Synced {
+            let live_params = live_names(&self.gateway_parameters);
+            let stale_params: Vec<_> = store.gateway_parameters.iter().map(|e| e.key().clone()).filter(|k| !live_params.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+            for k in stale_params {
+                pruned += usize::from(reconcilers::gateway_parameters::forget(store, &k.namespace, &k.name));
+            }
+        }
         // These two clean up after themselves (issuer keys, portus-idp's config).
         let live_idps = live_names(&self.identity_providers);
         let stale_idps: Vec<_> = store.identity_providers.iter().map(|e| e.key().clone()).filter(|k| !live_idps.contains(&(k.namespace.clone(), k.name.clone()))).collect();
@@ -944,28 +1030,6 @@ where
             None => false,
         }
     })
-}
-
-/// The health port's answer to a raw HTTP request head.
-fn health_response(req: &str) -> String {
-    if req.starts_with("GET /healthz") || req.starts_with("GET /readyz") {
-        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
-    } else if req.starts_with("GET /metrics") {
-        let body = crate::registry::STATS.render() + &crate::reconcilers::ai_credential::render_metrics() + &crate::compiler::render_metrics();
-        format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
-    } else {
-        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
-    }
-}
-
-#[cfg(test)]
-mod health_tests {
-    #[test]
-    fn metrics_serve_the_compile_panic_counter() {
-        let answer = super::health_response("GET /metrics HTTP/1.1\r\nhost: x\r\n\r\n");
-        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        assert!(answer.contains("\nportus_controller_compile_panics_total "), "{answer}");
-    }
 }
 
 #[cfg(test)]

@@ -177,6 +177,8 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.controller.logLevel }}
+            - name: LOG_FORMAT
+              value: {{ .Values.logFormat | quote }}
             - name: IDP_HTTP_ADDR
               value: "0.0.0.0:{{ .Values.idp.httpPort }}"
             - name: IDP_OPS_ADDR

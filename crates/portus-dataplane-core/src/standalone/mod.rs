@@ -585,7 +585,7 @@ fn listener_tls(
 pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<Compiled, String> {
     let mut out = Compiled {
         config: portus_types::CompiledConfig {
-            schema_version: "1.0.0".to_string(),
+            schema_version: portus_types::SCHEMA_VERSION.to_string(),
             version: 1,
             ..Default::default()
         },
@@ -872,7 +872,7 @@ fn build_auth_config(auth: &Option<YamlAuth>) -> Option<portus_types::AuthConfig
             auth_type: Some(
                 portus_types::proto::portus::config::v1::auth_config::AuthType::BasicAuth(
                     portus_types::BasicAuthConfig {
-                        credentials: basic.credentials.clone(),
+                        credentials: basic.credentials.clone().into_iter().collect(),
                         realm: basic.realm.clone(),
                     },
                 ),
@@ -902,8 +902,8 @@ fn build_header_mutation(mutation: &Option<YamlHeaderMutation>) -> Option<portus
         return None;
     }
     Some(portus_types::HeaderMutation {
-        add: m.add.clone(),
-        set: m.set.clone(),
+        add: m.add.clone().into_iter().collect(),
+        set: m.set.clone().into_iter().collect(),
         remove: m.remove.clone(),
     })
 }
@@ -1100,7 +1100,7 @@ listeners:
         let config: StandaloneConfig = serde_saphyr::from_str(yaml).unwrap();
         let compiled = compile(&config).unwrap();
 
-        assert_eq!(compiled.schema_version, "1.0.0");
+        assert_eq!(compiled.schema_version, portus_types::SCHEMA_VERSION);
         assert_eq!(compiled.version, 1);
         assert_eq!(compiled.listeners.len(), 1);
         assert_eq!(compiled.listeners[0].port, 80);
@@ -1805,7 +1805,7 @@ mod pipeline_tests {
 
         let snap = state.snapshot.load();
         let bucket = &snap.listeners_by_port[&80][0];
-        let route = bucket.exact["api.example.com"].catch_all.as_ref().or_else(|| bucket.exact["api.example.com"].rules.first()).unwrap();
+        let route = bucket.exact["api.example.com"].catch_all.as_ref().or_else(|| bucket.exact["api.example.com"].rules().first()).unwrap();
         let mut weights: Vec<u32> = route.weighted_backends.iter().map(|wb| wb.weight).collect();
         weights.sort_unstable();
         assert_eq!(weights, vec![1, 3]);

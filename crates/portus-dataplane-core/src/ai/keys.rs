@@ -91,18 +91,16 @@ impl OnBehalfOf {
     }
 }
 
-/// Every live key, by hash, and every OAuth issuer's public keys. Replaced
-/// whole on each snapshot.
+/// Every live key, by hash. Replaced whole on each snapshot.
 #[derive(Default)]
 pub struct KeySet {
     pub version: u64,
     keys: HashMap<KeyHash, KeyInfo>,
-    pub jwks: crate::jwt::Jwks,
 }
 
 impl std::fmt::Debug for KeySet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "KeySet(v{}, {} keys, {} issuers)", self.version, self.keys.len(), self.jwks.issuer_count())
+        write!(f, "KeySet(v{}, {} keys)", self.version, self.keys.len())
     }
 }
 
@@ -133,8 +131,7 @@ impl KeySet {
                 },
             );
         }
-        let jwks = crate::jwt::Jwks::from_entries(snapshot.issuers.iter().map(|e| (e.issuer.as_str(), e.jwks_json.as_str())));
-        Self { version: snapshot.version, keys, jwks }
+        Self { version: snapshot.version, keys }
     }
 
     pub fn len(&self) -> usize {
@@ -304,7 +301,6 @@ mod tests {
     fn snapshot() -> KeySnapshot {
         KeySnapshot {
             version: 3,
-            issuers: vec![],
             keys: vec![
                 KeyEntry { id: 1, hash_sha256: hash_key("portus_sk_any").to_vec(), tenant: "team-a".into(), name: "ci".into(), allowed_models: vec![], allowed_tools: vec![], expires_unix_secs: 0, token_limit: 0, call_limit: 0, labels: Default::default() },
                 KeyEntry { id: 5, hash_sha256: hash_key("portus_sk_old").to_vec(), tenant: "team-a".into(), name: "rotated".into(), allowed_models: vec![], allowed_tools: vec![], expires_unix_secs: 1_000, token_limit: 0, call_limit: 0, labels: Default::default() },

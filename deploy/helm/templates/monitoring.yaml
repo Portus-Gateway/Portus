@@ -1,0 +1,144 @@
+{{- with .Values.monitoring.serviceMonitor }}
+{{- if .enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "portus-gateway.fullname" $ }}-controller
+  labels:
+    {{- include "portus-gateway.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "portus-gateway.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: controller
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .interval }}
+{{- if $.Values.aiGateway.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "portus-gateway.fullname" $ }}-ledger
+  labels:
+    {{- include "portus-gateway.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "portus-gateway.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: ledger
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .interval }}
+{{- end }}
+{{- if $.Values.idp.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "portus-gateway.fullname" $ }}-idp
+  labels:
+    {{- include "portus-gateway.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "portus-gateway.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: idp
+  endpoints:
+    - port: ops
+      path: /metrics
+      interval: {{ .interval }}
+{{- end }}
+---
+# Dataplane pods are provisioned per Gateway, in the Gateway's namespace, and
+# their Services carry only listener ports: scrape the pods.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "portus-gateway.fullname" $ }}-dataplane
+  labels:
+    {{- include "portus-gateway.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    any: true
+  selector:
+    matchLabels:
+      app.kubernetes.io/managed-by: portus-gateway
+      app.kubernetes.io/component: dataplane
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .interval }}
+{{- end }}
+{{- end }}
+{{- with .Values.monitoring.prometheusRule }}
+{{- if .enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "portus-gateway.fullname" $ }}
+  labels:
+    {{- include "portus-gateway.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: portus
+      rules:
+        - alert: PortusDataplaneConfigStreamDown
+          expr: grpc_stream_connected == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Dataplane {{ "{{" }} $labels.namespace {{ "}}" }}/{{ "{{" }} $labels.pod {{ "}}" }} has had no config stream for 5 minutes"
+            description: "It keeps serving its last config but receives no changes. Check that a controller replica is Ready and reachable."
+        - alert: PortusDataplaneConfigBehind
+          expr: portus_dataplanes_behind > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ "{{" }} $value {{ "}}" }} dataplane(s) have not run their Gateway's current config for 10 minutes"
+            description: "A dataplane that refused a config logs why (\"refused config\") and the controller logs the refusal. Check the dataplane and controller logs."
+        - alert: PortusLedgerRecordsDropped
+          expr: increase(proxy_ledger_records_discarded_total[10m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "Dataplane {{ "{{" }} $labels.namespace {{ "}}" }}/{{ "{{" }} $labels.pod {{ "}}" }} dropped AI usage records"
+            description: "The ledger was unreachable long enough that retained usage batches overflowed. Check the ledger pod."
+        - alert: PortusIdpRefreshTokenReuse
+          expr: increase(portus_idp_refreshes_total{result="reused"}[10m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "portus-idp saw a refresh token used twice and revoked its family"
+            description: "A reused refresh token can mean a stolen token. portus-idp logs the provider and the revoked family."
+        - alert: PortusCertificateExpiringSoon
+          # Seconds left on a listener certificate (dataplane) or a gRPC
+          # certificate; both metrics are unix times, 0 until one is loaded.
+          expr: (proxy_tls_cert_expiry_seconds > 0) - time() < 7 * 86400 or (portus_cert_expiry_timestamp_seconds > 0) - time() < 7 * 86400
+          labels:
+            severity: warning
+          annotations:
+            summary: "A Portus certificate expires within 7 days"
+            description: "The certificate served by {{ "{{" }} $labels.namespace {{ "}}" }}/{{ "{{" }} $labels.pod {{ "}}" }} expires in {{ "{{" }} $value | humanizeDuration {{ "}}" }}. Renew it or check what issues it."
+{{- end }}
+{{- end }}
