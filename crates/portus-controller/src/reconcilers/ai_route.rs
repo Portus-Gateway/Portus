@@ -254,9 +254,10 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         rules.push(AIRouteRuleState { matches, backend_refs, provider, filters });
     }
 
-    // An auth.jwt that fails validation still authenticates the route: it
-    // compiles to a policy naming no issuer and accepting no key, so every
-    // request is refused with 401 instead of the route being served open.
+    // An auth.jwt that fails validation, or names a missing IdentityProvider,
+    // still authenticates the route: it compiles to a policy naming no issuer
+    // and accepting no key, so every request is refused with 401 instead of
+    // the route being served open or on half its credentials.
     let mut jwt_invalid = false;
     let jwt = match route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()) {
         Some(j) => match jwt_state(j, namespace) {
@@ -290,7 +291,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         hostnames: route.spec.hostnames.clone(),
         parent_refs,
         rules,
-        api_keys: !jwt_invalid && route.spec.auth.as_ref().is_some_and(|a| a.api_keys.is_some()),
+        api_keys: !jwt_invalid && missing_idp.is_none() && route.spec.auth.as_ref().is_some_and(|a| a.api_keys.is_some()),
         jwt,
         on_behalf_of,
         generation,
@@ -305,7 +306,11 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         generation,
     )];
     let problem_text = problems.join("; ");
-    let unresolved_reason = if missing_idp.is_some() { "IdentityProviderNotFound" } else { "BackendNotFound" };
+    let unresolved_reason = match (missing_idp.is_some(), jwt_invalid) {
+        (true, _) => "IdentityProviderNotFound",
+        (false, true) => "InvalidAuthJwt",
+        (false, false) => "BackendNotFound",
+    };
     conditions.push(status::build_condition(
         "ResolvedRefs",
         resolved,
@@ -487,7 +492,7 @@ mod tests {
         assert_eq!(state.jwt.unwrap().scopes, "openid email federated:id");
         r.spec.auth = Some(AIRouteAuth { api_keys: Some(Default::default()), jwt: Some(AIJwtSpec { issuer: "dex.example.com".into(), identity_provider_ref: None, audience: None, tenant_claim: None, tools_claim: None, scopes: None, groups_claim: None, tools_by_group: None, tools: None }), on_behalf_of: None });
         let (state, conditions) = reconcile_inner(&r, &store).unwrap();
-        assert_eq!(conditions[1].status, "False");
+        assert_eq!((conditions[1].status.as_str(), conditions[1].reason.as_str()), ("False", "InvalidAuthJwt"));
         assert!(conditions[1].message.contains("auth.jwt"), "{}", conditions[1].message);
         assert_eq!((state.jwt, state.api_keys), (Some(AIJwtState::default()), false), "a bad auth.jwt refuses every request, keys included");
     }
@@ -560,6 +565,9 @@ mod tests {
         assert!(crate::reconcilers::identity_provider::forget(&store, "portus", "corp"));
         let resolved = reconcile_inner(&r, &store).unwrap().1.remove(1);
         assert_eq!((resolved.status.as_str(), resolved.reason.as_str()), ("False", "IdentityProviderNotFound"));
+        // As with an invalid auth.jwt, a missing IdentityProvider refuses keys too.
+        r.spec.auth.as_mut().unwrap().api_keys = Some(Default::default());
+        assert!(!reconcile_inner(&r, &store).unwrap().0.api_keys);
         r.spec.rules = vec![rule(None, None, &["anthropic", "gone"])];
         let resolved = reconcile_inner(&r, &store).unwrap().1.remove(1);
         assert_eq!((resolved.status.as_str(), resolved.reason.as_str()), ("False", "IdentityProviderNotFound"), "{}", resolved.message);

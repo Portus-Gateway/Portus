@@ -23,6 +23,8 @@ struct IssuerKeys {
     /// Subjects whose tokens issued before a cut-off (unix seconds) are
     /// refused (Agents with a revoked workload certificate).
     cutoffs: Vec<(Arc<str>, u64)>,
+    /// SHA-256 of the JWKS document the keys came from.
+    fingerprint: [u8; 32],
 }
 
 impl IssuerKeys {
@@ -84,6 +86,7 @@ impl Jwks {
                     keys,
                     denied: denied.iter().map(|d| Arc::from(d.as_str())).collect(),
                     cutoffs: cutoffs.iter().map(|(s, c)| (Arc::from(s.as_str()), *c)).collect(),
+                    fingerprint: Sha256::digest(json.as_bytes()).into(),
                 },
             );
         }
@@ -103,6 +106,11 @@ impl Jwks {
     /// Whether this set has keys for `issuer`.
     pub fn has(&self, issuer: &str) -> bool {
         self.issuers.contains_key(issuer)
+    }
+
+    /// SHA-256 of the JWKS document `issuer`'s keys came from; None without keys.
+    pub fn fingerprint(&self, issuer: &str) -> Option<[u8; 32]> {
+        self.issuers.get(issuer).map(|k| k.fingerprint)
     }
 }
 

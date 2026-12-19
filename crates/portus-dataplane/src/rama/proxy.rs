@@ -1178,9 +1178,13 @@ mod tests {
         }
 
         fn token(key: &jsonwebtoken::EncodingKey, scope: &str) -> String {
+            token_for(key, scope, "https://tools.example.com")
+        }
+
+        fn token_for(key: &jsonwebtoken::EncodingKey, scope: &str, aud: &str) -> String {
             let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
             header.kid = Some("k1".into());
-            let claims = serde_json::json!({"iss": ISSUER, "sub": "alice", "exp": unix_now() + 600, "groups": ["eng"], "scope": scope});
+            let claims = serde_json::json!({"iss": ISSUER, "sub": "alice", "aud": aud, "exp": unix_now() + 600, "groups": ["eng"], "scope": scope});
             jsonwebtoken::encode(&header, &claims, key).expect("sign")
         }
 
@@ -1205,44 +1209,68 @@ mod tests {
             Arc::clone(METRICS.get_or_init(|| Arc::new(ProxyMetrics::new())))
         }
 
+        /// One proxy and the state its config is applied to, so a test can
+        /// change the config under the same proxy (and its token cache).
+        struct Gate {
+            proxy: ProxyService,
+            state: ProxyState,
+            port: u16,
+        }
+
+        impl Gate {
+            async fn new() -> Self {
+                let state = ProxyState {
+                    snapshot: Default::default(),
+                    lbs: Default::default(),
+                    l4_config: Default::default(),
+                    tls_cert: Default::default(),
+                    tls_cert_notify: Default::default(),
+                    health_check_min_interval: Default::default(),
+                };
+                let outliers = Arc::new(Outliers::new(Default::default()));
+                let ledger = LedgerReporter::start("http://127.0.0.1:1".into());
+                let proxy = ProxyService::new(Arc::clone(&state.snapshot), metrics(), outliers, Upstream::new(rama::rt::Executor::default()), Some(ledger));
+                Self { proxy, state, port: backend().await }
+            }
+
+            /// Serve one MCP route per `(host, auth.jwt)`, with `jwks` as the issuer's keys (None: no keys).
+            fn apply(&self, routes: &[(&str, AiJwt)], jwks: Option<&str>) {
+                let port = u32::from(self.port);
+                apply_config(
+                    CompiledConfig {
+                        routes: routes
+                            .iter()
+                            .map(|(host, jwt)| RouteConfig {
+                                host: host.to_string(),
+                                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                                service_name: "tools".into(),
+                                port,
+                                ai_dialect: "mcp".into(),
+                                ai_provider: "tools".into(),
+                                ai_jwt: Some(jwt.clone()),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        backends: vec![BackendGroup {
+                            service_name: "tools".into(),
+                            port,
+                            endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port }],
+                            health_check: None,
+                            backend_tls: None,
+                        }],
+                        issuer_keys: jwks.map(|j| IssuerKeys { issuer: ISSUER.into(), jwks_json: j.to_string(), ..Default::default() }).into_iter().collect(),
+                        ..Default::default()
+                    },
+                    &self.state,
+                );
+            }
+        }
+
         /// A proxy serving one MCP route whose auth names only `jwt`.
         async fn serving(jwt: AiJwt, jwks: String) -> ProxyService {
-            let port = backend().await;
-            let state = ProxyState {
-                snapshot: Default::default(),
-                lbs: Default::default(),
-                l4_config: Default::default(),
-                tls_cert: Default::default(),
-                tls_cert_notify: Default::default(),
-                health_check_min_interval: Default::default(),
-            };
-            apply_config(
-                CompiledConfig {
-                    routes: vec![RouteConfig {
-                        host: TOOLS_HOST.into(),
-                        paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
-                        service_name: "tools".into(),
-                        port: u32::from(port),
-                        ai_dialect: "mcp".into(),
-                        ai_provider: "tools".into(),
-                        ai_jwt: Some(jwt),
-                        ..Default::default()
-                    }],
-                    backends: vec![BackendGroup {
-                        service_name: "tools".into(),
-                        port: u32::from(port),
-                        endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port: u32::from(port) }],
-                        health_check: None,
-                        backend_tls: None,
-                    }],
-                    issuer_keys: vec![IssuerKeys { issuer: ISSUER.into(), jwks_json: jwks, ..Default::default() }],
-                    ..Default::default()
-                },
-                &state,
-            );
-            let outliers = Arc::new(Outliers::new(Default::default()));
-            let ledger = LedgerReporter::start("http://127.0.0.1:1".into());
-            ProxyService::new(state.snapshot, metrics(), outliers, Upstream::new(rama::rt::Executor::default()), Some(ledger))
+            let gate = Gate::new().await;
+            gate.apply(&[(TOOLS_HOST, jwt)], Some(&jwks));
+            gate.proxy
         }
 
         fn policy(issuer: &str) -> AiJwt {
@@ -1250,10 +1278,14 @@ mod tests {
         }
 
         async fn call(proxy: &ProxyService, bearer: Option<&str>, body: &str) -> (u16, Option<String>, String) {
+            call_on(proxy, TOOLS_HOST, bearer, body).await
+        }
+
+        async fn call_on(proxy: &ProxyService, host: &'static str, bearer: Option<&str>, body: &str) -> (u16, Option<String>, String) {
             let mut req = Request::new(Body::from(body.to_string()));
             *req.method_mut() = Method::POST;
             *req.uri_mut() = "/mcp".parse().expect("uri");
-            req.headers_mut().insert(HOST, HeaderValue::from_static(TOOLS_HOST));
+            req.headers_mut().insert(HOST, HeaderValue::from_static(host));
             req.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             req.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
             if let Some(t) = bearer {
@@ -1302,6 +1334,34 @@ mod tests {
             assert_eq!(status, 403);
             assert!(challenge.is_some_and(|c| c.contains("insufficient_scope")));
             assert_eq!(body, r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"tool shell.run is not granted to this token: claim \"scope\" (auth.jwt.toolsClaim) holds [openid, github.read]"}}"#);
+        }
+
+        /// A token verified once is reused only by a route, and a config,
+        /// that would verify it the same way: same issuer, audience, keys and
+        /// tools policy.
+        #[tokio::test]
+        async fn a_cached_token_is_not_reused_by_another_route_or_after_the_route_or_its_keys_change() {
+            const A: &str = "a.example.com";
+            const B: &str = "b.example.com";
+            const BROKEN: &str = "broken.example.com";
+            let (key, jwks) = issuer_keys();
+            let for_aud = |aud: &str| AiJwt { audience: aud.into(), ..policy(ISSUER) };
+            let gate = Gate::new().await;
+            gate.apply(&[(A, for_aud("https://a")), (B, for_aud("https://b")), (BROKEN, policy(""))], Some(&jwks));
+            let t = token_for(&key, "openid", "https://a");
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 200, "verified (and cached) on route A");
+            assert_eq!(call_on(&gate.proxy, B, Some(&t), INITIALIZE).await.0, 401, "route B wants another audience");
+            assert_eq!(call_on(&gate.proxy, BROKEN, Some(&t), INITIALIZE).await.0, 401, "route with an invalid auth.jwt");
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 200, "still good on A");
+
+            gate.apply(&[(A, for_aud("https://b"))], Some(&jwks));
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 401, "route A's audience changed");
+
+            gate.apply(&[(A, for_aud("https://a"))], Some(&jwks));
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 200, "changed back");
+            // The IdentityProvider is deleted: its keys leave the config.
+            gate.apply(&[(A, for_aud("https://a"))], None);
+            assert_eq!(call_on(&gate.proxy, A, Some(&t), INITIALIZE).await.0, 401, "the issuer's keys are gone");
         }
     }
 }

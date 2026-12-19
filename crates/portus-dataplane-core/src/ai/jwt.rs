@@ -232,7 +232,32 @@ struct Verified {
     binding: Binding,
 }
 
-/// Verified tokens by hash, until they expire.
+/// What a cache entry is keyed by: the token and every input that decided
+/// whether and how it verified (the route's policy and the issuer's keys), so
+/// a token verified for one route or config is never reused by another.
+fn cache_key(token: &str, policy: &JwtPolicy, keys: Option<[u8; 32]>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    let mut field = |b: &[u8]| {
+        h.update((b.len() as u64).to_be_bytes());
+        h.update(b);
+    };
+    field(token.as_bytes());
+    field(policy.issuer.as_bytes());
+    field(policy.audience.as_deref().map_or(&[0xff][..], str::as_bytes));
+    field(policy.tenant_claim.as_bytes());
+    field(policy.tools_claim.as_deref().map_or(&[0xff][..], str::as_bytes));
+    field(&[u8::from(policy.tools_any)]);
+    field(policy.groups_claim.as_bytes());
+    for (group, tools) in policy.tools_by_group.iter() {
+        field(group.as_bytes());
+        tools.iter().for_each(|t| field(t.as_bytes()));
+        field(&[0xff]);
+    }
+    field(keys.as_ref().map_or(&[][..], |k| &k[..]));
+    h.finalize().into()
+}
+
+/// Verified tokens by token, route policy and issuer keys, until they expire.
 pub struct TokenCache {
     entries: DashMap<[u8; 32], Verified>,
     cap: usize,
@@ -248,7 +273,7 @@ impl TokenCache {
     /// remembered. Denied subjects and the certificate binding are checked on
     /// every call.
     pub fn get_or_verify(&self, token: &str, client_cert: Option<&str>, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64) -> Option<KeyInfo> {
-        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let hash = cache_key(token, policy, jwks.fingerprint(&policy.issuer));
         if let Some(hit) = self.entries.get(&hash) {
             if hit.exp > now_unix_secs {
                 let usable = !jwks.denies(&policy.issuer, &hit.chain, hit.iat) && hit.binding.holds(client_cert);
@@ -502,11 +527,14 @@ mod tests {
         let (key, jwks) = issuer_keys("k1");
         let set = Jwks::from_entries([("https://dex.example.com", jwks.as_str())]);
         let cache = TokenCache::new(2);
-        let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":"carol","exp":now()+3}));
+        let t = token(&key, "k1", serde_json::json!({"iss":"https://dex.example.com","sub":"carol","aud":"portus","exp":now()+3}));
         assert_eq!(cache.get_or_verify(&t, None, &policy(None), &set, now()).unwrap().name.as_ref(), "carol");
         assert_eq!(cache.len(), 1);
-        // A hit needs no keys at all.
-        assert!(cache.get_or_verify(&t, None, &policy(None), &Jwks::default(), now()).is_some());
+        assert!(cache.get_or_verify(&t, None, &policy(None), &set, now()).is_some());
+        assert_eq!(cache.len(), 1, "the repeat is a hit");
+        // The entry is for those keys: with the issuer's keys gone it is not used.
+        assert!(cache.get_or_verify(&t, None, &policy(None), &Jwks::default(), now()).is_none());
+        assert!(cache.get_or_verify(&t, None, &policy(Some("other")), &set, now()).is_none(), "nor by a policy with another audience");
         // Past exp the entry is dropped and re-verification fails on exp.
         assert!(cache.get_or_verify(&t, None, &policy(None), &set, now() + 4).is_none());
         assert!(cache.is_empty());

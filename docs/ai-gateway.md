@@ -139,6 +139,11 @@ route whose `auth` names none is open.
 - `auth.jwt` accepts OAuth bearer tokens from one issuer (see [OAuth clients](#oauth-clients)).
   With both, either credential is accepted.
 
+An `auth.jwt` that fails validation, or whose `identityProviderRef` names an
+IdentityProvider that does not exist, refuses every request with 401, Portus API keys
+included, until it is fixed. The route's `ResolvedRefs` condition says why
+(`InvalidAuthJwt` or `IdentityProviderNotFound`).
+
 | `auth.jwt` field | Values | Notes |
 |---|---|---|
 | `issuer` | `https://…` | The token's `iss`; must be listed in the chart's `aiGateway.jwt.issuers` |

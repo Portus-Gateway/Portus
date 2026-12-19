@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+- A data plane cached a verified AIRoute bearer token by the token alone, so a token verified on one AIRoute was accepted on any other, whatever its issuer, audience or tools policy, with the first route's tool grants; and it kept being accepted after the route's `auth.jwt` changed or its issuer's keys were removed, until the token expired. The cache is now keyed by the token, the route's issuer, audience, claim names and tools policy, and the issuer's keys. Present in 0.8.3 and earlier.
+
 ### Changed
 - **Breaking: an AIRoute names the credentials it accepts under `auth`.** `requireApiKey` is removed; `auth.apiKeys: {}` accepts Portus API keys, `auth.jwt` accepts OAuth tokens, and with both either is accepted. A route whose `auth` names neither is open.
 - **Breaking: an MCP AIRoute with `auth.jwt` names where tool grants come from.** `toolsClaim` no longer defaults to `scope`; set `toolsByGroup` (tools per group), `toolsClaim` (a token claim listing tools; `scope` for MCP clients that step up) or `tools: Any` (every authenticated caller may call every tool). With none, every `tools/call` is refused and the route's `ToolGrants` condition is `False` and lists the three; an empty `toolsByGroup` grants nothing and reports `EmptyToolsByGroup`. A token without the named claim, or whose groups map to nothing, may call no tool (before, a token without the claim could call any). A delegated token's `agent_tools` still only narrows its user's grant.
@@ -16,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - An AIRoute with `auth.jwt` but without `requireApiKey: true` checked no credentials at all, and passed the client's `Authorization` header to the backend. Such a route now refuses a request without a valid token with 401 and the `WWW-Authenticate` challenge.
-- An AIRoute whose `auth.jwt` fails validation (for example `tools: Any` with `toolsClaim`) was served as if it named no credential. It now refuses every request with 401 until `auth.jwt` is fixed; its `ResolvedRefs` condition says what is wrong.
+- An AIRoute whose `auth.jwt` fails validation (for example `tools: Any` with `toolsClaim`) was served as if it named no credential. It now refuses every request with 401 until `auth.jwt` is fixed; its `ResolvedRefs` condition is `False` with reason `InvalidAuthJwt` and says what is wrong. A route with `auth.apiKeys` and an invalid `auth.jwt` now refuses Portus API keys too, and so does a route whose `auth.jwt.identityProviderRef` names a missing IdentityProvider.
 
 ### Migration
 Change every AIRoute **before** upgrading: the new CRD drops `requireApiKey`, so a route that still carries it after the upgrade loses it and, with no `auth.apiKeys`, is open.
