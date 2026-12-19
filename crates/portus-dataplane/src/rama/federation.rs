@@ -358,6 +358,9 @@ mod tests {
     }
 
     /// A federation route with a 1 s timeout over `members` (name, address).
+    /// The route's request timeout, so each member's deadline.
+    const MEMBER_DEADLINE: Duration = Duration::from_secs(2);
+
     fn federated(exec: Executor, members: &[(&str, SocketAddr)]) -> crate::rama::proxy::ProxyService {
         let state = ProxyState {
             snapshot: Default::default(),
@@ -384,7 +387,7 @@ mod tests {
                     ai_dialect: "mcp".into(),
                     ai_provider: "fed".into(),
                     ai_federation: "default/fed".into(),
-                    request_timeout_ms: 1000,
+                    request_timeout_ms: MEMBER_DEADLINE.as_millis() as u64,
                     ..Default::default()
                 }],
                 backends: members.iter().map(group).collect(),
@@ -408,7 +411,7 @@ mod tests {
         )
     }
 
-    /// Two stalled members cost one timeout, not two, and the answering
+    /// Two stalled members cost one deadline, not two, and the answering
     /// member's tools still come back.
     #[tokio::test]
     async fn stalled_members_delay_only_their_own_part() {
@@ -428,6 +431,7 @@ mod tests {
         let took = started.elapsed();
         let body = String::from_utf8(answer.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
         assert!(body.contains("fast.search"), "{body}");
-        assert!(took >= Duration::from_secs(1) && took < Duration::from_millis(1800), "members were waited on in turn: {took:?}");
+        // In turn would be two deadlines; the margin below that absorbs a loaded host.
+        assert!(took >= MEMBER_DEADLINE && took < MEMBER_DEADLINE * 7 / 4, "members were waited on in turn: {took:?}");
     }
 }
