@@ -43,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.
 - A data plane whose clock read before 1970 panicked while applying a config; it now logs the error and keeps the last config time it recorded.
 - Errors that were dropped are logged: a backend CA certificate rustls refuses, a connection that ends with an error, and metric registration failures.
+- A TLS Passthrough listener with a hostname and no TLSRoute dropped every connection on every port of its Gateway, plain HTTP included, until a TLSRoute attached. It now claims only its own port, where a connection whose SNI it matches is still refused.
 
 ### Migration
 - **AIProvider:** `spec.kind` is `spec.type`. The new CRD drops `spec.kind` from every read and the 0.9.0 CRD drops `spec.type`, so neither field can be set ahead. Upgrade in this order: apply the new AIProvider CRD, re-apply every AIProvider with `spec.type`, then `helm upgrade`. Release `portus` in namespace `portus`, `<new>` the chart version:

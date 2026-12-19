@@ -51,8 +51,10 @@ message CompiledConfig {
   // UDPRoute: one entry per (UDP listener, programmed route).
   repeated L4ProxyRoute udp_proxy_routes = 12;
 
-  // All TLS Passthrough listener hostnames (for SNI rejection of non-matching hostnames)
-  repeated string tls_passthrough_listener_hostnames = 9;
+  reserved 9;                      // was tls_passthrough_listener_hostnames (no port: claimed every port)
+  // Every TLS listener with a hostname, with its port. On that port a TLS
+  // connection whose SNI the hostname claims and no TLSRoute serves is refused.
+  repeated TlsListenerHostname tls_passthrough_listeners = 16;
 
   // Gateway `spec.tls.backend.clientCertificateRef`: the client certificate a
   // Gateway presents to TLS backends, one entry per Gateway that sets it.
@@ -403,6 +405,11 @@ message TlsPassthroughRoute {
   uint32 listener_port = 9;      // Gateway listener port
   string gateway_namespace = 10;
   string gateway_name = 11;
+}
+
+message TlsListenerHostname {
+  string hostname = 1;
+  uint32 port = 2;
 }
 
 message L4ProxyRoute {

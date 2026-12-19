@@ -5630,6 +5630,92 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // R-63: a TLS Passthrough listener with no TLSRoute claims only its port
+    //
+    // Reproduction from 0.9.0: Gateway s1/web with http:80 (HTTPRoute),
+    // tcp:9000 and a Passthrough listener tls:8443 for echo.example.com.
+    // Without a TLSRoute every connection on :80 was dropped.
+    // -----------------------------------------------------------------------
+
+    /// The ports on which the Gateway's data plane takes SNI `sni` off the
+    /// HTTP/HTTPS path: those of TLS listener hostnames and TLSRoutes matching it.
+    fn sni_claimed_ports(slice: &CompiledConfig, sni: &str) -> std::collections::BTreeSet<u32> {
+        let claims = |h: &str| h == sni || h.strip_prefix('*').is_some_and(|suffix| sni.ends_with(suffix));
+        slice
+            .tls_passthrough_listeners
+            .iter()
+            .filter(|l| claims(&l.hostname))
+            .map(|l| l.port)
+            .chain(slice.tls_passthrough_routes.iter().filter(|r| claims(&r.listener_hostname)).map(|r| r.listener_port))
+            .collect()
+    }
+
+    #[test]
+    fn test_e2e_passthrough_listener_without_tls_route_claims_only_its_port() {
+        let store = empty_store();
+        let listener = |name: &str, port: u16, protocol: &str, hostname: Option<&str>| ListenerState {
+            filters: Vec::new(),
+            name: name.to_string(),
+            port,
+            protocol: protocol.to_string(),
+            hostname: hostname.map(str::to_string),
+            accepted: true,
+            conflicted: false,
+            resolved_refs: true,
+            allowed_routes: AllowedRoutesState { namespaces_from: "Same".to_string(), namespace_selector: None },
+            tls_cert_refs: vec![],
+            tls_mode: (protocol == "TLS").then(|| "Passthrough".to_string()),
+        };
+        let gateway = |tls_hostname: Option<&str>| GatewayState {
+            name: "web".to_string(),
+            namespace: "s1".to_string(),
+            listeners: vec![
+                listener("http", 80, "HTTP", None),
+                listener("tcp", 9000, "TCP", None),
+                listener("tls", 8443, "TLS", tls_hostname),
+            ],
+            generation: 1,
+            allowed_listener_namespaces_from: None,
+            allowed_listener_match_labels: Vec::new(),
+        };
+        let gw_key = NamespacedName { namespace: "s1".to_string(), name: "web".to_string() };
+        store.gateways.insert(gw_key.clone(), gateway(Some("echo.example.com")));
+        insert_simple_http_route(&store, "s1", "whoami", parent_ref_section("s1", "web", "http"), &[], "/", "whoami", 80);
+        add_endpoints(&store, "s1", "whoami", 80, &["10.0.0.1"]);
+        add_endpoints(&store, "s1", "echo", 443, &["10.0.0.2"]);
+        let tls_route_key = NamespacedName { namespace: "s1".to_string(), name: "echo".to_string() };
+        let tls_route = TLSRouteState {
+            namespace: "s1".to_string(),
+            hostnames: vec!["echo.example.com".to_string()],
+            parent_refs: vec![parent_ref_section("s1", "web", "tls")],
+            backend_refs: vec![BackendRefState {
+                namespace: "s1".to_string(),
+                name: "echo".to_string(),
+                port: 443,
+                weight: 1,
+                filters: vec![],
+            }],
+            generation: 1,
+            resolved_reason: "ResolvedRefs".to_string(),
+        };
+
+        let check = |state: &str, claimed: &[u32]| {
+            let slice = crate::compiler::scope_config(&compile_config(&store), "s1", "web");
+            let m = match_request_on_port(&slice, "web.example.com", "/", "GET", &[], 80);
+            assert_eq!(m.map(|m| m.service_name().to_string()).as_deref(), Some("s1/whoami"), "{state}: GET :80");
+            let got: Vec<u32> = sni_claimed_ports(&slice, "echo.example.com").into_iter().collect();
+            assert_eq!(got, claimed, "{state}: ports claiming SNI echo.example.com");
+        };
+        check("no TLSRoute", &[8443]);
+        store.tls_routes.insert(tls_route_key.clone(), tls_route);
+        check("TLSRoute attached", &[8443]);
+        store.tls_routes.remove(&tls_route_key);
+        check("TLSRoute deleted", &[8443]);
+        store.gateways.insert(gw_key, gateway(None));
+        check("hostname removed", &[]);
+    }
+
+    // -----------------------------------------------------------------------
     // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486)
     //
     // Full E2E pipeline test mirroring the upstream conformance YAML for

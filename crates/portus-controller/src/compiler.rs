@@ -142,10 +142,10 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         .cloned()
         .collect();
 
-    let tls_passthrough_listener_hostnames: Vec<String> = listeners
+    let tls_passthrough_listeners: Vec<TlsListenerHostname> = listeners
         .iter()
         .filter(|l| l.protocol == "TLS" && !l.hostname.is_empty())
-        .map(|l| l.hostname.clone())
+        .map(|l| TlsListenerHostname { hostname: l.hostname.clone(), port: l.port })
         .collect();
     let gateway_backend_tls: Vec<GatewayBackendTls> = config
         .gateway_backend_tls
@@ -175,7 +175,7 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         tls_passthrough_routes,
         tcp_proxy_routes,
         udp_proxy_routes,
-        tls_passthrough_listener_hostnames,
+        tls_passthrough_listeners,
         gateway_backend_tls,
         mcp_federations,
         issuer_keys,
@@ -1216,12 +1216,12 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // Collect all TLS Passthrough listener hostnames for SNI rejection.
     // If the SNI matches a listener hostname but no passthrough route exists,
     // the connection should be rejected (not forwarded to the HTTPS service for termination).
-    let mut tls_passthrough_listener_hostnames = Vec::new();
+    let mut tls_passthrough_listeners = Vec::new();
     for (_key, gw) in &gateways {
         for listener in &gw.listeners {
             if listener.accepted && listener.protocol == "TLS"
                 && let Some(ref hostname) = listener.hostname {
-                    tls_passthrough_listener_hostnames.push(hostname.clone());
+                    tls_passthrough_listeners.push(TlsListenerHostname { hostname: hostname.clone(), port: listener.port.into() });
                 }
         }
     }
@@ -1236,7 +1236,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         tls_passthrough_routes,
         tcp_proxy_routes,
         udp_proxy_routes,
-        tls_passthrough_listener_hostnames,
+        tls_passthrough_listeners,
         gateway_backend_tls: compile_gateway_backend_tls(store),
         mcp_federations,
         issuer_keys,
@@ -2393,9 +2393,7 @@ pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
     for t in &config.tls_passthrough_routes { fp = fp.wrapping_add(hash_msg(t)); }
     for t in &config.tcp_proxy_routes { fp = fp.wrapping_add(hash_msg(t)); }
     for t in &config.udp_proxy_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for h in &config.tls_passthrough_listener_hostnames {
-        fp = fp.wrapping_add(hash_bytes(h.as_bytes()));
-    }
+    for h in &config.tls_passthrough_listeners { fp = fp.wrapping_add(hash_msg(h)); }
     for g in &config.gateway_backend_tls { fp = fp.wrapping_add(hash_msg(g)); }
     for f in &config.mcp_federations { fp = fp.wrapping_add(hash_msg(f)); }
     for k in &config.issuer_keys { fp = fp.wrapping_add(hash_msg(k)); }
@@ -7054,6 +7052,46 @@ mod tests {
         assert!(tls.cert_pem.is_empty());
         assert!(tls.key_pem.is_empty());
         assert_eq!(tls.listener_port, 443);
+    }
+
+    /// R-63: a TLS listener's hostname goes out with the listener's port, in
+    /// the full config and in the Gateway's slice, with or without a TLSRoute.
+    #[test]
+    fn test_compile_tls_listener_hostname_carries_its_port() {
+        let store = empty_store();
+        let listener = |name: &str, port: u16, protocol: &str, hostname: Option<&str>| ListenerState {
+            filters: Vec::new(),
+            name: name.to_string(),
+            port,
+            protocol: protocol.to_string(),
+            hostname: hostname.map(str::to_string),
+            accepted: true,
+            conflicted: false,
+            resolved_refs: true,
+            allowed_routes: AllowedRoutesState { namespaces_from: "Same".to_string(), namespace_selector: None },
+            tls_cert_refs: vec![],
+            tls_mode: (protocol == "TLS").then(|| "Passthrough".to_string()),
+        };
+        store.gateways.insert(
+            NamespacedName { namespace: "s1".to_string(), name: "web".to_string() },
+            GatewayState {
+                name: "web".to_string(),
+                namespace: "s1".to_string(),
+                listeners: vec![
+                    listener("http", 80, "HTTP", None),
+                    listener("tls", 8443, "TLS", Some("echo.example.com")),
+                    listener("tls-any", 9443, "TLS", None),
+                ],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+        let want = vec![TlsListenerHostname { hostname: "echo.example.com".to_string(), port: 8443 }];
+        let config = compile_config(&store);
+        assert_eq!(config.tls_passthrough_listeners, want);
+        assert_eq!(scope_config(&config, "s1", "web").tls_passthrough_listeners, want);
+        assert!(scope_config(&config, "s1", "other").tls_passthrough_listeners.is_empty());
     }
 
     /// Conformance: TLSRouteMixedTerminationSameNamespace
