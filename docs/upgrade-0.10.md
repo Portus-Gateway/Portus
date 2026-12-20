@@ -43,7 +43,10 @@ page is the order to make them in.
    don't set it; set `Open` on those that should serve through a ledger outage.
 7. **Auth policies not in effect** (missing Secret or ReferenceGrant, invalid spec) close their
    route on 0.10.0. The block lists them: fix each or delete it.
-8. **Also check**, from the CHANGELOG: Gateways that set load balancer annotations through
+8. **Listeners with equal hostnames** on one port and protocol (two without a hostname
+   included) are all refused on 0.10.0 (`HostnameConflict`), where 0.9.0 served them. The block
+   lists each such group: give the listeners distinct hostnames or ports, or merge them.
+9. **Also check**, from the CHANGELOG: Gateways that set load balancer annotations through
    `spec.infrastructure.annotations`, GatewayClass `parametersRef`s, MCP clients that send
    JSON-RPC batches (refused with 400), and alerts that read a 200 with `-32002` as a tool refusal
    (now a 403).
@@ -58,6 +61,8 @@ kubectl get agents -A -o json | jq -r '.items[] | select((.spec.tools // []) == 
   | while read -r ns name; do kubectl patch agent -n "$ns" "$name" --type merge -p '{"spec":{"tools":["*"]}}'; done
 # AIUsagePolicies that will default to Closed.
 kubectl get aiusagepolicies -A -o json | jq -r '.items[] | select(.spec.onLedgerUnavailable == null) | "AIUsagePolicy \(.metadata.namespace)/\(.metadata.name)"'
+# Listeners of one Gateway with equal hostnames on one port and protocol: all of them are refused on 0.10.0.
+kubectl get gateways -A -o json | jq -r '.items[] | . as $g | [.spec.listeners[] | {k: "\(.port)/\(.protocol)/\(.hostname // "(no hostname)")", n: .name}] | group_by(.k)[] | select(length > 1) | "Gateway \($g.metadata.namespace)/\($g.metadata.name) \(.[0].k): \(map(.n) | join(", "))"'
 # Auth policies not in effect: each closes its route on 0.10.0.
 kubectl get basicauthpolicies,apikeyauthpolicies,jwtauthpolicies,extauthpolicies -A -o json | jq -r '.items[] | select(any(.status.ancestors[]?.conditions[]?; .type=="Accepted" and .status=="False" and .reason!="Conflicted")) | "\(.kind) \(.metadata.namespace)/\(.metadata.name)"'
 ```

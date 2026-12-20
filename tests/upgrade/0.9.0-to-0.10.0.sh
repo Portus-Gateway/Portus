@@ -172,6 +172,8 @@ block before >"$WORK/before.sh"
 (cd "$WORK" && bash -euo pipefail before.sh) | tee "$WORK/before.out"
 grep -qx "JWTAuthPolicy $T/jwt-noaud" "$WORK/before.out" || fail "the before block did not list JWTAuthPolicy $T/jwt-noaud"
 ! grep -qx "JWTAuthPolicy $T/jwt" "$WORK/before.out" || fail "the before block listed JWTAuthPolicy $T/jwt, which has audiences"
+grep -qx "Gateway $T/dup 8080/HTTP/(no hostname): a, b" "$WORK/before.out" || fail "the before block did not list Gateway $T/dup"
+! grep -q "^Gateway $T/edge" "$WORK/before.out" || fail "the before block listed Gateway $T/edge"
 echo "listed jwt-noaud, which this run leaves without audiences, as an operator who skipped the step"
 
 step "my-values.yaml: the install's values and this checkout's images; --reuse-values refused"
@@ -242,6 +244,10 @@ s=$(code open "${chat[@]}")
 cond=$($k get airoute -n $T open -o jsonpath='{range .status.conditions[?(@.type=="Accepted")]}{.status} {.reason}: {.message}{end}')
 echo "AIRoute open (no auth), no credentials -> $s; Accepted: $cond"
 [[ $cond == False\ AuthRequired* ]] || fail "AIRoute open is not Accepted: False, AuthRequired"
+dup_listeners() { $k get gateway -n $T dup -o jsonpath='{range .status.listeners[*]}{.name}={.conditions[?(@.type=="Accepted")].reason} {end}'; }
+retry 30 bash -c "[[ \"\$($k get gateway -n $T dup -o jsonpath='{range .status.listeners[*]}{.name}={.conditions[?(@.type==\"Accepted\")].reason} {end}')\" == 'a=HostnameConflict b=HostnameConflict ' ]]" \
+  || fail "Gateway dup listeners: $(dup_listeners)"
+echo "Gateway dup (two listeners on 8080/HTTP, no hostname), Accepted reasons: $(dup_listeners)"
 s=$(code llm "${chat[@]}"); [[ $s == 401 ]] || fail "llm without credentials -> $s"
 echo "llm without credentials -> 401, with the key -> 200"
 

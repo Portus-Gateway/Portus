@@ -7,6 +7,8 @@
 #   llm        an AIRoute with auth.apiKeys;
 #   mcp        an MCP AIRoute with auth.apiKeys;
 #   open       an AIRoute without auth (the procedure's auth step skipped);
+# a second Gateway, dup, with two listeners on one port and no hostname
+# (refused by 0.10.0, listed by the guide's before block);
 # a JWKS server for the two policies, and a pod to run curl in (the
 # Gateway's address is a ClusterIP). The script makes the JWKS ConfigMap, and
 # applies the objects labelled after-jwks once the JWKS server is up (0.9.0
@@ -27,6 +29,17 @@ spec:
     - name: http
       protocol: HTTP
       port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: dup
+  namespace: upgrade-test
+spec:
+  gatewayClassName: portus-gateway
+  listeners:
+    - {name: a, protocol: HTTP, port: 8080}
+    - {name: b, protocol: HTTP, port: 8080}
 ---
 apiVersion: apps/v1
 kind: Deployment
