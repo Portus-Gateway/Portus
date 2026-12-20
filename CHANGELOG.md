@@ -113,6 +113,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `allowedRoutes.namespaces.selector` now evaluates `matchExpressions` (`In`, `NotIn`, `Exists`, `DoesNotExist`; any other operator matches no namespace). Before, a selector with only `matchExpressions` admitted routes from every namespace.
 - A listener's `attachedRoutes` counts a route only where its parentRef's kind (Gateway or ListenerSet), sectionName and port select that listener and `allowedRoutes` admits it; ListenerSet listeners count TLSRoutes too.
 - A TLSRoute backend port that does not fit in 16 bits serves nothing, with a warning, instead of wrapping onto another port.
+- Listeners of one protocol on one Gateway port with equal hostnames (two unset hostnames included) are all refused: `Accepted: False` and `Conflicted: True` with reason `HostnameConflict`. They are not served, and the Gateway reports `ListenersNotValid` (Gateway API v1.7). Before, they stayed accepted. A wildcard listener beside a listener for a name it covers no longer reports `Conflicted`: the two are distinct.
+- A GRPCRoute's status binds as an HTTPRoute's does: allowed namespaces (`Same`, `Selector`), `parentRef.port`, hostname intersection and ListenerSet parents. Before, it was `Accepted` on any HTTP or HTTPS listener the parentRef named, even where nothing was served. No route kind is now `Accepted` on a refused listener.
+- A TLSRoute is admitted by a listener with `allowedRoutes.namespaces.from: Selector` when its namespace's labels match. Before, such a listener refused every TLSRoute unless its selector was empty.
 
 ### Removed
 - Plaintext gRPC: `grpcTls.enabled` and `GRPC_TLS_INSECURE` are gone. The controller, the ledger and the dataplanes refuse to start without `GRPC_TLS_CA`, `GRPC_TLS_CERT` and `GRPC_TLS_KEY`.
