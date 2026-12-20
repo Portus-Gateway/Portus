@@ -115,7 +115,7 @@ kubectl apply --server-side --request-timeout=60s -f https://github.com/kubernet
 
 step "2. Install Portus with the identity provider"
 if [[ -z ${PORTUS_TAG:-} ]]; then
-  helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.0 --namespace portus --create-namespace --set idp.enabled=true --wait
+  helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.1 --namespace portus --create-namespace --set idp.enabled=true --wait
 else
   timeout 300 k3d image import -c "$CLUSTER" portus-gateway/controller:"$PORTUS_TAG" portus-gateway/dataplane:"$PORTUS_TAG" portus-gateway/idp:"$PORTUS_TAG"
   helm install portus ../../helm --namespace portus --create-namespace --set idp.enabled=true --wait \

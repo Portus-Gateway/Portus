@@ -4,6 +4,16 @@ All notable changes to Portus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.1] - 2026-12-20
+
+No change to the running components: build, test and release tooling only.
+
+### Changed
+- The image builds honour the host's `CARGO_BUILD_JOBS` (`make build-*` passes it as a build argument; unset means all cores), the `.dev` Dockerfiles included.
+- `make conformance-run` writes its log to `/tmp/conformance-incluster-<cluster>.txt` (`CONFORMANCE_LOG`) and tags the runner image after the cluster (`CONFORMANCE_TAG` defaults to `K3D_CLUSTER`), so runs against two clusters at once no longer overwrite each other's log or image.
+- `release.yml` says the images' signatures need cosign v3 or later; cosign v2 reports "no signatures found".
+- A test covers a Postgres URL with a password that fails to parse: the error names the setting and never echoes the URL.
+
 ## [0.10.0] - 2026-12-20
 
 ### Security

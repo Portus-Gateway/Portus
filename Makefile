@@ -125,18 +125,18 @@ k3d-down:
 build: build-controller build-dataplane build-ledger build-idp
 
 build-controller: disk-check
-	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(CONTROLLER_IMAGE) -f deploy/docker/Dockerfile.controller .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" --build-arg CARGO_BUILD_JOBS=$(or $(CARGO_BUILD_JOBS),default) -t $(CONTROLLER_IMAGE) -f deploy/docker/Dockerfile.controller .
 
 build-dataplane: disk-check
-	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(DATAPLANE_IMAGE) -f deploy/docker/Dockerfile.dataplane .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" --build-arg CARGO_BUILD_JOBS=$(or $(CARGO_BUILD_JOBS),default) -t $(DATAPLANE_IMAGE) -f deploy/docker/Dockerfile.dataplane .
 
 # The AI gateway ledger (deployed by the chart when aiGateway.enabled).
 build-ledger: disk-check
-	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(LEDGER_IMAGE) -f deploy/docker/Dockerfile.ledger .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" --build-arg CARGO_BUILD_JOBS=$(or $(CARGO_BUILD_JOBS),default) -t $(LEDGER_IMAGE) -f deploy/docker/Dockerfile.ledger .
 
 # The OpenID provider (deployed by the chart when idp.enabled).
 build-idp: disk-check
-	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(IDP_IMAGE) -f deploy/docker/Dockerfile.idp .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" --build-arg CARGO_BUILD_JOBS=$(or $(CARGO_BUILD_JOBS),default) -t $(IDP_IMAGE) -f deploy/docker/Dockerfile.idp .
 
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 
@@ -457,7 +457,9 @@ compliance-matrix:
 #   make conformance-image           # build + import the runner image
 #   make conformance-run             # all profiles (HTTP, GRPC, TLS, TCP, UDP); report -> tests/conformance/conformance-report.yaml
 #   make conformance-run CONFORMANCE_RUN='TestConformance/HTTPRouteMultipleGateways$$'
-CONFORMANCE_TAG   ?= dev
+CONFORMANCE_TAG   ?= $(K3D_CLUSTER)
+# One log per cluster: runs against two clusters at once must not share one file.
+CONFORMANCE_LOG   ?= /tmp/conformance-incluster-$(K3D_CLUSTER).txt
 CONFORMANCE_IMAGE := portus/conformance:$(CONFORMANCE_TAG)
 CONFORMANCE_RUN   ?= TestConformance
 CONFORMANCE_TIMEOUT ?= 40m
@@ -479,8 +481,8 @@ conformance-run:
 	@for i in $$(seq 1 60); do \
 		phase=$$($(MISE) kubectl get pod -l app.kubernetes.io/name=portus-conformance -n portus-conformance -o jsonpath='{.items[0].status.phase}' 2>/dev/null); \
 		case "$$phase" in Running|Succeeded|Failed) break;; esac; sleep 3; done
-	$(MISE) kubectl logs -f job/conformance -n portus-conformance | tee /tmp/conformance-incluster.txt
-	@python3 deploy/conformance/extract-report.py /tmp/conformance-incluster.txt tests/conformance/conformance-report.yaml
+	$(MISE) kubectl logs -f job/conformance -n portus-conformance | tee $(CONFORMANCE_LOG)
+	@python3 deploy/conformance/extract-report.py $(CONFORMANCE_LOG) tests/conformance/conformance-report.yaml
 
 conformance-clean:
 	-$(MISE) kubectl delete -f deploy/conformance/job.yaml --ignore-not-found

@@ -12,6 +12,7 @@
 # digest with an SBOM and provenance attestation; a manifest list then joins
 # them under the version tag and is signed with cosign (keyless, GitHub OIDC):
 #
+#   # cosign v3 or later: v2 looks for the old signature tag and finds none.
 #   cosign verify ghcr.io/portus-gateway/<component>:X.Y.Z \
 #     --certificate-identity-regexp '^https://github.com/Portus-Gateway/Portus/\.github/workflows/release\.yml@refs/tags/v' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com

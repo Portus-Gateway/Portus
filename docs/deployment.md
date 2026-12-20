@@ -24,7 +24,7 @@ kubectl apply --server-side --force-conflicts \
 The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/portus-gateway/controller`, `dataplane`, `ledger` and `idp`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.0 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.1 \
   --namespace portus --create-namespace --wait
 ```
 
@@ -727,5 +727,5 @@ make conformance-run              # HTTP, GRPC, TLS, TCP and UDP profiles; ~7 mi
 make conformance-run CONFORMANCE_RUN='TestConformance/HTTPRouteSimpleSameNamespace$$'
 ```
 
-The report is extracted to `tests/conformance/conformance-report.yaml` and the full log to `/tmp/conformance-incluster.txt`. `make conformance-run` waits for a previous run's namespaces to be gone first; never run two suites against one cluster at once.
+The report is extracted to `tests/conformance/conformance-report.yaml` and the full log to `/tmp/conformance-incluster-<cluster>.txt` (`CONFORMANCE_LOG`). `make conformance-run` waits for a previous run's namespaces to be gone first; never run two suites against one cluster at once.
 

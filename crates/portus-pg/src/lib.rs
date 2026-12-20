@@ -147,6 +147,7 @@ mod tests {
         let err = |url: &str, transport| managers(url, "hunter2", transport, "10s", Duration::from_secs(1), &NAMES, 1).err().unwrap();
         let cases = [
             ("not a url", Transport::Plaintext, "X_POSTGRES_URL is not a Postgres URL"),
+            ("postgres://u:secret@h:notaport/db", Transport::Plaintext, "X_POSTGRES_URL is not a Postgres URL"),
             ("postgres://u:secret@h/db", Transport::Plaintext, "carries a password; put it in the Secret named by x.passwordSecret"),
             ("postgres://u@h/db", Transport::Tls { ca_pem: Vec::new() }, "holds no certificate; check x.caSecret"),
         ];
