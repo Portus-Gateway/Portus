@@ -40,6 +40,8 @@ deadpool-postgres = "0.15"
 portus-pg = { path = "../portus-pg" }
 
 [dev-dependencies]
+# Paused time (`start_paused`) for the tests that wait on timers.
+tokio = { workspace = true, features = ["test-util"] }
 rcgen = "0.14"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

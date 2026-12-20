@@ -59,7 +59,7 @@ pub fn reconcile_inner(filter: &RequestFilter, store: &ConfigStore) -> Result<Ve
     if let RequestFilterState::Jwt(providers) = &state {
         conditions.push(keys_condition(store, namespace, &sources(providers), generation));
     }
-    if store.insert_and_notify(&store.request_filters, key.clone(), state) {
+    if store.insert_and_notify(&store.policies.request_filters, key.clone(), state) {
         store.publish(Event::RequestFilter(key));
     }
     Ok(conditions)
@@ -68,7 +68,7 @@ pub fn reconcile_inner(filter: &RequestFilter, store: &ConfigStore) -> Result<Ve
 /// Eviction hook: drop the filter and tell its Gateways.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
-    let gone = store.remove_and_notify(&store.request_filters, &key).is_some();
+    let gone = store.remove_and_notify(&store.policies.request_filters, &key).is_some();
     if gone {
         store.publish(Event::RequestFilter(key));
     }
@@ -163,6 +163,6 @@ mod tests {
         assert!(events.try_recv().is_err(), "an unchanged filter does not fan out");
         assert!(forget(&store, "apps", "env"));
         assert!(matches!(events.try_recv(), Ok(Event::RequestFilter(k)) if k == key));
-        assert!(store.request_filters.is_empty());
+        assert!(store.policies.request_filters.is_empty());
     }
 }

@@ -77,15 +77,15 @@ pub fn reconcile_inner(
         creation_timestamp: creation_ts,
         accepted: true,
     };
-    store.api_key_auth_policies.insert(my_key.clone(), state);
-    resolve_conflicts(&my_key, &target, &store.api_key_auth_policies);
-    let accepted = store.api_key_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
+    store.policies.api_key_auth.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.api_key_auth);
+    let accepted = store.policies.api_key_auth.get(&my_key).is_some_and(|s| s.accepted);
     let accepted_condition = if let Some(winner) = shadowed_by(store, "APIKeyAuthPolicy", &target).filter(|_| accepted) {
         shadowed_condition(&winner, generation)
     } else if accepted {
         status::build_condition("Accepted", true, "Accepted", "Policy accepted", generation)
     } else {
-        let winner = find_winner_key(&target, &my_key, &store.api_key_auth_policies)
+        let winner = find_winner_key(&target, &my_key, &store.policies.api_key_auth)
             .map(|k| format!("Older APIKeyAuthPolicy {k} takes precedence"))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         status::build_condition("Accepted", false, "Conflicted", &winner, generation)
@@ -113,7 +113,7 @@ pub async fn reconcile_api_key_auth_policy(
     super::referenced::ensure::<k8s_openapi::api::core::v1::Secret>(&ctx.client, &ctx.store, secret.namespace.as_deref().unwrap_or(policy_ns), &secret.name).await?;
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.api_key_auth_policies,
+        &ctx.store.policies.api_key_auth,
         "APIKeyAuthPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -178,7 +178,7 @@ mod tests {
         use crate::store::{ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo};
         let reconcile_with_grant = |from_group: &str| {
             let store = ConfigStore::new();
-            store.secrets.insert(
+            store.referenced.secrets.insert(
                 NamespacedName { namespace: "creds".to_string(), name: "shared".to_string() },
                 SecretState { data: HashMap::new() },
             );
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn test_accepted_when_secret_exists() {
         let store = ConfigStore::new();
-        store.secrets.insert(
+        store.referenced.secrets.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "api-keys".to_string(),
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn test_conflict_older_wins() {
         let store = ConfigStore::new();
-        store.secrets.insert(
+        store.referenced.secrets.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "api-keys".to_string(),
@@ -264,8 +264,8 @@ mod tests {
             name: "ak-newer".to_string(),
         };
 
-        let older_state = store.api_key_auth_policies.get(&older_key).unwrap();
-        let newer_state = store.api_key_auth_policies.get(&newer_key).unwrap();
+        let older_state = store.policies.api_key_auth.get(&older_key).unwrap();
+        let newer_state = store.policies.api_key_auth.get(&newer_key).unwrap();
 
         assert!(older_state.accepted, "older policy should be accepted");
         assert!(!newer_state.accepted, "newer policy should NOT be accepted");
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn test_default_header_name() {
         let store = ConfigStore::new();
-        store.secrets.insert(
+        store.referenced.secrets.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "api-keys".to_string(),
@@ -291,7 +291,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "ak1".to_string(),
         };
-        let stored = store.api_key_auth_policies.get(&key).unwrap();
+        let stored = store.policies.api_key_auth.get(&key).unwrap();
         assert_eq!(stored.header_name, "X-API-Key");
     }
 }

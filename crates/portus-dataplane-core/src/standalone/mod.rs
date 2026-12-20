@@ -581,7 +581,6 @@ fn listener_tls(
 
 /// Convert a `StandaloneConfig` into a `portus_types::CompiledConfig`, with
 /// backend hostnames taken from `dns`.
-#[allow(deprecated)] // mirror_backend (field 21) must be explicitly None in the struct literal
 pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<Compiled, String> {
     let mut out = Compiled {
         config: portus_types::CompiledConfig {
@@ -620,12 +619,6 @@ pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<C
 
         // Build routes for this listener
         for route in &listener.routes {
-            let hosts = if route.hosts.is_empty() {
-                vec!["*".to_string()]
-            } else {
-                route.hosts.clone()
-            };
-
             let paths = if route.paths.is_empty() {
                 vec![portus_types::PathRule {
                     path: "/".to_string(),
@@ -646,113 +639,23 @@ pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<C
             // state); unequal weights get a pool per backend and a weighted
             // split across them. Redirect-only routes have no backends.
             let unequal_weights = route.backends.windows(2).any(|w| w[0].weight != w[1].weight);
-            let (service_name, route_port, weighted_backends) = if route.backends.is_empty() {
-                (String::new(), 0, Vec::new())
+            let backends = if route.backends.is_empty() {
+                Vec::new()
             } else if unequal_weights {
-                let weighted = route
+                route
                     .backends
                     .iter()
                     .map(|b| {
                         let (service_name, port) = backend_group(std::slice::from_ref(b), dns, &mut backend_groups)?;
-                        Ok(portus_types::WeightedBackend {
-                            service_name,
-                            port,
-                            weight: b.weight,
-                            request_headers: None,
-                        })
+                        Ok(portus_types::WeightedBackend { service_name, port, weight: b.weight, request_headers: None })
                     })
-                    .collect::<Result<Vec<_>, String>>()?;
-                (weighted[0].service_name.clone(), weighted[0].port, weighted)
+                    .collect::<Result<Vec<_>, String>>()?
             } else {
                 let (service_name, port) = backend_group(&route.backends, dns, &mut backend_groups)?;
-                (service_name, port, Vec::new())
+                vec![portus_types::WeightedBackend { service_name, port, weight: 1, request_headers: None }]
             };
 
-            // Build header matches
-            let header_matches: Vec<portus_types::HeaderMatch> = route
-                .headers
-                .iter()
-                .map(|h| portus_types::HeaderMatch {
-                    name: h.name.clone(),
-                    value: h.value.clone(),
-                    match_type: h.match_type.clone(),
-                })
-                .collect();
-
-            // Build query param matches
-            let query_param_matches: Vec<portus_types::QueryParamMatch> = route
-                .query_params
-                .iter()
-                .map(|q| portus_types::QueryParamMatch {
-                    name: q.name.clone(),
-                    value: q.value.clone(),
-                    match_type: q.match_type.clone(),
-                })
-                .collect();
-
-            // Build redirect
-            let redirect = route.redirect.as_ref().map(|r| portus_types::RedirectFilter {
-                scheme: r.scheme.clone().unwrap_or_default(),
-                hostname: r.hostname.clone().unwrap_or_default(),
-                port: r.port.unwrap_or(0),
-                path: r.path.clone().unwrap_or_default(),
-                path_type: r.path_type.clone().unwrap_or_default(),
-                status_code: r.status_code,
-            });
-
-            // Build URL rewrite
-            let url_rewrite = route.rewrite.as_ref().map(|rw| portus_types::UrlRewriteFilter {
-                hostname: rw.hostname.clone().unwrap_or_default(),
-                path: rw.path.clone().unwrap_or_default(),
-                path_type: rw.path_type.clone().unwrap_or_default(),
-            });
-
-            // Build timeouts
-            let timeouts = route.timeouts.as_ref().map(|t| portus_types::TimeoutConfig {
-                connect_timeout_ms: t.connect_ms.unwrap_or(0),
-                read_timeout_ms: t.request_ms.unwrap_or(0),
-                write_timeout_ms: 0,
-            });
-
-            // Build rate limit
-            let rate_limit = route.rate_limit.as_ref().map(|rl| portus_types::RateLimitConfig {
-                requests_per_second: rl.requests_per_second,
-                per_client: rl.per_client,
-            });
-
-            // Build circuit breaker
-            let circuit_breaker = route.circuit_breaker.as_ref().map(|cb| portus_types::CircuitBreakerConfig {
-                failure_threshold: cb.failure_threshold,
-                success_threshold: cb.success_threshold,
-                timeout_secs: cb.timeout_secs,
-            });
-
-            // Build auth config
-            let auth = build_auth_config(&route.auth);
-
-            // Build CORS config
-            let cors = route.cors.as_ref().map(|c| portus_types::CorsConfig {
-                allow_origins: c.allow_origins.clone(),
-                allow_methods: c.allow_methods.clone(),
-                allow_headers: c.allow_headers.clone(),
-                expose_headers: c.expose_headers.clone(),
-                allow_credentials: c.allow_credentials,
-                max_age: c.max_age,
-            });
-
-            // Build IP allowlist
-            let ip_allowlist = route.ip_allowlist.as_ref().map(|ip| portus_types::IpAllowlistConfig {
-                allow_cidrs: ip.allow.clone(),
-                deny_cidrs: ip.deny.clone(),
-                trusted_proxy_cidrs: ip.trusted_proxies.clone(),
-            });
-
-            // Build header mutations
-            let request_headers = build_header_mutation(&route.request_headers);
-            let response_headers = build_header_mutation(&route.response_headers);
-
-            // Build mirror backends
-            let mirror_backends: Vec<portus_types::MirrorBackend> = route
+            let mirrors: Vec<portus_types::MirrorBackend> = route
                 .mirrors
                 .iter()
                 .filter_map(|m| {
@@ -783,76 +686,89 @@ pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<C
                 })
                 .collect();
 
-            // Emit one RouteConfig per host
-            for host in &hosts {
-                proto.routes.push(portus_types::RouteConfig {
-                    host: host.clone(),
-                    paths: paths.clone(),
-                    service_name: service_name.clone(),
-                    port: route_port,
-                    timeouts,
-                    max_retries: route.retries.as_ref().and_then(|r| r.max).unwrap_or(0),
-                    protocol: route.protocol.clone().unwrap_or_default(),
-                    request_headers: request_headers.clone(),
-                    response_headers: response_headers.clone(),
-                    rate_limit,
-                    circuit_breaker,
-                    max_connections: route.max_connections,
-                    header_matches: header_matches.clone(),
-                    method_match: route.method.clone().unwrap_or_default(),
-                    query_param_matches: query_param_matches.clone(),
-                    redirect: redirect.clone(),
-                    url_rewrite: url_rewrite.clone(),
-                    listener_name: listener_name.clone(),
-                    listener_port: listener.port,
-                    listener_hostname: listener
-                        .hostname
-                        .clone()
-                        .unwrap_or_default(),
-                    mirror_backends: mirror_backends.clone(),
-                    request_timeout_ms: route
-                        .timeouts
-                        .as_ref()
-                        .and_then(|t| t.request_ms)
-                        .unwrap_or(0),
-                    backend_request_timeout_ms: route
-                        .timeouts
-                        .as_ref()
-                        .and_then(|t| t.backend_request_ms)
-                        .unwrap_or(0),
-                    auth: auth.clone(),
-                    cors: cors.clone(),
-                    ip_allowlist: ip_allowlist.clone(),
-                    max_request_body_bytes: route.max_request_body_bytes.unwrap_or(0),
-                    retry_on: route
-                        .retries
-                        .as_ref()
-                        .map(|r| r.on.clone())
-                        .unwrap_or_default(),
-                    retry_codes: route
-                        .retries
-                        .as_ref()
-                        .map(|r| r.codes.iter().map(|c| u32::from(*c)).collect())
-                        .unwrap_or_default(),
-                    // Fields not used in standalone mode
-                    ext_auth: None,
-                    upstream_tls: None,
-                    grpc_match: None,
-                    mirror_backend: None,
-                    weighted_backends: weighted_backends.clone(),
-                                    gateway_namespace: String::new(),
-                    gateway_name: String::new(),
-                    ai_dialect: String::new(),
-                    ai_provider: String::new(),
-                    ai_api_keys: false,
-                    ai_budget: None,
-                    ai_session_affinity: false,
-                    ai_jwt: None,
-                    ai_on_behalf_of: None,
-                    ai_federation: String::new(),
-                    ai_upstream_unavailable: String::new(),
-                    ai_upstream_client: String::new(),
+            let rule = portus_types::lower::Rule {
+                matches: vec![portus_types::lower::Match {
+                    paths,
+                    headers: route
+                        .headers
+                        .iter()
+                        .map(|h| portus_types::HeaderMatch { name: h.name.clone(), value: h.value.clone(), match_type: h.match_type.clone() })
+                        .collect(),
+                    method: route.method.clone().unwrap_or_default(),
+                    query_params: route
+                        .query_params
+                        .iter()
+                        .map(|q| portus_types::QueryParamMatch { name: q.name.clone(), value: q.value.clone(), match_type: q.match_type.clone() })
+                        .collect(),
+                }],
+                backends,
+                request_headers: build_header_mutation(&route.request_headers),
+                response_headers: build_header_mutation(&route.response_headers),
+                redirect: route.redirect.as_ref().map(|r| portus_types::RedirectFilter {
+                    scheme: r.scheme.clone().unwrap_or_default(),
+                    hostname: r.hostname.clone().unwrap_or_default(),
+                    port: r.port.unwrap_or(0),
+                    path: r.path.clone().unwrap_or_default(),
+                    path_type: r.path_type.clone().unwrap_or_default(),
+                    status_code: r.status_code,
+                }),
+                url_rewrite: route.rewrite.as_ref().map(|rw| portus_types::UrlRewriteFilter {
+                    hostname: rw.hostname.clone().unwrap_or_default(),
+                    path: rw.path.clone().unwrap_or_default(),
+                    path_type: rw.path_type.clone().unwrap_or_default(),
+                }),
+                mirrors,
+                cors: route.cors.as_ref().map(|c| portus_types::CorsConfig {
+                    allow_origins: c.allow_origins.clone(),
+                    allow_methods: c.allow_methods.clone(),
+                    allow_headers: c.allow_headers.clone(),
+                    expose_headers: c.expose_headers.clone(),
+                    allow_credentials: c.allow_credentials,
+                    max_age: c.max_age,
+                }),
+                request_timeout_ms: route.timeouts.as_ref().and_then(|t| t.request_ms).unwrap_or(0),
+                backend_request_timeout_ms: route.timeouts.as_ref().and_then(|t| t.backend_request_ms).unwrap_or(0),
+                max_retries: route.retries.as_ref().and_then(|r| r.max).unwrap_or(0),
+                retry_codes: route.retries.as_ref().map(|r| r.codes.iter().map(|c| u32::from(*c)).collect()).unwrap_or_default(),
+            };
+            let on = portus_types::lower::Listener {
+                name: &listener_name,
+                port: listener.port,
+                hostname: listener.hostname.as_deref().unwrap_or_default(),
+            };
+
+            // Standalone mode attaches what the controller's policies would:
+            // these are per-route settings in its YAML.
+            let hosts = if route.hosts.is_empty() { vec!["*".to_string()] } else { route.hosts.clone() };
+            for mut base in portus_types::lower::lower_rule(&rule, "", on) {
+                if let Some(protocol) = &route.protocol {
+                    base.protocol = protocol.clone();
+                }
+                // `request_ms` and `backend_request_ms` are lowered with the
+                // rule, as the controller lowers HTTPRoute timeouts.
+                base.timeouts = route.timeouts.as_ref().and_then(|t| t.connect_ms).map(|connect_timeout_ms| portus_types::TimeoutConfig {
+                    connect_timeout_ms,
+                    ..Default::default()
                 });
+                base.rate_limit = route.rate_limit.as_ref().map(|rl| portus_types::RateLimitConfig {
+                    requests_per_second: rl.requests_per_second,
+                    per_client: rl.per_client,
+                });
+                base.circuit_breaker = route.circuit_breaker.as_ref().map(|cb| portus_types::CircuitBreakerConfig {
+                    failure_threshold: cb.failure_threshold,
+                    success_threshold: cb.success_threshold,
+                    timeout_secs: cb.timeout_secs,
+                });
+                base.max_connections = route.max_connections;
+                base.auth = build_auth_config(&route.auth);
+                base.ip_allowlist = route.ip_allowlist.as_ref().map(|ip| portus_types::IpAllowlistConfig {
+                    allow_cidrs: ip.allow.clone(),
+                    deny_cidrs: ip.deny.clone(),
+                    trusted_proxy_cidrs: ip.trusted_proxies.clone(),
+                });
+                base.max_request_body_bytes = route.max_request_body_bytes.unwrap_or(0);
+                base.retry_on = route.retries.as_ref().map(|r| r.on.clone()).unwrap_or_default();
+                proto.routes.extend(hosts.iter().map(|host| portus_types::RouteConfig { host: host.clone(), ..base.clone() }));
             }
         }
     }
@@ -914,7 +830,7 @@ fn build_header_mutation(mutation: &Option<YamlHeaderMutation>) -> Option<portus
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::compile;
+    use crate::test_support::compile;
     use super::*;
 
     #[test]
@@ -1697,41 +1613,15 @@ listeners:
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
-    use crate::config_receiver::{ProxyState, TlsCertSlot};
-    use crate::l4_proxy::L4Config;
-    use arc_swap::ArcSwap;
-    use std::sync::atomic::AtomicU32;
-    use std::sync::Arc;
-
-    pub(crate) fn proxy_state() -> Arc<ProxyState> {
-        let tls_cert: TlsCertSlot = Arc::new(ArcSwap::from_pointee(None));
-        Arc::new(ProxyState {
-            snapshot: Arc::new(ArcSwap::from_pointee(crate::router::ProxySnapshot::default())),
-            lbs: Arc::new(ArcSwap::from_pointee(Default::default())),
-            l4_config: Arc::new(ArcSwap::from_pointee(L4Config::default())),
-            tls_cert,
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
-            health_check_min_interval: Arc::new(AtomicU32::new(10)),
-        })
-    }
-
-    /// Compile with no DNS table (IP-literal backends only).
-    pub(crate) fn compile(config: &super::StandaloneConfig) -> Result<portus_types::CompiledConfig, String> {
-        super::to_compiled_config(config, &super::DnsTable::new()).map(|c| c.config)
-    }
-}
-
 /// Regression tests for standalone bugs found in the 2026-10-01 survey: each
 /// drives the YAML through `apply_config` and checks what the router sees.
 #[cfg(test)]
 mod pipeline_tests {
-    use super::test_support::{compile, proxy_state};
+    use crate::test_support::{compile, eventually, proxy_state, write_until_seen};
     use super::*;
     use crate::config_receiver::{apply_config, ProxyState};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn has_host(state: &ProxyState, port: u16, host: &str) -> bool {
         state
@@ -1740,18 +1630,6 @@ mod pipeline_tests {
             .listeners_by_port
             .get(&port)
             .is_some_and(|buckets| buckets.iter().any(|b| b.exact.contains_key(host)))
-    }
-
-    /// Poll `cond` for up to `within`; file watchers deliver asynchronously.
-    fn eventually(within: Duration, cond: impl Fn() -> bool) -> bool {
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if cond() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        cond()
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -1840,10 +1718,7 @@ mod pipeline_tests {
         std::fs::write(&path, route_yaml("v1.example.com")).unwrap();
         let state = proxy_state();
         reload::start_with_lookup(path.to_str().unwrap(), state.clone(), system_lookup).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-
-        std::fs::write(&path, route_yaml("v2.example.com")).unwrap();
-        assert!(eventually(Duration::from_secs(5), || has_host(&state, 80, "v2.example.com")));
+        assert!(write_until_seen(&path, route_yaml("v2.example.com"), || has_host(&state, 80, "v2.example.com")));
         std::fs::write(&path, route_yaml("v3.example.com")).unwrap();
         assert!(
             eventually(Duration::from_secs(5), || has_host(&state, 80, "v3.example.com")),
@@ -1857,38 +1732,50 @@ mod pipeline_tests {
     /// the YAML itself changed.
     #[test]
     fn renewed_cert_in_another_directory_is_reloaded() {
+        // Laid out and renewed as certbot does: `live/cert.pem` is a symlink
+        // into `archive/`, repointed at a new archive file by renaming a new
+        // link over it. The archive file it pointed at is untouched, so the
+        // file's own watch sees nothing; only the directory's watch can.
         let dir = temp_dir("certwatch");
         let conf_dir = dir.join("conf");
-        let cert_dir = dir.join("certs");
-        std::fs::create_dir_all(&conf_dir).unwrap();
-        std::fs::create_dir_all(&cert_dir).unwrap();
-        let (cert1, key1) = crate::tls::generate_self_signed_cert().unwrap();
-        std::fs::write(cert_dir.join("cert.pem"), &cert1).unwrap();
-        std::fs::write(cert_dir.join("key.pem"), &key1).unwrap();
+        let cert_dir = dir.join("live");
+        let archive = dir.join("archive");
+        for d in [&conf_dir, &cert_dir, &archive] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (cert1, key) = crate::tls::generate_self_signed_cert().unwrap();
+        let (cert2, _) = crate::tls::generate_self_signed_cert().unwrap();
+        std::fs::write(archive.join("cert1.pem"), &cert1).unwrap();
+        std::fs::write(archive.join("cert2.pem"), &cert2).unwrap();
+        std::fs::write(cert_dir.join("key.pem"), &key).unwrap();
+        let live = cert_dir.join("cert.pem");
+        std::os::unix::fs::symlink(archive.join("cert1.pem"), &live).unwrap();
         let path = conf_dir.join("portus.yaml");
         std::fs::write(
             &path,
             format!(
                 "listeners:\n  - port: 443\n    protocol: HTTPS\n    tls:\n      cert_file: {}\n      key_file: {}\n    routes:\n      - backends:\n          - address: \"127.0.0.1:9\"\n",
-                cert_dir.join("cert.pem").display(),
+                live.display(),
                 cert_dir.join("key.pem").display()
             ),
         )
         .unwrap();
         let state = proxy_state();
         reload::start_with_lookup(path.to_str().unwrap(), state.clone(), system_lookup).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
 
-        let (cert2, key2) = crate::tls::generate_self_signed_cert().unwrap();
-        std::fs::write(cert_dir.join("key.pem"), &key2).unwrap();
-        std::fs::write(cert_dir.join("cert.pem"), &cert2).unwrap();
         let served = |pem: &str| {
             state.tls_cert.load().as_ref().as_ref().is_some_and(|d| d.entries.iter().any(|e| e.cert_pem == pem))
         };
-        assert!(
-            eventually(Duration::from_secs(5), || served(&cert2)),
-            "renewed certificate was not picked up"
-        );
+        assert!(served(&cert1), "the first certificate is served from the start");
+        // Re-pointed until seen, at most 10 times, as write_until_seen: the
+        // watches are added after the reloader starts.
+        let renewed = (0..10).any(|i| {
+            let link = cert_dir.join(format!("cert.pem.{i}"));
+            std::os::unix::fs::symlink(archive.join("cert2.pem"), &link).unwrap();
+            std::fs::rename(&link, &live).unwrap();
+            eventually(Duration::from_secs(1), || served(&cert2))
+        });
+        assert!(renewed, "renewed certificate was not picked up");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1903,14 +1790,16 @@ mod pipeline_tests {
         std::fs::write(&path, route_yaml("still.example.com")).unwrap();
         let state = proxy_state();
         reload::start_with_lookup(path.to_str().unwrap(), state.clone(), system_lookup).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        // An edit seen proves the watches are in place.
+        assert!(write_until_seen(&path, route_yaml("watched.example.com"), || has_host(&state, 80, "watched.example.com")));
         let applied = state.snapshot.load_full();
         let log = dir.join("portus.log");
-        for i in 0..15 {
+        for i in 0..5 {
             std::fs::write(&log, format!("line {i}\n")).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // Absence takes real time: twice the reloader's 200 ms quiet time.
+        std::thread::sleep(Duration::from_millis(400));
         assert!(Arc::ptr_eq(&applied, &state.snapshot.load_full()), "config was reapplied with no change");
         // ...and a real edit still lands.
         std::fs::write(&path, route_yaml("moved.example.com")).unwrap();

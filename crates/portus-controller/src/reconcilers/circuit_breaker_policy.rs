@@ -55,11 +55,11 @@ pub fn reconcile_inner(
         accepted: true,
     };
 
-    store.circuit_breaker_policies.insert(my_key.clone(), state);
-    resolve_conflicts(&my_key, &target, &store.circuit_breaker_policies);
+    store.policies.circuit_breaker.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.circuit_breaker);
 
     let accepted = store
-        .circuit_breaker_policies
+        .policies.circuit_breaker
         .get(&my_key)
         .map(|s| s.accepted)
         .unwrap_or(false);
@@ -77,7 +77,7 @@ pub fn reconcile_inner(
             generation,
         ));
     } else {
-        let winner_msg = find_winner_key(&target, &my_key, &store.circuit_breaker_policies)
+        let winner_msg = find_winner_key(&target, &my_key, &store.policies.circuit_breaker)
             .map(|k| format!("Older CircuitBreakerPolicy {} takes precedence", k))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         conditions.push(status::build_condition(
@@ -100,7 +100,7 @@ pub async fn reconcile_circuit_breaker_policy(
 ) -> Result<Action, ReconcileError> {
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.circuit_breaker_policies,
+        &ctx.store.policies.circuit_breaker,
         "CircuitBreakerPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),

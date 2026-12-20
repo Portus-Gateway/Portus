@@ -591,12 +591,12 @@ mod tests {
             Arc::clone(&store),
             |cm: &ConfigMap, store: &ConfigStore| {
                 use crate::reconcilers::referenced::Cached;
-                store.config_maps.insert(NamespacedName { namespace: "ns".into(), name: "ca".into() }, cm.data());
+                store.referenced.config_maps.insert(NamespacedName { namespace: "ns".into(), name: "ca".into() }, cm.data());
                 Ok(())
             },
             move |cm: &ConfigMap| {
                 let key = crate::store::NamespacedName { namespace: "ns".into(), name: "ca".into() };
-                let cached = seen_by_dependents.config_maps.get(&key).expect("cached before fan-out");
+                let cached = seen_by_dependents.referenced.config_maps.get(&key).expect("cached before fan-out");
                 assert_eq!(cached.data.get("ca.crt").map(String::as_str), Some("NEW"));
                 assert_eq!(cm.metadata.name.as_deref(), Some("ca"));
                 vec![ObjectRef::new("policy").within("ns")]

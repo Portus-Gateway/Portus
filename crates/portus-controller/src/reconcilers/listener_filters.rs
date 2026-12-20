@@ -127,7 +127,7 @@ fn extension_ref(store: &ConfigStore, namespace: &str, at: &str, r: &LocalObject
         return;
     }
     let key = NamespacedName { namespace: namespace.to_string(), name: r.name.clone() };
-    match store.request_filters.get(&key).map(|e| e.value().clone()) {
+    match store.policies.request_filters.get(&key).map(|e| e.value().clone()) {
         None => out.unresolved("InvalidListenerFilterRef", format!("{at}: ExtensionRef refers to RequestFilter {namespace}/{} which does not exist", r.name)),
         Some(RequestFilterState::Invalid(why)) => out.reject("InvalidListenerFilter", format!("{at}: RequestFilter {namespace}/{}: {why}", r.name)),
         Some(RequestFilterState::SetHeader { name, .. }) if is_protected(&name) => {
@@ -147,8 +147,8 @@ fn is_protected(header: &str) -> bool {
 
 /// The Service reconciler or the EndpointSlice reconciler has seen it.
 fn service_exists(store: &ConfigStore, namespace: &str, name: &str) -> bool {
-    store.service_port_map.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
-        || store.endpoints.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
+    store.services.port_map.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
+        || store.services.endpoints.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
 }
 
 #[cfg(test)]
@@ -192,7 +192,7 @@ mod tests {
 
     fn store_with_service(namespace: &str, name: &str) -> ConfigStore {
         let store = ConfigStore::new();
-        store.service_port_map.insert(ServiceKey { namespace: namespace.into(), name: name.into(), port: 9000 }, 9000);
+        store.services.port_map.insert(ServiceKey { namespace: namespace.into(), name: name.into(), port: 9000 }, 9000);
         store
     }
 
@@ -305,7 +305,7 @@ mod tests {
         assert!(message.contains("RequestFilter apps/tenant which does not exist"), "{message}");
 
         let key = NamespacedName { namespace: "apps".into(), name: "tenant".into() };
-        store.request_filters.insert(key.clone(), RequestFilterState::SetHeader { name: "x-tenant".into(), value: "acme".into() });
+        store.policies.request_filters.insert(key.clone(), RequestFilterState::SetHeader { name: "x-tenant".into(), value: "acme".into() });
         let r = resolve(&store, "apps", &listener("HTTP", vec![extension(REQUEST_FILTER_KIND, "tenant")]));
         assert_eq!((r.rejected, r.unresolved, r.filters), (None, None, vec![ListenerFilterState::RequestFilter(key)]));
     }
@@ -315,7 +315,7 @@ mod tests {
         let store = ConfigStore::new();
         let key = NamespacedName { namespace: "apps".into(), name: "evil".into() };
         for header in ["Host", ":authority"] {
-            store.request_filters.insert(key.clone(), RequestFilterState::SetHeader { name: header.into(), value: "x".into() });
+            store.policies.request_filters.insert(key.clone(), RequestFilterState::SetHeader { name: header.into(), value: "x".into() });
             let r = resolve(&store, "apps", &listener("HTTP", vec![extension(REQUEST_FILTER_KIND, "evil")]));
             assert_eq!(r.rejected.unwrap().0, "InvalidListenerFilter", "{header}");
         }

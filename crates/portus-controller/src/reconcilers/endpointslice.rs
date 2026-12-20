@@ -51,8 +51,8 @@ pub fn reconcile_endpointslice_inner(
     for ep_port in eps.ports.as_deref().unwrap_or(&[]) {
         let Some(port_number) = ep_port.port.map(|p| p as u16) else { continue };
         let named = (service.clone(), ep_port.name.clone().unwrap_or_default());
-        if store.endpoint_port_names.get(&named).is_none_or(|p| *p != port_number) {
-            store.endpoint_port_names.insert(named, port_number);
+        if store.services.endpoint_port_names.get(&named).is_none_or(|p| *p != port_number) {
+            store.services.endpoint_port_names.insert(named, port_number);
             changed = true;
         }
 
@@ -81,7 +81,7 @@ pub fn reconcile_endpointslice_inner(
 /// `store.endpoints` for every port it had or has, as the union over all the
 /// Service's slices. Returns whether `store.endpoints` changed.
 fn set_slice(store: &ConfigStore, service: &NamespacedName, slice: &str, ports: Option<SlicePorts>) -> bool {
-    let mut slices = store.endpoint_slices.entry(service.clone()).or_default();
+    let mut slices = store.services.endpoint_slices.entry(service.clone()).or_default();
     let old = match ports {
         Some(p) => slices.insert(slice.to_string(), p),
         None => slices.remove(slice),
@@ -102,16 +102,16 @@ fn set_slice(store: &ConfigStore, service: &NamespacedName, slice: &str, ports: 
         // Only a change wakes the compiler: pod churn re-lists slices whose
         // ready set is the same, and each wake is a full recompile.
         if merged.is_empty() {
-            changed |= store.endpoints.remove(&key).is_some();
-        } else if store.endpoints.get(&key).is_none_or(|existing| *existing != merged) {
-            store.endpoints.insert(key, merged);
+            changed |= store.services.endpoints.remove(&key).is_some();
+        } else if store.services.endpoints.get(&key).is_none_or(|existing| *existing != merged) {
+            store.services.endpoints.insert(key, merged);
             changed = true;
         }
     }
     let empty = slices.is_empty();
     drop(slices);
     if empty {
-        store.endpoint_slices.remove_if(service, |_, s| s.is_empty());
+        store.services.endpoint_slices.remove_if(service, |_, s| s.is_empty());
     }
     changed
 }
@@ -121,7 +121,7 @@ fn set_slice(store: &ConfigStore, service: &NamespacedName, slice: &str, ports: 
 /// namespace's Services).
 pub fn forget(store: &ConfigStore, namespace: &str, slice: &str) -> bool {
     let services: Vec<NamespacedName> = store
-        .endpoint_slices
+        .services.endpoint_slices
         .iter()
         .filter(|e| e.key().namespace == namespace && e.value().contains_key(slice))
         .map(|e| e.key().clone())
@@ -151,17 +151,13 @@ pub async fn reconcile_endpointslice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::ConfigStore;
     use k8s_openapi::api::discovery::v1::{
         Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
     };
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
-    fn make_store() -> Arc<ConfigStore> {
-        Arc::new(ConfigStore::new())
-    }
+    use crate::test_support::make_store;
 
     fn make_endpoint_slice(
         name: &str,
@@ -224,7 +220,7 @@ mod tests {
         let key = |port| ServiceKey { namespace: "apps".into(), name: "app".into(), port };
         assert_eq!(store.target_port(&key(80)), 9292);
         assert_eq!(store.target_port(&key(81)), 9393);
-        assert_eq!(store.endpoints.get(&key(9292)).unwrap()[0].port, 9292);
+        assert_eq!(store.services.endpoints.get(&key(9292)).unwrap()[0].port, 9292);
     }
 
     #[test]
@@ -258,7 +254,7 @@ mod tests {
     fn slices_sharing_a_port_are_merged_not_replaced() {
         let store = make_store();
         let key = |port| ServiceKey { namespace: "apps".into(), name: "hub".into(), port };
-        let addrs = |port| store.endpoints.get(&key(port)).map(|e| e.iter().map(|e| e.address.clone()).collect::<Vec<_>>());
+        let addrs = |port| store.services.endpoints.get(&key(port)).map(|e| e.iter().map(|e| e.address.clone()).collect::<Vec<_>>());
         let old_ports = || vec![named_port(Some("http"), 8080), named_port(Some("mtls"), 8443)];
         let new_ports = vec![named_port(Some("http"), 8080), named_port(Some("mtls"), 8443), named_port(Some("gateway-tls"), 8444)];
         let old = |ready| make_endpoint_slice("hub-l5vxr", "apps", "hub", old_ports(), vec![if ready { make_ready_endpoint(vec!["10.0.0.1"]) } else { make_not_ready_endpoint(vec!["10.0.0.1"]) }]);
@@ -279,7 +275,7 @@ mod tests {
 
         assert!(forget(&store, "apps", "hub-684rp"));
         assert_eq!((addrs(8080), addrs(8444)), (None, None), "no slices, no endpoints");
-        assert!(store.endpoint_slices.is_empty(), "no empty Service entry left behind");
+        assert!(store.services.endpoint_slices.is_empty(), "no empty Service entry left behind");
     }
 
     fn make_ready_endpoint(addresses: Vec<&str>) -> Endpoint {
@@ -307,7 +303,7 @@ mod tests {
     #[test]
     fn an_unchanged_slice_does_not_wake_the_compiler() {
         let store = make_store();
-        store.compiled_services.write().unwrap().insert(NamespacedName { namespace: "default".into(), name: "svc".into() });
+        store.compiled.services.write().unwrap().insert(NamespacedName { namespace: "default".into(), name: "svc".into() });
         store.take_dirty();
         let slice = make_endpoint_slice(
             "svc-abc",
@@ -378,7 +374,7 @@ mod tests {
             name: "backend-svc".to_string(),
             port: 8080,
         };
-        let entry = store.endpoints.get(&key).expect("endpoints should be stored");
+        let entry = store.services.endpoints.get(&key).expect("endpoints should be stored");
         assert_eq!(entry.len(), 2);
         assert_eq!(entry[0].address, "10.0.0.1");
         assert_eq!(entry[0].port, 8080);
@@ -408,7 +404,7 @@ mod tests {
             name: "backend-svc".to_string(),
             port: 8080,
         };
-        assert!(store.endpoints.get(&key).is_some());
+        assert!(store.services.endpoints.get(&key).is_some());
     }
 
     #[test]
@@ -445,13 +441,13 @@ mod tests {
             name: "multi-port-svc".to_string(),
             port: 9090,
         };
-        assert!(store.endpoints.get(&key_http).is_some());
-        assert!(store.endpoints.get(&key_grpc).is_some());
+        assert!(store.services.endpoints.get(&key_http).is_some());
+        assert!(store.services.endpoints.get(&key_grpc).is_some());
 
-        let http_eps = store.endpoints.get(&key_http).unwrap();
+        let http_eps = store.services.endpoints.get(&key_http).unwrap();
         assert_eq!(http_eps[0].port, 8080);
 
-        let grpc_eps = store.endpoints.get(&key_grpc).unwrap();
+        let grpc_eps = store.services.endpoints.get(&key_grpc).unwrap();
         assert_eq!(grpc_eps[0].port, 9090);
     }
 
@@ -478,7 +474,7 @@ mod tests {
             name: "backend-svc".to_string(),
             port: 8080,
         };
-        assert!(store.endpoints.get(&key).is_some());
+        assert!(store.services.endpoints.get(&key).is_some());
 
         // Now reconcile with only not-ready endpoints
         let eps_not_ready = make_endpoint_slice(
@@ -495,7 +491,7 @@ mod tests {
         reconcile_endpointslice_inner(&eps_not_ready, &store).unwrap();
 
         assert!(
-            store.endpoints.get(&key).is_none(),
+            store.services.endpoints.get(&key).is_none(),
             "entry should be removed when no ready endpoints"
         );
     }
@@ -526,7 +522,7 @@ mod tests {
             name: "mixed-svc".to_string(),
             port: 8080,
         };
-        let entry = store.endpoints.get(&key).unwrap();
+        let entry = store.services.endpoints.get(&key).unwrap();
         assert_eq!(entry.len(), 2);
         let addrs: Vec<&str> = entry.iter().map(|e| e.address.as_str()).collect();
         assert!(addrs.contains(&"10.0.0.1"));
@@ -556,7 +552,7 @@ mod tests {
             name: "no-cond-svc".to_string(),
             port: 8080,
         };
-        let entry = store.endpoints.get(&key).expect("absent conditions = ready");
+        let entry = store.services.endpoints.get(&key).expect("absent conditions = ready");
         assert_eq!(entry.len(), 1);
         assert_eq!(entry[0].address, "10.0.0.5");
     }
@@ -581,7 +577,7 @@ mod tests {
 
         let result = reconcile_endpointslice_inner(&eps, &store);
         assert!(result.is_ok());
-        assert!(store.endpoints.is_empty(), "no service label = skip");
+        assert!(store.services.endpoints.is_empty(), "no service label = skip");
     }
 
     /// R-21: a pod change behind a Service the compiled config does not use
@@ -594,16 +590,16 @@ mod tests {
         for (case, compiled, compiling, wakes) in cases {
             let store = make_store();
             if compiled {
-                store.compiled_services.write().unwrap().insert(svc.clone());
+                store.compiled.services.write().unwrap().insert(svc.clone());
             }
-            store.compiling.store(compiling, std::sync::atomic::Ordering::SeqCst);
+            store.compiled.compiling.store(compiling, std::sync::atomic::Ordering::SeqCst);
             store.take_dirty();
             let eps = make_endpoint_slice("svc-1", "default", "svc", vec![named_port(Some("http"), 8080)], vec![make_ready_endpoint(vec!["10.0.0.1"])]);
             reconcile_endpointslice_inner(&eps, &store).unwrap();
-            assert_eq!(store.endpoints.len(), 1, "{case}: endpoints always cached");
+            assert_eq!(store.services.endpoints.len(), 1, "{case}: endpoints always cached");
             assert_eq!(store.take_dirty(), wakes, "{case}: compile on add");
             forget(&store, "default", "svc-1");
-            assert!(store.endpoints.is_empty(), "{case}: removed");
+            assert!(store.services.endpoints.is_empty(), "{case}: removed");
             assert_eq!(store.take_dirty(), wakes, "{case}: compile on delete");
         }
     }

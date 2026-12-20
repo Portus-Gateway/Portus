@@ -122,12 +122,12 @@ pub fn reconcile_inner(policy: &ExtAuthPolicy, store: &ConfigStore) -> Result<Ve
         );
         status::build_condition("ResolvedRefs", false, "RefNotPermitted", &message, generation)
     };
-    store.ext_auth_policies.insert(my_key.clone(), state);
-    resolve_conflicts(&my_key, &target, &store.ext_auth_policies);
-    let accepted = store.ext_auth_policies.get(&my_key).is_some_and(|s| s.accepted);
+    store.policies.ext_auth.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.ext_auth);
+    let accepted = store.policies.ext_auth.get(&my_key).is_some_and(|s| s.accepted);
     store.notify_change();
     if !accepted {
-        let winner = find_winner_key(&target, &my_key, &store.ext_auth_policies)
+        let winner = find_winner_key(&target, &my_key, &store.policies.ext_auth)
             .map(|k| format!("Older ExtAuthPolicy {k} takes precedence"))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         return Ok(vec![status::build_condition("Accepted", false, "Conflicted", &winner, generation)]);
@@ -148,7 +148,7 @@ pub fn reconcile_inner(policy: &ExtAuthPolicy, store: &ConfigStore) -> Result<Ve
 pub async fn reconcile_ext_auth_policy(policy: Arc<ExtAuthPolicy>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.ext_auth_policies,
+        &ctx.store.policies.ext_auth,
         "ExtAuthPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -208,7 +208,7 @@ mod tests {
         let conditions = reconcile_inner(&make_policy("p", ExtAuthSpec { path: None, ..spec("oauth2-proxy", None) }), &store).unwrap();
         assert_eq!(condition(&conditions, "Accepted").status, "True");
         assert_eq!(condition(&conditions, "ResolvedRefs").status, "True");
-        let state = store.ext_auth_policies.iter().next().unwrap().clone();
+        let state = store.policies.ext_auth.iter().next().unwrap().clone();
         assert_eq!((state.service_namespace.as_str(), state.service_name.as_str(), state.port), ("apps", "oauth2-proxy", 4180));
         assert_eq!((state.path.as_str(), state.timeout_ms, state.fail_open), ("/", 1000, false));
         assert_eq!(state.response_headers, vec!["x-auth-request-user".to_string()]);
