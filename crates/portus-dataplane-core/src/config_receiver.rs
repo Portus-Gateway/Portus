@@ -654,18 +654,8 @@ fn path_route(
 }
 
 /// The backends requests are mirrored to, with the percentage of each.
-#[allow(deprecated)] // reads mirror_backend (field 21) from older controllers
 fn mirror_backends_from_proto(spec: &portus_types::RouteConfig) -> Vec<(Arc<str>, u16, u32)> {
-    if !spec.mirror_backends.is_empty() {
-        spec.mirror_backends.iter().map(|mb| {
-            (Arc::from(mb.service_name.as_str()) as Arc<str>, mb.port as u16, mb.percent)
-        }).collect()
-    } else if let Some(ref mb) = spec.mirror_backend {
-        // Backward compat: single mirror_backend field
-        vec![(Arc::from(mb.service_name.as_str()) as Arc<str>, mb.port as u16, mb.percent)]
-    } else {
-        Vec::new()
-    }
+    spec.mirror_backends.iter().map(|mb| (Arc::from(mb.service_name.as_str()), mb.port as u16, mb.percent)).collect()
 }
 
 /// The weighted split, each backend with its own request header mutations.
@@ -2443,6 +2433,15 @@ async fn report_applied(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every mirror the controller sends is kept, with its port and percent.
+    #[test]
+    fn every_mirror_backend_is_read() {
+        let mirror = |name: &str, port, percent| portus_types::MirrorBackend { service_name: name.into(), port, percent };
+        let spec = portus_types::RouteConfig { mirror_backends: vec![mirror("ns/a", 8080, 0), mirror("ns/b", 9090, 25)], ..Default::default() };
+        let got: Vec<_> = mirror_backends_from_proto(&spec).into_iter().map(|(s, p, pct)| (s.to_string(), p, pct)).collect();
+        assert_eq!(got, vec![("ns/a".to_string(), 8080, 0), ("ns/b".to_string(), 9090, 25)]);
+    }
 
     /// A failed TLS load (Secret not mounted yet) is retried on the next
     /// connection attempt; a good one is kept.

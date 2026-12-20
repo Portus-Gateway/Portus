@@ -3221,7 +3221,6 @@ mod tests {
     // --- Phase 8: Mirror backend tests ---
 
     #[test]
-    #[allow(deprecated)]
     fn test_compile_http_route_with_mirror_backend() {
         let store = empty_store();
         let key = NamespacedName {
@@ -3266,11 +3265,6 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1);
         let route = &config.routes[0];
-        // Backward compat: mirror_backend (singular) is populated from first mirror
-        let mb = route.mirror_backend.as_ref().expect("should have mirror_backend");
-        assert_eq!(mb.service_name, "default/mirror-svc");
-        assert_eq!(mb.port, 9090);
-        // New field: mirror_backends (plural) contains all mirrors
         assert_eq!(route.mirror_backends.len(), 1);
         assert_eq!(route.mirror_backends[0].service_name, "default/mirror-svc");
         assert_eq!(route.mirror_backends[0].port, 9090);
@@ -9583,7 +9577,6 @@ mod tests {
     /// once front-end names are replaced by what they lead to (a backend's
     /// endpoints) or dropped (listener and Gateway names).
     #[test]
-    #[allow(deprecated)] // mirror_backend (field 21) is still compared
     fn standalone_and_controller_lower_a_rule_the_same_way() {
         use portus_dataplane_core::standalone::{to_compiled_config, StandaloneConfig, YamlRoute};
 
@@ -9624,7 +9617,7 @@ mod tests {
                 for w in &mut r.weighted_backends {
                     w.service_name = reach(&w.service_name, w.port);
                 }
-                for m in r.mirror_backends.iter_mut().chain(r.mirror_backend.as_mut()) {
+                for m in &mut r.mirror_backends {
                     m.service_name = reach(&m.service_name, m.port);
                 }
                 r.listener_name.clear();

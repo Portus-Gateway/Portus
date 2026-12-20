@@ -193,8 +193,8 @@ message RouteConfig {
   string listener_name = 20;             // Which listener this route belongs to
 
   // Phase 8: Extended features
-  // Deprecated: use mirror_backends (field 27) instead.
-  optional MirrorBackend mirror_backend = 21 [deprecated = true];
+  reserved 21;                     // was mirror_backend (one mirror; mirror_backends carries all)
+  reserved "mirror_backend";
   repeated WeightedBackend weighted_backends = 22;
   uint64 request_timeout_ms = 23;
   uint64 backend_request_timeout_ms = 24;
@@ -205,7 +205,7 @@ message RouteConfig {
   // Phase 10: Extended HTTP features
   optional CORSConfig cors = 26;
 
-  // Phase 10: Multiple mirrors (supersedes mirror_backend field 21)
+  // Phase 10: The backends requests are mirrored to
   repeated MirrorBackend mirror_backends = 27;
 
   // Listener port this route is bound to (0 = any/unspecified)

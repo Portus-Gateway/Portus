@@ -581,7 +581,6 @@ fn listener_tls(
 
 /// Convert a `StandaloneConfig` into a `portus_types::CompiledConfig`, with
 /// backend hostnames taken from `dns`.
-#[allow(deprecated)] // mirror_backend (field 21) must be explicitly None in the struct literal
 pub fn to_compiled_config(config: &StandaloneConfig, dns: &DnsTable) -> Result<Compiled, String> {
     let mut out = Compiled {
         config: portus_types::CompiledConfig {

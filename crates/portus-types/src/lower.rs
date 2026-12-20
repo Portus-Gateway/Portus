@@ -54,7 +54,6 @@ pub struct Listener<'a> {
 
 /// Lower `rule` for `host` on `listener`: one `RouteConfig` per match (one for
 /// a rule with no matches), protocol HTTP.
-#[allow(deprecated)] // mirror_backend (field 21) is still populated for older dataplanes
 pub fn lower_rule(rule: &Rule, host: &str, listener: Listener<'_>) -> Vec<RouteConfig> {
     let weighted = rule.backends.len() > 1 || rule.backends.iter().any(|b| b.weight != 1 || b.request_headers.is_some());
     let (service_name, port, weighted_backends) = match rule.backends.first() {
@@ -82,7 +81,6 @@ pub fn lower_rule(rule: &Rule, host: &str, listener: Listener<'_>) -> Vec<RouteC
             listener_name: listener.name.to_string(),
             listener_port: listener.port,
             listener_hostname: listener.hostname.to_string(),
-            mirror_backend: rule.mirrors.first().cloned(),
             mirror_backends: rule.mirrors.clone(),
             weighted_backends: weighted_backends.clone(),
             request_timeout_ms: rule.request_timeout_ms,
