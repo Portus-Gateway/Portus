@@ -55,7 +55,7 @@ async fn pump<R, W>(
     reader: &mut R,
     writer: &mut W,
     idle: std::time::Duration,
-    start: std::time::Instant,
+    start: tokio::time::Instant,
     last_activity: &std::sync::atomic::AtomicU64,
 ) -> std::io::Result<u64>
 where
@@ -107,7 +107,8 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let start = std::time::Instant::now();
+    // Tokio's clock, as `timeout` in `pump` uses it (so tests can pause both).
+    let start = tokio::time::Instant::now();
     let last_activity = std::sync::atomic::AtomicU64::new(0);
     let (mut ra, mut wa) = tokio::io::split(a);
     let (mut rb, mut wb) = tokio::io::split(b);
@@ -2340,7 +2341,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn peek_client_hello_waits_for_second_tcp_segment() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2374,7 +2375,7 @@ mod tests {
         client.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn peek_client_hello_reports_not_tls_immediately() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2385,7 +2386,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         });
         let (server, _) = listener.accept().await.unwrap();
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         assert_eq!(peek_client_hello(&server).await.unwrap(), ClientHelloPeek::NotTls);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         client.await.unwrap();
@@ -2393,7 +2394,7 @@ mod tests {
 
     // --- Idle-aware bidirectional copy (B2) ---
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn copy_bidirectional_idle_times_out_only_when_both_directions_idle() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, client_far) = tokio::io::duplex(1024);

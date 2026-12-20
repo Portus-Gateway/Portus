@@ -35,6 +35,8 @@ pub mod router;
 pub mod runtime;
 pub mod stack;
 pub mod standalone;
+#[cfg(test)]
+mod test_support;
 pub mod tls;
 pub mod types;
 pub mod udp_proxy;

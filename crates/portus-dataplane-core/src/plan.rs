@@ -349,6 +349,57 @@ pub enum Plan {
     NeedsBody(BodyNeed),
 }
 
+/// Where a request's routes are.
+pub enum RouteLookup<'a> {
+    /// HTTPS whose Host header claims another listener than its SNI chose:
+    /// answer 421 before any routing.
+    Misdirected,
+    /// The listener claiming the request (if any) and its routes for the
+    /// host (if any).
+    Found { bucket: Option<&'a ListenerBucket>, host_routes: Option<&'a HostRoutes> },
+}
+
+/// Find the routes a request to `host` (lowercase) on `local_port` is
+/// matched against: the most specific listener claiming the host, then its
+/// exact, wildcard or catch-all host routes.
+pub fn lookup_routes<'a>(snap: &'a ProxySnapshot, host: &str, local_port: u16, socket_is_tls: bool, sni: Option<&str>) -> RouteLookup<'a> {
+    // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
+    // compare the listener that the TLS handshake selected (by SNI) with the
+    // listener that the HTTP Host header claims. If they differ, 421 before
+    // any routing.
+    if socket_is_tls {
+        let port_buckets: &[ListenerBucket] =
+            snap.listeners_by_port.get(&local_port).map(|v| v.as_slice()).unwrap_or(&[]);
+        let sni = sni.map(|s| s.trim_end_matches('.'));
+        if detect_misdirected_request(sni, host, port_buckets) {
+            log::debug!("421 Misdirected: sni={sni:?} host={host} port={local_port}");
+            return RouteLookup::Misdirected;
+        }
+    }
+
+    // GatewayHTTPListenerIsolation: resolve the listener claiming this request
+    // first (most-specific listener hostname on the matching port), then match
+    // routes only within that listener.
+    let bucket = snap
+        .listeners_by_port
+        .get(&local_port)
+        .and_then(|bs| select_listener_bucket(host, bs))
+        .or_else(|| select_listener_bucket(host, &snap.any_port_listeners));
+    log::debug!(
+        "route lookup: host={} local_port={} chosen_listener={:?}",
+        host,
+        local_port,
+        bucket.map(|b| b.listener_hostname.as_ref())
+    );
+    let host_routes = bucket.and_then(|b| {
+        b.exact
+            .get(host)
+            .or_else(|| lookup_domain_wildcard_bucket(host, &b.domain_wildcards))
+            .or(b.catch_all.as_ref())
+    });
+    RouteLookup::Found { bucket, host_routes }
+}
+
 /// Decide what to do with one request.
 pub async fn plan_request<H: RequestHeaders + ?Sized>(
     snap: &ProxySnapshot,
@@ -387,40 +438,10 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     };
     let host = facts.host;
 
-    // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
-    // compare the listener that the TLS handshake selected (by SNI) with the
-    // listener that the HTTP Host header claims. If they differ, 421 before
-    // any routing.
-    if facts.socket_is_tls {
-        let port_buckets: &[ListenerBucket] =
-            snap.listeners_by_port.get(&local_port).map(|v| v.as_slice()).unwrap_or(&[]);
-        let sni = facts.sni.map(|s| s.trim_end_matches('.'));
-        if detect_misdirected_request(sni, host, port_buckets) {
-            log::debug!("421 Misdirected: sni={sni:?} host={host} port={local_port}");
-            return Plan::Respond(Reply::empty(421));
-        }
-    }
-
-    // GatewayHTTPListenerIsolation: resolve the listener claiming this request
-    // first (most-specific listener hostname on the matching port), then match
-    // routes only within that listener.
-    let bucket = snap
-        .listeners_by_port
-        .get(&local_port)
-        .and_then(|bs| select_listener_bucket(host, bs))
-        .or_else(|| select_listener_bucket(host, &snap.any_port_listeners));
-    log::debug!(
-        "route lookup: host={} local_port={} chosen_listener={:?}",
-        host,
-        local_port,
-        bucket.map(|b| b.listener_hostname.as_ref())
-    );
-    let host_routes = bucket.and_then(|b| {
-        b.exact
-            .get(host)
-            .or_else(|| lookup_domain_wildcard_bucket(host, &b.domain_wildcards))
-            .or(b.catch_all.as_ref())
-    });
+    let (bucket, host_routes) = match lookup_routes(snap, host, local_port, facts.socket_is_tls, facts.sni) {
+        RouteLookup::Misdirected => return Plan::Respond(Reply::empty(421)),
+        RouteLookup::Found { bucket, host_routes } => (bucket, host_routes),
+    };
     if facts.body_fields.is_none()
         && host_routes.is_some_and(|hr| hr.needs_body)
         && has_request_body(&facts)
@@ -638,27 +659,7 @@ async fn plan_matched<H: RequestHeaders + ?Sized>(
         }
     }
 
-    // Weighted backend selection; per-backend request headers override the
-    // rule's when present.
-    let (service_name, port, request_headers) =
-        match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
-            Some(selected) => {
-                let own_headers = !selected.request_headers_add.is_empty()
-                    || !selected.request_headers_set.is_empty()
-                    || !selected.request_headers_remove.is_empty();
-                let mutations = if own_headers {
-                    HeaderMutations {
-                        add: Arc::clone(&selected.request_headers_add),
-                        set: Arc::clone(&selected.request_headers_set),
-                        remove: Arc::clone(&selected.request_headers_remove),
-                    }
-                } else {
-                    route_request_headers(pr)
-                };
-                (Arc::clone(&selected.service_name), selected.port, mutations)
-            }
-            None => (Arc::clone(&pr.service_name), pr.port, route_request_headers(pr)),
-        };
+    let (service_name, port, request_headers) = pick_upstream(pr);
 
     // A route with no valid backends (e.g. a cross-namespace ref without a
     // ReferenceGrant) compiles to an empty service name: 500.
@@ -786,6 +787,30 @@ async fn plan_matched<H: RequestHeaders + ?Sized>(
         ai: pr.ai.clone(),
         trace,
     }))
+}
+
+/// The backend (service, port) a request matching `pr` goes to and the
+/// request header changes made on the way: a weighted pick when the route
+/// splits, whose own header changes override the rule's when it has any.
+pub fn pick_upstream(pr: &PathRoute) -> (Arc<str>, u16, HeaderMutations) {
+    match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
+        Some(selected) => {
+            let own_headers = !selected.request_headers_add.is_empty()
+                || !selected.request_headers_set.is_empty()
+                || !selected.request_headers_remove.is_empty();
+            let mutations = if own_headers {
+                HeaderMutations {
+                    add: Arc::clone(&selected.request_headers_add),
+                    set: Arc::clone(&selected.request_headers_set),
+                    remove: Arc::clone(&selected.request_headers_remove),
+                }
+            } else {
+                route_request_headers(pr)
+            };
+            (Arc::clone(&selected.service_name), selected.port, mutations)
+        }
+        None => (Arc::clone(&pr.service_name), pr.port, route_request_headers(pr)),
+    }
 }
 
 fn route_request_headers(pr: &PathRoute) -> HeaderMutations {
@@ -941,7 +966,7 @@ mod tests {
     use hashbrown::HashMap;
 
     fn messages_route(service: &str, model: Option<&str>) -> PathRoute {
-        let mut route = crate::router::test_support::path_route("/v1/messages", PathMatchType::Exact);
+        let mut route = crate::test_support::path_route("/v1/messages", PathMatchType::Exact);
         route.service_name = Arc::from(service);
         if let Some(model) = model {
             route.header_matches = vec![HeaderMatchEntry {
@@ -1241,7 +1266,7 @@ mod tests {
     /// A snapshot with one host routing everything to `service`, the shape of
     /// cert-manager's HTTP-01 solver route in Kubernetes mode.
     fn catch_all_snapshot(host: &str, service: &str) -> ProxySnapshot {
-        let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        let mut route = crate::test_support::path_route("/", PathMatchType::Prefix);
         route.service_name = Arc::from(service);
         let host_routes = HostRoutes::new(HashMap::new(), vec![route], None);
         let bucket = ListenerBucket {
@@ -1453,7 +1478,7 @@ mod tests {
     /// svc-two, anything else → svc-default.
     fn env_split_snapshot(filters: Vec<crate::listener_filter::ListenerFilter>) -> ProxySnapshot {
         let env_route = |value: &str, service: &str| {
-            let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+            let mut route = crate::test_support::path_route("/", PathMatchType::Prefix);
             route.service_name = Arc::from(service);
             route.header_matches = vec![HeaderMatchEntry {
                 name: HeaderName::from_static("x-env"),
@@ -1462,7 +1487,7 @@ mod tests {
             }];
             route
         };
-        let mut fallback = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        let mut fallback = crate::test_support::path_route("/", PathMatchType::Prefix);
         fallback.service_name = Arc::from("svc-default");
         let host_routes = HostRoutes::new(HashMap::new(), vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback], None);
         let bucket = ListenerBucket {

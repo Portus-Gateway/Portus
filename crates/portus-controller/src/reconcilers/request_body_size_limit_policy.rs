@@ -49,11 +49,11 @@ pub fn reconcile_inner(
         accepted: true,
     };
 
-    store.request_body_size_limit_policies.insert(my_key.clone(), state);
-    resolve_conflicts(&my_key, &target, &store.request_body_size_limit_policies);
+    store.policies.request_body_size_limit.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.request_body_size_limit);
 
     let accepted = store
-        .request_body_size_limit_policies
+        .policies.request_body_size_limit
         .get(&my_key)
         .map(|s| s.accepted)
         .unwrap_or(false);
@@ -71,7 +71,7 @@ pub fn reconcile_inner(
             generation,
         ));
     } else {
-        let winner_msg = find_winner_key(&target, &my_key, &store.request_body_size_limit_policies)
+        let winner_msg = find_winner_key(&target, &my_key, &store.policies.request_body_size_limit)
             .map(|k| format!("Older RequestBodySizeLimitPolicy {} takes precedence", k))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         conditions.push(status::build_condition(
@@ -93,7 +93,7 @@ pub async fn reconcile_request_body_size_limit_policy(
 ) -> Result<Action, ReconcileError> {
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.request_body_size_limit_policies,
+        &ctx.store.policies.request_body_size_limit,
         "RequestBodySizeLimitPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -149,7 +149,7 @@ mod tests {
         let mut events = store.events.subscribe();
         let policy = make_policy("p1", "default", "my-route", 1024);
         let run = |store: &ConfigStore, policy: &RequestBodySizeLimitPolicy| {
-            reconcile_publishing(store, &store.request_body_size_limit_policies, "RequestBodySizeLimitPolicy", &policy.metadata, || {
+            reconcile_publishing(store, &store.policies.request_body_size_limit, "RequestBodySizeLimitPolicy", &policy.metadata, || {
                 reconcile_inner(policy, store)
             })
             .unwrap()
@@ -223,7 +223,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "bsl-new".to_string(),
         };
-        assert!(store.request_body_size_limit_policies.get(&old_key).unwrap().accepted);
-        assert!(!store.request_body_size_limit_policies.get(&new_key).unwrap().accepted);
+        assert!(store.policies.request_body_size_limit.get(&old_key).unwrap().accepted);
+        assert!(!store.policies.request_body_size_limit.get(&new_key).unwrap().accepted);
     }
 }

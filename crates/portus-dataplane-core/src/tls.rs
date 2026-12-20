@@ -1133,12 +1133,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         // The thread processes whatever is in the slot on its first pass; a
         // notification must also be harmless when nothing changed.
         notify.notify_one();
-        std::thread::sleep(Duration::from_millis(500));
-
-        let after = resolver.certified_key.load_full();
-        assert_ne!(
-            Arc::as_ptr(&after),
-            before_ptr,
+        assert!(
+            crate::test_support::eventually(Duration::from_secs(5), || Arc::as_ptr(&resolver.certified_key.load_full()) != before_ptr),
             "hot-reload thread should have swapped in the new cert"
         );
     }

@@ -14,3 +14,5 @@ pub mod status;
 pub mod storage_migration;
 pub mod store;
 pub mod triggers;
+#[cfg(test)]
+mod test_support;

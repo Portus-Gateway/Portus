@@ -36,6 +36,8 @@ rand = "0.10"
 portus-types = { path = "../portus-types" }
 
 [dev-dependencies]
+# Paused time (`start_paused`) for the tests that wait on timers.
+tokio = { workspace = true, features = ["test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

@@ -1,20 +1,9 @@
-pub mod ai_types;
-pub mod compiler;
-pub mod dataplane_identity;
-#[cfg(test)]
-mod conformance_tests;
-pub mod gateway_types;
-mod health;
-pub mod idp_types;
+// The binary is the library's modules plus the gRPC server.
+use portus_controller::{
+    ai_types, compiler, dataplane_identity, gateway_types, health, idp_types, leader_election, policy_types, reconcilers,
+    registry, storage_migration, store, triggers,
+};
 mod grpc_server;
-mod triggers;
-pub mod leader_election;
-pub mod policy_types;
-pub mod reconcilers;
-pub mod status;
-pub mod registry;
-pub mod storage_migration;
-pub mod store;
 
 use std::sync::Arc;
 
@@ -291,8 +280,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| {
             let key = crate::store::NamespacedName { namespace: ns.unwrap_or_default().to_string(), name: name.to_string() };
-            store.gateway_tls.remove(&key);
-            let removed = store.remove_and_notify(&store.gateways, &key).is_some();
+            store.gw.tls.remove(&key);
+            let removed = store.remove_and_notify(&store.gw.gateways, &key).is_some();
             if removed {
                 store.publish(Event::Gateway(key));
             }
@@ -310,7 +299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| {
             let key = crate::store::NamespacedName { namespace: ns.unwrap_or_default().to_string(), name: name.to_string() };
-            match store.remove_and_notify(&store.listener_sets, &key) {
+            match store.remove_and_notify(&store.gw.listener_sets, &key) {
                 Some((_, gone)) => {
                     store.publish(Event::ListenerSet { key, parent: gone.parent_gateway });
                     true
@@ -320,7 +309,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })),
     );
 
-    let hr_reader = spawn("HTTPRoute", route_controller::<HTTPRoute>(&client, &ctx.store), reconcile_http_route, ctx.clone(), Some(gone_route(|s| &s.http_routes, RouteKind::Http)));
+    let hr_reader = spawn("HTTPRoute", route_controller::<HTTPRoute>(&client, &ctx.store), reconcile_http_route, ctx.clone(), Some(gone_route(|s| &s.routes.http, RouteKind::Http)));
     // AI gateway: providers (with a resolver keeping their endpoints fresh) and routes.
     // Data plane acks and a minted credential that was fetched, failed or
     // expired rewrite provider status.
@@ -334,14 +323,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::ai_provider::forget(store, ns.unwrap_or_default(), name))),
     );
-    let air_reader = spawn("AIRoute", route_controller::<AIRoute>(&client, &ctx.store), reconcile_ai_route, ctx.clone(), Some(gone_route(|s| &s.ai_routes, RouteKind::Ai)));
+    let air_reader = spawn("AIRoute", route_controller::<AIRoute>(&client, &ctx.store), reconcile_ai_route, ctx.clone(), Some(gone_route(|s| &s.ai.routes, RouteKind::Ai)));
     tokio::spawn(reconcilers::ai_provider::resolve_loop(ctx.store.clone()));
     tokio::spawn(reconcilers::ai_credential::refresh_loop(ctx.store.clone()));
-    let aiup_reader = spawn("AIUsagePolicy", policy_controller::<AIUsagePolicy>(&client, &ctx.store), reconcile_ai_usage_policy, ctx.clone(), Some(gone_policy("AIUsagePolicy", |s| &s.ai_usage_policies)));
-    let grpc_reader = spawn("GRPCRoute", route_controller::<GRPCRoute>(&client, &ctx.store), reconcile_grpc_route, ctx.clone(), Some(gone_route(|s| &s.grpc_routes, RouteKind::Grpc)));
-    let tls_reader = spawn("TLSRoute", route_controller::<TLSRoute>(&client, &ctx.store), reconcile_tls_route, ctx.clone(), Some(gone_route(|s| &s.tls_routes, RouteKind::Tls)));
-    let tcp_reader = spawn("TCPRoute", route_controller::<TCPRoute>(&client, &ctx.store), reconcile_l4_route::<TCPRoute>, ctx.clone(), Some(gone_route(|s| &s.tcp_routes, RouteKind::Tcp)));
-    let udp_reader = spawn("UDPRoute", route_controller::<UDPRoute>(&client, &ctx.store), reconcile_l4_route::<UDPRoute>, ctx.clone(), Some(gone_route(|s| &s.udp_routes, RouteKind::Udp)));
+    let aiup_reader = spawn("AIUsagePolicy", policy_controller::<AIUsagePolicy>(&client, &ctx.store), reconcile_ai_usage_policy, ctx.clone(), Some(gone_policy("AIUsagePolicy", |s| &s.ai.usage_policies)));
+    let grpc_reader = spawn("GRPCRoute", route_controller::<GRPCRoute>(&client, &ctx.store), reconcile_grpc_route, ctx.clone(), Some(gone_route(|s| &s.routes.grpc, RouteKind::Grpc)));
+    let tls_reader = spawn("TLSRoute", route_controller::<TLSRoute>(&client, &ctx.store), reconcile_tls_route, ctx.clone(), Some(gone_route(|s| &s.routes.tls, RouteKind::Tls)));
+    let tcp_reader = spawn("TCPRoute", route_controller::<TCPRoute>(&client, &ctx.store), reconcile_l4_route::<TCPRoute>, ctx.clone(), Some(gone_route(|s| &s.routes.tcp, RouteKind::Tcp)));
+    let udp_reader = spawn("UDPRoute", route_controller::<UDPRoute>(&client, &ctx.store), reconcile_l4_route::<UDPRoute>, ctx.clone(), Some(gone_route(|s| &s.routes.udp, RouteKind::Udp)));
 
     // Caches the routes, Gateways and ListenerSets read from: each publishes
     // its own event on change.
@@ -400,15 +389,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::traffic_policy::forget(store, ns.unwrap_or_default(), name))),
     );
-    let cbp_reader = spawn("CircuitBreakerPolicy", policy_controller::<CircuitBreakerPolicy>(&client, &ctx.store), reconcile_circuit_breaker_policy, ctx.clone(), Some(gone_policy("CircuitBreakerPolicy", |s| &s.circuit_breaker_policies)));
-    let cp_reader = spawn("ConnectionPolicy", policy_controller::<ConnectionPolicy>(&client, &ctx.store), reconcile_connection_policy, ctx.clone(), Some(gone_policy("ConnectionPolicy", |s| &s.connection_policies)));
-    let bap_reader = spawn("BasicAuthPolicy", policy_controller::<BasicAuthPolicy>(&client, &ctx.store), reconcile_basic_auth_policy, ctx.clone(), Some(gone_policy("BasicAuthPolicy", |s| &s.basic_auth_policies)));
-    let akp_reader = spawn("APIKeyAuthPolicy", policy_controller::<APIKeyAuthPolicy>(&client, &ctx.store), reconcile_api_key_auth_policy, ctx.clone(), Some(gone_policy("APIKeyAuthPolicy", |s| &s.api_key_auth_policies)));
-    let jwt_reader = spawn("JWTAuthPolicy", policy_controller::<JWTAuthPolicy>(&client, &ctx.store), reconcile_jwt_auth_policy, ctx.clone(), Some(gone_policy("JWTAuthPolicy", |s| &s.jwt_auth_policies)));
-    let eap_reader = spawn("ExtAuthPolicy", policy_controller::<ExtAuthPolicy>(&client, &ctx.store), reconcile_ext_auth_policy, ctx.clone(), Some(gone_policy("ExtAuthPolicy", |s| &s.ext_auth_policies)));
-    let iap_reader = spawn("IPAllowlistPolicy", policy_controller::<IPAllowlistPolicy>(&client, &ctx.store), reconcile_ip_allowlist_policy, ctx.clone(), Some(gone_policy("IPAllowlistPolicy", |s| &s.ip_allowlist_policies)));
-    let bsl_reader = spawn("RequestBodySizeLimitPolicy", policy_controller::<RequestBodySizeLimitPolicy>(&client, &ctx.store), reconcile_request_body_size_limit_policy, ctx.clone(), Some(gone_policy("RequestBodySizeLimitPolicy", |s| &s.request_body_size_limit_policies)));
-    let hcp_reader = spawn("HealthCheckPolicy", policy_controller::<HealthCheckPolicy>(&client, &ctx.store), reconcile_health_check_policy, ctx.clone(), Some(gone_policy("HealthCheckPolicy", |s| &s.health_check_policies)));
+    let cbp_reader = spawn("CircuitBreakerPolicy", policy_controller::<CircuitBreakerPolicy>(&client, &ctx.store), reconcile_circuit_breaker_policy, ctx.clone(), Some(gone_policy("CircuitBreakerPolicy", |s| &s.policies.circuit_breaker)));
+    let cp_reader = spawn("ConnectionPolicy", policy_controller::<ConnectionPolicy>(&client, &ctx.store), reconcile_connection_policy, ctx.clone(), Some(gone_policy("ConnectionPolicy", |s| &s.policies.connection)));
+    let bap_reader = spawn("BasicAuthPolicy", policy_controller::<BasicAuthPolicy>(&client, &ctx.store), reconcile_basic_auth_policy, ctx.clone(), Some(gone_policy("BasicAuthPolicy", |s| &s.policies.basic_auth)));
+    let akp_reader = spawn("APIKeyAuthPolicy", policy_controller::<APIKeyAuthPolicy>(&client, &ctx.store), reconcile_api_key_auth_policy, ctx.clone(), Some(gone_policy("APIKeyAuthPolicy", |s| &s.policies.api_key_auth)));
+    let jwt_reader = spawn("JWTAuthPolicy", policy_controller::<JWTAuthPolicy>(&client, &ctx.store), reconcile_jwt_auth_policy, ctx.clone(), Some(gone_policy("JWTAuthPolicy", |s| &s.policies.jwt_auth)));
+    let eap_reader = spawn("ExtAuthPolicy", policy_controller::<ExtAuthPolicy>(&client, &ctx.store), reconcile_ext_auth_policy, ctx.clone(), Some(gone_policy("ExtAuthPolicy", |s| &s.policies.ext_auth)));
+    let iap_reader = spawn("IPAllowlistPolicy", policy_controller::<IPAllowlistPolicy>(&client, &ctx.store), reconcile_ip_allowlist_policy, ctx.clone(), Some(gone_policy("IPAllowlistPolicy", |s| &s.policies.ip_allowlist)));
+    let bsl_reader = spawn("RequestBodySizeLimitPolicy", policy_controller::<RequestBodySizeLimitPolicy>(&client, &ctx.store), reconcile_request_body_size_limit_policy, ctx.clone(), Some(gone_policy("RequestBodySizeLimitPolicy", |s| &s.policies.request_body_size_limit)));
+    let hcp_reader = spawn("HealthCheckPolicy", policy_controller::<HealthCheckPolicy>(&client, &ctx.store), reconcile_health_check_policy, ctx.clone(), Some(gone_policy("HealthCheckPolicy", |s| &s.policies.health_check)));
     // RequestFilters (listener filters' extensionRef targets): their Gateways
     // re-run through Event::RequestFilter.
     let rf_reader = spawn(
@@ -518,7 +507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Vec<_>>()
         })
         .reconcile_on(on_events(&ctx.store, btls_event_reader, |event, reader| backend_tls_policies_for(event, &reader.state())));
-    let btls_reader = spawn("BackendTLSPolicy", btls_ctrl, reconcile_backend_tls_policy, ctx.clone(), Some(gone_policy("BackendTLSPolicy", |s| &s.backend_tls_policies)));
+    let btls_reader = spawn("BackendTLSPolicy", btls_ctrl, reconcile_backend_tls_policy, ctx.clone(), Some(gone_policy("BackendTLSPolicy", |s| &s.policies.backend_tls)));
 
 
     {
@@ -839,7 +828,7 @@ fn prune_map<V>(
 /// their pods from `store.endpoints`).
 fn prune_endpoint_slices(store: &ConfigStore, live: &std::collections::HashSet<(String, String)>) -> usize {
     let stale: Vec<(String, String)> = store
-        .endpoint_slices
+        .services.endpoint_slices
         .iter()
         .flat_map(|e| e.value().keys().map(|slice| (e.key().namespace.clone(), slice.clone())).collect::<Vec<_>>())
         .filter(|key| !live.contains(key))
@@ -891,58 +880,58 @@ impl PruneReaders {
     /// One prune cycle. Returns how many entries were removed.
     fn prune(&self, store: &ConfigStore) -> usize {
         let mut pruned = 0;
-        pruned += prune_map(&store.http_routes, &live_names(&self.http_routes), "HTTPRoute");
-        pruned += prune_map(&store.gateways, &live_names(&self.gateways), "Gateway");
-        pruned += prune_map(&store.listener_sets, &live_names(&self.listener_sets), "ListenerSet");
+        pruned += prune_map(&store.routes.http, &live_names(&self.http_routes), "HTTPRoute");
+        pruned += prune_map(&store.gw.gateways, &live_names(&self.gateways), "Gateway");
+        pruned += prune_map(&store.gw.listener_sets, &live_names(&self.listener_sets), "ListenerSet");
         pruned += prune_map(&store.reference_grants, &live_names(&self.reference_grants), "ReferenceGrant");
-        pruned += prune_map(&store.grpc_routes, &live_names(&self.grpc_routes), "GRPCRoute");
-        pruned += prune_map(&store.tls_routes, &live_names(&self.tls_routes), "TLSRoute");
-        pruned += prune_map(&store.tcp_routes, &live_names(&self.tcp_routes), "TCPRoute");
-        pruned += prune_map(&store.udp_routes, &live_names(&self.udp_routes), "UDPRoute");
+        pruned += prune_map(&store.routes.grpc, &live_names(&self.grpc_routes), "GRPCRoute");
+        pruned += prune_map(&store.routes.tls, &live_names(&self.tls_routes), "TLSRoute");
+        pruned += prune_map(&store.routes.tcp, &live_names(&self.tcp_routes), "TCPRoute");
+        pruned += prune_map(&store.routes.udp, &live_names(&self.udp_routes), "UDPRoute");
         let live_traffic = live_names(&self.traffic_policies);
-        let stale_traffic: Vec<_> = store.traffic_policies.iter().map(|e| e.key().clone()).filter(|k| !live_traffic.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        let stale_traffic: Vec<_> = store.policies.traffic.iter().map(|e| e.key().clone()).filter(|k| !live_traffic.contains(&(k.namespace.clone(), k.name.clone()))).collect();
         for k in stale_traffic {
             pruned += usize::from(reconcilers::traffic_policy::forget(store, &k.namespace, &k.name));
         }
-        pruned += prune_map(&store.circuit_breaker_policies, &live_names(&self.circuit_breaker_policies), "CircuitBreakerPolicy");
-        pruned += prune_map(&store.connection_policies, &live_names(&self.connection_policies), "ConnectionPolicy");
-        pruned += prune_map(&store.basic_auth_policies, &live_names(&self.basic_auth_policies), "BasicAuthPolicy");
-        pruned += prune_map(&store.api_key_auth_policies, &live_names(&self.api_key_auth_policies), "ApiKeyAuthPolicy");
-        pruned += prune_map(&store.jwt_auth_policies, &live_names(&self.jwt_auth_policies), "JWTAuthPolicy");
-        pruned += prune_map(&store.ext_auth_policies, &live_names(&self.ext_auth_policies), "ExtAuthPolicy");
-        pruned += prune_map(&store.request_filters, &live_names(&self.request_filters), "RequestFilter");
+        pruned += prune_map(&store.policies.circuit_breaker, &live_names(&self.circuit_breaker_policies), "CircuitBreakerPolicy");
+        pruned += prune_map(&store.policies.connection, &live_names(&self.connection_policies), "ConnectionPolicy");
+        pruned += prune_map(&store.policies.basic_auth, &live_names(&self.basic_auth_policies), "BasicAuthPolicy");
+        pruned += prune_map(&store.policies.api_key_auth, &live_names(&self.api_key_auth_policies), "ApiKeyAuthPolicy");
+        pruned += prune_map(&store.policies.jwt_auth, &live_names(&self.jwt_auth_policies), "JWTAuthPolicy");
+        pruned += prune_map(&store.policies.ext_auth, &live_names(&self.ext_auth_policies), "ExtAuthPolicy");
+        pruned += prune_map(&store.policies.request_filters, &live_names(&self.request_filters), "RequestFilter");
         // Not awaited with the rest: the kind may be unlistable (see
         // `gateway_parameters::mark_synced`), which must not stop pruning.
         if reconcilers::gateway_parameters::sync_state(store) == reconcilers::gateway_parameters::SyncState::Synced {
             let live_params = live_names(&self.gateway_parameters);
-            let stale_params: Vec<_> = store.gateway_parameters.iter().map(|e| e.key().clone()).filter(|k| !live_params.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+            let stale_params: Vec<_> = store.gw.parameters.iter().map(|e| e.key().clone()).filter(|k| !live_params.contains(&(k.namespace.clone(), k.name.clone()))).collect();
             for k in stale_params {
                 pruned += usize::from(reconcilers::gateway_parameters::forget(store, &k.namespace, &k.name));
             }
         }
         // These two clean up after themselves (issuer keys, portus-idp's config).
         let live_idps = live_names(&self.identity_providers);
-        let stale_idps: Vec<_> = store.identity_providers.iter().map(|e| e.key().clone()).filter(|k| !live_idps.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        let stale_idps: Vec<_> = store.idp.providers.iter().map(|e| e.key().clone()).filter(|k| !live_idps.contains(&(k.namespace.clone(), k.name.clone()))).collect();
         for k in stale_idps {
             pruned += usize::from(reconcilers::identity_provider::forget(store, &k.namespace, &k.name));
         }
         let live_clients = live_names(&self.oidc_clients);
-        let stale_clients: Vec<_> = store.oidc_clients.iter().map(|e| e.key().clone()).filter(|k| !live_clients.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        let stale_clients: Vec<_> = store.idp.oidc_clients.iter().map(|e| e.key().clone()).filter(|k| !live_clients.contains(&(k.namespace.clone(), k.name.clone()))).collect();
         for k in stale_clients {
             pruned += usize::from(reconcilers::oidc_client::forget(store, &k.namespace, &k.name));
         }
         let live_agents = live_names(&self.agents);
-        let stale_agents: Vec<_> = store.agents.iter().map(|e| e.key().clone()).filter(|k| !live_agents.contains(&(k.namespace.clone(), k.name.clone()))).collect();
+        let stale_agents: Vec<_> = store.idp.agents.iter().map(|e| e.key().clone()).filter(|k| !live_agents.contains(&(k.namespace.clone(), k.name.clone()))).collect();
         for k in stale_agents {
             pruned += usize::from(reconcilers::agent::forget(store, &k.namespace, &k.name));
         }
-        pruned += prune_map(&store.ip_allowlist_policies, &live_names(&self.ip_allowlist_policies), "IPAllowlistPolicy");
-        pruned += prune_map(&store.request_body_size_limit_policies, &live_names(&self.request_body_size_limit_policies), "RequestBodySizeLimitPolicy");
-        pruned += prune_map(&store.health_check_policies, &live_names(&self.health_check_policies), "HealthCheckPolicy");
-        pruned += prune_map(&store.backend_tls_policies, &live_names(&self.backend_tls_policies), "BackendTLSPolicy");
-        pruned += prune_map(&store.ai_providers, &live_names(&self.ai_providers), "AIProvider");
-        pruned += prune_map(&store.ai_routes, &live_names(&self.ai_routes), "AIRoute");
-        pruned += prune_map(&store.ai_usage_policies, &live_names(&self.ai_usage_policies), "AIUsagePolicy");
+        pruned += prune_map(&store.policies.ip_allowlist, &live_names(&self.ip_allowlist_policies), "IPAllowlistPolicy");
+        pruned += prune_map(&store.policies.request_body_size_limit, &live_names(&self.request_body_size_limit_policies), "RequestBodySizeLimitPolicy");
+        pruned += prune_map(&store.policies.health_check, &live_names(&self.health_check_policies), "HealthCheckPolicy");
+        pruned += prune_map(&store.policies.backend_tls, &live_names(&self.backend_tls_policies), "BackendTLSPolicy");
+        pruned += prune_map(&store.ai.providers, &live_names(&self.ai_providers), "AIProvider");
+        pruned += prune_map(&store.ai.routes, &live_names(&self.ai_routes), "AIRoute");
+        pruned += prune_map(&store.ai.usage_policies, &live_names(&self.ai_usage_policies), "AIUsagePolicy");
         // Secret and ConfigMap data is dropped by their watch only (a delete,
         // a relist, or nothing referencing it), which tells the state built
         // from it; the name store may also lag an `ensure` that just fetched.
@@ -956,13 +945,13 @@ impl PruneReaders {
             self.gateway_classes.state().iter().map(|gc| gc.name_any()).collect()
         };
         let stale: Vec<String> = store
-            .gateway_classes
+            .gw.classes
             .iter()
             .filter(|entry| !live_gc.contains(entry.key()))
             .map(|entry| entry.key().clone())
             .collect();
         for key in &stale {
-            store.gateway_classes.remove(key);
+            store.gw.classes.remove(key);
             log::info!("pruned stale GatewayClass {key} from store");
         }
         pruned + stale.len()
@@ -1094,8 +1083,8 @@ mod prune_tests {
     fn the_periodic_prune_leaves_referenced_data_to_its_watch() {
         let store = ConfigStore::new();
         let key = |name: &str| NamespacedName { namespace: "ns".into(), name: name.into() };
-        store.config_maps.insert(key("ca"), SecretState { data: [("ca.crt".to_string(), "PEM".to_string())].into() });
-        store.secrets.insert(key("cert"), SecretState { data: Default::default() });
+        store.referenced.config_maps.insert(key("ca"), SecretState { data: [("ca.crt".to_string(), "PEM".to_string())].into() });
+        store.referenced.secrets.insert(key("cert"), SecretState { data: Default::default() });
         let referenced = |name: &'static str| -> crate::reconcilers::referenced::References {
             Arc::new(move |_| std::collections::HashSet::from([NamespacedName { namespace: "ns".into(), name: name.into() }]))
         };
@@ -1133,7 +1122,7 @@ mod prune_tests {
             endpoint_slices: empty(),
         };
         readers.prune(&store);
-        assert!(store.config_maps.contains_key(&key("ca")), "the CA stays while it is referenced");
-        assert!(store.secrets.contains_key(&key("cert")), "the certificate too");
+        assert!(store.referenced.config_maps.contains_key(&key("ca")), "the CA stays while it is referenced");
+        assert!(store.referenced.secrets.contains_key(&key("cert")), "the certificate too");
     }
 }

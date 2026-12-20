@@ -85,7 +85,7 @@ pub fn evaluate_listener_set(
     };
 
     // Look up the parent Gateway
-    let gateway_entry = store.gateways.get(&parent_key);
+    let gateway_entry = store.gw.gateways.get(&parent_key);
     let (attach_allowed, reason, message) = match gateway_entry.as_ref() {
         None => (false, "Invalid", "parent Gateway not found"),
         Some(gw) => {
@@ -119,7 +119,7 @@ pub fn evaluate_listener_set(
         }
     }
     // Sibling ListenerSets on the same Gateway with earlier creation time.
-    for entry in store.listener_sets.iter() {
+    for entry in store.gw.listener_sets.iter() {
         let sibling = entry.value();
         if sibling.name == name && sibling.namespace == namespace {
             continue;
@@ -322,7 +322,7 @@ pub fn evaluate_listener_set(
         // ResolvedRefs and rejects the listener (NoValidCACertificate).
         let frontend_validation_error: Option<(String, String)> = if l.protocol == "HTTPS" {
             store
-                .gateway_tls
+                .gw.tls
                 .get(&parent_key)
                 .and_then(|tls| match tls.frontend_validation_for_port(l.port) {
                     Some(crate::store::ClientValidationOutcome::Invalid { reason, message }) => {
@@ -335,7 +335,7 @@ pub fn evaluate_listener_set(
             None
         };
         let no_valid_ca = l.protocol == "HTTPS"
-            && store.gateway_tls.get(&parent_key).is_some_and(|tls| {
+            && store.gw.tls.get(&parent_key).is_some_and(|tls| {
                 matches!(
                     tls.frontend_validation_for_port(l.port),
                     Some(crate::store::ClientValidationOutcome::Invalid { .. })
@@ -541,7 +541,7 @@ pub async fn reconcile_listener_set(
             namespace: namespace.clone(),
             name: name.clone(),
         };
-        if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.listener_sets, &key) {
+        if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.gw.listener_sets, &key) {
             ctx.store.publish(Event::ListenerSet { key, parent: gone.parent_gateway });
         }
         return Ok(Action::await_change());
@@ -570,7 +570,7 @@ pub async fn reconcile_listener_set(
     // Keep listeners for the attached-routes counting closure below.
     let state_listeners = state.listeners.clone();
     let parent = state.parent_gateway.clone();
-    if ctx.store.insert_and_notify(&ctx.store.listener_sets, key.clone(), state) {
+    if ctx.store.insert_and_notify(&ctx.store.gw.listener_sets, key.clone(), state) {
         ctx.store.publish(Event::ListenerSet { key, parent });
     }
 
@@ -792,7 +792,7 @@ mod tests {
     fn listener_set_listener_with_filters_is_rejected_not_served_unfiltered() {
         let store = ConfigStore::new();
         let parent = NamespacedName { namespace: "infra".to_string(), name: "gw".to_string() };
-        store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
+        store.gw.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
         let listener = Listener {
             filters: Some(crate::gateway_types::ListenerFilters {
                 requests: vec![crate::gateway_types::ListenerFilter { type_: "ExtensionRef".to_string(), ..Default::default() }],
@@ -815,7 +815,7 @@ mod tests {
     fn listener_set_listener_on_a_reserved_dataplane_port_is_port_unavailable() {
         let store = ConfigStore::new();
         let parent = NamespacedName { namespace: "infra".to_string(), name: "gw".to_string() };
-        store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
+        store.gw.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
         for (port, accepted, reason) in [(8081, false, "PortUnavailable"), (9090, false, "PortUnavailable"), (8080, true, "Accepted")] {
             let listener = Listener { name: "http".to_string(), port, protocol: "HTTP".to_string(), ..Default::default() };
             let (state, _top, per_listener) = evaluate_listener_set(&ls_with_listener("infra", "ls", &parent, listener), &store, &empty());
@@ -838,7 +838,7 @@ mod tests {
             namespace: "infra".to_string(),
             name: "gw".to_string(),
         };
-        store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
+        store.gw.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
 
         let listener = Listener {
             filters: None,
@@ -884,7 +884,7 @@ mod tests {
             namespace: "infra".to_string(),
             name: "gw".to_string(),
         };
-        store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
+        store.gw.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
 
         let listener = Listener {
             filters: None,
@@ -922,7 +922,7 @@ mod tests {
             namespace: "infra".to_string(),
             name: "gw".to_string(),
         };
-        store.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
+        store.gw.gateways.insert(parent.clone(), base_gateway("infra", "gw"));
         store.reference_grants.insert(
             NamespacedName {
                 namespace: "web-backend".to_string(),

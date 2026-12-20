@@ -59,7 +59,7 @@ pub fn reconcile_inner(
                 generation,
             ));
             // Store as not-accepted so conflict resolution sees it
-            store.ip_allowlist_policies.insert(
+            store.policies.ip_allowlist.insert(
                 my_key.clone(),
                 IPAllowlistPolicyState {
                     target: target.clone(),
@@ -86,11 +86,11 @@ pub fn reconcile_inner(
         accepted: true,
     };
 
-    store.ip_allowlist_policies.insert(my_key.clone(), state);
-    resolve_conflicts(&my_key, &target, &store.ip_allowlist_policies);
+    store.policies.ip_allowlist.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.ip_allowlist);
 
     let accepted = store
-        .ip_allowlist_policies
+        .policies.ip_allowlist
         .get(&my_key)
         .map(|s| s.accepted)
         .unwrap_or(false);
@@ -108,7 +108,7 @@ pub fn reconcile_inner(
             generation,
         ));
     } else {
-        let winner_msg = find_winner_key(&target, &my_key, &store.ip_allowlist_policies)
+        let winner_msg = find_winner_key(&target, &my_key, &store.policies.ip_allowlist)
             .map(|k| format!("Older IPAllowlistPolicy {} takes precedence", k))
             .unwrap_or_else(|| "Conflicted with another policy".to_string());
         conditions.push(status::build_condition(
@@ -130,7 +130,7 @@ pub async fn reconcile_ip_allowlist_policy(
 ) -> Result<Action, ReconcileError> {
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.ip_allowlist_policies,
+        &ctx.store.policies.ip_allowlist,
         "IPAllowlistPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -220,7 +220,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "ip-bad".to_string(),
         };
-        let entry = store.ip_allowlist_policies.get(&key).unwrap();
+        let entry = store.policies.ip_allowlist.get(&key).unwrap();
         assert!(!entry.accepted);
     }
 
@@ -289,7 +289,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "ip-new".to_string(),
         };
-        assert!(store.ip_allowlist_policies.get(&old_key).unwrap().accepted);
-        assert!(!store.ip_allowlist_policies.get(&new_key).unwrap().accepted);
+        assert!(store.policies.ip_allowlist.get(&old_key).unwrap().accepted);
+        assert!(!store.policies.ip_allowlist.get(&new_key).unwrap().accepted);
     }
 }

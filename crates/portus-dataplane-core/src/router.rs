@@ -1554,59 +1554,6 @@ pub fn build_route_map(
     (route_map, wildcard)
 }
 
-/// Route constructors for tests in this crate.
-#[cfg(test)]
-pub mod test_support {
-    use super::*;
-
-    pub fn path_route(path: &str, match_type: PathMatchType) -> PathRoute {
-        PathRoute {
-            path: Arc::from(path),
-            match_type,
-            service_name: Arc::from("test-svc"),
-            port: 8080,
-            connect_timeout: None,
-            read_timeout: None,
-            write_timeout: None,
-            rate_limiter: None,
-            max_retries: 0,
-            upstream_tls: false,
-            upstream_sni: Arc::from("test-svc"),
-            upstream_verify: true,
-            protocol: BackendProtocol::Http,
-            request_headers_add: Arc::new(Vec::new()),
-            request_headers_set: Arc::new(Vec::new()),
-            request_headers_remove: Arc::new(Vec::new()),
-            response_headers_add: Arc::new(Vec::new()),
-            response_headers_set: Arc::new(Vec::new()),
-            response_headers_remove: Arc::new(Vec::new()),
-            header_matches: Vec::new(),
-            method_match: None,
-            query_param_matches: Vec::new(),
-            redirect: None,
-            url_rewrite: None,
-            listener_name: Arc::from(""),
-            mirror_backends: Vec::new(),
-            weighted_backends: Vec::new(),
-            request_timeout: None,
-            backend_request_timeout: None,
-            auth_config: None,
-            ext_auth: None,
-            cors: None,
-            ip_allow_cidrs: Vec::new(),
-            ip_deny_cidrs: Vec::new(),
-            ip_trusted_proxy_cidrs: Vec::new(),
-            max_request_body_bytes: 0,
-            retry_on: Arc::new(Vec::new()),
-            retry_codes: Arc::new(Vec::new()),
-            circuit_breaker: None,
-            connection_limiter: None,
-            total_weight: 0,
-            ai: None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1650,7 +1597,7 @@ mod tests {
 
     /// Helper: build a PathRoute with minimal required fields
     fn make_path_route(path: &str, match_type: PathMatchType) -> PathRoute {
-        super::test_support::path_route(path, match_type)
+        crate::test_support::path_route(path, match_type)
     }
 
     fn make_host_routes(rules: Vec<PathRoute>, catch_all: Option<PathRoute>) -> HostRoutes {

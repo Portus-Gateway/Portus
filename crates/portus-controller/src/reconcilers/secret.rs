@@ -14,7 +14,7 @@ impl Cached for Secret {
     const KIND: &'static str = "Secret";
 
     fn cache(store: &ConfigStore) -> &DashMap<NamespacedName, SecretState> {
-        &store.secrets
+        &store.referenced.secrets
     }
 
     /// `data` decoded as UTF-8 (other values are skipped), with `stringData`
