@@ -47,6 +47,8 @@ serde-saphyr = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 http = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
+# The conformance pipeline tests match requests with the dataplane's own router.
+portus-dataplane-core = { path = "../portus-dataplane-core" }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]

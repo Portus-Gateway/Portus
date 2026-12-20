@@ -321,7 +321,7 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
                 .iter()
                 .filter_map(|(kind, key)| match kind {
                     ParentKind::Gateway => Some(key.clone()),
-                    ParentKind::ListenerSet => store.listener_sets.get(key).map(|ls| ls.parent_gateway.clone()),
+                    ParentKind::ListenerSet => store.gw.listener_sets.get(key).map(|ls| ls.parent_gateway.clone()),
                 })
                 .collect();
             keys.sort();
@@ -607,9 +607,7 @@ mod tests {
     use crate::store::{ListenerSetState, RouteKind};
     use kube::api::ObjectMeta;
 
-    fn nn(ns: &str, name: &str) -> NamespacedName {
-        NamespacedName { namespace: ns.into(), name: name.into() }
-    }
+    use crate::test_support::nn;
 
     fn meta(ns: &str, name: &str) -> ObjectMeta {
         ObjectMeta { namespace: Some(ns.into()), name: Some(name.into()), ..Default::default() }
@@ -773,7 +771,7 @@ mod tests {
     #[test]
     fn gateways_follow_class_acks_listener_sets_and_routes() {
         let store = ConfigStore::new();
-        store.listener_sets.insert(
+        store.gw.listener_sets.insert(
             nn("infra", "ls"),
             ListenerSetState {
                 name: "ls".into(),

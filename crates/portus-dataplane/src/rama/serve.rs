@@ -124,21 +124,25 @@ mod tests {
         assert!(drained.is_ok(), "idle keep-alive connection held the drain: {drained:?}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_request_in_flight_finishes_before_the_drain_completes() {
         let (fire, signal) = tokio::sync::oneshot::channel::<()>();
         let shutdown = Shutdown::new(async move { let _ = signal.await; });
         let exec = Executor::graceful(shutdown.guard());
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        exec.spawn_task(handoff_loop(rx, slow_ok(exec.clone(), Duration::from_millis(700)), exec.clone()));
+        // The server's own executor holds no guard, so only handoff_loop's
+        // spawn can keep the drain waiting; the request closes the
+        // connection, so the connection ends with the response.
+        let server = slow_ok(Executor::default(), Duration::from_millis(700));
+        exec.spawn_task(handoff_loop(rx, server, exec.clone()));
 
         let mut client = connected(&tx).await;
         drop(tx);
-        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.expect("write");
+        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").await.expect("write");
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(exec);
         fire.send(()).expect("signal");
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let drained = shutdown.shutdown_with_limit(Duration::from_secs(5)).await;
         assert!(drained.is_ok(), "drain timed out with one request in flight: {drained:?}");
         assert!(started.elapsed() >= Duration::from_millis(500), "drain finished before the in-flight request did");

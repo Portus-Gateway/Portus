@@ -49,19 +49,19 @@ pub struct TargetStatus {
 pub fn target_gateways(store: &ConfigStore, target: &PolicyTargetKey) -> Option<Vec<NamespacedName>> {
     let key = NamespacedName { namespace: target.namespace.clone(), name: target.name.clone() };
     let mut gateways = match target.kind.as_str() {
-        "Gateway" => store.gateways.contains_key(&key).then(|| vec![key.clone()])?,
-        "HTTPRoute" => accepted_gateways(store, store.http_routes.get(&key)?.parent_refs()),
-        "GRPCRoute" => accepted_gateways(store, store.grpc_routes.get(&key)?.parent_refs()),
-        "AIRoute" => accepted_gateways(store, store.ai_routes.get(&key)?.parent_refs()),
+        "Gateway" => store.gw.gateways.contains_key(&key).then(|| vec![key.clone()])?,
+        "HTTPRoute" => accepted_gateways(store, store.routes.http.get(&key)?.parent_refs()),
+        "GRPCRoute" => accepted_gateways(store, store.routes.grpc.get(&key)?.parent_refs()),
+        "AIRoute" => accepted_gateways(store, store.ai.routes.get(&key)?.parent_refs()),
         "Service" => {
-            let exists = store.service_port_map.iter().any(|e| e.key().namespace == key.namespace && e.key().name == key.name);
+            let exists = store.services.port_map.iter().any(|e| e.key().namespace == key.namespace && e.key().name == key.name);
             if !exists {
                 return None;
             }
             let mut gateways = Vec::new();
-            sending_to(store, &store.http_routes, &key, &mut gateways);
-            sending_to(store, &store.grpc_routes, &key, &mut gateways);
-            sending_to(store, &store.ai_routes, &key, &mut gateways);
+            sending_to(store, &store.routes.http, &key, &mut gateways);
+            sending_to(store, &store.routes.grpc, &key, &mut gateways);
+            sending_to(store, &store.ai.routes, &key, &mut gateways);
             gateways
         }
         _ => return None,
@@ -79,7 +79,7 @@ fn accepted_gateways(store: &ConfigStore, parents: &[ParentRefState]) -> Vec<Nam
             let parent = NamespacedName { namespace: p.gateway_namespace.clone(), name: p.gateway_name.clone() };
             match p.parent_kind {
                 ParentKind::Gateway => parent,
-                ParentKind::ListenerSet => store.listener_sets.get(&parent).map_or(parent, |ls| ls.parent_gateway.clone()),
+                ParentKind::ListenerSet => store.gw.listener_sets.get(&parent).map_or(parent, |ls| ls.parent_gateway.clone()),
             }
         })
         .collect()
@@ -276,9 +276,7 @@ mod tests {
     use super::*;
     use crate::store::{GatewayState, HTTPRouteState, ListenerSetState, ServiceKey};
 
-    fn nn(ns: &str, name: &str) -> NamespacedName {
-        NamespacedName { namespace: ns.into(), name: name.into() }
-    }
+    use crate::test_support::nn;
 
     fn target(kind: &str, ns: &str, name: &str) -> PolicyTargetKey {
         let group = if kind == "Service" { "" } else { GATEWAY_GROUP };
@@ -308,10 +306,10 @@ mod tests {
 
     fn store_with_route_on(parents: Vec<ParentRefState>) -> ConfigStore {
         let store = ConfigStore::new();
-        store.gateways.insert(nn("infra", "gw"), GatewayState { namespace: "infra".into(), name: "gw".into(), ..Default::default() });
-        store.http_routes.insert(
+        store.gw.gateways.insert(nn("infra", "gw"), GatewayState { namespace: "infra".into(), name: "gw".into(), ..Default::default() });
+        store.routes.http.insert(
             nn("apps", "web"),
-            HTTPRouteState { namespace: "apps".into(), hostnames: vec![], parent_refs: parents, rules: vec![], generation: 1 },
+            HTTPRouteState { namespace: "apps".into(), hostnames: vec![], parent_refs: parents, rules: vec![], generation: 1, creation_timestamp: None },
         );
         store
     }
@@ -334,7 +332,7 @@ mod tests {
     #[test]
     fn a_route_on_a_listener_set_reports_under_the_listener_sets_gateway() {
         let store = store_with_route_on(vec![parent(ParentKind::ListenerSet, "apps", "extra", true)]);
-        store.listener_sets.insert(
+        store.gw.listener_sets.insert(
             nn("apps", "extra"),
             ListenerSetState {
                 namespace: "apps".into(),
@@ -391,7 +389,7 @@ mod tests {
     #[test]
     fn a_service_target_reports_under_the_gateways_of_the_routes_sending_to_it() {
         let store = store_with_route_on(vec![parent(ParentKind::Gateway, "infra", "gw", true)]);
-        store.http_routes.alter(&nn("apps", "web"), |_, mut r| {
+        store.routes.http.alter(&nn("apps", "web"), |_, mut r| {
             r.rules = vec![crate::store::HTTPRouteRuleState {
                 matches: vec![],
                 filters: vec![],
@@ -409,9 +407,9 @@ mod tests {
             r
         });
         assert_eq!(target_gateways(&store, &target("Service", "apps", "api")), None, "no such Service yet");
-        store.service_port_map.insert(ServiceKey { namespace: "apps".into(), name: "api".into(), port: 80 }, 8080);
+        store.services.port_map.insert(ServiceKey { namespace: "apps".into(), name: "api".into(), port: 80 }, 8080);
         assert_eq!(target_gateways(&store, &target("Service", "apps", "api")), Some(vec![nn("infra", "gw")]));
-        store.service_port_map.insert(ServiceKey { namespace: "apps".into(), name: "idle".into(), port: 80 }, 8080);
+        store.services.port_map.insert(ServiceKey { namespace: "apps".into(), name: "idle".into(), port: 80 }, 8080);
         assert_eq!(target_gateways(&store, &target("Service", "apps", "idle")), Some(Vec::new()), "exists, no route uses it");
     }
 
@@ -433,10 +431,10 @@ mod tests {
     #[test]
     fn programmed_follows_the_ancestor_gateways_own_data_planes() {
         let store = store_with_route_on(vec![parent(ParentKind::Gateway, "infra", "gw", true)]);
-        store.gateways.insert(nn("infra", "b"), GatewayState { namespace: "infra".into(), name: "b".into(), ..Default::default() });
-        store.compiled_fingerprint.store(7, std::sync::atomic::Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(nn("infra", "gw"), 11);
-        store.compiled_gateway_fingerprints.insert(nn("infra", "b"), 12);
+        store.gw.gateways.insert(nn("infra", "b"), GatewayState { namespace: "infra".into(), name: "b".into(), ..Default::default() });
+        store.compiled.fingerprint.store(7, std::sync::atomic::Ordering::Release);
+        store.compiled.gateway_fingerprints.insert(nn("infra", "gw"), 11);
+        store.compiled.gateway_fingerprints.insert(nn("infra", "b"), 12);
         store.record_applied("pod-a", nn("infra", "gw"), 11);
         let out = ancestors(&store, &[accepted(target("Gateway", "infra", "gw")), accepted(target("Gateway", "infra", "b"))], 1);
         let by = |n: &str| condition(out.iter().find(|a| a.ancestor_ref.name == n).unwrap(), "Programmed").status.clone();

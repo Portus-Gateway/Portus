@@ -773,7 +773,7 @@ mod tests {
     }
 
     /// A keep-alive backend whose 1024-byte answers arrive in two halves,
-    /// 300 ms apart, so a reader can stop in the middle of one.
+    /// 30 ms apart, so a reader can stop in the middle of one.
     async fn halves_server() -> (SocketAddr, Arc<AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -791,7 +791,7 @@ mod tests {
                         if sock.write_all(&head).await.is_err() {
                             return;
                         }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
                         if sock.write_all(&[b'x'; 512]).await.is_err() {
                             return;
                         }

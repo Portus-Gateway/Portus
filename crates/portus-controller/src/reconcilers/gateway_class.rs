@@ -76,7 +76,7 @@ fn evaluate_gateway_class(
 /// Drop a GatewayClass we no longer manage; its Gateways re-run and stop
 /// reporting status.
 pub fn forget(store: &crate::store::ConfigStore, name: &str) -> bool {
-    let removed = store.gateway_classes.remove(name).is_some();
+    let removed = store.gw.classes.remove(name).is_some();
     if removed {
         store.notify_change();
         store.publish(Event::GatewayClass(name.to_string()));
@@ -120,7 +120,7 @@ pub async fn reconcile_gateway_class(
         Some((mut state, desired_conditions)) => {
             state.parameters = parameters;
             // Accept this GatewayClass; its Gateways re-run on the event.
-            if ctx.store.insert_and_notify(&ctx.store.gateway_classes, name.to_string(), state) {
+            if ctx.store.insert_and_notify(&ctx.store.gw.classes, name.to_string(), state) {
                 ctx.store.publish(Event::GatewayClass(name.to_string()));
             }
 
@@ -203,8 +203,8 @@ mod tests {
         let result = evaluate_gateway_class("my-class", CONTROLLER_NAME, 5, None);
         let (state, _) = result.unwrap();
 
-        store.gateway_classes.insert("my-class".to_string(), state);
-        let entry = store.gateway_classes.get("my-class").unwrap();
+        store.gw.classes.insert("my-class".to_string(), state);
+        let entry = store.gw.classes.get("my-class").unwrap();
         assert!(entry.accepted);
         assert_eq!(entry.generation, 5);
     }
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn test_non_matching_controller_removes_from_store() {
         let store = Arc::new(ConfigStore::new());
-        store.gateway_classes.insert(
+        store.gw.classes.insert(
             "changing".to_string(),
             GatewayClassState {
                 accepted: true,
@@ -220,14 +220,14 @@ mod tests {
                 parameters: None,
             },
         );
-        assert!(store.gateway_classes.get("changing").is_some());
+        assert!(store.gw.classes.get("changing").is_some());
 
         let result = evaluate_gateway_class("changing", "other.io/ctrl", 2, None);
         assert!(result.is_none());
 
         // Reconciler should remove on None
-        store.gateway_classes.remove("changing");
-        assert!(store.gateway_classes.get("changing").is_none());
+        store.gw.classes.remove("changing");
+        assert!(store.gw.classes.get("changing").is_none());
     }
 
     #[test]

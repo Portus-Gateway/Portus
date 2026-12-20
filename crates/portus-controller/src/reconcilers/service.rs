@@ -65,40 +65,40 @@ pub fn reconcile_service_inner(
             name: name.to_string(),
             port: service_port,
         };
-        store.service_port_map.insert(key.clone(), target_port);
+        store.services.port_map.insert(key.clone(), target_port);
 
         // Store appProtocol if present (used for H2C, WebSocket backend detection)
         if let Some(ref app_protocol) = port.app_protocol {
-            store.service_app_protocols.insert(key.clone(), app_protocol.clone());
+            store.services.app_protocols.insert(key.clone(), app_protocol.clone());
         } else {
-            store.service_app_protocols.remove(&key);
+            store.services.app_protocols.remove(&key);
         }
 
         // Store port name if present (used for BackendTLSPolicy sectionName resolution)
         if let Some(ref port_name) = port.name
             && !port_name.is_empty() {
-                store.service_port_names.insert(key.clone(), port_name.clone());
+                store.services.port_names.insert(key.clone(), port_name.clone());
             }
 
         current_keys.push(key);
     }
 
     // Remove stale mappings for ports that no longer exist on this service
-    store.service_port_map.retain(|key, _| {
+    store.services.port_map.retain(|key, _| {
         if key.namespace == namespace && key.name == name {
             current_keys.contains(key)
         } else {
             true
         }
     });
-    store.service_app_protocols.retain(|key, _| {
+    store.services.app_protocols.retain(|key, _| {
         if key.namespace == namespace && key.name == name {
             current_keys.contains(key)
         } else {
             true
         }
     });
-    store.service_port_names.retain(|key, _| {
+    store.services.port_names.retain(|key, _| {
         if key.namespace == namespace && key.name == name {
             current_keys.contains(key)
         } else {
@@ -115,15 +115,15 @@ pub fn reconcile_service_inner(
 /// Everything the store holds for one Service, for change detection.
 fn snapshot(store: &ConfigStore, namespace: &str, name: &str) -> Vec<(u16, u16, Option<String>, Option<String>)> {
     let mut v: Vec<_> = store
-        .service_port_map
+        .services.port_map
         .iter()
         .filter(|e| e.key().namespace == namespace && e.key().name == name)
         .map(|e| {
             (
                 e.key().port,
                 *e.value(),
-                store.service_app_protocols.get(e.key()).map(|p| p.clone()),
-                store.service_port_names.get(e.key()).map(|p| p.clone()),
+                store.services.app_protocols.get(e.key()).map(|p| p.clone()),
+                store.services.port_names.get(e.key()).map(|p| p.clone()),
             )
         })
         .collect();
@@ -134,12 +134,12 @@ fn snapshot(store: &ConfigStore, namespace: &str, name: &str) -> Vec<(u16, u16, 
 /// Drop a Service's port mappings (deleted); routes naming it re-run.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let mine = |key: &ServiceKey| key.namespace == namespace && key.name == name;
-    let before = store.service_port_map.len() + store.service_app_protocols.len() + store.service_port_names.len();
-    store.service_port_map.retain(|k, _| !mine(k));
-    store.service_app_protocols.retain(|k, _| !mine(k));
-    store.service_port_names.retain(|k, _| !mine(k));
-    store.endpoint_port_names.retain(|(svc, _), _| !(svc.namespace == namespace && svc.name == name));
-    let removed = store.service_port_map.len() + store.service_app_protocols.len() + store.service_port_names.len() < before;
+    let before = store.services.port_map.len() + store.services.app_protocols.len() + store.services.port_names.len();
+    store.services.port_map.retain(|k, _| !mine(k));
+    store.services.app_protocols.retain(|k, _| !mine(k));
+    store.services.port_names.retain(|k, _| !mine(k));
+    store.services.endpoint_port_names.retain(|(svc, _), _| !(svc.namespace == namespace && svc.name == name));
+    let removed = store.services.port_map.len() + store.services.app_protocols.len() + store.services.port_names.len() < before;
     if removed {
         changed(store, namespace, name);
     }
@@ -170,15 +170,11 @@ pub async fn reconcile_service(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::ConfigStore;
     use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-    use std::sync::Arc;
 
-    fn make_store() -> Arc<ConfigStore> {
-        Arc::new(ConfigStore::new())
-    }
+    use crate::test_support::make_store;
 
     fn make_service(name: &str, namespace: &str, ports: Vec<ServicePort>) -> Service {
         Service {
@@ -206,9 +202,9 @@ mod tests {
         for (case, compiled, compiling, wakes) in [("unused", false, false, false), ("compiled backend", true, false, true), ("compile in flight", false, true, true)] {
             let store = make_store();
             if compiled {
-                store.compiled_services.write().expect("lock").insert(svc.clone());
+                store.compiled.services.write().expect("lock").insert(svc.clone());
             }
-            store.compiling.store(compiling, Ordering::SeqCst);
+            store.compiled.compiling.store(compiling, Ordering::SeqCst);
             store.take_dirty();
             let mut events = store.events.subscribe();
             reconcile_service_inner(&make_service("svc", "default", vec![port.clone()]), &store).expect("reconcile");
@@ -239,7 +235,7 @@ mod tests {
             name: "backend".to_string(),
             port: 8080,
         };
-        assert_eq!(*store.service_port_map.get(&key).unwrap(), 3000);
+        assert_eq!(*store.services.port_map.get(&key).unwrap(), 3000);
     }
 
     #[test]
@@ -262,7 +258,7 @@ mod tests {
             name: "backend".to_string(),
             port: 8080,
         };
-        assert_eq!(*store.service_port_map.get(&key).unwrap(), 8080);
+        assert_eq!(*store.services.port_map.get(&key).unwrap(), 8080);
     }
 
     #[test]
@@ -285,7 +281,7 @@ mod tests {
             name: "backend".to_string(),
             port: 9090,
         };
-        assert_eq!(*store.service_port_map.get(&key).unwrap(), 9090);
+        assert_eq!(*store.services.port_map.get(&key).unwrap(), 9090);
     }
 
     #[test]
@@ -320,8 +316,8 @@ mod tests {
             name: "multi".to_string(),
             port: 8443,
         };
-        assert_eq!(*store.service_port_map.get(&key1).unwrap(), 3000);
-        assert_eq!(*store.service_port_map.get(&key2).unwrap(), 3443);
+        assert_eq!(*store.services.port_map.get(&key1).unwrap(), 3000);
+        assert_eq!(*store.services.port_map.get(&key2).unwrap(), 3443);
     }
 
     #[test]
@@ -345,7 +341,7 @@ mod tests {
             ],
         );
         reconcile_service_inner(&svc1, &store).unwrap();
-        assert_eq!(store.service_port_map.len(), 2);
+        assert_eq!(store.services.port_map.len(), 2);
 
         // Update: remove port 9090
         let svc2 = make_service(
@@ -359,13 +355,13 @@ mod tests {
         );
         reconcile_service_inner(&svc2, &store).unwrap();
 
-        assert_eq!(store.service_port_map.len(), 1);
+        assert_eq!(store.services.port_map.len(), 1);
         let removed = ServiceKey {
             namespace: "default".to_string(),
             name: "backend".to_string(),
             port: 9090,
         };
-        assert!(store.service_port_map.get(&removed).is_none());
+        assert!(store.services.port_map.get(&removed).is_none());
     }
 
     #[test]
@@ -411,7 +407,7 @@ mod tests {
             port: 8081,
         };
         assert_eq!(
-            store.service_app_protocols.get(&h2c_key).map(|v| v.clone()),
+            store.services.app_protocols.get(&h2c_key).map(|v| v.clone()),
             Some("kubernetes.io/h2c".to_string()),
             "should store h2c appProtocol"
         );
@@ -422,7 +418,7 @@ mod tests {
             port: 8082,
         };
         assert_eq!(
-            store.service_app_protocols.get(&ws_key).map(|v| v.clone()),
+            store.services.app_protocols.get(&ws_key).map(|v| v.clone()),
             Some("kubernetes.io/ws".to_string()),
             "should store ws appProtocol"
         );
@@ -433,7 +429,7 @@ mod tests {
             port: 8080,
         };
         assert!(
-            store.service_app_protocols.get(&http_key).is_none(),
+            store.services.app_protocols.get(&http_key).is_none(),
             "should not store appProtocol for ports without one"
         );
     }
@@ -475,7 +471,7 @@ mod tests {
             port: 443,
         };
         assert_eq!(
-            store.service_port_names.get(&https_key).map(|v| v.clone()),
+            store.services.port_names.get(&https_key).map(|v| v.clone()),
             Some("https".to_string()),
             "should store port name 'https' for port 443"
         );
@@ -486,7 +482,7 @@ mod tests {
             port: 80,
         };
         assert_eq!(
-            store.service_port_names.get(&http_key).map(|v| v.clone()),
+            store.services.port_names.get(&http_key).map(|v| v.clone()),
             Some("http".to_string()),
             "should store port name 'http' for port 80"
         );
@@ -513,6 +509,6 @@ mod tests {
             port: 8080,
         };
         // Named target port can't be resolved, defaults to service port
-        assert_eq!(*store.service_port_map.get(&key).unwrap(), 8080);
+        assert_eq!(*store.services.port_map.get(&key).unwrap(), 8080);
     }
 }

@@ -178,7 +178,7 @@ impl ConfigDistribution for ConfigServer {
         let (store, deleted, signer) = (Arc::clone(&self.store), gateway.clone(), Arc::clone(&self.grants));
         let slices = WatchStream::new(rx)
             .take_while(move |cfg| {
-                let gone = cfg.version != 0 && !store.gateways.contains_key(&deleted);
+                let gone = cfg.version != 0 && !store.gw.gateways.contains_key(&deleted);
                 if gone {
                     log::info!("Gateway {deleted} deleted: closing its config stream");
                 }
@@ -285,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn test_stream_config_watch() {
         let store = Arc::new(ConfigStore::new());
-        store.gateways.insert(gw("ns", "gw"), Default::default());
+        store.gw.gateways.insert(gw("ns", "gw"), Default::default());
         let server = ConfigServer {
             grants: test_grants(),
             store: Arc::clone(&store),
@@ -332,9 +332,9 @@ mod tests {
     async fn test_stream_config_records_applied_fingerprint_on_connect() {
         let store = Arc::new(ConfigStore::new());
         store
-            .compiled_fingerprint
+            .compiled.fingerprint
             .store(0x5150, std::sync::atomic::Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(
+        store.compiled.gateway_fingerprints.insert(
             crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
             0x5150,
         );
@@ -355,14 +355,14 @@ mod tests {
 
         let _response = server.stream_config(request).await.unwrap();
 
-        assert_eq!(store.data_plane_applied.get(&(gw("ns", "gw"), "test-node".to_string())).unwrap().value().fingerprint, 0x5150);
+        assert_eq!(store.compiled.data_plane_applied.get(&(gw("ns", "gw"), "test-node".to_string())).unwrap().value().fingerprint, 0x5150);
         assert!(store.is_programmed());
     }
 
     #[tokio::test]
     async fn test_stream_config_streams_only_the_requesting_gateways_slice() {
         let store = Arc::new(ConfigStore::new());
-        store.gateways.insert(gw("ns", "a"), Default::default());
+        store.gw.gateways.insert(gw("ns", "a"), Default::default());
         let server = ConfigServer {
             grants: test_grants(),
             store: Arc::clone(&store),
@@ -390,9 +390,9 @@ mod tests {
     async fn test_dropping_the_stream_forgets_the_data_plane() {
         let store = Arc::new(ConfigStore::new());
         store
-            .compiled_fingerprint
+            .compiled.fingerprint
             .store(0x77, std::sync::atomic::Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(
+        store.compiled.gateway_fingerprints.insert(
             crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
             0x77,
         );
@@ -414,7 +414,7 @@ mod tests {
 
         drop(stream);
 
-        assert!(store.data_plane_applied.is_empty(), "node forgotten on disconnect");
+        assert!(store.compiled.data_plane_applied.is_empty(), "node forgotten on disconnect");
         assert!(!store.is_programmed());
     }
 
@@ -422,9 +422,9 @@ mod tests {
     async fn test_report_applied_updates_programmed_state() {
         let store = Arc::new(ConfigStore::new());
         store
-            .compiled_fingerprint
+            .compiled.fingerprint
             .store(0xbeef, std::sync::atomic::Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(
+        store.compiled.gateway_fingerprints.insert(
             crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
             0xbeef,
         );
@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
         let err = client.report_applied(report("b")).await.expect_err("A's certificate must not report for B");
         assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
-        assert!(store.data_plane_applied.is_empty(), "nothing recorded for B");
+        assert!(store.compiled.data_plane_applied.is_empty(), "nothing recorded for B");
 
         // Its own Gateway is served.
         let mut stream = client.stream_config(ask("a")).await.unwrap().into_inner();
@@ -566,7 +566,7 @@ mod tests {
         });
         let err = server.stream_config(request).await.err().expect("must be rejected");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(store.data_plane_applied.is_empty());
+        assert!(store.compiled.data_plane_applied.is_empty());
     }
 
     #[tokio::test]
@@ -605,10 +605,10 @@ mod tests {
         };
         // Refused before anything was applied: accepted, nothing recorded.
         server.report_applied(signed(refusal(0))).await.unwrap();
-        assert!(store.data_plane_applied.get(&(gw("ns", "gw"), "dp-1".to_string())).is_none());
+        assert!(store.compiled.data_plane_applied.get(&(gw("ns", "gw"), "dp-1".to_string())).is_none());
         // Refused while serving 0xaa: 0xaa is what runs.
         server.report_applied(signed(refusal(0xaa))).await.unwrap();
-        assert_eq!(store.data_plane_applied.get(&(gw("ns", "gw"), "dp-1".to_string())).unwrap().value().fingerprint, 0xaa);
+        assert_eq!(store.compiled.data_plane_applied.get(&(gw("ns", "gw"), "dp-1".to_string())).unwrap().value().fingerprint, 0xaa);
     }
 
     fn ask(gateway: &str) -> ConfigRequest {
@@ -619,15 +619,15 @@ mod tests {
     #[tokio::test]
     async fn test_deleting_a_gateway_closes_its_config_streams() {
         let store = Arc::new(ConfigStore::new());
-        store.gateways.insert(gw("ns", "a"), Default::default());
-        store.gateways.insert(gw("ns", "b"), Default::default());
+        store.gw.gateways.insert(gw("ns", "a"), Default::default());
+        store.gw.gateways.insert(gw("ns", "b"), Default::default());
         let server = ConfigServer { store: Arc::clone(&store), grants: test_grants() };
         let mut a = server.stream_config(signed(ask("a"))).await.unwrap().into_inner();
         let mut b = server.stream_config(signed(ask("b"))).await.unwrap().into_inner();
         assert_eq!(a.next().await.unwrap().unwrap().version, 0);
         assert_eq!(b.next().await.unwrap().unwrap().version, 0);
 
-        store.gateways.remove(&gw("ns", "a"));
+        store.gw.gateways.remove(&gw("ns", "a"));
         for name in ["a", "b"] {
             store.publish_slice(&gw("ns", name), CompiledConfig { version: 2, fingerprint: 2, ..Default::default() });
         }
@@ -643,7 +643,7 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let lifetime = async |cert_left: i64| {
                 let store = Arc::new(ConfigStore::new());
-            store.gateways.insert(gw("ns", "a"), Default::default());
+            store.gw.gateways.insert(gw("ns", "a"), Default::default());
             let server = ConfigServer { store, grants: test_grants() };
             let mut stream = server.stream_config(with_peer(ask("a"), Some(("ns", "a")), now + cert_left)).await.unwrap().into_inner();
             assert_eq!(stream.next().await.unwrap().unwrap().version, 0);
@@ -686,7 +686,7 @@ mod tests {
         };
         let (controller, ledger) = (load("controller"), load("ledger"));
         let store = Arc::new(ConfigStore::new());
-        store.gateways.insert(gw("infra", "gw"), Default::default());
+        store.gw.gateways.insert(gw("infra", "gw"), Default::default());
         let server = ConfigServer { store: Arc::clone(&store), grants: controller };
         let mut stream = server.stream_config(signed(ConfigRequest { gateway_namespace: "infra".into(), ..ask("gw") })).await.unwrap().into_inner();
         assert!(stream.next().await.unwrap().unwrap().ledger_grant.is_empty(), "nothing to grant before the first compile");

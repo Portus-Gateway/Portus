@@ -907,10 +907,12 @@ mod tests {
         let s = Arc::new(Sqlite::memory().unwrap());
         let db = Arc::clone(&s.db);
         let (held_tx, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
             let _busy = db.blocking_lock();
             held_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(500));
+            // Bounded, so a regression fails the assertion below instead of hanging.
+            let _ = released.recv_timeout(Duration::from_secs(5));
         });
         held.recv().unwrap();
         let ping = tokio::spawn({
@@ -920,6 +922,7 @@ mod tests {
         let started = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(started.elapsed() < Duration::from_millis(400), "the timer waited {:?} on the busy database", started.elapsed());
+        release.send(()).unwrap();
         ping.await.unwrap().unwrap();
         holder.join().unwrap();
     }
@@ -931,11 +934,12 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build().unwrap();
         rt.block_on(async {
             let s = Arc::new(Sqlite::memory().unwrap());
+            let (release, released) = std::sync::mpsc::channel::<()>();
             let slow = tokio::spawn({
                 let s = Arc::clone(&s);
                 async move {
-                    s.with(|_| {
-                        std::thread::sleep(Duration::from_millis(500));
+                    s.with(move |_| {
+                        let _ = released.recv_timeout(Duration::from_secs(5));
                         Ok(())
                     })
                     .await
@@ -950,6 +954,7 @@ mod tests {
             let started = std::time::Instant::now();
             tokio::task::spawn_blocking(|| ()).await.unwrap();
             assert!(started.elapsed() < Duration::from_millis(250), "other blocking work waited {:?}", started.elapsed());
+            release.send(()).unwrap();
             slow.await.unwrap().unwrap();
             for ping in backlog {
                 ping.await.unwrap().unwrap();

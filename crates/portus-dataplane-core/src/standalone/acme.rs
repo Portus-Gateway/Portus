@@ -712,7 +712,7 @@ mod tests {
         assert_eq!(https[1].hostname, "b.example.com");
         assert!(compiled.config.routes.iter().all(|r| r.listener_name != https[1].name));
 
-        let state = super::super::test_support::proxy_state();
+        let state = crate::test_support::proxy_state();
         crate::config_receiver::apply_config(compiled.config, &state);
         let before = served_hostnames(&state);
         assert_eq!(before.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(), ["", "b.example.com"]);

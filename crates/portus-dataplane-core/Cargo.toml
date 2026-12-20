@@ -53,6 +53,8 @@ http-body-util = "0.1"
 # The route-matching bench (benches/route_match.rs); the controller's benches use it already.
 criterion = "0.8"
 portus-types = { path = "../portus-types", features = ["mtls-testing"] }
+# Paused time (`start_paused`) for the tests that wait on timers.
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "route_match"

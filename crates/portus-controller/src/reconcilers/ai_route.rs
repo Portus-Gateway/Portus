@@ -255,7 +255,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
             }
         };
         let provider = NamespacedName { namespace: namespace.to_string(), name: provider_name.clone().unwrap_or_default() };
-        let backend_refs = match provider_name.as_deref().and_then(|_| store.ai_providers.get(&provider)) {
+        let backend_refs = match provider_name.as_deref().and_then(|_| store.ai.providers.get(&provider)) {
             Some(p) => vec![BackendRefState {
                 namespace: namespace.to_string(),
                 name: p.service_name(),
@@ -297,7 +297,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         },
         None => None,
     };
-    let missing_idp = jwt.as_ref().and_then(|j| j.identity_provider.as_ref()).filter(|k| !store.identity_providers.contains_key(*k)).cloned();
+    let missing_idp = jwt.as_ref().and_then(|j| j.identity_provider.as_ref()).filter(|k| !store.idp.providers.contains_key(*k)).cloned();
     if let Some(k) = &missing_idp {
         problems.push(format!("auth.jwt: {}", super::identity_provider::not_found_message(store, k)));
     }
@@ -327,6 +327,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         jwt,
         on_behalf_of,
         generation,
+        creation_timestamp: route.metadata.creation_timestamp.clone(),
     };
 
     let reject = state.parent_refs.iter().find_map(|p| p.reject_reason.clone());
@@ -354,7 +355,7 @@ pub fn reconcile_inner(route: &AIRoute, store: &ConfigStore) -> Result<(AIRouteS
         if resolved { "All providers resolved" } else { &problem_text },
         generation,
     ));
-    let mcp = state.rules.iter().any(|r| store.ai_providers.get(&r.provider).is_some_and(|p| p.r#type.starts_with("mcp")));
+    let mcp = state.rules.iter().any(|r| store.ai.providers.get(&r.provider).is_some_and(|p| p.r#type.starts_with("mcp")));
     if let Some(j) = state.jwt.as_ref().filter(|_| mcp && !jwt_invalid) {
         let by_group = route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()).and_then(|s| s.tools_by_group.as_ref());
         let (named, reason, message) = if j.tools_any || j.tools_claim.is_some() || by_group.is_some_and(|m| !m.is_empty()) {
@@ -382,7 +383,7 @@ pub async fn reconcile_ai_route(route: Arc<AIRoute>, ctx: Arc<ReconcileContext>)
     let namespace = route.metadata.namespace.as_deref().unwrap_or_default().to_string();
     let key = NamespacedName { namespace: namespace.clone(), name: name.clone() };
     if route.metadata.deletion_timestamp.is_some() {
-        super::remove_route(&ctx.store, &ctx.store.ai_routes, RouteKind::Ai, &key);
+        super::remove_route(&ctx.store, &ctx.store.ai.routes, RouteKind::Ai, &key);
         return Ok(Action::await_change());
     }
     let issuer = route.spec.auth.as_ref().and_then(|a| a.jwt.as_ref()).and_then(|j| jwt_state(j, &namespace).ok()).map(|j| j.issuer).filter(|i| !i.is_empty());
@@ -392,7 +393,7 @@ pub async fn reconcile_ai_route(route: Arc<AIRoute>, ctx: Arc<ReconcileContext>)
     let (state, desired_conditions) = reconcile_inner(&route, &ctx.store)?;
     let resolved = desired_conditions.iter().any(|c| c.type_ == "ResolvedRefs" && c.status == "True");
     let programmed = desired_conditions.iter().any(|c| c.type_ == "Programmed" && c.status == "True");
-    super::store_route(&ctx.store, &ctx.store.ai_routes, RouteKind::Ai, key, state);
+    super::store_route(&ctx.store, &ctx.store.ai.routes, RouteKind::Ai, key, state);
 
     let current_conditions: Vec<Condition> = route.status.as_ref().map(|s| s.conditions.clone()).unwrap_or_default();
     let desired_status = json!({
@@ -449,7 +450,7 @@ mod tests {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     fn gateway(store: &ConfigStore) {
-        store.gateways.insert(
+        store.gw.gateways.insert(
             NamespacedName { namespace: "llm".into(), name: "gw".into() },
             GatewayState {
                 name: "gw".into(),
@@ -475,7 +476,7 @@ mod tests {
     }
 
     fn provider(store: &ConfigStore, name: &str) {
-        store.ai_providers.insert(
+        store.ai.providers.insert(
             NamespacedName { namespace: "llm".into(), name: name.into() },
             AIProviderState {
                 namespace: "llm".into(),
@@ -516,7 +517,7 @@ mod tests {
         let store = ConfigStore::new();
         gateway(&store);
         provider(&store, "anthropic");
-        store.issuer_keys.insert(
+        store.policies.issuer_keys.insert(
             "llm https://dex.example.com ".into(),
             crate::store::IssuerKeysState { issuer: "https://dex.example.com".into(), jwks_json: Some(r#"{"keys":[]}"#.into()), error: None, fetched_at: std::time::Instant::now(), failures: 0 },
         );
@@ -583,7 +584,7 @@ mod tests {
         gateway(&store);
         provider(&store, "anthropic");
         provider(&store, "tools");
-        store.ai_providers.alter(&NamespacedName { namespace: "llm".into(), name: "tools".into() }, |_, mut p| {
+        store.ai.providers.alter(&NamespacedName { namespace: "llm".into(), name: "tools".into() }, |_, mut p| {
             p.r#type = "mcp".into();
             p
         });
@@ -629,7 +630,7 @@ mod tests {
         let store = ConfigStore::new();
         gateway(&store);
         provider(&store, "anthropic");
-        store.identity_providers.insert(NamespacedName { namespace: "portus".into(), name: "corp".into() }, IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
+        store.idp.providers.insert(NamespacedName { namespace: "portus".into(), name: "corp".into() }, IdentityProviderState { issuer: "https://login.example.com".into(), ..Default::default() });
         let mut r = route(vec![rule(None, None, &["anthropic"])]);
         let by_ref = |name: &str| Some(AIRouteAuth { jwt: Some(AIJwtSpec { identity_provider_ref: Some(IdentityProviderRef { name: name.into(), namespace: Some("portus".into()) }), audience: "portus".into(), ..Default::default() }), ..Default::default() });
         r.spec.auth = by_ref("portus-idp");
