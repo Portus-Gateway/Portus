@@ -100,6 +100,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The config fingerprint covers every `CompiledConfig` field (the schema version too), each seeded by its field, so a TCP and a UDP route with the same content no longer cancel out.
 
 ### Fixed
+- A new Gateway reported `Programmed: True` while its address was still held back until its data plane was reachable, so a client that waited for `Programmed` and then read `status.addresses[0]` (the README quickstart) found none. It now reports `Programmed: False`, reason `AddressNotAssigned`, until the address is published.
 - A BackendTLSPolicy rejected because its CA certificate does not resolve (missing ConfigMap, wrong kind) no longer lets requests reach its backend in plaintext; they fail with a 5xx, as the Gateway API requires.
 - An ExtAuthPolicy or ExternalAuth filter whose path made an invalid URI panicked the request; it now answers 500, also when the policy fails open.
 - A data plane whose clock read before 1970 panicked while applying a config; it now logs the error and keeps the last config time it recorded.
