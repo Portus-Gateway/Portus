@@ -1380,8 +1380,8 @@ async fn provision(
             };
         }
     };
-    if !dataplane_reachable(&ctx.store, gw, &svc).await {
-        return Provisioned { withheld: true, ..Default::default() };
+    if let Err(problem) = address_ready(&ctx.store, gw, &svc).await {
+        return Provisioned { withheld: true, problem: Some(problem), ..Default::default() };
     }
     if let Some(ip) = &load_balancer_ip {
         return match static_address_outcome(ip, &svc) {
@@ -1402,7 +1402,8 @@ async fn provision(
     Provisioned { addresses, ..Default::default() }
 }
 
-/// Whether the Gateway's dataplane Service may be published.
+/// Whether the Gateway's dataplane Service may be published; if not, the
+/// `Programmed: False` (reason, message) while its address is withheld.
 ///
 /// Publishing the ClusterIP before the node can route to it makes clients
 /// that dial at once hang on a never-DNAT'd conntrack entry. A ready
@@ -1410,7 +1411,11 @@ async fn provision(
 /// but not sufficient: kube-proxy programs the Service later still, so the
 /// controller also connects to the ClusterIP itself before it advertises it.
 /// Only done while unpublished.
-async fn dataplane_reachable(store: &ConfigStore, gw: &Gateway, svc: &k8s_openapi::api::core::v1::Service) -> bool {
+async fn address_ready(
+    store: &ConfigStore,
+    gw: &Gateway,
+    svc: &k8s_openapi::api::core::v1::Service,
+) -> Result<(), (&'static str, String)> {
     let namespace = gw.metadata.namespace.as_deref().unwrap_or_default();
     let name = gw.metadata.name.as_deref().unwrap_or_default();
     let already_published = gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty());
@@ -1419,24 +1424,22 @@ async fn dataplane_reachable(store: &ConfigStore, gw: &Gateway, svc: &k8s_openap
             "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
             namespace, name
         );
-        return false;
+        return Err(("AddressNotAssigned", "waiting for a data plane pod to become ready".into()));
     }
     if already_published {
-        return true;
+        return Ok(());
     }
-    match super::provisioner::probe_target(svc) {
-        Some(target) => {
-            let ok = super::provisioner::tcp_reachable(target, Duration::from_millis(1500)).await;
-            if !ok {
-                log::info!(
-                    "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
-                    namespace, name, target
-                );
-            }
-            ok
-        }
-        None => true,
+    let Some(target) = super::provisioner::probe_target(svc) else {
+        return Ok(());
+    };
+    if super::provisioner::tcp_reachable(target, Duration::from_millis(1500)).await {
+        return Ok(());
     }
+    log::info!(
+        "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
+        namespace, name, target
+    );
+    Err(("AddressNotAssigned", format!("waiting for the data plane Service {target} to become reachable")))
 }
 
 /// Patch the Gateway's status when its conditions, attached routes or
@@ -1719,6 +1722,26 @@ mod tests {
         assert_eq!(reason(&svc("LoadBalancer", Some(&["172.18.0.2"]))), Some("AddressNotUsable"));
         assert_eq!(reason(&svc("ClusterIP", None)), Some("AddressNotUsable"), "loadBalancerIP means nothing on a ClusterIP Service");
     }
+    /// A Gateway whose address is held back is not Programmed: clients that
+    /// wait for Programmed then read status.addresses (the README quickstart).
+    #[tokio::test]
+    async fn a_withheld_address_is_not_programmed() {
+        use k8s_openapi::api::core::v1::{Service, ServiceSpec};
+        let store = ConfigStore::new();
+        let gw: Gateway = serde_json::from_value(json!({
+            "metadata": {"name": "gw", "namespace": "infra"},
+            "spec": {"gatewayClassName": "portus", "listeners": []}
+        }))
+        .unwrap();
+        let svc = Service {
+            metadata: kube::api::ObjectMeta { name: Some("portus-gw-abcdef12".into()), namespace: Some("infra".into()), ..Default::default() },
+            spec: Some(ServiceSpec { cluster_ip: Some("10.43.0.9".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let reason = address_ready(&store, &gw, &svc).await.err().map(|(r, _)| r);
+        assert_eq!(reason, Some("AddressNotAssigned"), "no ready endpoint yet");
+    }
+
     use std::sync::atomic::Ordering;
 
     /// Valid self-signed test certificate PEM for gateway reconciler tests.

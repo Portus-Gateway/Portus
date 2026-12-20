@@ -341,6 +341,16 @@ memory: peak per proxy pod, Portus 133–173 Mi, agentgateway 57–154 Mi. Portu
 each other on the same box. The previous run, Portus 0.2.12 vs agentgateway v1.5.0 on the same instance type, is in
 [`benchmarks/head-to-head-aws-2026-10-06.md`](benchmarks/head-to-head-aws-2026-10-06.md).
 
+**Control plane at scale** (Portus 0.10.0 release images, one k3d node on a 16 vCPU arm64 host, 2026-12-20):
+
+| Test | Portus 0.10.0 |
+|---|---|
+| 5,000 HTTPRoutes on 49 Gateways applied at once | all Programmed with 5,000 attached routes in **32 s**; controller peak 4.6 cores, **109 Mi** |
+| Route propagation, 200 routes on a 50th Gateway, 5,000 routes present | **108 ms** p50, 123–160 ms p99 per route |
+| The same under unrelated churn (Secret and ConfigMap patches, a 20-pod Deployment rolling) | 114 ms p50, 126–127 ms p99 per route; controller under 640 m CPU, 112 Mi |
+
+Details: [`benchmarks/control-plane-scale-0.10.0-2026-12-20.md`](benchmarks/control-plane-scale-0.10.0-2026-12-20.md).
+
 **Control plane and availability** (gateway-api-bench suite, Portus 0.2.2 vs agentgateway on Docker Desktop, 2026-09-10;
 the bench catch-all route removed before the attached-routes and propagation tests):
 

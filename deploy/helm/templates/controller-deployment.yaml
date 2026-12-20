@@ -141,7 +141,7 @@ spec:
               path: /readyz
               port: health
             initialDelaySeconds: 5
-            periodSeconds: 10
+            periodSeconds: 2
           livenessProbe:
             httpGet:
               path: /healthz

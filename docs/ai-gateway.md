@@ -117,6 +117,11 @@ HTTPRoute-shaped: `parentRefs`, `hostnames`, rules with matches and one `provide
 per rule. Rules are ordered by the usual Gateway API precedence, so a rule with a body
 match wins over a catch-all path rule.
 
+An AIRoute attaches only to HTTP and HTTPS listeners that leave `allowedRoutes.kinds` unset.
+`AIRoute` is not a kind a listener can name: listing it makes the listener report
+`ResolvedRefs: False`, reason `InvalidRouteKinds`, and a listener that lists only other kinds
+(`HTTPRoute`, say) admits no AIRoute.
+
 | Match field | Values | Applies to |
 |---|---|---|
 | `path` | `Exact`, `PathPrefix`, `RegularExpression` | all |
@@ -202,8 +207,10 @@ and `params.name` (the tool), whatever the size of `params`, with or without a
 Content-Length. Bodies over 8 MiB are refused with 413; the bytes read are replayed to
 the provider unchanged. Bodies are read before authentication, so the bodies a pod holds at
 once are capped by `dataplane.bodyBufferMiB` (default 256; past it 503 with
-`Retry-After`), and a body must be read within 10 s (408). On MCP routes a body a server
-could read differently from the gateway's tool check is refused (see Refusals).
+`Retry-After`), and a body must be read within 10 s of its first byte, as far as the scan
+needs (408). On MCP routes the scan reads the whole body, so the 10 s covers all of it: an
+8 MiB body needs a client sending at least ~0.8 MiB/s. On MCP routes a body a server could
+read differently from the gateway's tool check is refused (see Refusals).
 
 ## AIUsagePolicy
 
