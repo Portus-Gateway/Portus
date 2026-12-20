@@ -15,6 +15,8 @@ COPY proto/ proto/
 # each checkout its own: cargo judges freshness by file mtimes, so a cache
 # shared between worktrees served one worktree's binary to another (0.9.0).
 ARG WORKTREE
+# Build parallelism: make passes the host's CARGO_BUILD_JOBS; "default" is all cores.
+ARG CARGO_BUILD_JOBS=default
 RUN test -n "$WORKTREE" || { echo 'pass --build-arg WORKTREE="$PWD" (the target cache is per checkout)'; exit 1; }
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \

@@ -110,8 +110,8 @@ TAG="dev-$(date +%s)"
 # minutes warm; ~30 min cold). Never pass --no-cache unless the cache is suspect.
 # WORKTREE gives each checkout its own target cache (about 4 GB each; `make
 # disk-prune` drops caches unused for 72 h), so no build ships another worktree's binary.
-docker build --build-arg WORKTREE="$PWD" -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
-docker build --build-arg WORKTREE="$PWD" -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
+docker build --build-arg WORKTREE="$PWD" ${CARGO_BUILD_JOBS:+--build-arg CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS} -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
+docker build --build-arg WORKTREE="$PWD" ${CARGO_BUILD_JOBS:+--build-arg CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS} -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
 
 # Import to k3d
 mise exec -- k3d image import portus-gateway/controller:$TAG portus-gateway/dataplane:$TAG -c portus-local
