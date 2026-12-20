@@ -241,9 +241,18 @@ pub fn upstream_unavailable_reply(dialect: Dialect, why: &str, request_id: Optio
     Reply::json(503, body)
 }
 
-/// `allowed` names `tool` exactly or by `prefix.*`.
-pub(crate) fn tool_allowed(allowed: &[String], tool: &str) -> bool {
-    allowed.iter().any(|a| a == tool || a.strip_suffix('*').is_some_and(|p| tool.len() > p.len() && tool.starts_with(p)))
+/// `allowed` names `name` exactly or by `prefix*` (`*` alone: any name).
+pub(crate) fn name_allowed(allowed: &[String], name: &str) -> bool {
+    allowed.iter().any(|a| a == name || a.strip_suffix('*').is_some_and(|p| name.len() > p.len() && name.starts_with(p)))
+}
+
+/// Why an API key may not use `model`, naming the fix when its list is empty.
+pub fn key_model_refusal(info: &KeyInfo, model: Option<&str>) -> String {
+    let model = model.unwrap_or("(unspecified)");
+    if info.allowed_models.is_empty() {
+        return format!(r#"model {model} is refused: this key's allowed_models is empty (set ["*"] for any model)"#);
+    }
+    format!("this API key may not use model {model}")
 }
 
 /// Why an API key may not call `tool`, naming the fix when its list is empty.
@@ -275,21 +284,22 @@ pub fn authorize<'k>(
 /// Whether a known subject may do what the request wants.
 pub fn check_access(info: &KeyInfo, access: Access<'_>) -> Result<(), Refusal> {
     match access {
-        Access::Model(model) if !info.allowed_models.is_empty() => {
-            let Some(m) = model else { return Err(Refusal::ModelNotAllowed) };
-            if !info.allowed_models.iter().any(|a| a == m) {
+        Access::Model(model) => {
+            // `*` also passes a request that names no model, as an empty
+            // list did before 0.10.2, so migrated keys keep their access.
+            if !(info.allowed_models.iter().any(|a| a == "*") || model.is_some_and(|m| name_allowed(&info.allowed_models, m))) {
                 return Err(Refusal::ModelNotAllowed);
             }
         }
         Access::ToolCall(tool) => {
             // `*` also passes a tools/call whose name could not be read, as an
             // empty list did before 0.10.0, so migrated keys keep their access.
-            let within = |list: &[String]| list.iter().any(|a| a == "*") || tool.is_some_and(|t| tool_allowed(list, t));
+            let within = |list: &[String]| list.iter().any(|a| a == "*") || tool.is_some_and(|t| name_allowed(list, t));
             if !within(&info.allowed_tools) || info.tool_ceiling.as_deref().is_some_and(|c| !within(c)) {
                 return Err(Refusal::ToolNotAllowed);
             }
         }
-        Access::Model(_) | Access::Other => {}
+        Access::Other => {}
     }
     Ok(())
 }
@@ -316,8 +326,8 @@ mod tests {
         KeySnapshot {
             version: 3,
             keys: vec![
-                KeyEntry { id: 1, hash_sha256: hash_key("portus_sk_any").to_vec(), tenant: "team-a".into(), name: "ci".into(), allowed_models: vec![], allowed_tools: vec![], expires_unix_secs: 0, token_limit: 0, call_limit: 0, labels: Default::default() },
-                KeyEntry { id: 5, hash_sha256: hash_key("portus_sk_old").to_vec(), tenant: "team-a".into(), name: "rotated".into(), allowed_models: vec![], allowed_tools: vec![], expires_unix_secs: 1_000, token_limit: 0, call_limit: 0, labels: Default::default() },
+                KeyEntry { id: 1, hash_sha256: hash_key("portus_sk_any").to_vec(), tenant: "team-a".into(), name: "ci".into(), allowed_models: vec!["*".into()], allowed_tools: vec![], expires_unix_secs: 0, token_limit: 0, call_limit: 0, labels: Default::default() },
+                KeyEntry { id: 5, hash_sha256: hash_key("portus_sk_old").to_vec(), tenant: "team-a".into(), name: "rotated".into(), allowed_models: vec!["*".into()], allowed_tools: vec![], expires_unix_secs: 1_000, token_limit: 0, call_limit: 0, labels: Default::default() },
                 KeyEntry {
                     id: 2,
                     hash_sha256: hash_key("portus_sk_haiku").to_vec(),
@@ -430,7 +440,7 @@ mod tests {
         let set = KeySet::from_snapshot(&snapshot());
         let id = |r: Result<&KeyInfo, Refusal>| r.map(|k| k.id);
         assert_eq!(id(authorize(&set, &headers(&[("x-api-key", "portus_sk_any")]), Access::Model(Some("claude-opus-5")))), Ok(1));
-        assert_eq!(id(authorize(&set, &headers(&[("x-api-key", "portus_sk_any")]), Access::Model(None))), Ok(1), "no model list: any model, even unknown");
+        assert_eq!(id(authorize(&set, &headers(&[("x-api-key", "portus_sk_any")]), Access::Model(None))), Ok(1), "`*`: any model, even none named");
         assert_eq!(id(authorize(&set, &headers(&[("authorization", "Bearer portus_sk_haiku")]), Access::Model(Some("claude-haiku-4-5")))), Ok(2));
         assert_eq!(authorize(&set, &headers(&[("x-api-key", "portus_sk_haiku")]), Access::Model(Some("claude-haiku-4-5"))).map(|k| k.tenant.as_ref()), Ok("team-b"));
         assert_eq!(id(authorize(&set, &headers(&[("x-api-key", "portus_sk_haiku")]), Access::Model(Some("claude-opus-5")))), Err(Refusal::ModelNotAllowed));
@@ -473,10 +483,40 @@ mod tests {
         }
         let empty = KeyInfo { allowed_tools: list(&[]), ..base.clone() };
         assert_eq!(check_access(&empty, Access::Other), Ok(()), "tools/list and initialize only need the key");
-        assert_eq!(check_access(&empty, Access::Model(None)), Ok(()), "allowed_models keeps empty as any");
         assert_eq!(key_tool_refusal(&empty, "echo"), r#"tool echo is refused: this key's allowed_tools is empty (set ["*"] for any tool)"#);
         let named = KeyInfo { allowed_tools: list(&["github.*"]), ..base.clone() };
         assert_eq!(key_tool_refusal(&named, "echo"), "this API key may not call tool echo");
+    }
+
+    #[test]
+    fn a_model_allow_list_grants_only_what_it_names_and_empty_grants_nothing() {
+        let set = KeySet::from_snapshot(&snapshot());
+        let base = set.lookup("portus_sk_any").unwrap();
+        let list = |l: &[&str]| -> Arc<[String]> { l.iter().map(|s| s.to_string()).collect() };
+        let (ok, no) = (Ok(()), Err(Refusal::ModelNotAllowed));
+        // (allowed_models, model, verdict)
+        type Case<'a> = (&'a [&'a str], Option<&'a str>, Result<(), Refusal>);
+        let cases: &[Case] = &[
+            (&[], Some("claude-opus-5"), no),
+            (&[], None, no),
+            (&["*"], Some("claude-opus-5"), ok),
+            (&["*"], None, ok),
+            (&["claude-haiku-4-5"], Some("claude-haiku-4-5"), ok),
+            (&["claude-haiku-4-5"], Some("claude-opus-5"), no),
+            (&["claude-haiku-4-5"], None, no),
+            (&["claude-*"], Some("claude-opus-5"), ok),
+            (&["claude-*"], Some("gpt-5"), no),
+            (&["claude-*"], Some("claude-"), no),
+        ];
+        for (models, model, want) in cases {
+            let info = KeyInfo { allowed_models: list(models), ..base.clone() };
+            assert_eq!(&check_access(&info, Access::Model(*model)), want, "allowed_models {models:?}, model {model:?}");
+        }
+        let empty = KeyInfo { allowed_models: list(&[]), ..base.clone() };
+        assert_eq!(check_access(&empty, Access::Other), Ok(()), "only LLM requests are judged by model");
+        assert_eq!(key_model_refusal(&empty, Some("gpt-5")), r#"model gpt-5 is refused: this key's allowed_models is empty (set ["*"] for any model)"#);
+        let named = KeyInfo { allowed_models: list(&["claude-*"]), ..base.clone() };
+        assert_eq!(key_model_refusal(&named, None), "this API key may not use model (unspecified)");
     }
 
     #[test]

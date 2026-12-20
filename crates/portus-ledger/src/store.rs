@@ -634,10 +634,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         }
         conn.execute_batch("UPDATE api_keys SET budget_limit = NULL")?;
     }
-    let rewritten = keys::migrate_empty_tools(conn)?;
-    if rewritten > 0 {
-        log::info!("{rewritten} keys stored with no allowed_tools now hold [\"*\"] (any tool): from 0.10.0 an empty list grants no tools");
-    }
+    keys::log_list_rewrites(&keys::migrate_empty_lists(conn)?);
     conn.execute_batch(budget::SCHEMA)?;
     if !has_column("spend", "subject_limit")? {
         conn.execute_batch("ALTER TABLE spend ADD COLUMN subject_limit INTEGER NOT NULL DEFAULT 0")?;
@@ -1699,8 +1696,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file a 0.10.0 or 0.10.1 ledger wrote: the tools rewrite has run, so
+    /// an empty tool list there was chosen and means none; only the models
+    /// rewrite is still owed.
     #[tokio::test]
-    async fn keys_stored_before_0_10_with_no_tool_list_become_any_tool_once() {
+    async fn a_0_10_1_file_rewrites_only_empty_model_lists() {
+        let dir = std::env::temp_dir().join(format!("portus-ledger-models-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.db");
+        let store = Sqlite::open(&path, None).unwrap();
+        let (key, _) = store.issue_key(keys::new_key("t", "expert")).await.unwrap();
+        store.close().await.unwrap();
+        drop(store);
+        Connection::open(&path).unwrap().execute_batch("DELETE FROM meta WHERE key = 'empty_models_to_any'").unwrap();
+        let store = Sqlite::open(&path, None).unwrap();
+        let row = store.list_keys().await.unwrap().into_iter().find(|k| k.id == key.id).unwrap();
+        assert_eq!((row.allowed_models, row.allowed_tools), (vec!["*".to_string()], Vec::<String>::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn keys_stored_with_empty_allow_lists_become_any_once() {
         let dir = std::env::temp_dir().join(format!("portus-ledger-tools-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.db");
@@ -1711,18 +1727,19 @@ mod tests {
                  allowed_models TEXT NOT NULL, allowed_tools TEXT NOT NULL DEFAULT '', external INTEGER NOT NULL, created_unix_micros INTEGER NOT NULL,
                  revoked_unix_micros INTEGER, expires_unix_secs INTEGER);
                  INSERT INTO api_keys VALUES (7, x'00', 't', 'expert', '', '', 0, 1, NULL, NULL);
-                 INSERT INTO api_keys VALUES (8, x'01', 't', 'reader', '', 'github.*', 0, 1, NULL, NULL);",
+                 INSERT INTO api_keys VALUES (8, x'01', 't', 'reader', 'claude-*', 'github.*', 0, 1, NULL, NULL);",
             )
             .unwrap();
         }
-        async fn tools(s: &Sqlite) -> Vec<(u64, Vec<String>)> {
-            let mut t: Vec<_> = s.list_keys().await.unwrap().into_iter().map(|k| (k.id, k.allowed_tools)).collect();
+        async fn tools(s: &Sqlite) -> Vec<(u64, Vec<String>, Vec<String>)> {
+            let mut t: Vec<_> = s.list_keys().await.unwrap().into_iter().map(|k| (k.id, k.allowed_tools, k.allowed_models)).collect();
             t.sort();
             t
         }
-        let old = [(7, vec!["*".to_string()]), (8, vec!["github.*".to_string()])];
+        let v = |l: &str| vec![l.to_string()];
+        let old = [(7, v("*"), v("*")), (8, v("github.*"), v("claude-*"))];
         let store = Sqlite::open(&path, None).unwrap();
-        assert_eq!(tools(&store).await[..2], old, "the empty list kept its old meaning, any tool");
+        assert_eq!(tools(&store).await[..2], old, "each empty list kept its old meaning, any");
         let version = store.key_version().await.unwrap();
         assert!(version > 1, "data planes holding the old snapshot reload it");
         let (fresh, _) = store.issue_key(keys::new_key("t", "new")).await.unwrap();
@@ -1730,7 +1747,7 @@ mod tests {
         drop(store);
         let store = Sqlite::open(&path, None).unwrap();
         let after = tools(&store).await;
-        assert_eq!(after.iter().find(|(id, _)| *id == fresh.id).map(|(_, t)| t.len()), Some(0), "a key issued empty after the rewrite stays empty");
+        assert_eq!(after.iter().find(|(id, ..)| *id == fresh.id).map(|(_, t, m)| (t.len(), m.len())), Some((0, 0)), "a key issued empty after the rewrite stays empty");
         assert_eq!(after[..2], old);
         assert_eq!(store.key_version().await.unwrap(), issued, "a second start changes nothing");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1845,12 +1862,13 @@ mod tests {
             // As a 0.9 ledger left it: two keys, one with no tool list, no marker.
             let (empty, _) = db.stores[0].issue_key(keys::new_key("t", "expert")).await.unwrap();
             let (named, _) = db.stores[0].issue_key(NewKey { allowed_tools: vec!["github.*".into()], ..keys::new_key("t", "reader") }).await.unwrap();
-            db.execute("DELETE FROM meta WHERE key = 'empty_tools_to_any'").await;
+            db.execute("DELETE FROM meta WHERE key IN ('empty_tools_to_any', 'empty_models_to_any')").await;
             let before = db.stores[0].key_version().await.unwrap();
             let replicas = db.open_together(2).await;
             let tools = |rows: Vec<KeyRow>, id: u64| rows.into_iter().find(|k| k.id == id).map(|k| k.allowed_tools).unwrap();
             let rows = replicas[1].list_keys().await.unwrap();
-            assert_eq!((tools(rows.clone(), empty.id), tools(rows, named.id)), (vec!["*".to_string()], vec!["github.*".to_string()]));
+            assert_eq!((tools(rows.clone(), empty.id), tools(rows.clone(), named.id)), (vec!["*".to_string()], vec!["github.*".to_string()]));
+            assert_eq!(rows.into_iter().find(|k| k.id == empty.id).map(|k| k.allowed_models), Some(vec!["*".to_string()]), "models too");
             let after = replicas[0].key_version().await.unwrap();
             assert!(after > before, "data planes holding the old snapshot reload it");
             assert_eq!(db.stores[0].key_snapshot(after).await.unwrap().keys.len(), 2);
@@ -1859,7 +1877,8 @@ mod tests {
             let issued = replicas[0].key_version().await.unwrap();
             drop(replicas);
             let restarted = db.open_together(1).await;
-            assert_eq!(tools(restarted[0].list_keys().await.unwrap(), fresh.id), Vec::<String>::new(), "a key issued empty after the rewrite stays empty");
+            let fresh_row = restarted[0].list_keys().await.unwrap().into_iter().find(|k| k.id == fresh.id).unwrap();
+            assert_eq!((fresh_row.allowed_tools, fresh_row.allowed_models), (Vec::new(), Vec::new()), "a key issued empty after the rewrite stays empty");
             assert_eq!(restarted[0].key_version().await.unwrap(), issued, "a restart rewrites nothing");
         }
 
@@ -1880,7 +1899,7 @@ mod tests {
             let db = shared(1, None).await;
             let pg = &db.stores[0];
             let refused = pg.migrate_from_sqlite(&path).await;
-            assert!(matches!(&refused, Err(StoreError::Failed(m)) if m.contains("tool-list rewrite") && m.contains("start the ledger once")), "{refused:?}");
+            assert!(matches!(&refused, Err(StoreError::Failed(m)) if m.contains("0.10.0 rewrite of empty allowed_tools") && m.contains("start the ledger once")), "{refused:?}");
             assert!(pg.list_keys().await.unwrap().is_empty(), "nothing was copied");
             // Started once with this version, the file migrates with the rewritten list.
             Sqlite::open(&path, None).unwrap().close().await.unwrap();

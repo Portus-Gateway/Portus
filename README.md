@@ -46,7 +46,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # 2. Portus: the controller, the GatewayClass `portus-gateway`, Portus's CRDs and the config stream's mTLS material
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.1 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.2 \
   --namespace portus --create-namespace --wait
 
 # 3. An echo backend, a Gateway listening on 8080 and a route from one to the other
@@ -216,7 +216,7 @@ spec:
   put `model` after the prompt, so this matters.
 - **Keys.** The ledger issues `portus_sk_…` keys or imports external ones and stores only hashes;
   the data plane checks a key with one hash and one lookup against a pushed snapshot. Keys carry
-  `allowed_models` and `allowed_tools` (empty: no tools; `["*"]`: any), can expire, and are edited in place (`PATCH`) without a
+  `allowed_models` and `allowed_tools` (names or `prefix*`; `["*"]`: any; empty: none), can expire, and are edited in place (`PATCH`) without a
   new key or a restart. Keys are not Kubernetes objects: they are issued and changed through the
   ledger's REST API (`/v1/keys`, behind an admin token), so key material stays out of etcd and
   GitOps repositories.
@@ -447,7 +447,7 @@ snapshots, budget syncs and usage records on the ledger stream.
 ### Helm Values
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.1 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.2 \
   --namespace portus --create-namespace -f my-values.yaml
 ```
 

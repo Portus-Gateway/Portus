@@ -161,7 +161,8 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
         id: subject_id(&policy.issuer, key_sub),
         tenant: Arc::from(tenant),
         name: Arc::from(key_name),
-        allowed_models: Arc::from(Vec::new()),
+        // A token limits tools, never models.
+        allowed_models: Arc::from(vec!["*".to_string()]),
         allowed_tools: Arc::from(tools),
         expires_unix_secs: exp,
         token_limit: 0,
@@ -195,7 +196,7 @@ pub const UNNAMED_TOOL_REFUSAL: &str = "tools/call is refused: params.name is no
 /// Why a verified token may not call `tool`: what granted it which tools,
 /// and the setting that grants more. Names claim values, never the token.
 pub fn tool_refusal(policy: &JwtPolicy, info: &KeyInfo, tool: &str) -> String {
-    if super::keys::tool_allowed(&info.allowed_tools, tool) {
+    if super::keys::name_allowed(&info.allowed_tools, tool) {
         let ceiling = info.tool_ceiling.as_deref().unwrap_or_default();
         if ceiling.is_empty() {
             return format!(r#"tool {tool} is refused: this agent's spec.tools is empty (set ["*"] for any tool)"#);
@@ -499,7 +500,7 @@ mod tests {
         assert_eq!(info2.name.as_ref(), "alice@example.com", "the email names the subject");
         assert_eq!(info2.id, subject_id("https://dex.example.com", "CiQw-opaque"), "the id still follows sub");
         assert_eq!(info.allowed_tools.as_ref(), &["echo".to_string(), "github.*".to_string()]);
-        assert!(info.allowed_models.is_empty());
+        assert_eq!(super::super::keys::check_access(&info, super::super::keys::Access::Model(Some("any-model"))), Ok(()), "a token is never limited by model");
         assert_eq!(info.id, subject_id("https://dex.example.com", "alice@example.com"));
         assert!(info.id < 1 << 63);
         assert!(verify(&t, &JwtPolicy { audience: Arc::from(""), ..policy() }, &set, now()).is_none(), "a policy naming no audience accepts nothing");

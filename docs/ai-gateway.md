@@ -11,7 +11,7 @@ the request path.
 ## Install
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.1 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.2 \
   --namespace portus --create-namespace --set aiGateway.enabled=true
 ```
 
@@ -302,11 +302,14 @@ tenants and subjects. `aiGateway.ledger.openReads: true` serves `/export.jsonl` 
 | `GET /export.jsonl?after_id=&limit=` (or `?since_us=`) | Page with `after_id`: the rows stored after that row id, in id order, never repeated or skipped; `x-portus-next-after-id` on the response is the cursor for the next page (start at `0`). One JSON row per request: status, dialect, provider, model or method, tool, tokens, bytes, key id, tenant, subject, `on_behalf_of`, refusal and `rule` (the AIUsagePolicy that refused, or `key`/`jwt` for an allow list), `request_id`, `client_request_id`, `duration_micros`, `first_byte_micros`, and `key_labels` when the key has labels |
 | `GET /metrics` | Prometheus; no token |
 
-`allowed_models` applies to LLM requests (empty: any model). `allowed_tools` applies to
-MCP `tools/call` requests, exact names or `prefix.*`, or `["*"]` for any tool; empty or
-absent grants no tool, and the refusal says `set ["*"] for any tool`. Other MCP methods
-only need a valid key. Keys stored before 0.10.0 with no list were rewritten to `["*"]` on
-the ledger's first 0.10.0 start, so they kept their access.
+Both allow lists take exact names, `prefix*`, or `["*"]` for any; empty or absent grants
+nothing, and the refusal says what to set. `allowed_models` applies to LLM requests (`*` also
+passes a request that names no model); `allowed_tools` applies to MCP `tools/call` requests.
+Other MCP methods only need a valid key. The ledger refuses (400) an entry that can never match:
+empty, `*` anywhere but the end, a comma, or surrounding spaces. Keys stored with an empty list
+before it began to mean none were rewritten to `["*"]` on the ledger's first start of that
+release (`allowed_tools` in 0.10.0, `allowed_models` in 0.10.2), so they kept their access. A
+token on an `auth.jwt` route is never limited by model.
 
 ## OAuth clients
 
@@ -358,7 +361,7 @@ cases.
 | Situation | Anthropic / OpenAI | MCP |
 |---|---|---|
 | No key or unknown key | 401 `authentication_error` | 401, JSON-RPC error `-32001` |
-| Model not in `allowed_models` | 403 `permission_error` | n/a |
+| Model not in `allowed_models` (an empty list grants none) | 403 `permission_error` | n/a |
 | Tool not granted (key `allowed_tools`, token claims or groups, Agent `spec.tools`), or `params.name` missing or not a string without `*` | n/a | 403, JSON-RPC error `-32002` with the request's `id` |
 | Body a server could read differently from the gateway's tool check: a JSON-RPC batch (array), a `Content-Encoding`, invalid or cut-off JSON, anything but whitespace after the object, a key with an escape, or a repeated `method`, `id`, `params` or `params.name` (federated routes included); the message names which | n/a | 400, JSON-RPC error `-32600`, `id` null |
 | Scanned bodies held by the pod over `dataplane.bodyBufferMiB` | 503, `Retry-After` | 503, `Retry-After` |
