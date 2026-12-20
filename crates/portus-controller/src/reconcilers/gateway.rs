@@ -44,19 +44,12 @@ pub fn is_grpc_tls_source(namespace: &str, name: &str) -> bool {
     TEMPLATE.get().is_some_and(|t| t.is_grpc_tls_source(namespace, name))
 }
 
-/// Check if two hostnames overlap according to Gateway API rules.
-///
-/// - (None, _) or (_, None) => true (empty hostname = match all)
-/// - Same string => true
-/// - Wildcard: *.example.com overlaps with foo.example.com (and vice versa)
-pub fn hostnames_overlap(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (None, _) | (_, None) => true,
-        (Some(a), Some(b)) => super::hostname_matches(a, b),
-    }
-}
-
 /// Detect hostname conflicts among listeners on the same port+protocol.
+///
+/// Gateway API v1.7: listeners sharing a protocol are distinct when their
+/// port or hostname differs, so a conflict is an equal hostname (two unset
+/// hostnames are equal). A wildcard and a name it covers are distinct: the
+/// most specific listener takes the request.
 ///
 /// Input: Vec of (name, port, protocol, hostname)
 /// Returns map of listener_name -> conflicted (true = has conflict)
@@ -79,7 +72,7 @@ pub fn detect_listener_conflicts(
     for members in groups.values() {
         for (i, (name_a, host_a)) in members.iter().enumerate() {
             for (name_b, host_b) in members.iter().skip(i + 1) {
-                if hostnames_overlap(*host_a, *host_b) {
+                if host_a == host_b {
                     results.insert(name_a.to_string(), true);
                     results.insert(name_b.to_string(), true);
                 }
@@ -576,7 +569,8 @@ fn evaluate_gateway(
         let mut resolved_refs_reason = "ResolvedRefs";
         let mut resolved_refs_message = "All references resolved";
         let protocol_conflicted = protocol_conflicts.contains(&l.name);
-        let conflicted = protocol_conflicted || *conflicts.get(&l.name).unwrap_or(&false);
+        let hostname_conflicted = conflicts.get(&l.name).copied().unwrap_or(false);
+        let conflicted = protocol_conflicted || hostname_conflicted;
         let mut tls_cert_refs: Vec<(String, String)> = Vec::new();
 
         let mut conditions = Vec::new();
@@ -621,6 +615,19 @@ fn evaluate_gateway(
                     false,
                     "PortUnavailable",
                     &format!("Port {} is reserved for the dataplane's health and metrics servers; use another port", l.port),
+                    generation,
+                ));
+            }
+
+            // A port shared with TCP reports ProtocolConflict below, as the
+            // Conflicted condition does.
+            if accepted && hostname_conflicted && !protocol_conflicted {
+                accepted = false;
+                conditions.push(status::build_condition(
+                    "Accepted",
+                    false,
+                    "HostnameConflict",
+                    "Another listener on this port and protocol has the same hostname; none of them is accepted",
                     generation,
                 ));
             }
@@ -1644,114 +1651,28 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         }
     }
 
-    // --- hostnames_overlap tests ---
-
-    #[test]
-    fn test_hostnames_overlap_same() {
-        assert!(hostnames_overlap(
-            Some("example.com"),
-            Some("example.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_different() {
-        assert!(!hostnames_overlap(
-            Some("example.com"),
-            Some("other.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_match() {
-        assert!(hostnames_overlap(
-            Some("*.example.com"),
-            Some("foo.example.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_reverse() {
-        assert!(hostnames_overlap(
-            Some("foo.example.com"),
-            Some("*.example.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_no_match() {
-        assert!(!hostnames_overlap(
-            Some("*.example.com"),
-            Some("bar.other.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_none_left() {
-        assert!(hostnames_overlap(None, Some("foo.example.com")));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_none_right() {
-        assert!(hostnames_overlap(Some("foo.example.com"), None));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_both_none() {
-        assert!(hostnames_overlap(None, None));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_does_not_match_wildcard_different_domain() {
-        assert!(!hostnames_overlap(
-            Some("*.example.com"),
-            Some("*.other.com")
-        ));
-    }
-
     // --- detect_listener_conflicts tests ---
 
+    /// Gateway API v1.7: listeners sharing a protocol are distinct when port
+    /// or hostname differ. A wildcard and a name it covers are distinct
+    /// (most specific wins); two unset hostnames are not.
     #[test]
-    fn test_conflict_same_port_same_hostname() {
-        let listeners = vec![
-            ("l1".to_string(), 80, "HTTP".to_string(), Some("example.com".to_string())),
-            ("l2".to_string(), 80, "HTTP".to_string(), Some("example.com".to_string())),
+    fn test_listener_hostname_conflicts_are_equal_hostnames_on_one_port_and_protocol() {
+        let l = |name: &str, port: u16, protocol: &str, host: Option<&str>| (name.to_string(), port, protocol.to_string(), host.map(str::to_string));
+        let cases = [
+            ("same hostname", vec![l("a", 80, "HTTP", Some("example.com")), l("b", 80, "HTTP", Some("example.com"))], true),
+            ("both unset", vec![l("a", 80, "HTTP", None), l("b", 80, "HTTP", None)], true),
+            ("wildcard covers name", vec![l("a", 80, "HTTP", Some("*.example.com")), l("b", 80, "HTTP", Some("foo.example.com"))], false),
+            ("unset and a name", vec![l("a", 80, "HTTP", None), l("b", 80, "HTTP", Some("example.com"))], false),
+            ("other port", vec![l("a", 80, "HTTP", Some("example.com")), l("b", 8080, "HTTP", Some("example.com"))], false),
+            ("other protocol", vec![l("a", 443, "HTTPS", Some("example.com")), l("b", 443, "TLS", Some("example.com"))], false),
         ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(*conflicts.get("l1").unwrap_or(&false));
-        assert!(*conflicts.get("l2").unwrap_or(&false));
-    }
-
-    #[test]
-    fn test_no_conflict_different_ports() {
-        let listeners = vec![
-            ("l1".to_string(), 80, "HTTP".to_string(), Some("example.com".to_string())),
-            ("l2".to_string(), 443, "HTTPS".to_string(), Some("example.com".to_string())),
-        ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(conflicts.is_empty());
-    }
-
-    #[test]
-    fn test_conflict_wildcard_overlap() {
-        let listeners = vec![
-            ("l1".to_string(), 80, "HTTP".to_string(), Some("*.example.com".to_string())),
-            ("l2".to_string(), 80, "HTTP".to_string(), Some("foo.example.com".to_string())),
-        ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(*conflicts.get("l1").unwrap_or(&false));
-        assert!(*conflicts.get("l2").unwrap_or(&false));
-    }
-
-    #[test]
-    fn test_conflict_none_hostname_with_specific() {
-        let listeners = vec![
-            ("l1".to_string(), 80, "HTTP".to_string(), None),
-            ("l2".to_string(), 80, "HTTP".to_string(), Some("example.com".to_string())),
-        ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(*conflicts.get("l1").unwrap_or(&false));
-        assert!(*conflicts.get("l2").unwrap_or(&false));
+        for (name, listeners, want) in cases {
+            let conflicts = detect_listener_conflicts(&listeners);
+            for who in ["a", "b"] {
+                assert_eq!(conflicts.get(who).copied().unwrap_or(false), want, "{name}: {who}");
+            }
+        }
     }
 
     // --- evaluate_gateway tests ---
@@ -1896,25 +1817,38 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         assert_eq!(state.listeners[0].allowed_routes.namespaces_from, "Same");
     }
 
+    /// Gateway API v1.7: indistinct listeners are not accepted and no one of
+    /// them wins; the distinct listener beside them is unaffected, and none
+    /// of the conflicted listeners is compiled.
     #[test]
-    fn test_conflicting_listeners_detected() {
+    fn test_hostname_conflicted_listeners_are_refused_and_not_compiled() {
         let store = make_store_with_class();
         let listeners = vec![
             make_listener_spec("l1", 80, "HTTP", Some("example.com")),
             make_listener_spec("l2", 80, "HTTP", Some("example.com")),
+            make_listener_spec("other", 80, "HTTP", Some("other.example.com")),
         ];
-
         let (state, conditions, _) =
             evaluate_gateway("my-gw", "default", 1, "my-class", &listeners, &GatewayTlsState::default(), None, Vec::new(), &store);
+        let cond = |i: usize, ty: &str| {
+            let c = conditions[i].1.iter().find(|c| c.type_ == ty).unwrap();
+            (c.status.clone(), c.reason.clone())
+        };
+        for i in [0, 1] {
+            assert!(state.listeners[i].conflicted, "listener {i}");
+            assert!(!state.listeners[i].accepted, "listener {i}");
+            assert_eq!(cond(i, "Accepted"), ("False".into(), "HostnameConflict".into()), "listener {i}");
+            assert_eq!(cond(i, "Programmed"), ("False".into(), "HostnameConflict".into()), "listener {i}");
+            assert_eq!(cond(i, "Conflicted"), ("True".into(), "HostnameConflict".into()), "listener {i}");
+        }
+        assert!(state.listeners[2].accepted && !state.listeners[2].conflicted);
+        let accepted = state.listeners.iter().filter(|l| l.accepted).count();
+        assert_eq!(gateway_accepted_condition(true, "", None, &[], state.listeners.len(), accepted).1, "ListenersNotValid");
 
-        assert!(state.listeners[0].conflicted);
-        assert!(state.listeners[1].conflicted);
-
-        // Check Conflicted condition
-        let (_, conds_l1, _) = &conditions[0];
-        let conflict_cond = conds_l1.iter().find(|c| c.type_ == "Conflicted").unwrap();
-        assert_eq!(conflict_cond.status, "True");
-        assert_eq!(conflict_cond.reason, "HostnameConflict");
+        store.gateways.insert(NamespacedName { namespace: "default".into(), name: "my-gw".into() }, state);
+        let config = crate::compiler::compile_config(&store);
+        let compiled: Vec<&str> = config.listeners.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(compiled, ["other"]);
     }
 
     /// Gateway API v1.7: listeners that share a port with a TCP listener

@@ -198,8 +198,9 @@ pub(crate) fn bind_to_parents(
                     continue;
                 }
 
-            // Protocol check: HTTPRoute binds to HTTP or HTTPS listeners only
-            if listener.protocol != "HTTP" && listener.protocol != "HTTPS" {
+            // Protocol check: HTTPRoute binds to HTTP or HTTPS listeners only,
+            // and never to a refused one (the compiler does not serve it).
+            if !listener.accepted || (listener.protocol != "HTTP" && listener.protocol != "HTTPS") {
                 continue;
             }
             has_protocol_match = true;
