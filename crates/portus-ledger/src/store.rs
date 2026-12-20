@@ -1200,13 +1200,22 @@ mod tests {
             store.insert_report("pod".into(), String::new(), chunk.to_vec()).await.unwrap();
         }
         // More long summaries than Postgres has pooled connections (16).
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
         let summaries: Vec<_> = (0..20)
             .map(|_| {
-                let reader = Arc::clone(&store);
-                tokio::spawn(async move { reader.series(0, 1, GroupBy::Tool).await.map(|r| r.len()) })
+                let (reader, started) = (Arc::clone(&store), Arc::clone(&started));
+                tokio::spawn(async move {
+                    let summary = reader.series(0, 1, GroupBy::Tool);
+                    started.add_permits(1);
+                    summary.await.map(|r| r.len())
+                })
             })
             .collect();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Each task goes on into its summary in the same poll that counts it,
+        // so once all have counted, all 20 are in (or entering) the store;
+        // `running` below checks they were still there.
+        let all_started = started.acquire_many(summaries.len() as u32);
+        drop(tokio::time::timeout(Duration::from_secs(5), all_started).await.expect("every summary started within 5 s").expect("never closed"));
         // While they run: budget syncs, usage writes, and the short reads
         // readiness and the key stream make.
         let shape = crate::budget::Shape { limit: 1_000, unit: "TOKENS".into(), per: "KEY".into(), fail_open: false, subject_limit: 0 };
@@ -1498,11 +1507,11 @@ mod tests {
         assert!(answered.is_ok(), "readiness, keys and limits waited for the usage read");
     }
 
-    /// Wait (up to 5 s) until every slot of `queue` is taken: the spawned
-    /// calls have all queued.
-    async fn all_taken(queue: &tokio::sync::Semaphore) {
+    /// Wait (up to 5 s) until no more than `free` slots of `queue` are left:
+    /// the spawned calls have all queued.
+    async fn until_free(queue: &tokio::sync::Semaphore, free: usize) {
         let taken = async {
-            while queue.available_permits() > 0 {
+            while queue.available_permits() > free {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
@@ -1527,7 +1536,7 @@ mod tests {
                 tokio::spawn(async move { s.ping().await })
             })
             .collect();
-        all_taken(&store.inner.light_reads).await;
+        until_free(&store.inner.light_reads, 0).await;
         let refused = tokio::time::timeout(Duration::from_secs(5), store.ping()).await.expect("refused at once, not queued");
         assert!(matches!(refused, Err(StoreError::Unavailable(_))), "the {}th queued read: {refused:?}", LIGHT_QUEUE + 1);
         release_tx.send(()).unwrap();
@@ -1556,7 +1565,7 @@ mod tests {
                 tokio::spawn(async move { s.insert_report("pod".into(), String::new(), vec![record(i as u64, "m", None)]).await })
             })
             .collect();
-        all_taken(&store.inner.writes).await;
+        until_free(&store.inner.writes, 0).await;
         let refused = tokio::time::timeout(Duration::from_secs(5), store.insert_report("pod".into(), String::new(), vec![record(1, "m", None)])).await.expect("refused at once, not queued");
         assert!(matches!(refused, Err(StoreError::Unavailable(_))), "the {}th queued write: {refused:?}", WRITE_QUEUE + 1);
         release_tx.send(()).unwrap();
