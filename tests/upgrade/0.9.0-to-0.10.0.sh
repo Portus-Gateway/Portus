@@ -155,13 +155,13 @@ step "the probe: every route twice a second from the client pod"
 printf 'header = "x-api-key: %s"\n' "$key" | $k exec -i -n $T client -- sh -c 'cat >/tmp/key'
 $k exec -n $T client -- rm -f /tmp/probe-stop
 # Not $k: its request timeout would end the exec after 30 s.
-kubectl exec -n $T client -- sh -c "i=0; while [ ! -f /tmp/probe-stop ] && [ \$i -lt 2400 ]; do
+kubectl exec -n $T client -- sh -c "i=0; while [ ! -f /tmp/probe-stop ] && [ \$i -lt 2400 ]; do t=\$(date +%s)
     c() { h=\$1; shift; curl -s -o /dev/null -w '%{http_code}' --max-time 2 --resolve \$h.upgrade.test:80:$GW \"\$@\" http://\$h.upgrade.test/; }
     w=\$(c web); l=\$(c llm -H 'content-type: application/json' -d '{\"model\":\"m\",\"messages\":[]}')
     a=\$(c llm -K /tmp/key -H 'content-type: application/json' -d '{\"model\":\"m\",\"messages\":[]}')
     j=\$(c jwt); n=\$(c jwt-noaud)
     m=\$(c mcp -K /tmp/key -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{}}}')
-    echo \"\$(date +%s) web=\$w llm=\$l llm-key=\$a jwt=\$j jwt-noaud=\$n mcp=\$m\"; i=\$((i + 1)); sleep 0.5; done" >"$WORK/probe.log" 2>&1 &
+    echo \"\$t web=\$w llm=\$l llm-key=\$a jwt=\$j jwt-noaud=\$n mcp=\$m\"; i=\$((i + 1)); sleep 0.5; done" >"$WORK/probe.log" 2>&1 &
 probe=$!
 retry 10 test -s "$WORK/probe.log" || fail "the probe wrote nothing"
 started=$(date +%s)
@@ -172,8 +172,7 @@ block before >"$WORK/before.sh"
 (cd "$WORK" && bash -euo pipefail before.sh) | tee "$WORK/before.out"
 grep -qx "JWTAuthPolicy $T/jwt-noaud" "$WORK/before.out" || fail "the before block did not list JWTAuthPolicy $T/jwt-noaud"
 ! grep -qx "JWTAuthPolicy $T/jwt" "$WORK/before.out" || fail "the before block listed JWTAuthPolicy $T/jwt, which has audiences"
-grep -qx "Gateway $T/dup 8080/HTTP/(no hostname): a, b" "$WORK/before.out" || fail "the before block did not list Gateway $T/dup"
-! grep -q "^Gateway $T/edge" "$WORK/before.out" || fail "the before block listed Gateway $T/edge"
+! grep -q "^Gateway " "$WORK/before.out" || fail "the before block listed a Gateway with equal listeners"
 echo "listed jwt-noaud, which this run leaves without audiences, as an operator who skipped the step"
 
 step "my-values.yaml: the install's values and this checkout's images; --reuse-values refused"
@@ -232,6 +231,10 @@ awk '{for (i = 2; i <= NF; i++) if ($i ~ /^(llm|jwt|jwt-noaud)=200$/) {print; ba
 echo "llm, jwt and jwt-noaud never 200 without credentials"
 ((web_failed)) || echo "web 200 throughout"
 awk '/(llm-key|mcp)=[^2]/ && n++ < 20 {print "  refused with the key: " $0}' "$WORK/probe.log"
+echo "rounds with a 000 (round start, unix s): $(awk '/=000/ {printf "%s ", $1}' "$WORK/probe.log")"
+echo "the Gateway's data plane pods, unix s (events: first seen):"
+$k get events -n $T -o json | jq -r '.items[] | select(.involvedObject.kind == "Pod" and (.involvedObject.name | startswith("portus-edge-"))) | select(.reason == "Killing" or .reason == "Started" or .reason == "Unhealthy" or .reason == "Scheduled") | "\(.firstTimestamp // .eventTime | sub("\\.[0-9]+"; "") | fromdateiso8601) \(.involvedObject.name) \(.reason) \(.message | .[0:90])"' | sort | sed 's/^/  /'
+$k get pods -n $T -l gateway.portus.dev/name=edge -o json | jq -r '.items[] | "  \(.metadata.name) Ready since \(.status.conditions[] | select(.type == "Ready") | .lastTransitionTime | fromdateiso8601)"'
 
 step "(b) no route open: what 0.9.0 let through"
 HDR=$TH retry 60 is 401 jwt-noaud || fail "jwt-noaud still takes the token: $(HDR=$TH code jwt-noaud)"
@@ -244,10 +247,6 @@ s=$(code open "${chat[@]}")
 cond=$($k get airoute -n $T open -o jsonpath='{range .status.conditions[?(@.type=="Accepted")]}{.status} {.reason}: {.message}{end}')
 echo "AIRoute open (no auth), no credentials -> $s; Accepted: $cond"
 [[ $cond == False\ AuthRequired* ]] || fail "AIRoute open is not Accepted: False, AuthRequired"
-dup_listeners() { $k get gateway -n $T dup -o jsonpath='{range .status.listeners[*]}{.name}={.conditions[?(@.type=="Accepted")].reason} {end}'; }
-retry 30 bash -c "[[ \"\$($k get gateway -n $T dup -o jsonpath='{range .status.listeners[*]}{.name}={.conditions[?(@.type==\"Accepted\")].reason} {end}')\" == 'a=HostnameConflict b=HostnameConflict ' ]]" \
-  || fail "Gateway dup listeners: $(dup_listeners)"
-echo "Gateway dup (two listeners on 8080/HTTP, no hostname), Accepted reasons: $(dup_listeners)"
 s=$(code llm "${chat[@]}"); [[ $s == 401 ]] || fail "llm without credentials -> $s"
 echo "llm without credentials -> 401, with the key -> 200"
 

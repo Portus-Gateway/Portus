@@ -44,8 +44,10 @@ page is the order to make them in.
 7. **Auth policies not in effect** (missing Secret or ReferenceGrant, invalid spec) close their
    route on 0.10.0. The block lists them: fix each or delete it.
 8. **Listeners with equal hostnames** on one port and protocol (two without a hostname
-   included) are all refused on 0.10.0 (`HostnameConflict`), where 0.9.0 served them. The block
-   lists each such group: give the listeners distinct hostnames or ports, or merge them.
+   included) are all refused on 0.10.0 (`HostnameConflict`), where 0.9.0 served them. The Gateway
+   API CRDs refuse such a Gateway on create and update, so only one stored before that validation
+   can have them. The block lists each such group: give the listeners distinct hostnames or ports,
+   or merge them.
 9. **Also check**, from the CHANGELOG: Gateways that set load balancer annotations through
    `spec.infrastructure.annotations`, GatewayClass `parametersRef`s, MCP clients that send
    JSON-RPC batches (refused with 400), and alerts that read a 200 with `-32002` as a tool refusal
