@@ -39,29 +39,72 @@ const MAX_LABEL_VALUE: usize = 253;
 
 pub type Labels = BTreeMap<String, String>;
 
-/// 0.10.0's one-time carry-over, the same SQL on every store: an empty
-/// `allowed_tools` meant any tool before and means none now, so keys stored
-/// before the upgrade become `["*"]`. In one transaction:
-/// [`TOOLS_MIGRATION_CLAIM`] inserts the marker; only when it inserted a
-/// row (the first start) does [`TOOLS_MIGRATION_REWRITE`] run, and when
-/// that rewrote a key, [`TOOLS_MIGRATION_BUMP`] makes data planes holding
-/// the old snapshot reload it. A key issued empty afterwards stays empty.
-pub const TOOLS_MIGRATION_CLAIM: &str = "INSERT INTO meta (key, value) VALUES ('empty_tools_to_any', 1) ON CONFLICT (key) DO NOTHING";
-pub const TOOLS_MIGRATION_REWRITE: &str = "UPDATE api_keys SET allowed_tools = '*' WHERE allowed_tools = ''";
-pub const TOOLS_MIGRATION_BUMP: &str = "INSERT INTO meta (key, value) VALUES ('key_version', 2) ON CONFLICT (key) DO UPDATE SET value = meta.value + 1";
+/// A one-time carry-over of an allow list whose empty value meant "any"
+/// before `since` and means "none" from then on: keys stored before become
+/// `["*"]`, the same SQL on every store. In one transaction, `claim` inserts
+/// the marker; only when it inserted a row (the first start) does `rewrite`
+/// run, and when any list was rewritten, [`LIST_MIGRATION_BUMP`] makes data
+/// planes holding the old snapshot reload it. A key issued empty afterwards
+/// stays empty.
+pub struct ListMigration {
+    pub list: &'static str,
+    pub since: &'static str,
+    pub marker: &'static str,
+    pub claim: &'static str,
+    pub rewrite: &'static str,
+}
 
-/// The tools migration on SQLite; how many keys it rewrote.
-pub fn migrate_empty_tools(conn: &Connection) -> rusqlite::Result<usize> {
-    let tx = conn.unchecked_transaction()?;
-    if tx.execute(TOOLS_MIGRATION_CLAIM, [])? == 0 {
-        return Ok(0);
+pub const LIST_MIGRATIONS: [ListMigration; 2] = [
+    ListMigration {
+        list: "allowed_tools",
+        since: "0.10.0",
+        marker: "empty_tools_to_any",
+        claim: "INSERT INTO meta (key, value) VALUES ('empty_tools_to_any', 1) ON CONFLICT (key) DO NOTHING",
+        rewrite: "UPDATE api_keys SET allowed_tools = '*' WHERE allowed_tools = ''",
+    },
+    ListMigration {
+        list: "allowed_models",
+        since: "0.10.2",
+        marker: "empty_models_to_any",
+        claim: "INSERT INTO meta (key, value) VALUES ('empty_models_to_any', 1) ON CONFLICT (key) DO NOTHING",
+        rewrite: "UPDATE api_keys SET allowed_models = '*' WHERE allowed_models = ''",
+    },
+];
+pub const LIST_MIGRATION_BUMP: &str = "INSERT INTO meta (key, value) VALUES ('key_version', 2) ON CONFLICT (key) DO UPDATE SET value = meta.value + 1";
+
+/// Log what the list migrations rewrote: one line per list that changed.
+pub fn log_list_rewrites(rewritten: &[(&ListMigration, u64)]) {
+    for (m, n) in rewritten.iter().filter(|(_, n)| *n > 0) {
+        log::info!("{n} keys stored with no {} now hold [\"*\"] (any): from {} an empty list grants none", m.list, m.since);
     }
-    let rewritten = tx.execute(TOOLS_MIGRATION_REWRITE, [])?;
-    if rewritten > 0 {
-        tx.execute(TOOLS_MIGRATION_BUMP, [])?;
+}
+
+/// The list migrations on SQLite; how many keys each rewrote.
+pub fn migrate_empty_lists(conn: &Connection) -> rusqlite::Result<Vec<(&'static ListMigration, u64)>> {
+    let tx = conn.unchecked_transaction()?;
+    let mut rewritten = Vec::new();
+    for m in &LIST_MIGRATIONS {
+        if tx.execute(m.claim, [])? == 1 {
+            rewritten.push((m, tx.execute(m.rewrite, [])? as u64));
+        }
+    }
+    if rewritten.iter().any(|(_, n)| *n > 0) {
+        tx.execute(LIST_MIGRATION_BUMP, [])?;
     }
     tx.commit()?;
     Ok(rewritten)
+}
+
+/// Why an allow-list entry can never match, for a 400. Entries are names,
+/// `prefix*` or `*`; they are stored comma-joined.
+pub fn validate_allow_list(list: &str, entries: &[String]) -> Result<(), String> {
+    for e in entries {
+        let body = e.strip_suffix('*').unwrap_or(e);
+        if e.is_empty() || body.contains('*') || e.contains(',') || e.trim() != e {
+            return Err(format!("{list} entry {e:?} can never match: use a name, prefix* or *"));
+        }
+    }
+    Ok(())
 }
 
 /// A key as listed: never the plaintext, never the hash.
@@ -436,6 +479,17 @@ mod tests {
         assert_eq!((patched.token_limit, patched.call_limit), (None, Some(50)), "one unit changes, the other stays");
         let cleared = update(&c, expert.id, &KeyPatch { token_limit: Some(0), ..Default::default() }).unwrap().unwrap();
         assert_eq!((cleared.token_limit, cleared.call_limit), (None, Some(200)));
+    }
+
+    #[test]
+    fn an_allow_list_entry_that_can_never_match_is_refused() {
+        let list = |l: &[&str]| validate_allow_list("allowed_models", &l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for ok in [&[][..], &["*"], &["claude-opus-5"], &["claude-*", "gpt-5"]] {
+            assert!(list(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [&[""][..], &["claude-*-4"], &["*claude"], &["a,b"], &[" claude-opus-5"]] {
+            assert!(list(bad).is_err_and(|e| e.contains("can never match")), "{bad:?}");
+        }
     }
 
     #[test]

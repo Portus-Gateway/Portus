@@ -4,6 +4,17 @@ All notable changes to Portus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.2] - 2026-12-20
+
+### Changed
+- **An API key's empty `allowed_models` grants no model** (it meant any). `allowed_models` now reads like `allowed_tools`: exact names, `prefix*`, or `["*"]` for any; `*` also passes a request that names no model. A refused request on a key with an empty list says `set ["*"] for any model`. A token on an `auth.jwt` route is never limited by model.
+- The ledger refuses (400) an `allowed_models` or `allowed_tools` entry that can never match: empty, `*` anywhere but the end, a comma, or surrounding spaces. Before, `allowed_models: ["*"]` was accepted and then refused every request.
+
+### Migration
+- The ledger's first 0.10.2 start rewrites every stored key whose `allowed_models` is empty to `["*"]`, once (SQLite and Postgres alike, one replica claims it), so existing keys keep their access. A key issued empty afterwards grants no model. `migrate` (SQLite to Postgres) refuses a file a 0.10.2 ledger has not opened.
+- **While the ledger and data planes roll, LLM requests on keys stored before 0.10.2 may be refused (403) for about 30 s** (28 s in `tests/upgrade/0.10.1-to-0.10.2.sh`). A 0.10.1 data plane matches a rewritten `["*"]` as a model name, and a 0.10.2 data plane reads a 0.10.1 ledger's empty lists as none; no upgrade order avoids both. MCP routes are not affected. Upgrade when a half-minute of refused LLM calls is acceptable.
+- Do not write `allowed_models: ["*"]` or `prefix*` before the upgrade: 0.10.1 matches them as model names and refuses every request. Keys created empty after the ledger's first 0.10.2 start grant no model: write `["*"]` from then on, and `PATCH` any created empty in between.
+
 ## [0.10.1] - 2026-12-20
 
 No change to the running components: build, test and release tooling only.

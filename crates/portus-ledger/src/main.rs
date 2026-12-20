@@ -752,7 +752,10 @@ async fn issue_key(State(shared): State<Arc<Shared>>, headers: HeaderMap, Json(m
     if new.plaintext.as_deref().is_some_and(|k| k.len() < MIN_IMPORTED_KEY_LEN) {
         return (StatusCode::BAD_REQUEST, "an imported key must be at least 32 characters with at least 128 bits of randomness (32 hex digits)").into_response();
     }
-    if let Err(e) = keys::validate_labels(&new.labels) {
+    if let Err(e) = keys::validate_labels(&new.labels)
+        .and(keys::validate_allow_list("allowed_models", &new.allowed_models))
+        .and(keys::validate_allow_list("allowed_tools", &new.allowed_tools))
+    {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
     match shared.store.issue_key(new).await {
@@ -785,7 +788,11 @@ async fn update_key(State(shared): State<Arc<Shared>>, headers: HeaderMap, Path(
     if patch.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
         return (StatusCode::BAD_REQUEST, "name cannot be empty").into_response();
     }
+    let lists = [("allowed_models", &patch.allowed_models), ("allowed_tools", &patch.allowed_tools)];
     if let Some(Err(e)) = patch.labels.as_ref().map(keys::validate_labels) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
+    if let Some(e) = lists.iter().find_map(|(name, l)| l.as_deref().and_then(|l| keys::validate_allow_list(name, l).err())) {
         return (StatusCode::BAD_REQUEST, e).into_response();
     }
     match shared.store.update_key(id, patch).await {

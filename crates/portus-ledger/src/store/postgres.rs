@@ -161,25 +161,24 @@ impl Postgres {
         let pool = portus_pg::pool(manager, POOL_SIZE, POOL_WAIT).map_err(failed)?;
         let store = Self { pool, usage_reads: tokio::sync::Semaphore::new(USAGE_READS), usage_writes: tokio::sync::Semaphore::new(USAGE_WRITES), events };
         store.conn().await?.batch_execute(SCHEMA).await.map_err(pe)?;
-        let rewritten = store.migrate_empty_tools().await?;
-        if rewritten > 0 {
-            log::info!("{rewritten} keys stored with no allowed_tools now hold [\"*\"] (any tool): from 0.10.0 an empty list grants no tools");
-        }
+        keys::log_list_rewrites(&store.migrate_empty_lists().await?);
         Ok(store)
     }
 
-    /// The one-time tools rewrite ([`keys::TOOLS_MIGRATION_CLAIM`]). The
-    /// claim, rewrite and version bump share one transaction, so of replicas
+    /// The one-time list rewrites ([`keys::LIST_MIGRATIONS`]). Claims,
+    /// rewrites and the version bump share one transaction, so of replicas
     /// starting together exactly one claims (the others wait on the marker
-    /// row, then find it) and rewrites. How many keys it rewrote.
-    async fn migrate_empty_tools(&self) -> R<u64> {
+    /// rows, then find them) and rewrites. How many keys each rewrote.
+    async fn migrate_empty_lists(&self) -> R<Vec<(&'static keys::ListMigration, u64)>> {
         let mut c = self.conn().await?;
         let tx = c.transaction().await.map_err(pe)?;
-        if tx.execute(keys::TOOLS_MIGRATION_CLAIM, &[]).await.map_err(pe)? == 0 {
-            return Ok(0);
+        let mut rewritten = Vec::new();
+        for m in &keys::LIST_MIGRATIONS {
+            if tx.execute(m.claim, &[]).await.map_err(pe)? == 1 {
+                rewritten.push((m, tx.execute(m.rewrite, &[]).await.map_err(pe)?));
+            }
         }
-        let rewritten = tx.execute(keys::TOOLS_MIGRATION_REWRITE, &[]).await.map_err(pe)?;
-        if rewritten > 0 {
+        if rewritten.iter().any(|(_, n)| *n > 0) {
             bump_key_version(&tx).await?;
         }
         tx.commit().await.map_err(pe)?;
@@ -245,14 +244,19 @@ impl Postgres {
                 )));
             }
         }
-        // Before 0.10.0 an empty tool list meant any tool; a file no 0.10
-        // ledger has opened still holds such lists, which would grant none here.
-        let claimed = src.query_row("SELECT 1 FROM meta WHERE key = 'empty_tools_to_any'", [], |_| Ok(())).optional().map_err(failed)?.is_some();
-        if !claimed {
-            return Err(failed(format!(
-                "migrate: {} has not had the 0.10.0 tool-list rewrite (its keys with no allowed_tools would lose every tool); start the ledger once on it with this version (that brings the file up to date), stop it, then migrate",
-                path.display()
-            )));
+        // An empty allow list meant "any" before its migration's release; a
+        // file no such ledger has opened still holds those lists, which would
+        // grant nothing here.
+        for m in &keys::LIST_MIGRATIONS {
+            let claimed = src.query_row("SELECT 1 FROM meta WHERE key = ?1", [m.marker], |_| Ok(())).optional().map_err(failed)?.is_some();
+            if !claimed {
+                return Err(failed(format!(
+                    "migrate: {} has not had the {} rewrite of empty {} (its keys with none would lose every entry); start the ledger once on it with this version (that brings the file up to date), stop it, then migrate",
+                    path.display(),
+                    m.since,
+                    m.list
+                )));
+            }
         }
         let mut c = self.conn().await?;
         let tx = c.transaction().await.map_err(pe)?;
