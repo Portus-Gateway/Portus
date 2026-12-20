@@ -11,7 +11,7 @@ the request path.
 ## Install
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.9.0 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.0 \
   --namespace portus --create-namespace --set aiGateway.enabled=true
 ```
 
@@ -36,7 +36,7 @@ into the provider's endpoints.
 
 | Field | Values | Notes |
 |---|---|---|
-| `kind` | `anthropic`, `openai`, `openai-compatible`, `mcp` | Decides how usage is read from responses, the default credential header and the refusal shape |
+| `type` | `anthropic`, `openai`, `openai-compatible`, `mcp` | Decides how usage is read from responses, the default credential header and the refusal shape |
 | `url` | `https://host[:port]` | Scheme and host only; the request path passes through unchanged. A host that names a Service in the cluster (`name`, `name.ns.svc`, `name.ns.svc.cluster.local`) resolves to the Service's ready pods, not its ClusterIP, so affinity, health checks and outlier ejection work per pod; any other host is resolved by DNS every 30 s |
 | `credential.secretRef.name` / `.key` | Secret in the provider's namespace; key defaults to `api-key` | Injected on every forwarded request; the client's own credential is stripped |
 | `credential.oauth2` | instead of `secretRef` | A token the controller mints and refreshes; see [Minted credentials](#minted-credentials) |
@@ -45,7 +45,7 @@ into the provider's endpoints.
 | `sessionAffinity` | `header`, `none`; default `header` for `mcp`, `none` otherwise | `header` pins requests carrying `Mcp-Session-Id` to the endpoint the session hashes to |
 
 Without a `credential`, the client's `Authorization` header passes through on a route
-whose `auth` names no credential (OAuth end to end); on a route that checks a credential
+with `auth: {none: {}}` (OAuth end to end); on a route that checks a credential
 (`auth.apiKeys` or `auth.jwt`) the client's credential is stripped and nothing is injected.
 
 ### Minted credentials
@@ -61,7 +61,7 @@ metadata:
   name: tools
   namespace: apps
 spec:
-  kind: mcp
+  type: mcp
   url: https://tools.example.com
   credential:
     oauth2:
@@ -76,7 +76,7 @@ spec:
 
 | Field | Notes |
 |---|---|
-| `tokenURL` / `issuer` | Exactly one. `issuer` reads `token_endpoint` from `/.well-known/openid-configuration`. https, or http to a Service in the cluster |
+| `tokenURL` / `issuer` | Exactly one. `issuer` reads `token_endpoint` from `/.well-known/openid-configuration`. https, or http to a Service in the cluster. Fetched under the same rules as JWKS ([policies](policies.md#jwtauthpolicy)): no link-local or metadata address, no redirect followed, at most 64 KiB read |
 | `clientSecretRef` | `name`, `idKey` (default `client_id`), `secretKey` (default `client_secret`), in the provider's namespace |
 | `authMethod` | `ClientSecretBasic` (default) or `ClientSecretPost` |
 | `scopes`, `audience`, `resource` | Sent with the token request when set |
@@ -98,7 +98,8 @@ How it behaves:
 - **Status.** Condition `CredentialReady`: `Minted`, `RefreshFailing` (the old token
   still serves), `FetchFailed` or `Pending`. `status.credential` shows `clientID`,
   `lastFetchTime`, `expiresAt`, `lastError` (the OAuth `error` code, an HTTP status or a
-  transport error) and `consecutiveFailures`. The token and the secret are never logged
+  transport failure's class, such as `refused` or `timed out`; the detail is in the
+  controller's log) and `consecutiveFailures`. The token and the secret are never logged
   or shown.
 - **Metrics.** The controller's `/metrics` has
   `portus_controller_ai_credential_fetches_total` and
@@ -116,6 +117,11 @@ HTTPRoute-shaped: `parentRefs`, `hostnames`, rules with matches and one `provide
 per rule. Rules are ordered by the usual Gateway API precedence, so a rule with a body
 match wins over a catch-all path rule.
 
+An AIRoute attaches only to HTTP and HTTPS listeners that leave `allowedRoutes.kinds` unset.
+`AIRoute` is not a kind a listener can name: listing it makes the listener report
+`ResolvedRefs: False`, reason `InvalidRouteKinds`, and a listener that lists only other kinds
+(`HTTPRoute`, say) admits no AIRoute.
+
 | Match field | Values | Applies to |
 |---|---|---|
 | `path` | `Exact`, `PathPrefix`, `RegularExpression` | all |
@@ -130,8 +136,10 @@ match on a request that has no body (`GET`, `DELETE`) or lacks the field does no
 so a rule with only a `path` match is what carries those requests. `model`/`stream` and
 `method`/`tool` cannot appear in the same match.
 
-`auth` names the credentials the route accepts; a request must present one of them. A
-route whose `auth` names none is open.
+`auth` names the credentials the route accepts; a request must present one of them.
+`auth` is required: a route without it, or whose `auth` names no credential, is not served
+and its `Accepted` condition is `False` with reason `AuthRequired`. An open route says so
+with `auth: {none: {}}`, which combines with nothing else.
 
 - `auth.apiKeys: {}` accepts a Portus API key (`x-api-key` or `Authorization: Bearer`);
   the key is checked against the ledger's snapshot on the data plane and stripped before
@@ -146,8 +154,8 @@ included, until it is fixed. The route's `ResolvedRefs` condition says why
 
 | `auth.jwt` field | Values | Notes |
 |---|---|---|
-| `issuer` | `https://…` | The token's `iss`; must be listed in the chart's `aiGateway.jwt.issuers` |
-| `audience` | string | Required `aud` when set |
+| `issuer` | `https://…` | The token's `iss`; the controller fetches its keys (below). Or `identityProviderRef` |
+| `audience` | string, required | The `aud` a token must carry; a token without it is refused |
 | `tenantClaim` | claim name, default `groups` | A string claim, or the first entry of an array claim |
 | `toolsClaim` | claim name, not read unless set | The MCP tools the subject may call: an array of strings or a space-separated string. `scope` suits MCP clients that log in themselves and step up |
 | `tools` | `Any` | Every authenticated subject may call every tool. Not with `toolsClaim` or `toolsByGroup` |
@@ -157,9 +165,10 @@ included, until it is fixed. The route's `ResolvedRefs` condition says why
 
 An MCP route with `auth.jwt` names where tool grants come from: `toolsByGroup`,
 `toolsClaim` or `tools: Any`. There is no default: with none, every `tools/call` is
-refused and the route's `ToolGrants` condition is `False` and lists the three. A delegated
-token (one carrying `agent_tools`) may call only tools within both its user's grant and its
-`agent_tools`. A refused tool's error names the claim, the values it held and the setting.
+refused and the route's `ToolGrants` condition is `False` and lists the three. An Agent's
+token (one with `act`, or issued to an Agent) may call only tools within both its user's
+grant and its `agent_tools`; without the claim, or with `[]`, it may call none. A refused
+tool's error names the claim, the values it held and the setting.
 
 `auth.onBehalfOf` is for a caller that holds one key for many users (a hub, an
 orchestrator): it names the user it acts for in a header, the gateway records that user as
@@ -194,8 +203,14 @@ Every response on an AI route carries `x-portus-request-id`, the id of the ledge
 row's `client_request_id`, so a turn's tokens can be tied to the gateway's bill.
 
 The body is scanned as it streams for `model`, `stream`, `max_tokens`, `method`, `id`
-and `params` (`params` kept up to 64 KiB to read the tool name). Bodies over 8 MiB are
-refused with 413; the bytes read are replayed to the provider unchanged.
+and `params.name` (the tool), whatever the size of `params`, with or without a
+Content-Length. Bodies over 8 MiB are refused with 413; the bytes read are replayed to
+the provider unchanged. Bodies are read before authentication, so the bodies a pod holds at
+once are capped by `dataplane.bodyBufferMiB` (default 256; past it 503 with
+`Retry-After`), and a body must be read within 10 s of its first byte, as far as the scan
+needs (408). On MCP routes the scan reads the whole body, so the 10 s covers all of it: an
+8 MiB body needs a client sending at least ~0.8 MiB/s. On MCP routes a body a server could
+read differently from the gateway's tool check is refused (see Refusals).
 
 ## AIUsagePolicy
 
@@ -208,8 +223,7 @@ route; the oldest wins a conflict).
 | `budget.calls` | integer ≥ 1 | JSON-RPC requests that reached the server per window (MCP routes) |
 | `budget.window` | `Hourly`, `Daily`, `Monthly` | Fixed windows in UTC |
 | `budget.per` | `Key` (default), `Subject`, `Tenant`, `Route` | Whose counter the request spends from. `Subject`: the user behind the call, the `auth.onBehalfOf` name under its key, else the key or OAuth subject itself |
-
-| `onLedgerUnavailable` | `Open` (default), `Closed` | Before the first sync of a window with the ledger unreachable |
+| `onLedgerUnavailable` | `Closed` (default), `Open` | What a data plane does while the ledger cannot answer: see [When the ledger is unreachable](#when-the-ledger-is-unreachable) |
 | `onExhausted.fallbackModel` | model name | Token budgets only: a spent budget sends the request to this model (same provider) instead of a 429 |
 | `onExhausted.overflowTokens` | integer ≥ 1, default a tenth of `budget.tokens` | What the fallback may spend per subject and window; when it is spent too, requests are refused |
 
@@ -236,6 +250,38 @@ interval. A pod whose view of a subject is older than that asks the ledger befor
 true total. A fallback's overflow can run over by what one request's estimate missed. Every budgeted response carries `x-portus-tokens-remaining` or
 `x-portus-calls-remaining`.
 
+Each tick a data plane sends every subject it holds in one call to the ledger, and
+drops the counters of windows that have closed once they hold nothing unsynced. With
+`aiGateway.ledger.replicas` above 1 the counters live in Postgres and every replica adds
+to the same row, so the overrun bound is the one above whichever replica a data plane
+reaches; a threshold event fires once per subject and window across replicas. Every
+replica re-reads the key snapshot's version from the database each second, so a key
+issued or revoked on one replica reaches data planes connected to another within about
+two seconds, and within about 13 s when that replica has lost Postgres (it ends its key
+streams and the data planes move). See [The ledger's data](deployment.md#the-ledgers-data)
+for Postgres, backup, restore and retention.
+
+### When the ledger is unreachable
+
+A data plane decides budgets from its own counters and syncs them with the ledger each
+second; `onLedgerUnavailable` says what it does when it cannot.
+
+- **`Closed` (default).** A subject the pod holds no figure for in this window is refused
+  (429, `Retry-After: 1`) until the ledger answers. A subject it has a figure for is still
+  decided locally for 5 s after the ledger last answered, which covers losing a ledger
+  replica and reconnecting to another, so a failover refuses nobody; after that it is
+  refused until a sync succeeds. An outage lets through at most about five seconds of each
+  pod's spend.
+- **`Open`.** Requests are served on the pod's own counters for as long as the ledger is
+  away, and the spend is synced when it answers again. The budget can run over by what
+  every pod served in the meantime.
+
+Spend is never counted twice. Each sync carries an id that the ledger applies once, and a
+sync whose answer was lost (a timeout, a replica that went away mid-call) is resent
+unchanged, so the ledger takes it once whether or not the first try landed. Usage
+batches work the same way. A ledger call gives up after 2 s and the ledger waits at most
+1 s for a Postgres connection, so a call the data plane abandoned does not commit later.
+
 ## Keys
 
 The ledger issues and imports keys; only SHA-256 hashes are stored and pushed to the
@@ -246,7 +292,7 @@ tenants and subjects. `aiGateway.ledger.openReads: true` serves `/export.jsonl` 
 
 | Call | Body / result |
 |---|---|
-| `POST /v1/keys` | `{"tenant","name","allowed_models":[…],"allowed_tools":[…],"key","expires_in_secs","token_limit","call_limit","labels":{…}}`; `key` imports an external key (≥ 16 characters), omitted generates `portus_sk_` + 40 hex; `expires_in_secs` sets an expiry (omitted: never); `token_limit` and `call_limit` give the key its own budget per window on token and call policies, replacing the policy's limit for this key (omitted or 0: the policy's); `labels` (up to 32, keys of letters, digits, `-_./`) are returned on the key, its usage rows and events, and match `label:key=value` in `trustedKeys`. The plaintext is returned once |
+| `POST /v1/keys` | `{"tenant","name","allowed_models":[…],"allowed_tools":[…],"key","expires_in_secs","token_limit","call_limit","labels":{…}}`; `key` imports an external key (≥ 32 characters, and it must carry at least 128 bits of randomness: every data plane holds every key's SHA-256, so a guessable key can be found offline), omitted generates `portus_sk_` + 40 hex; `expires_in_secs` sets an expiry (omitted: never); `token_limit` and `call_limit` give the key its own budget per window on token and call policies, replacing the policy's limit for this key (omitted or 0: the policy's); `labels` (up to 32, keys of letters, digits, `-_./`) are returned on the key, its usage rows and events, and match `label:key=value` in `trustedKeys`. The plaintext is returned once |
 | `PATCH /v1/keys/{id}` | Change `tenant`, `name`, `allowed_models`, `allowed_tools`, `expires_in_secs`, `token_limit`, `call_limit` (0 clears each) or `labels` (replaces the map; `{}` clears) in place; the plaintext keeps working and the data planes get the change within a second, so a policy change needs no new key and no restart. Rotation grace: issue the new key, give the old one `expires_in_secs` |
 | `GET /v1/keys` | Every key, revoked ones included, without plaintext or hash; `expires_unix_secs` when set. Expired keys are revoked by the ledger within a minute and refused by the data planes at the second |
 | `DELETE /v1/keys/{id}` | Revoke; data planes drop the key within a second |
@@ -257,16 +303,27 @@ tenants and subjects. `aiGateway.ledger.openReads: true` serves `/export.jsonl` 
 | `GET /metrics` | Prometheus; no token |
 
 `allowed_models` applies to LLM requests (empty: any model). `allowed_tools` applies to
-MCP `tools/call` requests, exact names or `prefix.*` (empty: any tool); other MCP
-methods only need a valid key.
+MCP `tools/call` requests, exact names or `prefix.*`, or `["*"]` for any tool; empty or
+absent grants no tool, and the refusal says `set ["*"] for any tool`. Other MCP methods
+only need a valid key. Keys stored before 0.10.0 with no list were rewritten to `["*"]` on
+the ledger's first 0.10.0 start, so they kept their access.
 
 ## OAuth clients
 
 Routes with `auth.jwt` accept bearer JWTs without any call-out on the request path:
 
-- The ledger fetches each issuer in `aiGateway.jwt.issuers` (`/.well-known/openid-configuration`
+- The controller fetches each route's issuer (`/.well-known/openid-configuration`
   → `jwks_uri`, or `<issuer>/keys` for dex-style issuers) every five minutes and ships the
-  JWKS to the data planes in the key snapshot.
+  JWKS to the data planes in the config, held for the route's namespace alone: a route in
+  another namespace naming the same issuer never changes these keys. Fetches follow the
+  rules in [policies: JWTAuthPolicy](policies.md#jwtauthpolicy) (https, at most 1 MiB, at most
+  3 redirects, never link-local or metadata addresses). The route's `ResolvedRefs` is
+  `False` with reason `JWKSUnavailable` until keys arrive; meanwhile every token is refused.
+  An `identityProviderRef` issuer's keys come from the controller without a fetch.
+  The ref may name an IdentityProvider in the release namespace with no ReferenceGrant:
+  IdentityProviders are there to be referenced, and the route's owner opts in;
+  an `issuer` that a Portus IdentityProvider serves is fetched like any other unless
+  the route lives in the IdentityProvider's namespace.
 - The data plane verifies signature, `exp`, `iss` and `aud` against those keys (RS*, PS*,
   ES*, EdDSA), then caches the verified token by hash until it expires; a cached token costs
   the same hash lookup as a Portus key.
@@ -302,12 +359,15 @@ cases.
 |---|---|---|
 | No key or unknown key | 401 `authentication_error` | 401, JSON-RPC error `-32001` |
 | Model not in `allowed_models` | 403 `permission_error` | n/a |
-| Tool not in `allowed_tools` | n/a | 200, JSON-RPC error `-32002` with the request's `id` |
+| Tool not granted (key `allowed_tools`, token claims or groups, Agent `spec.tools`), or `params.name` missing or not a string without `*` | n/a | 403, JSON-RPC error `-32002` with the request's `id` |
+| Body a server could read differently from the gateway's tool check: a JSON-RPC batch (array), a `Content-Encoding`, invalid or cut-off JSON, anything but whitespace after the object, a key with an escape, or a repeated `method`, `id`, `params` or `params.name` (federated routes included); the message names which | n/a | 400, JSON-RPC error `-32600`, `id` null |
+| Scanned bodies held by the pod over `dataplane.bodyBufferMiB` | 503, `Retry-After` | 503, `Retry-After` |
+| Body not read within 10 s | 408 | 408 |
 | Budget spent or too small for the request | 429 `rate_limit_error` / `insufficient_quota`, `Retry-After` | 200, JSON-RPC error `-32003` with the request's `id`, `Retry-After` |
 | Provider's minted credential not held (`credential.oauth2`) | 503 `api_error` / `upstream_credential_unavailable` | 503, JSON-RPC error `-32005` |
 
-MCP policy refusals are 200s on purpose: a non-2xx inside a session makes clients tear
-the session down. Every refusal is recorded in the ledger with its reason
+MCP budget refusals are 200s on purpose: a non-2xx inside a session makes clients tear
+the session down. A tool refusal is a 403 so status-based metrics and alerts count it. Every refusal is recorded in the ledger with its reason
 (`unauthenticated`, `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`,
 `upstream_credential_unavailable`) and the
 rule behind it (`rule`: the AIUsagePolicy's `namespace/name`, or `key`/`jwt` for an
@@ -357,14 +417,14 @@ The older HTTP+SSE transport (2024-11-05) flows through an ordinary path rule: i
 ### Federation
 
 Several MCP servers behind one endpoint, with namespaced tool names, is an `AIProvider`
-of kind `mcp-federation` whose members are other `mcp` providers in the same namespace:
+of type `mcp-federation` whose members are other `mcp` providers in the same namespace:
 
 ```yaml
 apiVersion: portus-gateway.dev/v1beta1
 kind: AIProvider
 metadata: {name: tools, namespace: agents}
 spec:
-  kind: mcp-federation
+  type: mcp-federation
   members:
   - {name: github, provider: github-mcp}          # path defaults to /mcp
   - {name: wiki, provider: deepwiki, path: /mcp}
@@ -393,10 +453,12 @@ Allow lists, budgets and usage rows see the namespaced name: a key with
 `allowed_tools: ["github.*", "wiki.read_wiki_structure"]` may call exactly those, and
 rows carry `github.search` in the tool column. Members keep their own credentials, TLS and
 Host. Two members that both offer `echo` no longer clash.
+Members receive `initialize`, `tools/list` and notification bodies as the client sent
+them, so a federated route refuses the same bodies as any MCP route (400, `-32600`).
 
-A server-to-client stream is a request in flight: on a pod drain it is cut after
-`PORTUS_DRAIN_SECONDS` (25) and the client resumes with `Last-Event-ID` on the new pod,
-which the affinity hash sends to the same server.
+A server-to-client stream is a request in flight: on a pod drain it is cut 25 s after the
+pod stops accepting (30 s after SIGTERM) and the client resumes with `Last-Event-ID` on the
+new pod, which the affinity hash sends to the same server.
 
 Claude Code against a Portus MCP endpoint:
 

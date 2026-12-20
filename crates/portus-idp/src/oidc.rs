@@ -1041,7 +1041,7 @@ async fn revoke(app: &App, p: &ProviderRt, headers: &HeaderMap, body: &str) -> R
         Err(r) => return r,
     };
     let Some(token) = form.get("token") else { return token_error(StatusCode::BAD_REQUEST, "invalid_request", "token is required") };
-    let result = if let Ok(claims) = jwt::verify(p, token, "at+jwt") {
+    let result = if let Ok(claims) = jwt::verify(p, token, jwt::Accept::Live("at+jwt")) {
         match claims.get("jti").and_then(Value::as_str) {
             Some(jti) if claims.get("client_id").and_then(Value::as_str) == Some(client_id.as_str()) => {
                 METRICS.revocations.with_label_values(&["access_token"]).inc();
@@ -1111,7 +1111,7 @@ async fn logout(app: &App, p: &ProviderRt, raw: &str, headers: &HeaderMap) -> Re
         Ok(q) => q,
         Err(e) => return refuse(&e),
     };
-    let hint = match q.get("id_token_hint").map(|t| jwt::verify_hint(p, t)) {
+    let hint = match q.get("id_token_hint").map(|t| jwt::verify(p, t, jwt::Accept::Hint)) {
         None => None,
         Some(Ok(c)) => Some(c),
         Some(Err(_)) => return refuse("The logout request carries an ID token this issuer did not sign."),
@@ -1243,7 +1243,7 @@ async fn userinfo(app: &App, p: &ProviderRt, headers: &HeaderMap, method: &Metho
         }
     };
     let now = now();
-    let Ok(claims) = jwt::verify(p, &token, "at+jwt") else { return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token") };
+    let Ok(claims) = jwt::verify(p, &token, jwt::Accept::Live("at+jwt")) else { return bearer_error(StatusCode::UNAUTHORIZED, "invalid_token") };
     let grant = match claims.get("jti").and_then(Value::as_str) {
         Some(j) => app.store.grant(j, now).await.ok().flatten(),
         None => None,
@@ -1469,7 +1469,7 @@ mod tests {
                     .map(|(t, sa)| (t.to_string(), crate::workload::Workload { id: sa.into(), pod: Some(format!("{t}-pod")), client_cert: None }))
                     .collect(),
             );
-            let mut app = App::new(store, Upstreams::new(portus_types::jwks::client()), workloads, backchannel());
+            let mut app = App::new(store, Upstreams::new(portus_types::https::client().unwrap()), workloads, backchannel());
             app.cimd = crate::cimd::Fetcher::allowing_private();
             let app = Arc::new(app);
             app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
@@ -1479,7 +1479,7 @@ mod tests {
 
         /// Another replica: same configuration and upstream, its own store.
         fn replica(&self, store: Box<dyn Store>) -> Self {
-            let app = Arc::new(App::new(store, Upstreams::new(portus_types::jwks::client()), crate::workload::Workloads::Off, backchannel()));
+            let app = Arc::new(App::new(store, Upstreams::new(portus_types::https::client().unwrap()), crate::workload::Workloads::Off, backchannel()));
             app.runtime.store(self.app.runtime.load_full());
             let router = Router::new().fallback(handle).with_state(app.clone());
             Self { app, router, upstream: self.upstream.clone(), ctl: self.ctl.clone() }
@@ -1570,14 +1570,14 @@ mod tests {
         let (status, tokens) = exchange(&h, &q["code"], "").await;
         assert_eq!(status, StatusCode::OK, "{tokens}");
         let p = h.app.runtime.load().providers[0].clone();
-        let id = jwt::verify(&p, tokens["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let id = jwt::verify(&p, tokens["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
         assert_eq!((id["sub"].as_str(), id["aud"].as_str(), id["nonce"].as_str()), (Some("alice"), Some("notes.notes"), Some("n-1")));
         assert_eq!(id["email"], "alice@example.com");
         assert_eq!(id["groups"], json!(["notes-users", "staff"]), "groups scope releases groups");
         assert!(id.get("secret_claim").is_none(), "only standard claims pass through");
         assert!(id.get("phone_number").is_none(), "no phone scope");
         let access = tokens["access_token"].as_str().unwrap();
-        let at = jwt::verify(&p, access, "at+jwt").unwrap();
+        let at = jwt::verify(&p, access, jwt::Accept::Live("at+jwt")).unwrap();
         assert_eq!((at["aud"].as_str(), at["client_id"].as_str()), (Some("notes.notes"), Some("notes.notes")));
 
         let (status, _, body) = h.send(Method::GET, "/userinfo", &[("authorization", format!("Bearer {access}"))], "").await;
@@ -1777,7 +1777,7 @@ mod tests {
         assert_eq!((d["revocation_endpoint"].as_str(), d["end_session_endpoint"].as_str()), (Some("https://login.example.com/revoke"), Some("https://login.example.com/logout")));
         assert!(d["scopes_supported"].as_array().unwrap().contains(&json!("offline_access")));
         let (_, _, keys) = h.get("/keys", "").await;
-        assert!(portus_types::jwks::looks_like_jwks(&keys));
+        assert!(serde_json::from_str::<serde_json::Value>(&keys).unwrap()["keys"].as_array().is_some_and(|k| !k.is_empty()), "{keys}");
         let (status, _, _) = h.send(Method::POST, "/keys", &[], "").await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         let (status, _, _) = h.get("/nothing", "").await;
@@ -1828,12 +1828,12 @@ mod tests {
 
         let first = offline_tokens(&h, alice()).await;
         let p = h.app.runtime.load().providers[0].clone();
-        let id1 = jwt::verify(&p, first["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let id1 = jwt::verify(&p, first["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
         let (status, second) = refresh(&h, &rt(&first), "&scope=openid%20email%20offline_access").await;
         assert_eq!(status, StatusCode::OK, "{second}");
         assert_ne!(rt(&second), rt(&first), "rotated");
         assert_eq!(second["scope"], "openid email offline_access");
-        let id2 = jwt::verify(&p, second["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let id2 = jwt::verify(&p, second["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
         for k in ["iss", "sub", "aud", "azp", "auth_time"] {
             assert_eq!(id1[k], id2[k], "{k} is kept across a refresh");
         }
@@ -2035,7 +2035,7 @@ mod tests {
         let (status, next) = refresh(&h, &rt(&tokens), "").await;
         assert_eq!(status, StatusCode::OK, "{next}");
         let p = h.app.runtime.load().providers[0].clone();
-        assert_eq!(jwt::verify(&p, next["id_token"].as_str().unwrap(), "JWT").unwrap()["email"], "alice@new.example.com");
+        assert_eq!(jwt::verify(&p, next["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap()["email"], "alice@new.example.com");
 
         h.ctl.lock().unwrap().claims = Some(json!({ "sub": "alice", "groups": ["staff"] }));
         let (status, err) = refresh(&h, &rt(&next), "").await;
@@ -2229,8 +2229,8 @@ mod tests {
         let wiki: Value = serde_json::from_str(&wiki).unwrap();
 
         let p = h.app.runtime.load().providers[0].clone();
-        let id = jwt::verify(&p, notes["id_token"].as_str().unwrap(), "JWT").unwrap();
-        let wiki_id = jwt::verify(&p, wiki["id_token"].as_str().unwrap(), "JWT").unwrap();
+        let id = jwt::verify(&p, notes["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
+        let wiki_id = jwt::verify(&p, wiki["id_token"].as_str().unwrap(), jwt::Accept::Live("JWT")).unwrap();
         let sid = id["sid"].as_str().expect("the ID token carries sid").to_string();
         assert_eq!(wiki_id["sid"], json!(sid), "one browser session, one sid");
         let cookie = session.split("; ").find_map(|kv| kv.split_once('=').filter(|(k, _)| k.contains("pidp-") && !k.contains("pidp-log")).map(|(_, v)| v)).unwrap();
@@ -2240,18 +2240,20 @@ mod tests {
         let before = ok();
         let (status, _, _) = h.get("/logout", &session).await;
         assert_eq!(status, StatusCode::OK);
+        // Delivered and counted: the sender is done with this logout.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        while (received.lock().unwrap().is_empty() || ok() == before) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(!received.lock().unwrap().is_empty(), "delivered within 5 s");
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // A second token would have been sent with the first.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let received = received.lock().unwrap().clone();
         assert_eq!(received.len(), 1, "one token, to the client with a URI: {received:?}");
         assert_eq!(received[0].0, "/notes/bcl");
         let token = &received[0].1;
         assert!(!token.contains(cookie));
-        let claims = jwt::verify(&p, token, "logout+jwt").expect("signed by the issuer, typ logout+jwt");
+        let claims = jwt::verify(&p, token, jwt::Accept::Live("logout+jwt")).expect("signed by the issuer, typ logout+jwt");
         assert_eq!((claims["aud"].as_str(), claims["sub"].as_str(), claims["sid"].as_str()), (Some("notes.notes"), Some("alice"), Some(sid.as_str())));
         assert_eq!(claims["events"], json!({ "http://schemas.openid.net/event/backchannel-logout": {} }));
         assert!(claims["iat"].is_u64() && claims["jti"].is_string() && claims.get("nonce").is_none(), "{claims}");
@@ -2293,6 +2295,7 @@ mod tests {
             raw.query_row("SELECT id_hash, body, expires FROM sessions", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         raw.execute("DELETE FROM sessions", []).unwrap();
         raw.execute("INSERT INTO sessions (id_hash, body, expires) VALUES (?1, ?2, ?3)", rusqlite::params![hash, body, expires]).unwrap();
+        drop(raw);
 
         let first = query_of(&location(&h.get(&authorize_path(""), &session).await.1))["code"].clone();
         let later = query_of(&location(&h.get(&authorize_path(""), &session).await.1))["code"].clone();
@@ -2320,13 +2323,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while received.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let got = received.lock().unwrap().clone();
         let _ = std::fs::remove_file(&db);
         assert_eq!(got.len(), 1, "{got:?}");
         let p = a.app.runtime.load().providers[0].clone();
-        let claims = jwt::verify(&p, &got[0].1, "logout+jwt").unwrap();
+        let claims = jwt::verify(&p, &got[0].1, jwt::Accept::Live("logout+jwt")).unwrap();
         assert_eq!(claims["sid"], json!(public_sid(session_id(&session))));
     }
 
@@ -2404,7 +2407,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let tokens: Value = serde_json::from_str(&body).unwrap();
         let p = h.app.runtime.load().providers[0].clone();
-        let at = jwt::verify(&p, tokens["access_token"].as_str().unwrap(), "at+jwt").unwrap();
+        let at = jwt::verify(&p, tokens["access_token"].as_str().unwrap(), jwt::Accept::Live("at+jwt")).unwrap();
         assert_eq!((at["aud"].as_str(), at["scope"].as_str()), (Some("https://mcp.example.com/mcp"), Some("openid mcp:tools")));
 
         // Agreed already: straight to a code. More scopes, or prompt=consent: asked again.
@@ -2550,6 +2553,7 @@ mod tests {
         let (status, v) = as_workload(&h, "sa-shared", &format!("grant_type=client_credentials&client_id={}", form_encode("agent:apps/shared-b"))).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(claims_of(&v["access_token"])["sub"], "agent:apps/shared-b");
+        assert_eq!(claims_of(&v["access_token"])["agent_tools"], json!([]), "no spec.tools: no tools, said explicitly");
         assert_eq!(as_workload(&h, "sa-helper", &format!("grant_type=client_credentials&client_id={}", form_encode("agent:apps/shared-a"))).await.0, StatusCode::UNAUTHORIZED, "not one this workload may be");
         let (status, v) = as_workload(&h, "sa-helper", "grant_type=authorization_code&code=x").await;
         assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("unauthorized_client")));
@@ -2950,7 +2954,9 @@ mod tests {
         let (status, v) = exchange_as(&h, "sa-helper", &staff, "").await;
         assert_eq!((status, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{v}");
         let ok = user_token(&h, "agent:apps/helper", "openid github.read", &["agents-ok"]).await;
-        assert_eq!(exchange_as(&h, "sa-helper", &ok, "").await.0, StatusCode::OK);
+        let (status, v) = exchange_as(&h, "sa-helper", &ok, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(claims_of(&v["access_token"])["agent_tools"], json!([]), "no spec.tools: the delegated token may call no tool");
         let (status, _, _) = post_form(&h, "/revoke", Some("notes.notes:s3cret"), &format!("token={ok}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(exchange_as(&h, "sa-helper", &ok, "").await.0, StatusCode::BAD_REQUEST, "a revoked user token cannot be exchanged");

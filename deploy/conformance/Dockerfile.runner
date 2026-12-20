@@ -1,9 +1,9 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # Gateway API conformance suite, compiled to a test binary and run inside the
 # cluster. Running in-cluster means Gateway addresses only need to be reachable
 # from pods (ClusterIP or LoadBalancer alike), which is what lets the suite
 # exercise one address per Gateway on k3d/kind without host port mappings.
-FROM golang:1.27-alpine AS builder
+FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 WORKDIR /src
 COPY tests/conformance/go.mod tests/conformance/go.sum ./
@@ -15,7 +15,7 @@ RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod --mount=type=cache,id=go-bui
     CGO_ENABLED=0 go test -c -o /conformance.test ./... \
     && cp -r /go/pkg/mod /go-mod
 
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 RUN apk add --no-cache ca-certificates
 COPY --from=builder /conformance.test /conformance.test
 COPY --from=builder /go-mod /go/pkg/mod

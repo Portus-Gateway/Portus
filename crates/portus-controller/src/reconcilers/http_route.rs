@@ -42,8 +42,12 @@ use std::sync::Arc;
 /// - Listener protocol accepts HTTPRoute (HTTP or HTTPS)
 /// - Route namespace is allowed by listener's allowedRoutes
 /// - Route hostnames are compatible with listener hostname
+///
+/// `route_kind` is the route's kind (HTTPRoute or AIRoute), checked against
+/// each listener's `allowedRoutes.kinds`.
 pub(crate) fn bind_to_parents(
     parent_refs: &[ParentReference],
+    route_kind: &str,
     route_namespace: &str,
     route_ns_labels: &std::collections::BTreeMap<String, String>,
     route_hostnames: &[String],
@@ -80,9 +84,9 @@ pub(crate) fn bind_to_parents(
         // For ListenerSet parents: resolve via store.listener_sets. The
         // ListenerSet must be accepted (its parent Gateway must exist and
         // allow attachment) for routes to bind.
-        let (gw_namespace, gw_name, gw_listeners, gw_ns_for_allowedroutes, parent_accepted_reject) =
+        let (gw_namespace, gw_name, gw_listeners) =
             if parent_kind == ParentKind::ListenerSet {
-                let ls = match store.listener_sets.get(&parent_key) {
+                let ls = match store.gw.listener_sets.get(&parent_key) {
                     Some(ls) => ls.clone(),
                     None => {
                         results.push(ParentRefState {
@@ -111,19 +115,9 @@ pub(crate) fn bind_to_parents(
                     });
                     continue;
                 }
-                // The ListenerSet's parent Gateway is the namespace owner for
-                // allowedRoutes checks. Look it up for its namespace (in case
-                // ls.parent_gateway's namespace differs from route namespace).
-                let gw_namespace = ls.parent_gateway.namespace.clone();
-                (
-                    ls.namespace.clone(),
-                    ls.name.clone(),
-                    ls.listeners.clone(),
-                    gw_namespace,
-                    None::<String>,
-                )
+                (ls.namespace.clone(), ls.name.clone(), ls.listeners.clone())
             } else {
-                let gw = match store.gateways.get(&parent_key) {
+                let gw = match store.gw.gateways.get(&parent_key) {
                     Some(gw) => gw.clone(),
                     None => {
                         results.push(ParentRefState {
@@ -139,15 +133,8 @@ pub(crate) fn bind_to_parents(
                         continue;
                     }
                 };
-                (
-                    gw.namespace.clone(),
-                    gw.name.clone(),
-                    gw.listeners.clone(),
-                    gw.namespace.clone(),
-                    None,
-                )
+                (gw.namespace.clone(), gw.name.clone(), gw.listeners.clone())
             };
-        let _ = parent_accepted_reject;
 
         // Build a Gateway-shaped view so existing matching logic below applies.
         let gw = crate::store::GatewayState {
@@ -158,7 +145,6 @@ pub(crate) fn bind_to_parents(
             allowed_listener_namespaces_from: None,
             allowed_listener_match_labels: Vec::new(),
         };
-        let _ = gw_ns_for_allowedroutes;
 
         // Determine which listeners to check based on sectionName and port
         let listeners_to_check: Vec<_> = if let Some(ref section) = pref.section_name {
@@ -212,8 +198,9 @@ pub(crate) fn bind_to_parents(
                     continue;
                 }
 
-            // Protocol check: HTTPRoute binds to HTTP or HTTPS listeners only
-            if listener.protocol != "HTTP" && listener.protocol != "HTTPS" {
+            // Protocol check: HTTPRoute binds to HTTP or HTTPS listeners only,
+            // and never to a refused one (the compiler does not serve it).
+            if !listener.accepted || (listener.protocol != "HTTP" && listener.protocol != "HTTPS") {
                 continue;
             }
             has_protocol_match = true;
@@ -224,9 +211,10 @@ pub(crate) fn bind_to_parents(
             }
             has_hostname_match = true;
 
-            // AllowedRoutes namespace check
-            if !namespace_allowed(
+            // AllowedRoutes kinds and namespaces
+            if !allowed_routes_admit(
                 &listener.allowed_routes,
+                route_kind,
                 route_namespace,
                 &gw.namespace,
                 route_ns_labels,
@@ -283,32 +271,59 @@ pub(crate) fn hostnames_compatible(listener_hostname: &Option<String>, route_hos
     false
 }
 
-/// Check if route namespace is allowed by listener's allowedRoutes policy.
+/// Whether a listener's `allowedRoutes` admits a route of `kind` from
+/// `route_namespace`: the kind must be in `allowedRoutes.kinds` (when set) and
+/// the namespace must pass `allowedRoutes.namespaces`.
 ///
 /// `route_ns_labels` is the label map of the route's own namespace (needed for
 /// `Selector` mode). Callers that don't know labels should pass an empty map —
 /// this correctly rejects cross-namespace routes under `Selector` while leaving
 /// `Same`/`All` unaffected.
-pub(crate) fn namespace_allowed(
+pub(crate) fn allowed_routes_admit(
     allowed: &crate::store::AllowedRoutesState,
+    kind: &str,
     route_namespace: &str,
     gateway_namespace: &str,
     route_ns_labels: &std::collections::BTreeMap<String, String>,
 ) -> bool {
+    if !allowed.admits_kind(kind) {
+        return false;
+    }
     match allowed.namespaces_from.as_str() {
         "Same" => route_namespace == gateway_namespace,
         "All" => true,
-        "Selector" => match &allowed.namespace_selector {
-            // No selector configured under Selector mode — reject (safe default).
-            None => false,
-            // Empty matchLabels = match all (K8s LabelSelector semantics).
-            Some(labels) if labels.is_empty() => true,
-            Some(labels) => labels
-                .iter()
-                .all(|(k, v)| route_ns_labels.get(k).is_some_and(|rv| rv == v)),
-        },
+        "Selector" => allowed
+            .namespace_selector
+            .as_ref()
+            .is_some_and(|sel| selector_matches(sel, route_ns_labels)),
         _ => false,
     }
+}
+
+/// K8s LabelSelector semantics: every `matchLabels` pair and every
+/// `matchExpressions` requirement must hold; an empty selector matches
+/// everything. An unknown operator matches nothing.
+fn selector_matches(
+    sel: &k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let labels_hold = sel
+        .match_labels
+        .iter()
+        .flatten()
+        .all(|(k, v)| labels.get(k) == Some(v));
+    let expressions_hold = sel.match_expressions.iter().flatten().all(|req| {
+        let value = labels.get(&req.key);
+        let in_values = || value.is_some_and(|v| req.values.iter().flatten().any(|x| x == v));
+        match req.operator.as_str() {
+            "In" => in_values(),
+            "NotIn" => !in_values(),
+            "Exists" => value.is_some(),
+            "DoesNotExist" => value.is_none(),
+            _ => false,
+        }
+    });
+    labels_hold && expressions_hold
 }
 
 /// Convert CRD-level matches to internal HTTPRouteMatchState.
@@ -615,10 +630,10 @@ fn resolve_backend_refs(
         // This avoids false BackendNotFound for services that exist but have
         // no ready endpoints yet (e.g., headless services, services with
         // manually-managed EndpointSlices).
-        let svc_exists = store.service_port_map.iter().any(|entry| {
+        let svc_exists = store.services.port_map.iter().any(|entry| {
             let key = entry.key();
             key.namespace == ns && key.name == bref.name
-        }) || store.endpoints.iter().any(|entry| {
+        }) || store.services.endpoints.iter().any(|entry| {
             let key = entry.key();
             key.namespace == ns && key.name == bref.name
         });
@@ -668,7 +683,7 @@ pub async fn reconcile_http_route(
             namespace: namespace.to_string(),
             name: name.to_string(),
         };
-        super::remove_route(&ctx.store, &ctx.store.http_routes, RouteKind::Http, &key);
+        super::remove_route(&ctx.store, &ctx.store.routes.http, RouteKind::Http, &key);
         return Ok(Action::await_change());
     }
 
@@ -690,7 +705,7 @@ pub async fn reconcile_http_route(
 
     // Validate parentRef bindings
     let mut parent_refs =
-        bind_to_parents(&route.spec.parent_refs, namespace, &route_ns_labels, &hostnames, store);
+        bind_to_parents(&route.spec.parent_refs, "HTTPRoute", namespace, &route_ns_labels, &hostnames, store);
 
     // Process rules
     let mut rules = Vec::new();
@@ -748,7 +763,7 @@ pub async fn reconcile_http_route(
 
     if !super::any_parent_known(store, &parent_refs) {
         let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
-        if super::remove_route(store, &store.http_routes, RouteKind::Http, &key) {
+        if super::remove_route(store, &store.routes.http, RouteKind::Http, &key) {
             log::info!("HTTPRoute {}/{}: no parent of ours any more; dropped", namespace, name);
         }
         return Ok(Action::await_change());
@@ -833,6 +848,7 @@ pub async fn reconcile_http_route(
         parent_refs,
         rules,
         generation,
+        creation_timestamp: route.metadata.creation_timestamp.clone(),
     };
 
     let accepted_count = route_state.parent_refs.iter().filter(|pr| pr.accepted).count();
@@ -848,7 +864,7 @@ pub async fn reconcile_http_route(
         name: name.to_string(),
     };
 
-    super::store_route(store, &store.http_routes, RouteKind::Http, key, route_state);
+    super::store_route(store, &store.routes.http, RouteKind::Http, key, route_state);
 
     // Write per-parentRef status conditions to Kubernetes, keeping other
     // controllers' entries.
@@ -894,6 +910,7 @@ pub async fn reconcile_http_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{listener, make_gateway, nn, parent_reference};
     use crate::gateway_types::{
         HTTPBackendRef, HTTPHeaderCRD, HTTPHeaderFilterCRD, HTTPHeaderMatchCRD,
         HTTPPathMatchCRD, HTTPPathModifierCRD, HTTPQueryParamMatchCRD,
@@ -901,7 +918,7 @@ mod tests {
         HTTPURLRewriteFilterCRD, ParentReference,
     };
     use crate::store::{
-        AllowedRoutesState, ConfigStore, GatewayState, ListenerState, ReferenceGrantFrom,
+        AllowedRoutesState, ConfigStore, ReferenceGrantFrom,
         ReferenceGrantState, ReferenceGrantTo, ServiceKey,
     };
 
@@ -925,79 +942,74 @@ mod tests {
         kube::Client::new(svc, "default")
     }
 
-    fn make_gateway(
-        name: &str,
-        namespace: &str,
-        listeners: Vec<ListenerState>,
-    ) -> (NamespacedName, GatewayState) {
-        let key = NamespacedName {
-            namespace: namespace.to_string(),
-            name: name.to_string(),
-        };
-        let state = GatewayState {
-            name: name.to_string(),
-            namespace: namespace.to_string(),
-            listeners,
-            generation: 1,
-            allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        };
-        (key, state)
-    }
 
-    fn make_listener(
-        name: &str,
-        port: u16,
-        protocol: &str,
-        hostname: Option<&str>,
-        namespaces_from: &str,
-    ) -> ListenerState {
-        ListenerState {
-            filters: Vec::new(),
-            name: name.to_string(),
-            port,
-            protocol: protocol.to_string(),
-            hostname: hostname.map(|s| s.to_string()),
-            accepted: true,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState {
-                namespaces_from: namespaces_from.to_string(),
-                namespace_selector: None,
-            },
-            tls_cert_refs: vec![],
-            tls_mode: None,
+
+
+
+    /// `namespaces.from: Selector` with matchLabels, matchExpressions or both,
+    /// as K8s evaluates a LabelSelector. An unknown operator matches nothing.
+    #[test]
+    fn test_allowed_routes_selector_evaluates_match_expressions() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, LabelSelectorRequirement};
+        let req = |key: &str, operator: &str, values: &[&str]| LabelSelectorRequirement {
+            key: key.into(),
+            operator: operator.into(),
+            values: (!values.is_empty()).then(|| values.iter().map(|v| v.to_string()).collect()),
+        };
+        let exprs = |reqs: Vec<LabelSelectorRequirement>| LabelSelector { match_expressions: Some(reqs), match_labels: None };
+        let prod: std::collections::BTreeMap<String, String> = [("env".to_string(), "prod".to_string())].into();
+        let dev: std::collections::BTreeMap<String, String> = [("env".to_string(), "dev".to_string())].into();
+        let none = std::collections::BTreeMap::new();
+        let cases = vec![
+            ("In match", Some(exprs(vec![req("env", "In", &["prod", "stage"])])), &prod, true),
+            ("In miss", Some(exprs(vec![req("env", "In", &["prod"])])), &dev, false),
+            ("In absent", Some(exprs(vec![req("env", "In", &["prod"])])), &none, false),
+            ("NotIn match", Some(exprs(vec![req("env", "NotIn", &["prod"])])), &dev, true),
+            ("NotIn absent", Some(exprs(vec![req("env", "NotIn", &["prod"])])), &none, true),
+            ("NotIn miss", Some(exprs(vec![req("env", "NotIn", &["prod"])])), &prod, false),
+            ("Exists", Some(exprs(vec![req("env", "Exists", &[])])), &dev, true),
+            ("Exists absent", Some(exprs(vec![req("env", "Exists", &[])])), &none, false),
+            ("DoesNotExist", Some(exprs(vec![req("env", "DoesNotExist", &[])])), &none, true),
+            ("DoesNotExist present", Some(exprs(vec![req("env", "DoesNotExist", &[])])), &prod, false),
+            ("unknown operator", Some(exprs(vec![req("env", "Gt", &["1"])])), &prod, false),
+            (
+                "labels and expressions both hold",
+                Some(LabelSelector {
+                    match_labels: Some([("env".to_string(), "prod".to_string())].into()),
+                    match_expressions: Some(vec![req("team", "Exists", &[])]),
+                }),
+                &prod,
+                false,
+            ),
+            ("matchLabels", Some(LabelSelector { match_labels: Some(prod.clone()), match_expressions: None }), &prod, true),
+            ("matchLabels miss", Some(LabelSelector { match_labels: Some(prod.clone()), match_expressions: None }), &dev, false),
+            ("empty selector matches all", Some(LabelSelector::default()), &none, true),
+            ("no selector matches none", None, &prod, false),
+        ];
+        for (name, selector, labels, want) in cases {
+            let allowed = AllowedRoutesState { namespaces_from: "Selector".into(), namespace_selector: selector, kinds: None };
+            assert_eq!(allowed_routes_admit(&allowed, "HTTPRoute", "app", "infra", labels), want, "{name}");
         }
     }
 
-    fn make_parent_ref(
-        name: &str,
-        namespace: Option<&str>,
-        section: Option<&str>,
-    ) -> ParentReference {
-        ParentReference {
-            group: None,
-            kind: None,
-            name: name.to_string(),
-            namespace: namespace.map(|s| s.to_string()),
-            section_name: section.map(|s| s.to_string()),
-            port: None,
-        }
-    }
-
-    fn make_parent_ref_with_port(
-        name: &str,
-        namespace: Option<&str>,
-        section: Option<&str>,
-        port: Option<u16>,
-    ) -> ParentReference {
-        ParentReference {
-            group: None,
-            kind: None,
-            name: name.to_string(),
-            namespace: namespace.map(|s| s.to_string()),
-            section_name: section.map(|s| s.to_string()),
-            port,
+    /// A listener's `allowedRoutes.kinds` is checked when an HTTPRoute (or an
+    /// AIRoute, which binds the same way) attaches.
+    #[test]
+    fn test_httproute_bind_honours_allowed_route_kinds() {
+        let cases: [(&str, Option<Vec<String>>, bool); 4] = [
+            ("HTTPRoute", None, true),
+            ("HTTPRoute", Some(vec!["HTTPRoute".into()]), true),
+            ("HTTPRoute", Some(vec!["GRPCRoute".into()]), false),
+            ("AIRoute", Some(vec![]), false),
+        ];
+        for (kind, kinds, want) in cases {
+            let store = ConfigStore::new();
+            let mut listener = listener("http", "HTTP", 80, None, "Same");
+            listener.allowed_routes.kinds = kinds.clone();
+            let (key, gw) = (nn("default", "my-gw"), make_gateway("my-gw", "default", vec![listener]));
+            store.gw.gateways.insert(key, gw);
+            let result = bind_to_parents(&[parent_reference("my-gw", None, None, None)], kind, "default", &Default::default(), &[], &store);
+            assert_eq!(result[0].accepted, want, "{kind} on kinds {kinds:?}");
         }
     }
 
@@ -1006,15 +1018,11 @@ mod tests {
     #[test]
     fn test_httproute_bind_accepted_when_valid() {
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "default",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "my-gw"), make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref("my-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("my-gw", None, None, None)];
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -1024,15 +1032,11 @@ mod tests {
     #[test]
     fn test_httproute_bind_rejected_namespace_not_allowed() {
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("infra", "my-gw"), make_gateway("my-gw", "infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref("my-gw", Some("infra"), None)];
-        let result = bind_to_parents(&refs, "app-ns", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("my-gw", Some("infra"), None, None)];
+        let result = bind_to_parents(&refs, "HTTPRoute", "app-ns", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1044,18 +1048,14 @@ mod tests {
     #[test]
     fn test_httproute_bind_section_name_matches_listener() {
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "default",
-            vec![
-                make_listener("http", 80, "HTTP", None, "Same"),
-                make_listener("https", 443, "HTTPS", None, "Same"),
-            ],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "my-gw"), make_gateway("my-gw", "default", vec![
+                listener("http", "HTTP", 80, None, "Same"),
+                listener("https", "HTTPS", 443, None, "Same"),
+            ]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref("my-gw", None, Some("https"))];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("my-gw", None, Some("https"), None)];
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -1065,15 +1065,11 @@ mod tests {
     #[test]
     fn test_httproute_bind_section_name_no_match() {
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "default",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "my-gw"), make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref("my-gw", None, Some("nonexistent"))];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("my-gw", None, Some("nonexistent"), None)];
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1086,8 +1082,8 @@ mod tests {
     fn test_httproute_bind_gateway_not_found() {
         let store = ConfigStore::new();
 
-        let refs = vec![make_parent_ref("missing-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("missing-gw", None, None, None)];
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(!result[0].accepted);
@@ -1096,15 +1092,11 @@ mod tests {
     #[test]
     fn test_httproute_bind_allowed_routes_all() {
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "infra",
-            vec![make_listener("http", 80, "HTTP", None, "All")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("infra", "my-gw"), make_gateway("my-gw", "infra", vec![listener("http", "HTTP", 80, None, "All")]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref("my-gw", Some("infra"), None)];
-        let result = bind_to_parents(&refs, "other-ns", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("my-gw", Some("infra"), None, None)];
+        let result = bind_to_parents(&refs, "HTTPRoute", "other-ns", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1116,15 +1108,11 @@ mod tests {
     #[test]
     fn test_httproute_bind_protocol_rejects_tcp() {
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "tcp-gw",
-            "default",
-            vec![make_listener("tcp", 9000, "TCP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "tcp-gw"), make_gateway("tcp-gw", "default", vec![listener("tcp", "TCP", 9000, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref("tcp-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("tcp-gw", None, None, None)];
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1360,7 +1348,7 @@ mod tests {
     fn test_httproute_resolve_same_namespace() {
         let store = ConfigStore::new();
         // Populate endpoints so the existence check passes
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey { namespace: "default".to_string(), name: "my-svc".to_string(), port: 8080 },
             vec![portus_types::BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
@@ -1407,7 +1395,7 @@ mod tests {
     fn test_httproute_resolve_cross_namespace_with_grant() {
         let store = ConfigStore::new();
         // Populate endpoints so the existence check passes
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey { namespace: "backend-ns".to_string(), name: "backend-svc".to_string(), port: 8080 },
             vec![portus_types::BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
@@ -1455,14 +1443,10 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "default",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "my-gw"), make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
         // Populate endpoints so resolved_refs check passes
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey { namespace: "default".to_string(), name: "my-svc".to_string(), port: 8080 },
             vec![portus_types::BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
         );
@@ -1541,7 +1525,7 @@ mod tests {
             name: "my-route".to_string(),
         };
         let entry = store
-            .http_routes
+            .routes.http
             .get(&route_key)
             .expect("route should be stored");
         assert_eq!(entry.generation, 3);
@@ -1583,12 +1567,8 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "default",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "my-gw"), make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let route = Arc::new(HTTPRoute {
             metadata: ObjectMeta {
@@ -1639,7 +1619,7 @@ mod tests {
             name: "bad-route".to_string(),
         };
         let entry = store
-            .http_routes
+            .routes.http
             .get(&route_key)
             .expect("route should be stored");
         assert!(entry.parent_refs[0].accepted);
@@ -1966,12 +1946,8 @@ mod tests {
         use crate::gateway_types::HTTPRouteTimeouts;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "default",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "my-gw"), make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let route = Arc::new(HTTPRoute {
             metadata: ObjectMeta {
@@ -2024,7 +2000,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "timeout-route".to_string(),
         };
-        let entry = store.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         let rule = &entry.rules[0];
         assert_eq!(rule.request_timeout_ms, Some(10_000));
         assert_eq!(rule.backend_request_timeout_ms, Some(5_000));
@@ -2038,8 +2014,8 @@ mod tests {
         use crate::gateway_types::{HTTPPathMatchCRD, HTTPRouteMatchCRD, HTTPRouteRetry};
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway("same-namespace", "default", vec![make_listener("http", 80, "HTTP", None, "Same")]);
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "same-namespace"), make_gateway("same-namespace", "default", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
         let rule = |path: &str, retry: HTTPRouteRetry| HTTPRouteRule {
             matches: vec![HTTPRouteMatchCRD {
                 path: Some(HTTPPathMatchCRD { match_type: Some("PathPrefix".into()), value: Some(path.into()) }),
@@ -2070,7 +2046,7 @@ mod tests {
         let ctx = Arc::new(ReconcileContext { store: store.clone(), client: dummy_client() });
         reconcile_http_route(route, ctx).await.unwrap();
 
-        let stored = store.http_routes.get(&NamespacedName { namespace: "default".into(), name: "retries".into() }).unwrap();
+        let stored = store.routes.http.get(&NamespacedName { namespace: "default".into(), name: "retries".into() }).unwrap();
         assert_eq!(stored.rules[0].retry, Some(RouteRetryState { codes: vec![500], attempts: 3 }));
         assert_eq!(stored.rules[1].retry, Some(RouteRetryState { codes: vec![500, 502, 503, 504], attempts: 2 }));
         assert_eq!(stored.rules[2].retry, Some(RouteRetryState { codes: vec![503], attempts: 1 }), "attempts defaults to 1");
@@ -2081,12 +2057,8 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "default",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "my-gw"), make_gateway("my-gw", "default", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let route = Arc::new(HTTPRoute {
             metadata: ObjectMeta {
@@ -2144,7 +2116,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "regex-bad-route".to_string(),
         };
-        let entry = store.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         assert!(
             !entry.parent_refs[0].resolved_refs,
             "invalid regex should set resolved_refs = false"
@@ -2167,7 +2139,7 @@ mod tests {
     fn test_conformance_invalid_backend_ref_unknown_kind_resolve() {
         let store = ConfigStore::new();
         // Add endpoints so same-ns Service would resolve (but the ref has wrong kind)
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-infra".to_string(),
                 name: "infra-backend-v1".to_string(),
@@ -2200,12 +2172,8 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let route = Arc::new(HTTPRoute {
             metadata: ObjectMeta {
@@ -2215,7 +2183,7 @@ mod tests {
                 ..Default::default()
             },
             spec: crate::gateway_types::HTTPRouteSpec {
-                parent_refs: vec![make_parent_ref("same-namespace", None, None)],
+                parent_refs: vec![parent_reference("same-namespace", None, None, None)],
                 hostnames: vec![],
                 rules: vec![HTTPRouteRule {
                     matches: vec![],
@@ -2248,7 +2216,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "invalid-backend-ref-unknown-kind".to_string(),
         };
-        let entry = store.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         // Conformance: Route must be Accepted
         assert!(
             entry.parent_refs[0].accepted,
@@ -2302,7 +2270,7 @@ mod tests {
         // Service exists in service_port_map (Service reconciler ran) but has
         // no endpoints yet (EndpointSlice reconciler hasn't run or slices are
         // pending manual patching, as in the ServiceTypes conformance test).
-        store.service_port_map.insert(
+        store.services.port_map.insert(
             ServiceKey {
                 namespace: "gateway-conformance-infra".to_string(),
                 name: "manual-endpointslices".to_string(),
@@ -2336,7 +2304,7 @@ mod tests {
     fn test_headless_service_with_endpoints_resolves_refs() {
         let store = ConfigStore::new();
         // Headless service with endpoints (selector-based, auto-populated)
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-infra".to_string(),
                 name: "headless".to_string(),
@@ -2370,12 +2338,8 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let route = Arc::new(HTTPRoute {
             metadata: ObjectMeta {
@@ -2385,7 +2349,7 @@ mod tests {
                 ..Default::default()
             },
             spec: crate::gateway_types::HTTPRouteSpec {
-                parent_refs: vec![make_parent_ref("same-namespace", None, None)],
+                parent_refs: vec![parent_reference("same-namespace", None, None, None)],
                 hostnames: vec![],
                 rules: vec![HTTPRouteRule {
                     matches: vec![],
@@ -2418,7 +2382,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "invalid-nonexistent-backend-ref".to_string(),
         };
-        let entry = store.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         assert!(entry.parent_refs[0].accepted, "route should be accepted");
         assert!(
             !entry.parent_refs[0].resolved_refs,
@@ -2463,12 +2427,8 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let route = Arc::new(HTTPRoute {
             metadata: ObjectMeta {
@@ -2478,7 +2438,7 @@ mod tests {
                 ..Default::default()
             },
             spec: crate::gateway_types::HTTPRouteSpec {
-                parent_refs: vec![make_parent_ref("same-namespace", None, None)],
+                parent_refs: vec![parent_reference("same-namespace", None, None, None)],
                 hostnames: vec![],
                 rules: vec![HTTPRouteRule {
                     matches: vec![],
@@ -2511,7 +2471,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "invalid-cross-namespace-backend-ref".to_string(),
         };
-        let entry = store.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         assert!(entry.parent_refs[0].accepted, "route should be accepted");
         assert!(
             !entry.parent_refs[0].resolved_refs,
@@ -2527,12 +2487,8 @@ mod tests {
     #[test]
     fn test_conformance_invalid_cross_namespace_parent_ref_bind() {
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         // Route is in a DIFFERENT namespace than the Gateway
         let refs = vec![ParentReference {
@@ -2543,7 +2499,7 @@ mod tests {
             section_name: None,
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-web-backend", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-web-backend", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -2574,12 +2530,8 @@ mod tests {
     fn test_conformance_invalid_parentref_not_matching_section_name() {
         let store = ConfigStore::new();
         // Gateway with listener named "http" (not "http1")
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let refs = vec![ParentReference {
             group: None,
@@ -2589,7 +2541,7 @@ mod tests {
             section_name: Some("http1".to_string()), // doesn't match "http"
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -2612,21 +2564,12 @@ mod tests {
     #[test]
     fn test_conformance_invalid_parentref_not_matching_listener_port() {
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         // parentRef specifies port=81, but listener is on port=80
-        let refs = vec![make_parent_ref_with_port(
-            "same-namespace",
-            Some("gateway-conformance-infra"),
-            None,
-            Some(81),
-        )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("same-namespace", Some("gateway-conformance-infra"), None, Some(81))];
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(!result[0].accepted, "port 81 should not match listener on port 80");
@@ -2646,12 +2589,8 @@ mod tests {
     fn test_conformance_disallowed_kind_tls_listener() {
         let store = ConfigStore::new();
         // Gateway only has a TLS listener (protocol != HTTP/HTTPS)
-        let (key, gw) = make_gateway(
-            "tlsroutes-only",
-            "gateway-conformance-infra",
-            vec![make_listener("tls", 443, "TLS", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "tlsroutes-only"), make_gateway("tlsroutes-only", "gateway-conformance-infra", vec![listener("tls", "TLS", 443, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let refs = vec![ParentReference {
             group: None,
@@ -2661,7 +2600,7 @@ mod tests {
             section_name: None,
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(!result[0].accepted, "HTTPRoute should not bind to TLS-only listener");
@@ -2681,12 +2620,8 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "tlsroutes-only",
-            "gateway-conformance-infra",
-            vec![make_listener("tls", 443, "TLS", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "tlsroutes-only"), make_gateway("tlsroutes-only", "gateway-conformance-infra", vec![listener("tls", "TLS", 443, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         let route = Arc::new(HTTPRoute {
             metadata: ObjectMeta {
@@ -2736,7 +2671,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "disallowed-kind".to_string(),
         };
-        let entry = store.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
         assert!(!entry.parent_refs[0].accepted, "should not be accepted");
         assert_eq!(
             entry.parent_refs[0].reject_reason.as_deref(),
@@ -2753,13 +2688,9 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
-        store.endpoints.insert(
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-infra".to_string(),
                 name: "infra-backend-v1".to_string(),
@@ -2780,7 +2711,7 @@ mod tests {
                 ..Default::default()
             },
             spec: crate::gateway_types::HTTPRouteSpec {
-                parent_refs: vec![make_parent_ref("same-namespace", None, None)],
+                parent_refs: vec![parent_reference("same-namespace", None, None, None)],
                 hostnames: vec![],
                 rules: vec![HTTPRouteRule {
                     matches: vec![],
@@ -2813,12 +2744,12 @@ mod tests {
             name: "observed-generation-bump".to_string(),
         };
         {
-            let entry = store.http_routes.get(&route_key).expect("route stored");
+            let entry = store.routes.http.get(&route_key).expect("route stored");
             assert_eq!(entry.generation, 1);
         }
 
         // Second reconcile at generation 2 (simulates spec update)
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-infra".to_string(),
                 name: "infra-backend-v2".to_string(),
@@ -2838,7 +2769,7 @@ mod tests {
                 ..Default::default()
             },
             spec: crate::gateway_types::HTTPRouteSpec {
-                parent_refs: vec![make_parent_ref("same-namespace", None, None)],
+                parent_refs: vec![parent_reference("same-namespace", None, None, None)],
                 hostnames: vec![],
                 rules: vec![HTTPRouteRule {
                     matches: vec![],
@@ -2861,7 +2792,7 @@ mod tests {
 
         let _ = reconcile_http_route(route_gen2, ctx).await;
 
-        let entry = store.http_routes.get(&route_key).expect("route stored");
+        let entry = store.routes.http.get(&route_key).expect("route stored");
         assert_eq!(
             entry.generation, 2,
             "generation should be bumped to 2 after update"
@@ -2902,7 +2833,7 @@ mod tests {
             },
         );
         // Add endpoints for the cross-namespace service
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-web-backend".to_string(),
                 name: "web-backend".to_string(),
@@ -2938,7 +2869,7 @@ mod tests {
         let store = ConfigStore::new();
         // NO ReferenceGrant in store (simulates deletion)
         // Endpoints exist but grant is missing
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-web-backend".to_string(),
                 name: "web-backend".to_string(),
@@ -2977,12 +2908,8 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         // Add ReferenceGrant and endpoints
         let grant_key = NamespacedName {
@@ -3005,7 +2932,7 @@ mod tests {
                 }],
             },
         );
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-web-backend".to_string(),
                 name: "web-backend".to_string(),
@@ -3026,7 +2953,7 @@ mod tests {
                     ..Default::default()
                 },
                 spec: crate::gateway_types::HTTPRouteSpec {
-                    parent_refs: vec![make_parent_ref("same-namespace", None, None)],
+                    parent_refs: vec![parent_reference("same-namespace", None, None, None)],
                     hostnames: vec![],
                     rules: vec![HTTPRouteRule {
                         matches: vec![],
@@ -3061,7 +2988,7 @@ mod tests {
             name: "reference-grant".to_string(),
         };
         {
-            let entry = store.http_routes.get(&route_key).expect("route stored");
+            let entry = store.routes.http.get(&route_key).expect("route stored");
             assert!(entry.parent_refs[0].accepted, "should be accepted");
             assert!(
                 entry.parent_refs[0].resolved_refs,
@@ -3075,7 +3002,7 @@ mod tests {
         let _ = reconcile_http_route(make_route(), ctx).await;
 
         {
-            let entry = store.http_routes.get(&route_key).expect("route stored");
+            let entry = store.routes.http.get(&route_key).expect("route stored");
             assert!(entry.parent_refs[0].accepted, "should still be accepted");
             assert!(
                 !entry.parent_refs[0].resolved_refs,
@@ -3116,7 +3043,7 @@ mod tests {
         );
 
         // Add endpoints for both services
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-app-backend".to_string(),
                 name: "app-backend-v1".to_string(),
@@ -3127,7 +3054,7 @@ mod tests {
                 port: 8080,
             }],
         );
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-app-backend".to_string(),
                 name: "app-backend-v2".to_string(),
@@ -3176,12 +3103,8 @@ mod tests {
         use kube::api::ObjectMeta;
 
         let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
         // ReferenceGrant only allows app-backend-v1
         let grant_key = NamespacedName {
@@ -3206,7 +3129,7 @@ mod tests {
         );
 
         // Endpoints for both
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-app-backend".to_string(),
                 name: "app-backend-v1".to_string(),
@@ -3217,7 +3140,7 @@ mod tests {
                 port: 8080,
             }],
         );
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "gateway-conformance-app-backend".to_string(),
                 name: "app-backend-v2".to_string(),
@@ -3237,7 +3160,7 @@ mod tests {
                 ..Default::default()
             },
             spec: crate::gateway_types::HTTPRouteSpec {
-                parent_refs: vec![make_parent_ref("same-namespace", None, None)],
+                parent_refs: vec![parent_reference("same-namespace", None, None, None)],
                 hostnames: vec![],
                 rules: vec![
                     // Rule 1: /v2 -> app-backend-v2 (NOT granted)
@@ -3297,7 +3220,7 @@ mod tests {
             namespace: "gateway-conformance-infra".to_string(),
             name: "invalid-reference-grant".to_string(),
         };
-        let entry = store.http_routes.get(&route_key).expect("route should be stored");
+        let entry = store.routes.http.get(&route_key).expect("route should be stored");
 
         // Route should be Accepted (parent binding is valid)
         assert!(entry.parent_refs[0].accepted, "route should be accepted");
@@ -3341,7 +3264,7 @@ mod tests {
     fn test_conformance_mixed_valid_invalid_backend_refs() {
         // One valid backend + one invalid kind backend
         let store = ConfigStore::new();
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "default".to_string(),
                 name: "valid-svc".to_string(),
@@ -3451,7 +3374,7 @@ mod tests {
                 }],
             },
         );
-        store.endpoints.insert(
+        store.services.endpoints.insert(
             ServiceKey {
                 namespace: "backend-ns".to_string(),
                 name: "any-svc".to_string(),
@@ -3488,20 +3411,11 @@ mod tests {
         // parentRef specifies port=81 but Gateway listener is on port=80
         // Expected: Accepted=False, Reason=NoMatchingParent
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref_with_port(
-            "same-namespace",
-            Some("gateway-conformance-infra"),
-            None,
-            Some(81), // mismatched port
-        )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("same-namespace", Some("gateway-conformance-infra"), None, Some(81))];
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3520,20 +3434,11 @@ mod tests {
     fn test_bind_to_parents_port_match_accepted() {
         // parentRef specifies port=80 which matches the listener
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "same-namespace",
-            "gateway-conformance-infra",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("gateway-conformance-infra", "same-namespace"), make_gateway("same-namespace", "gateway-conformance-infra", vec![listener("http", "HTTP", 80, None, "Same")]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref_with_port(
-            "same-namespace",
-            Some("gateway-conformance-infra"),
-            None,
-            Some(80), // matching port
-        )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("same-namespace", Some("gateway-conformance-infra"), None, Some(80))];
+        let result = bind_to_parents(&refs, "HTTPRoute", "gateway-conformance-infra", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3547,23 +3452,14 @@ mod tests {
         // Gateway has listeners on port 80 (HTTP) and 443 (HTTPS)
         // parentRef specifies port=443, should only bind to HTTPS listener
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "multi-port-gw",
-            "default",
-            vec![
-                make_listener("http", 80, "HTTP", None, "Same"),
-                make_listener("https", 443, "HTTPS", None, "Same"),
-            ],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "multi-port-gw"), make_gateway("multi-port-gw", "default", vec![
+                listener("http", "HTTP", 80, None, "Same"),
+                listener("https", "HTTPS", 443, None, "Same"),
+            ]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref_with_port(
-            "multi-port-gw",
-            None,
-            None,
-            Some(443),
-        )];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("multi-port-gw", None, None, Some(443))];
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -3574,23 +3470,14 @@ mod tests {
     fn test_bind_to_parents_no_port_matches_all_listeners() {
         // When no port is specified, route should match any compatible listener
         let store = ConfigStore::new();
-        let (key, gw) = make_gateway(
-            "multi-port-gw",
-            "default",
-            vec![
-                make_listener("http", 80, "HTTP", None, "Same"),
-                make_listener("tcp", 9000, "TCP", None, "Same"),
-            ],
-        );
-        store.gateways.insert(key, gw);
+        let (key, gw) = (nn("default", "multi-port-gw"), make_gateway("multi-port-gw", "default", vec![
+                listener("http", "HTTP", 80, None, "Same"),
+                listener("tcp", "TCP", 9000, None, "Same"),
+            ]));
+        store.gw.gateways.insert(key, gw);
 
-        let refs = vec![make_parent_ref_with_port(
-            "multi-port-gw",
-            None,
-            None,
-            None, // no port filter
-        )];
-        let result = bind_to_parents(&refs, "default", &std::collections::BTreeMap::new(), &[], &store);
+        let refs = vec![parent_reference("multi-port-gw", None, None, None)];
+        let result = bind_to_parents(&refs, "HTTPRoute", "default", &std::collections::BTreeMap::new(), &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(

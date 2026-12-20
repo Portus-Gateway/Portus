@@ -1,7 +1,10 @@
 //! JSON Web Tokens: issuers' public keys, signature and claim verification,
-//! and the JWTAuthPolicy check a route runs. The controller fetches each
-//! issuer's JWKS and ships it in the config (AI routes get theirs from the
-//! ledger); nothing here calls out.
+//! and the JWTAuthPolicy check a route runs. The controller fetches every
+//! JWKS and ships it in the config as key sets, one per (namespace of the
+//! object that names it, issuer, JWKS URI), so no namespace can change the
+//! keys another trusts; nothing here calls out. [`verify_claims`] is the one
+//! verifier: JWTAuthPolicy, RequestFilter `jwt` (listener filters) and
+//! AIRoute `auth.jwt` all go through it.
 
 use std::sync::Arc;
 
@@ -34,14 +37,15 @@ impl IssuerKeys {
     }
 }
 
-/// Every issuer's keys, as the config or key snapshot carried them.
+/// Every key set, by the id the config gives it (`IssuerKeys.key_set`),
+/// as the config carried them.
 #[derive(Default)]
 pub struct Jwks {
     issuers: HashMap<Arc<str>, IssuerKeys>,
 }
 
 impl Jwks {
-    /// Build from `(issuer, jwks_json)` pairs; malformed keys are skipped.
+    /// Build from `(key_set, jwks_json)` pairs; malformed keys are skipped.
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         Self::from_issuers(entries.into_iter().map(|(i, j)| (i, j, &[][..])))
     }
@@ -55,15 +59,19 @@ impl Jwks {
     /// `(subject, unix seconds)`, tokens issued before it refused.
     pub fn from_issuer_rules<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str, &'a [String], &'a [(String, u64)])>) -> Self {
         let mut issuers = HashMap::new();
-        for (issuer, json, denied, cutoffs) in entries {
+        for (key_set, json, denied, cutoffs) in entries {
             let Ok(set) = serde_json::from_str::<JwkSet>(json) else {
-                log::warn!("issuer {issuer}: JWKS is not valid JSON, its tokens will be refused");
+                log::warn!("key set {key_set}: JWKS is not valid JSON, its tokens will be refused");
                 continue;
             };
             let keys = set
                 .keys
                 .iter()
                 .filter_map(|jwk| {
+                    // A key published for encryption never verifies a signature.
+                    if jwk.common.public_key_use.as_ref().is_some_and(|u| *u != jsonwebtoken::jwk::PublicKeyUse::Signature) {
+                        return None;
+                    }
                     let alg = match (&jwk.algorithm, jwk.common.key_algorithm) {
                         (_, Some(a)) => algorithm(a)?,
                         (AlgorithmParameters::RSA(_), None) => Algorithm::RS256,
@@ -81,7 +89,7 @@ impl Jwks {
                 })
                 .collect();
             issuers.insert(
-                Arc::from(issuer),
+                Arc::from(key_set),
                 IssuerKeys {
                     keys,
                     denied: denied.iter().map(|d| Arc::from(d.as_str())).collect(),
@@ -93,24 +101,15 @@ impl Jwks {
         Self { issuers }
     }
 
-    pub fn issuer_count(&self) -> usize {
-        self.issuers.len()
-    }
-
-    /// Whether `issuer` refuses a token speaking for `chain` (see
+    /// Whether `key_set` refuses a token speaking for `chain` (see
     /// [`acting_chain`]) issued at `iat`.
-    pub fn denies(&self, issuer: &str, chain: &[Arc<str>], iat: u64) -> bool {
-        self.issuers.get(issuer).is_some_and(|k| k.refuses(chain, iat))
+    pub fn denies(&self, key_set: &str, chain: &[Arc<str>], iat: u64) -> bool {
+        self.issuers.get(key_set).is_some_and(|k| k.refuses(chain, iat))
     }
 
-    /// Whether this set has keys for `issuer`.
-    pub fn has(&self, issuer: &str) -> bool {
-        self.issuers.contains_key(issuer)
-    }
-
-    /// SHA-256 of the JWKS document `issuer`'s keys came from; None without keys.
-    pub fn fingerprint(&self, issuer: &str) -> Option<[u8; 32]> {
-        self.issuers.get(issuer).map(|k| k.fingerprint)
+    /// SHA-256 of the JWKS document `key_set` came from; None without keys.
+    pub fn fingerprint(&self, key_set: &str) -> Option<[u8; 32]> {
+        self.issuers.get(key_set).map(|k| k.fingerprint)
     }
 }
 
@@ -130,24 +129,20 @@ fn algorithm(a: jsonwebtoken::jwk::KeyAlgorithm) -> Option<Algorithm> {
     })
 }
 
-/// The claims and expiry of `token` when it is signed by one of `issuer`'s
-/// keys, names that issuer, is unexpired (and not before its `nbf`), has a
-/// subject, and carries one of `audiences` (unchecked when empty).
-pub fn verify_claims(token: &str, issuer: &str, audiences: &[impl ToString], jwks: &Jwks, now_unix_secs: u64) -> Option<(Claims, u64)> {
+/// The claims and expiry of `token` when it is signed by one of the keys in
+/// `key_set`, names `issuer`, is unexpired (and not before its `nbf`), has a
+/// subject, and carries one of `audiences`. No audiences refuses every
+/// token: an audience is required on every JWT surface.
+pub fn verify_claims(token: &str, issuer: &str, key_set: &str, audiences: &[impl ToString], jwks: &Jwks, now_unix_secs: u64) -> Option<(Claims, u64)> {
     let header = jsonwebtoken::decode_header(token).ok()?;
-    let keys = jwks.issuers.get(issuer)?;
+    let keys = jwks.issuers.get(key_set)?;
     let mut validation = Validation::new(header.alg);
     validation.set_issuer(&[issuer]);
     validation.validate_nbf = true;
-    if audiences.is_empty() {
-        validation.validate_aud = false;
-        validation.set_required_spec_claims(&["exp", "iss", "sub"]);
-    } else {
-        validation.set_audience(audiences);
-        // jsonwebtoken checks `aud` only when the token carries one: without
-        // this, a token with no `aud` would pass an audience requirement.
-        validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
-    }
+    validation.set_audience(audiences);
+    // jsonwebtoken checks `aud` only when the token carries one: without
+    // this, a token with no `aud` would pass the audience requirement.
+    validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
     let candidates = keys.keys.iter().filter(|(kid, alg, _)| {
         *alg == header.alg
             && match (&header.kid, kid) {
@@ -255,6 +250,8 @@ pub fn bearer_token(authorization: &[u8]) -> Option<&str> {
 #[derive(Debug, Clone)]
 pub struct Provider {
     pub issuer: Arc<str>,
+    /// The key set (`IssuerKeys.key_set`) its tokens are verified with.
+    pub key_set: Arc<str>,
     pub audiences: Vec<String>,
     /// Claims copied into request headers for the backend.
     pub claim_headers: Vec<(String, HeaderName)>,
@@ -287,13 +284,13 @@ pub struct JwtAuth {
     cache: DashMap<[u8; 32], CachedToken>,
 }
 
-/// A verified token: the headers it sets, its expiry, its issuer and who it
-/// speaks for (so a subject denied since is refused on a hit too), and what
-/// it must be presented with.
+/// A verified token: the headers it sets, its expiry, its key set and who
+/// it speaks for (so a subject denied since is refused on a hit too), and
+/// what it must be presented with.
 struct CachedToken {
     headers: ClaimHeaders,
     exp: u64,
-    issuer: Arc<str>,
+    key_set: Arc<str>,
     chain: Vec<Arc<str>>,
     iat: u64,
     binding: Binding,
@@ -331,7 +328,7 @@ impl JwtAuth {
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some(hit) = self.cache.get(&hash) {
             if hit.exp > now_unix_secs {
-                let usable = !jwks.denies(&hit.issuer, &hit.chain, hit.iat) && hit.binding.holds(client_cert);
+                let usable = !jwks.denies(&hit.key_set, &hit.chain, hit.iat) && hit.binding.holds(client_cert);
                 return if usable { Ok(Arc::clone(&hit.headers)) } else { Err(JwtRefusal::Invalid) };
             }
             drop(hit);
@@ -340,7 +337,7 @@ impl JwtAuth {
         let (provider, claims, exp) = self
             .providers
             .iter()
-            .find_map(|p| verify_claims(token, &p.issuer, &p.audiences, jwks, now_unix_secs).map(|(c, exp)| (p, c, exp)))
+            .find_map(|p| verify_claims(token, &p.issuer, &p.key_set, &p.audiences, jwks, now_unix_secs).map(|(c, exp)| (p, c, exp)))
             .ok_or(JwtRefusal::Invalid)?;
         let headers: ClaimHeaders = Arc::new(
             provider
@@ -358,7 +355,7 @@ impl JwtAuth {
         let cached = CachedToken {
             headers: Arc::clone(&headers),
             exp,
-            issuer: Arc::clone(&provider.issuer),
+            key_set: Arc::clone(&provider.key_set),
             chain: acting_chain(&claims),
             iat: issued_at(&claims),
             binding,
@@ -396,14 +393,14 @@ mod deny_tests {
         let iss = "https://login.example.com";
         let denied = vec!["agent:apps/rogue".to_string()];
         let set = Jwks::from_issuers([(iss, jwks.as_str(), denied.as_slice())]);
-        let none: &[String] = &[];
-        let ok = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60, "act": { "sub": "agent:apps/good" } }));
-        let (claims, _) = verify_claims(&ok, iss, none, &set, now()).unwrap();
+        let aud = ["api"];
+        let ok = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "aud": "api", "exp": now() + 60, "act": { "sub": "agent:apps/good" } }));
+        let (claims, _) = verify_claims(&ok, iss, iss, &aud, &set, now()).unwrap();
         assert_eq!(acting_chain(&claims).iter().map(|c| c.as_ref()).collect::<Vec<_>>(), ["alice", "agent:apps/good"]);
-        let own = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/rogue", "exp": now() + 60 }));
-        assert!(verify_claims(&own, iss, none, &set, now()).is_none());
-        let nested = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60, "act": { "sub": "agent:apps/good", "act": { "sub": "agent:apps/rogue" } } }));
-        assert!(verify_claims(&nested, iss, none, &set, now()).is_none());
+        let own = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/rogue", "aud": "api", "exp": now() + 60 }));
+        assert!(verify_claims(&own, iss, iss, &aud, &set, now()).is_none());
+        let nested = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "aud": "api", "exp": now() + 60, "act": { "sub": "agent:apps/good", "act": { "sub": "agent:apps/rogue" } } }));
+        assert!(verify_claims(&nested, iss, iss, &aud, &set, now()).is_none());
         assert!(set.denies(iss, &[Arc::from("agent:apps/rogue")], now()));
         assert!(!set.denies("https://other", &[Arc::from("agent:apps/rogue")], now()));
     }
@@ -418,10 +415,10 @@ mod deny_tests {
         let open = Jwks::from_issuers([(iss, jwks.as_str(), none)]);
         let revoked = Jwks::from_issuer_rules([(iss, jwks.as_str(), none, cutoffs.as_slice())]);
         let auth = auth_for(iss);
-        let old = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/expert", "iat": cut - 1, "exp": now() + 60 }));
-        let fresh = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/expert", "iat": cut, "exp": now() + 60 }));
-        let held = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "iat": cut - 1, "exp": now() + 60, "act": { "sub": "agent:apps/expert" } }));
-        let other = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/other", "iat": cut - 1, "exp": now() + 60 }));
+        let old = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/expert", "iat": cut - 1, "aud": "api", "exp": now() + 60 }));
+        let fresh = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/expert", "iat": cut, "aud": "api", "exp": now() + 60 }));
+        let held = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "iat": cut - 1, "aud": "api", "exp": now() + 60, "act": { "sub": "agent:apps/expert" } }));
+        let other = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/other", "iat": cut - 1, "aud": "api", "exp": now() + 60 }));
         assert!(auth.authenticate(Some(&bearer(&old)), None, &open, now()).is_ok(), "cached before the revocation");
         assert_eq!(auth.authenticate(Some(&bearer(&old)), None, &revoked, now()).unwrap_err(), JwtRefusal::Invalid, "the cache hit is refused");
         assert!(auth.authenticate(Some(&bearer(&fresh)), None, &revoked, now()).is_ok(), "issued at the cut-off: after the new certificate");
@@ -430,7 +427,7 @@ mod deny_tests {
     }
 
     fn auth_for(iss: &str) -> JwtAuth {
-        JwtAuth::new(vec![Provider { issuer: Arc::from(iss), audiences: Vec::new(), claim_headers: Vec::new() }])
+        JwtAuth::new(vec![Provider { issuer: Arc::from(iss), key_set: Arc::from(iss), audiences: vec!["api".to_string()], claim_headers: Vec::new() }])
     }
 
     fn bearer(t: &str) -> Vec<u8> {
@@ -446,7 +443,7 @@ mod deny_tests {
         let open = Jwks::from_issuers([(iss, jwks.as_str(), none)]);
         let closed = Jwks::from_issuers([(iss, jwks.as_str(), denied.as_slice())]);
         let auth = auth_for(iss);
-        let t = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/rogue", "exp": now() + 60 }));
+        let t = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/rogue", "aud": "api", "exp": now() + 60 }));
         assert!(auth.authenticate(Some(&bearer(&t)), None, &open, now()).is_ok());
         assert_eq!(auth.authenticate(Some(&bearer(&t)), None, &closed, now()).unwrap_err(), JwtRefusal::Invalid, "the cache hit is refused");
         assert!(auth.authenticate(Some(&bearer(&t)), None, &open, now()).is_ok(), "re-enabled");
@@ -459,7 +456,7 @@ mod deny_tests {
         let set = Jwks::from_entries([(iss, jwks.as_str())]);
         let mine = cert_thumbprint(b"agent certificate");
         let theirs = cert_thumbprint(b"another certificate");
-        let t = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/helper", "exp": now() + 60, "cnf": { "x5t#S256": mine } }));
+        let t = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "agent:apps/helper", "aud": "api", "exp": now() + 60, "cnf": { "x5t#S256": mine } }));
         let auth = auth_for(iss);
         assert_eq!(auth.authenticate(Some(&bearer(&t)), None, &set, now()).unwrap_err(), JwtRefusal::Invalid, "no certificate");
         assert_eq!(auth.authenticate(Some(&bearer(&t)), Some(&theirs), &set, now()).unwrap_err(), JwtRefusal::Invalid, "the wrong certificate");
@@ -468,9 +465,9 @@ mod deny_tests {
         let fresh = auth_for(iss);
         assert!(fresh.authenticate(Some(&bearer(&t)), Some(&theirs), &set, now()).is_err());
         assert!(fresh.authenticate(Some(&bearer(&t)), Some(&mine), &set, now()).is_ok(), "a refused first use does not poison the cache");
-        let plain = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60 }));
+        let plain = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "aud": "api", "exp": now() + 60 }));
         assert!(auth.authenticate(Some(&bearer(&plain)), Some(&mine), &set, now()).is_ok(), "a bearer token ignores the certificate");
-        let dpop = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "exp": now() + 60, "cnf": { "jkt": "abc" } }));
+        let dpop = token(&key, "k1", serde_json::json!({ "iss": iss, "sub": "alice", "aud": "api", "exp": now() + 60, "cnf": { "jkt": "abc" } }));
         assert_eq!(auth.authenticate(Some(&bearer(&dpop)), Some(&mine), &set, now()).unwrap_err(), JwtRefusal::Invalid, "a confirmation we cannot check");
     }
 
@@ -537,6 +534,7 @@ pub(crate) mod tests {
     fn provider(issuer: &str, audiences: &[&str], headers: &[(&str, &str)]) -> Provider {
         Provider {
             issuer: Arc::from(issuer),
+            key_set: Arc::from(issuer),
             audiences: audiences.iter().map(|a| a.to_string()).collect(),
             claim_headers: headers.iter().map(|(c, h)| (c.to_string(), HeaderName::from_bytes(h.as_bytes()).unwrap())).collect(),
         }
@@ -592,7 +590,17 @@ pub(crate) mod tests {
         crit.crit = Some(vec!["https://example.com/must-understand".to_string()]);
         let with_crit = encode(&crit, &claims("api", DEX, now() + 60), &key).expect("sign");
         assert_eq!(check(&with_crit).unwrap_err(), JwtRefusal::Invalid, "an unknown critical header extension");
+        let no_aud = token(&key, "k1", serde_json::json!({"iss":DEX,"sub":"bob","exp":now()+600}));
+        assert_eq!(check(&no_aud).unwrap_err(), JwtRefusal::Invalid, "a token without aud");
+        let no_audiences = JwtAuth::new(vec![provider(DEX, &[], &[])]);
+        let valid = token(&key, "k1", claims("api", DEX, now() + 60));
+        assert_eq!(no_audiences.authenticate(Some(&bearer(&valid)), None, &set, now()).unwrap_err(), JwtRefusal::Invalid, "a provider naming no audience accepts nothing");
         assert!(check(&token(&key, "k1", claims("api", DEX, now() + 60))).is_ok());
+        // A key published for encryption (`use: enc`) verifies nothing; no `use` is fine.
+        for (published, ok) in [(jwks.replace(r#""use":"sig""#, r#""use":"enc""#), false), (jwks.replace(r#","use":"sig""#, ""), true)] {
+            let set = Jwks::from_entries([(DEX, published.as_str())]);
+            assert_eq!(auth.authenticate(Some(&bearer(&token(&key, "k1", claims("api", DEX, now() + 60)))), None, &set, now()).is_ok(), ok, "{published}");
+        }
         // No keys for the issuer (the controller could not fetch them): closed.
         assert_eq!(auth.authenticate(Some(&bearer(&token(&key, "k1", claims("api", DEX, now() + 60)))), None, &Jwks::default(), now()).unwrap_err(), JwtRefusal::Invalid);
     }
@@ -602,23 +610,40 @@ pub(crate) mod tests {
         let (dex_key, dex_jwks) = issuer_keys("d1");
         let (org_key, org_jwks) = issuer_keys("g1");
         let set = Jwks::from_entries([(DEX, dex_jwks.as_str()), (GOOGLE, org_jwks.as_str())]);
-        let auth = JwtAuth::new(vec![provider(DEX, &[], &[("email", "x-email")]), provider(GOOGLE, &["portus"], &[("sub", "x-user")])]);
+        let auth = JwtAuth::new(vec![provider(DEX, &["api"], &[("email", "x-email")]), provider(GOOGLE, &["portus"], &[("sub", "x-user")])]);
         let from_org = token(&org_key, "g1", serde_json::json!({"iss":GOOGLE,"sub":"carol","aud":"portus","exp":now()+600,"email":"c@example.org"}));
         let headers = auth.authenticate(Some(&bearer(&from_org)), None, &set, now()).expect("second provider");
         assert_eq!(headers.as_slice(), &[(HeaderName::from_static("x-user"), HeaderValue::from_static("carol"))], "the matching provider's headers only");
-        let from_dex = token(&dex_key, "d1", serde_json::json!({"iss":DEX,"sub":"dave","exp":now()+600,"email":"d@example.com"}));
-        assert!(auth.authenticate(Some(&bearer(&from_dex)), None, &set, now()).is_ok(), "no audience required by the first provider");
+        let from_dex = token(&dex_key, "d1", serde_json::json!({"iss":DEX,"sub":"dave","aud":"api","exp":now()+600,"email":"d@example.com"}));
+        assert!(auth.authenticate(Some(&bearer(&from_dex)), None, &set, now()).is_ok(), "the first provider");
         // A token signed by dex's key but claiming the other issuer fails both.
         let forged = token(&dex_key, "g1", serde_json::json!({"iss":GOOGLE,"sub":"eve","aud":"portus","exp":now()+600}));
         assert_eq!(auth.authenticate(Some(&bearer(&forged)), None, &set, now()).unwrap_err(), JwtRefusal::Invalid);
+    }
+
+    /// R-6: two key sets for one issuer (two namespaces, or two JWKS URIs)
+    /// never lend each other keys.
+    #[test]
+    fn a_token_verifies_only_with_the_key_set_its_provider_names() {
+        let (a_key, a_jwks) = issuer_keys("k1");
+        let (b_key, b_jwks) = issuer_keys("k1");
+        let set = Jwks::from_entries([("team-a dex", a_jwks.as_str()), ("team-b dex", b_jwks.as_str())]);
+        let for_set = |key_set: &str| JwtAuth::new(vec![Provider { key_set: Arc::from(key_set), ..provider(DEX, &["api"], &[]) }]);
+        let claims = serde_json::json!({"iss":DEX,"sub":"mallory","aud":"api","exp":now()+600});
+        let from_b = token(&b_key, "k1", claims.clone());
+        assert_eq!(for_set("team-a dex").authenticate(Some(&bearer(&from_b)), None, &set, now()).unwrap_err(), JwtRefusal::Invalid, "B's key on A's route");
+        assert!(for_set("team-b dex").authenticate(Some(&bearer(&from_b)), None, &set, now()).is_ok());
+        let from_a = token(&a_key, "k1", claims);
+        assert!(for_set("team-a dex").authenticate(Some(&bearer(&from_a)), None, &set, now()).is_ok());
+        assert!(for_set(DEX).authenticate(Some(&bearer(&from_a)), None, &set, now()).is_err(), "the bare issuer names no key set");
     }
 
     #[test]
     fn verified_tokens_are_cached_until_they_expire() {
         let (key, jwks) = issuer_keys("k1");
         let set = Jwks::from_entries([(DEX, jwks.as_str())]);
-        let auth = JwtAuth::new(vec![provider(DEX, &[], &[("sub", "x-user")])]);
-        let t = token(&key, "k1", serde_json::json!({"iss":DEX,"sub":"frank","exp":now()+3}));
+        let auth = JwtAuth::new(vec![provider(DEX, &["api"], &[("sub", "x-user")])]);
+        let t = token(&key, "k1", serde_json::json!({"iss":DEX,"sub":"frank","aud":"api","exp":now()+3}));
         assert!(auth.authenticate(Some(&bearer(&t)), None, &set, now()).is_ok());
         assert!(auth.authenticate(Some(&bearer(&t)), None, &Jwks::default(), now()).is_ok(), "a hit needs no keys");
         assert_eq!(auth.authenticate(Some(&bearer(&t)), None, &set, now() + 4).unwrap_err(), JwtRefusal::Invalid, "past exp it is verified again and fails");

@@ -155,11 +155,12 @@ mod tests {
 
     #[test]
     fn refill_after_one_second() {
-        let bucket = AtomicTokenBucket::new(2);
+        let mut bucket = AtomicTokenBucket::new(2);
         assert!(bucket.try_acquire());
         assert!(bucket.try_acquire());
         assert!(!bucket.try_acquire());
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // 1.1 s pass: moving the epoch back is the same as waiting.
+        bucket.epoch = bucket.epoch.checked_sub(std::time::Duration::from_millis(1100)).unwrap();
         assert!(bucket.try_acquire());
     }
 

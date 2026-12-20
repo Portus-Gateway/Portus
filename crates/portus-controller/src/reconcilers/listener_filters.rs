@@ -17,7 +17,7 @@
 
 use crate::gateway_types::{HTTPExternalAuthFilter, Listener, LocalObjectReference};
 use crate::reconcilers::is_reference_allowed_from;
-use crate::reconcilers::policy_common::is_header_name;
+use crate::reconcilers::policy_common::{is_header_name, is_uri_path};
 use crate::store::{ConfigStore, ListenerFilterState, NamespacedName, RequestFilterState};
 
 pub const REQUEST_FILTER_GROUP: &str = "portus-gateway.dev";
@@ -78,6 +78,10 @@ fn external_auth(store: &ConfigStore, namespace: &str, at: &str, auth: &HTTPExte
         return;
     }
     let http = auth.http.clone().unwrap_or_default();
+    if !http.path.is_empty() && !is_uri_path(&http.path) {
+        out.reject("InvalidListenerFilter", format!("{at}: ExternalAuth path {:?} must start with / and be a valid URI path", http.path));
+        return;
+    }
     if let Some(bad) = http.allowed_headers.iter().chain(&http.allowed_response_headers).find(|h| !is_header_name(h)) {
         out.reject("InvalidListenerFilter", format!("{at}: {bad:?} is not a valid header name"));
         return;
@@ -123,7 +127,7 @@ fn extension_ref(store: &ConfigStore, namespace: &str, at: &str, r: &LocalObject
         return;
     }
     let key = NamespacedName { namespace: namespace.to_string(), name: r.name.clone() };
-    match store.request_filters.get(&key).map(|e| e.value().clone()) {
+    match store.policies.request_filters.get(&key).map(|e| e.value().clone()) {
         None => out.unresolved("InvalidListenerFilterRef", format!("{at}: ExtensionRef refers to RequestFilter {namespace}/{} which does not exist", r.name)),
         Some(RequestFilterState::Invalid(why)) => out.reject("InvalidListenerFilter", format!("{at}: RequestFilter {namespace}/{}: {why}", r.name)),
         Some(RequestFilterState::SetHeader { name, .. }) if is_protected(&name) => {
@@ -143,8 +147,8 @@ fn is_protected(header: &str) -> bool {
 
 /// The Service reconciler or the EndpointSlice reconciler has seen it.
 fn service_exists(store: &ConfigStore, namespace: &str, name: &str) -> bool {
-    store.service_port_map.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
-        || store.endpoints.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
+    store.services.port_map.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
+        || store.services.endpoints.iter().any(|e| e.key().namespace == namespace && e.key().name == name)
 }
 
 #[cfg(test)]
@@ -188,7 +192,7 @@ mod tests {
 
     fn store_with_service(namespace: &str, name: &str) -> ConfigStore {
         let store = ConfigStore::new();
-        store.service_port_map.insert(ServiceKey { namespace: namespace.into(), name: name.into(), port: 9000 }, 9000);
+        store.services.port_map.insert(ServiceKey { namespace: namespace.into(), name: name.into(), port: 9000 }, 9000);
         store
     }
 
@@ -215,6 +219,22 @@ mod tests {
                 allowed_response_headers: vec![],
             }]
         );
+    }
+
+    #[test]
+    fn an_external_auth_path_that_is_not_a_uri_path_rejects_the_listener() {
+        let store = store_with_service("apps", "authz");
+        for bad in ["/a b", "/a\"b", "/a#b", "authz"] {
+            let mut f = ext_auth(None, "authz", "HTTP");
+            f.external_auth.as_mut().unwrap().http.as_mut().unwrap().path = bad.into();
+            let r = resolve(&store, "apps", &listener("HTTP", vec![f]));
+            let (reason, message) = r.rejected.expect(bad);
+            assert_eq!(reason, "InvalidListenerFilter", "{bad}");
+            assert!(message.starts_with("filters.requests[0]: ExternalAuth path"), "{message}");
+        }
+        let mut f = ext_auth(None, "authz", "HTTP");
+        f.external_auth.as_mut().unwrap().http.as_mut().unwrap().path = String::new();
+        assert_eq!(resolve(&store, "apps", &listener("HTTP", vec![f])).rejected, None, "no prefix is fine");
     }
 
     #[test]
@@ -285,7 +305,7 @@ mod tests {
         assert!(message.contains("RequestFilter apps/tenant which does not exist"), "{message}");
 
         let key = NamespacedName { namespace: "apps".into(), name: "tenant".into() };
-        store.request_filters.insert(key.clone(), RequestFilterState::SetHeader { name: "x-tenant".into(), value: "acme".into() });
+        store.policies.request_filters.insert(key.clone(), RequestFilterState::SetHeader { name: "x-tenant".into(), value: "acme".into() });
         let r = resolve(&store, "apps", &listener("HTTP", vec![extension(REQUEST_FILTER_KIND, "tenant")]));
         assert_eq!((r.rejected, r.unresolved, r.filters), (None, None, vec![ListenerFilterState::RequestFilter(key)]));
     }
@@ -295,7 +315,7 @@ mod tests {
         let store = ConfigStore::new();
         let key = NamespacedName { namespace: "apps".into(), name: "evil".into() };
         for header in ["Host", ":authority"] {
-            store.request_filters.insert(key.clone(), RequestFilterState::SetHeader { name: header.into(), value: "x".into() });
+            store.policies.request_filters.insert(key.clone(), RequestFilterState::SetHeader { name: header.into(), value: "x".into() });
             let r = resolve(&store, "apps", &listener("HTTP", vec![extension(REQUEST_FILTER_KIND, "evil")]));
             assert_eq!(r.rejected.unwrap().0, "InvalidListenerFilter", "{header}");
         }

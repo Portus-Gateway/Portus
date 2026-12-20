@@ -1,0 +1,224 @@
+# 0.9.0-to-0.10.0.sh's cluster side, applied while 0.9.0 runs: an echo
+# backend behind one Gateway with
+#   web        an HTTPRoute with no policy (the route unrelated to the upgrade);
+#   jwt        an HTTPRoute behind a JWTAuthPolicy with audiences (migrated);
+#   jwt-noaud  an HTTPRoute behind a JWTAuthPolicy without audiences (the
+#              procedure's audience step skipped);
+#   llm        an AIRoute with auth.apiKeys;
+#   mcp        an MCP AIRoute with auth.apiKeys;
+#   open       an AIRoute without auth (the procedure's auth step skipped);
+# a JWKS server for the two policies, and a pod to run curl in (the
+# Gateway's address is a ClusterIP). The script makes the JWKS ConfigMap, and
+# applies the objects labelled after-jwks once the JWKS server is up (0.9.0
+# does not retry a failed first fetch).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: upgrade-test
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: upgrade-test
+spec:
+  gatewayClassName: portus-gateway
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo
+  namespace: upgrade-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: echo}
+  template:
+    metadata:
+      labels: {app: echo}
+    spec:
+      containers:
+        - name: whoami
+          image: traefik/whoami:v1.10.3
+          ports: [{containerPort: 80}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+  namespace: upgrade-test
+spec:
+  selector: {app: echo}
+  ports: [{port: 80}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jwks
+  namespace: upgrade-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: jwks}
+  template:
+    metadata:
+      labels: {app: jwks}
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports: [{containerPort: 80}]
+          volumeMounts:
+            - {name: jwks, mountPath: /usr/share/nginx/html}
+      volumes:
+        - name: jwks
+          configMap: {name: jwks}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jwks
+  namespace: upgrade-test
+spec:
+  selector: {app: jwks}
+  ports: [{port: 80}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: upgrade-test
+spec:
+  parentRefs: [{name: edge}]
+  hostnames: [web.upgrade.test]
+  rules:
+    - backendRefs: [{name: echo, port: 80}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: jwt
+  namespace: upgrade-test
+spec:
+  parentRefs: [{name: edge}]
+  hostnames: [jwt.upgrade.test]
+  rules:
+    - backendRefs: [{name: echo, port: 80}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: jwt-noaud
+  namespace: upgrade-test
+spec:
+  parentRefs: [{name: edge}]
+  hostnames: [jwt-noaud.upgrade.test]
+  rules:
+    - backendRefs: [{name: echo, port: 80}]
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: JWTAuthPolicy
+metadata:
+  name: jwt
+  namespace: upgrade-test
+  labels: {upgrade.portus-gateway.dev/after-jwks: "true"}
+spec:
+  targetRef: {group: gateway.networking.k8s.io, kind: HTTPRoute, name: jwt}
+  jwt:
+    providers:
+      - issuer: https://issuer.upgrade.test
+        audiences: [upgrade]
+        jwksUri: http://jwks.upgrade-test.svc/jwks.json
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: JWTAuthPolicy
+metadata:
+  name: jwt-noaud
+  namespace: upgrade-test
+  labels: {upgrade.portus-gateway.dev/after-jwks: "true"}
+spec:
+  targetRef: {group: gateway.networking.k8s.io, kind: HTTPRoute, name: jwt-noaud}
+  jwt:
+    providers:
+      - issuer: https://issuer.upgrade.test
+        jwksUri: http://jwks.upgrade-test.svc/jwks.json
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: echo-key
+  namespace: upgrade-test
+stringData:
+  api-key: not-a-real-key
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: AIProvider
+metadata:
+  name: echo
+  namespace: upgrade-test
+spec:
+  kind: openai-compatible
+  url: http://echo.upgrade-test.svc
+  credential:
+    secretRef: {name: echo-key}
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: AIProvider
+metadata:
+  name: echo-mcp
+  namespace: upgrade-test
+spec:
+  kind: mcp
+  url: http://echo.upgrade-test.svc
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: AIRoute
+metadata:
+  name: llm
+  namespace: upgrade-test
+spec:
+  parentRefs: [{name: edge}]
+  hostnames: [llm.upgrade.test]
+  auth:
+    apiKeys: {}
+  rules:
+    - providerRefs: [{name: echo}]
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: AIRoute
+metadata:
+  name: mcp
+  namespace: upgrade-test
+spec:
+  parentRefs: [{name: edge}]
+  hostnames: [mcp.upgrade.test]
+  auth:
+    apiKeys: {}
+  rules:
+    - providerRefs: [{name: echo-mcp}]
+---
+apiVersion: portus-gateway.dev/v1beta1
+kind: AIRoute
+metadata:
+  name: open
+  namespace: upgrade-test
+spec:
+  parentRefs: [{name: edge}]
+  hostnames: [open.upgrade.test]
+  rules:
+    - providerRefs: [{name: echo}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: client
+  namespace: upgrade-test
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.11.1
+      command: [sleep, infinity]

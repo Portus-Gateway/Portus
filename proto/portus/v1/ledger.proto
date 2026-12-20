@@ -15,6 +15,10 @@ message UsageBatch {
   repeated UsageRecord records = 2;
   // Records the data plane dropped because its ring was full, since start.
   uint64 dropped_total = 3;
+  // Unique per node and batch, the same on every resend: the ledger stores a
+  // batch once, so a resend after a lost acknowledgement is not counted
+  // twice. Empty: not de-duplicated (older data planes).
+  string batch_id = 4;
 }
 
 message UsageRecord {
@@ -63,12 +67,15 @@ message ReportAck {
 }
 
 // Token budgets. Every data plane keeps a local spent counter per subject
-// and syncs the delta to the ledger about once a second (sooner under
-// load); the ledger answers with the window's global total. Remaining is
-// budget minus the global total minus what this pod has not synced yet, so
-// the overrun is bounded by one sync interval of spend, not by grants.
+// and syncs the deltas of all its subjects to the ledger in one call about
+// once a second (sooner when a subject is cold or spends fast); the ledger
+// answers with each window's global total. Remaining is budget minus the
+// global total minus what this pod has not synced yet, so the overrun is
+// bounded by one sync interval of spend, not by grants.
 service Budget {
-  rpc Sync(SyncRequest) returns (SyncResponse);
+  // Named apart from 0.9's per-subject Sync, so a data plane of that
+  // version gets UNIMPLEMENTED rather than a batch decoded from its request.
+  rpc SyncAll(SyncBatch) returns (SyncBatchResponse);
   // The budget policies a data plane holds in its config, sent when the
   // config changes and every minute, so /v1/limits lists a policy before its
   // first request and drops one no data plane holds any more.
@@ -93,27 +100,43 @@ message DeclareAck {
   uint64 accepted = 1;
 }
 
-message SyncRequest {
+// At most 4096 subjects per call.
+message SyncBatch {
   string node = 1;
-  string policy = 2;          // namespace/name of the AIUsagePolicy
-  string subject = 3;         // key id, tenant or "route", per the policy
-  string window = 4;          // HOURLY | DAILY | MONTHLY
-  // Tokens this pod has spent in the window since its last sync.
-  uint64 spent_delta = 5;
-  // The policy as this pod applies it, so the ledger can describe the
-  // effective limits (/v1/limits) without reading Kubernetes.
-  uint64 limit = 6;           // the route policy's limit per window
-  string unit = 7;            // TOKENS | CALLS
-  string per = 8;             // KEY | SUBJECT | TENANT | ROUTE
-  bool fail_open = 9;
-  // The limit this subject is actually held to: the policy's, or the key's
-  // budget_limit when it has one.
-  uint64 subject_limit = 10;
+  repeated SpendSync subjects = 2;
+  // Unique per node and sync, the same on every resend: the ledger applies
+  // a sync once, so a resend after a lost acknowledgement is not counted
+  // twice. Empty: not de-duplicated.
+  string sync_id = 3;
 }
 
-message SyncResponse {
+message SpendSync {
+  string policy = 1;          // namespace/name of the AIUsagePolicy
+  string subject = 2;         // key id, tenant or "route", per the policy
+  string window = 3;          // HOURLY | DAILY | MONTHLY
+  // Tokens (or calls) this pod has spent in the window since its last sync.
+  uint64 spent_delta = 4;
+  // The policy as this pod applies it, so the ledger can describe the
+  // effective limits (/v1/limits) without reading Kubernetes.
+  uint64 limit = 5;           // the route policy's limit per window
+  string unit = 6;            // TOKENS | CALLS
+  string per = 7;             // KEY | SUBJECT | TENANT | ROUTE
+  bool fail_open = 8;
+  // The limit this subject is actually held to: the policy's, or the key's
+  // own limit when it has one.
+  uint64 subject_limit = 9;
+}
+
+// One total per subject, in the order of the batch.
+message SyncBatchResponse {
+  repeated SpendTotal totals = 1;
+}
+
+message SpendTotal {
   // Everything spent in the window across all pods, this delta included.
   uint64 spent_total = 1;
+  // 0: the ledger did not take this subject (no policy, subject or a known
+  // window); its delta was not counted.
   uint64 window_end_unix_micros = 2;
 }
 
@@ -133,14 +156,8 @@ message KeySnapshot {
   // its version is higher than what it holds.
   uint64 version = 1;
   repeated KeyEntry keys = 2;
-  // OAuth issuers whose bearer tokens routes may accept, with their JWKS as
-  // the issuer published it. The data plane verifies tokens locally.
-  repeated JwksEntry issuers = 3;
-}
-
-message JwksEntry {
-  string issuer = 1;
-  string jwks_json = 2;
+  // 3 carried OAuth issuers' JWKS; the controller ships every key set now.
+  reserved 3;
 }
 
 message KeyEntry {
@@ -150,7 +167,7 @@ message KeyEntry {
   string name = 4;
   // Empty: any model.
   repeated string allowed_models = 5;
-  // MCP: tools a tools/call may name, exact or "prefix.*". Empty: any.
+  // MCP: tools a tools/call may name, exact or "prefix.*"; "*": any. Empty: none.
   repeated string allowed_tools = 6;
   // Unix seconds after which the key stops working; 0: never. The ledger
   // leaves expired keys out of the snapshot; this lets a data plane refuse

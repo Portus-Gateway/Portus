@@ -17,6 +17,7 @@ pub mod ai;
 pub mod auth;
 pub mod bootstrap;
 pub mod circuit_breaker;
+pub mod config_cache;
 pub mod ext_auth;
 pub mod config_receiver;
 pub mod h2;
@@ -34,6 +35,8 @@ pub mod router;
 pub mod runtime;
 pub mod stack;
 pub mod standalone;
+#[cfg(test)]
+mod test_support;
 pub mod tls;
 pub mod types;
 pub mod udp_proxy;

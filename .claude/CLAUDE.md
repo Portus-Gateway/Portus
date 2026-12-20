@@ -10,13 +10,15 @@ Portus is a **Kubernetes Gateway API implementation** in Rust; the data plane se
 
 - **portus-controller** — Kubernetes controller that watches Gateway API CRDs (Gateways, HTTPRoutes, GRPCRoutes, TCPRoutes, TLSRoutes, etc.), reconciles them into a `ConfigStore`, and compiles that state into a `CompiledConfig` proto message.
 - **portus-dataplane-core** / **portus-dataplane** — the network-stack-independent core and the binary that serves it on Rama: receives `CompiledConfig` from the controller, builds route maps, and handles live traffic with full Gateway API routing semantics.
-- **portus-types** — Shared protobuf-generated types (`CompiledConfig`, `RouteConfig`, `Listener`, etc.) used by both controller and dataplane.
+- **portus-ledger** — the AI gateway's companion service: API keys (issued through its REST API, never as Kubernetes objects), budgets and usage. Deployed with `aiGateway.enabled`.
+- **portus-idp** — the OpenID provider behind `IdentityProvider`, `OIDCClient` and `Agent`. Deployed with `idp.enabled`.
+- **portus-types** — Shared protobuf-generated types (`CompiledConfig`, `RouteConfig`, `Listener`, etc.) and shared code (mTLS, JWKS fetching limits, logging, panic handling).
 
 The data pipeline is: **Gateway API CRDs → Reconcilers → ConfigStore → compile_config → proto → config_receiver → router → plan (Rama)**.
 
 ## Goal: Full Gateway API Conformance
 
-We are targeting **100% conformance** with the Kubernetes Gateway API specification — both Core and Extended conformance profiles (HTTP, GRPC, TLS). Every conformance test must pass. When implementing features or fixing bugs, always consider how the change affects conformance test coverage.
+We are targeting **100% conformance** with the Kubernetes Gateway API specification — both Core and Extended conformance profiles (HTTP, GRPC, TLS, TCP, UDP). Every conformance test must pass. When implementing features or fixing bugs, always consider how the change affects conformance test coverage.
 
 ## Rust Standards
 
@@ -98,7 +100,7 @@ cargo test -p portus-controller -- test_name --nocapture
 
 **IMPORTANT: Use `.dev` Dockerfiles for fast iteration (debug profile). `helm upgrade` works (controller uses Recreate + Lease release); uninstall+install remains the clean-slate path. Delete the lease first on a fresh install.**
 
-The k3d cluster is `portus-local`. The helm release is `portus` in namespace `portus`. gRPC mTLS stays on (the chart generates the Secret; the provisioner copies it per Gateway). There is one deployment model: the controller provisions a dataplane Deployment + Service + PDB per Gateway (`make deploy` uses ClusterIP Services and one replica per Gateway).
+The k3d cluster is `portus-local`. The helm release is `portus` in namespace `portus`. gRPC mTLS is always on (the chart generates the CA and server certificate; the controller issues each Gateway's dataplane its own client certificate). There is one deployment model: the controller provisions a dataplane Deployment + Service + PDB per Gateway (`make deploy` uses ClusterIP Services and one replica per Gateway).
 
 ```bash
 TAG="dev-$(date +%s)"
@@ -106,8 +108,10 @@ TAG="dev-$(date +%s)"
 # Build dev images. BuildKit cache mounts keep the cargo registry and target dir
 # between builds: a code change rebuilds only the changed crates (seconds to a few
 # minutes warm; ~30 min cold). Never pass --no-cache unless the cache is suspect.
-docker build -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
-docker build -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
+# WORKTREE gives each checkout its own target cache (about 4 GB each; `make
+# disk-prune` drops caches unused for 72 h), so no build ships another worktree's binary.
+docker build --build-arg WORKTREE="$PWD" -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
+docker build --build-arg WORKTREE="$PWD" -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
 
 # Import to k3d
 mise exec -- k3d image import portus-gateway/controller:$TAG portus-gateway/dataplane:$TAG -c portus-local
@@ -125,8 +129,8 @@ mise exec -- helm install portus deploy/helm --namespace portus --create-namespa
   --set dataplane.service.type=ClusterIP --set dataplane.replicasPerGateway=1 \
   --wait
 
-# Verify: the controller pod 1/1 Running with ZERO restarts (dataplanes appear per Gateway)
-mise exec -- kubectl get pods -n portus
+# Verify: both controller pods 1/1 Running with ZERO restarts, one marked leader (dataplanes appear per Gateway)
+mise exec -- kubectl get pods -n portus -L portus-gateway.dev/controller-leader
 ```
 
 Conformance runs in-cluster (Gateway addresses are per-Gateway ClusterIPs the host cannot reach):
@@ -137,8 +141,13 @@ make conformance-run CONFORMANCE_RUN='TestConformance/(GatewayFrontendClientCert
 ```
 Iterate on a subset, run the full suite once at the end. Never pipe `make conformance-run` through `head`: it kills the log stream but not the Job.
 
-The suite is pinned to Gateway API **v1.6.2** (experimental CRD bundle, `make gateway-api-crds`). The Go module needs Go 1.26: prefix with `GOTOOLCHAIN=auto` if `mise exec -- go version` is older.
+The suite is pinned to Gateway API **v1.7.0** (experimental CRD bundle, `make gateway-api-crds`; `GATEWAY_API_VERSION` in the Makefile). The Go module needs Go 1.27: prefix with `GOTOOLCHAIN=auto` if `mise exec -- go version` is older. After a full run, `make compliance-matrix` regenerates the conformance section of `docs/compliance-matrix.md` from the report.
 
 Upstream conformance test Go code and YAML manifests are at:
-`~/go/pkg/mod/sigs.k8s.io/gateway-api/conformance@v1.6.2/tests/`
+`~/go/pkg/mod/sigs.k8s.io/gateway-api/conformance@v1.7.0/tests/`
+
+## Docs
+
+- `docs/helm-values.md` is generated from the comments in `deploy/helm/values.yaml`: change a value's comment there and run `make values-reference` (CI's `values-reference-check` fails otherwise). Every value needs a comment.
+- `tests/docs/quickstart.sh load-balancer|port-forward` runs the README Quick Start blocks verbatim (`PORTUS_DEV_TAG=<tag>` swaps in `deploy/helm` and local images); `tests/docs/troubleshooting.sh` runs every command in `docs/deployment.md`'s Troubleshooting section. Edit those docs and these scripts follow; rerun them after changing either.
 

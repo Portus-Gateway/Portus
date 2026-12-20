@@ -14,7 +14,7 @@ use kube::api::Api;
 use kube::runtime::controller::Action;
 use serde_json::json;
 
-use super::jwt_auth_policy::{http_client, keys_condition, refresh_issuer_keys, validate_jwt, REFRESH_INTERVAL};
+use super::jwt_auth_policy::{keys_condition, next_refresh, refresh_key_sets, sources, validate_jwt, REFRESH_INTERVAL};
 use super::policy_common::{is_header_name, RESERVED_HEADERS};
 use super::{ReconcileContext, ReconcileError};
 use crate::policy_types::{RequestFilter, RequestFilterSpec};
@@ -57,9 +57,9 @@ pub fn reconcile_inner(filter: &RequestFilter, store: &ConfigStore) -> Result<Ve
         _ => status::build_condition("Accepted", true, "Accepted", "RequestFilter accepted", generation),
     }];
     if let RequestFilterState::Jwt(providers) = &state {
-        conditions.push(keys_condition(store, providers, generation));
+        conditions.push(keys_condition(store, namespace, &sources(providers), generation));
     }
-    if store.insert_and_notify(&store.request_filters, key.clone(), state) {
+    if store.insert_and_notify(&store.policies.request_filters, key.clone(), state) {
         store.publish(Event::RequestFilter(key));
     }
     Ok(conditions)
@@ -68,7 +68,7 @@ pub fn reconcile_inner(filter: &RequestFilter, store: &ConfigStore) -> Result<Ve
 /// Eviction hook: drop the filter and tell its Gateways.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let key = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
-    let gone = store.remove_and_notify(&store.request_filters, &key).is_some();
+    let gone = store.remove_and_notify(&store.policies.request_filters, &key).is_some();
     if gone {
         store.publish(Event::RequestFilter(key));
     }
@@ -76,8 +76,10 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
 }
 
 pub async fn reconcile_request_filter(filter: Arc<RequestFilter>, ctx: Arc<ReconcileContext>) -> Result<Action, ReconcileError> {
-    if let Some(Ok(providers)) = filter.spec.jwt.as_ref().map(validate_jwt) {
-        refresh_issuer_keys(&ctx.store, &providers, http_client()).await;
+    let mut requeue = REFRESH_INTERVAL;
+    if let (Some(Ok(providers)), Some(namespace)) = (filter.spec.jwt.as_ref().map(validate_jwt), filter.metadata.namespace.as_deref()) {
+        refresh_key_sets(&ctx.store, namespace, &sources(&providers)).await;
+        requeue = next_refresh(&ctx.store, namespace, &sources(&providers));
     }
     let desired_conditions = reconcile_inner(&filter, &ctx.store)?;
     let name = filter.metadata.name.as_deref().unwrap_or_default();
@@ -101,7 +103,7 @@ pub async fn reconcile_request_filter(filter: Arc<RequestFilter>, ctx: Arc<Recon
         log::warn!("failed to write RequestFilter status for {namespace}/{name}: {e}; retrying");
         return Err(e.into());
     }
-    Ok(if filter.spec.jwt.is_some() { Action::requeue(REFRESH_INTERVAL) } else { Action::await_change() })
+    Ok(if filter.spec.jwt.is_some() { Action::requeue(requeue) } else { Action::await_change() })
 }
 
 #[cfg(test)]
@@ -120,6 +122,7 @@ mod tests {
             jwt: Some(JwtSpec {
                 providers: vec![JwtProviderSpec {
                     issuer: "https://dex.example.com".into(),
+                    audiences: vec!["api".into()],
                     claim_to_headers: vec![ClaimToHeader { claim: "tenant".into(), header: header.into() }],
                     ..Default::default()
                 }],
@@ -160,6 +163,6 @@ mod tests {
         assert!(events.try_recv().is_err(), "an unchanged filter does not fan out");
         assert!(forget(&store, "apps", "env"));
         assert!(matches!(events.try_recv(), Ok(Event::RequestFilter(k)) if k == key));
-        assert!(store.request_filters.is_empty());
+        assert!(store.policies.request_filters.is_empty());
     }
 }

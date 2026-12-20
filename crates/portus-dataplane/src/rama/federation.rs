@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::join_all;
 use log::warn;
 use rama::http::body::util::{BodyExt, Full};
 use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
 use rama::net::address::Host;
-use rama::net::Protocol;
 use rama::net::uri::Uri;
 use rama::tls::client::TlsServerName;
 use rama::extensions::ExtensionsRef;
@@ -34,6 +34,8 @@ use super::proxy::{reply_response, status_response, ProxyService};
 
 /// Largest member reply the gateway reads into memory to merge.
 const MEMBER_REPLY_MAX: usize = 4 * 1024 * 1024;
+/// How long one member may take to answer when the route sets no timeout.
+const MEMBER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Request headers the client sent that members should see too.
 const PASSED_HEADERS: &[&str] = &["content-type", "accept", "mcp-protocol-version", "user-agent"];
 
@@ -42,7 +44,8 @@ struct FanOut<'a> {
     lbs: &'a hashbrown::HashMap<(Arc<str>, u16), Arc<Pool>>,
     /// The client's headers that members see too (`PASSED_HEADERS`).
     passed: Vec<(HeaderName, HeaderValue)>,
-    deadline: Option<Duration>,
+    /// Each member's bound: the route's timeout, or `MEMBER_TIMEOUT`.
+    deadline: Duration,
 }
 
 /// One member's reply to a fan-out request.
@@ -67,7 +70,7 @@ impl ProxyService {
         request_id: Option<&str>,
     ) -> Response {
         let field = |key: &str| fields.and_then(|f| f.iter().find(|(k, _)| *k == key)).map(|(_, v)| v.as_str());
-        let deadline = plan.request_timeout.or(plan.read_timeout).or(plan.connect_timeout);
+        let deadline = plan.request_timeout.or(plan.read_timeout).or(plan.connect_timeout).unwrap_or(MEMBER_TIMEOUT);
         let sessions: Vec<(String, String)> = req
             .headers()
             .get("mcp-session-id")
@@ -89,9 +92,12 @@ impl ProxyService {
                 return resp;
             }
             Method::DELETE => {
-                for m in &fed.members {
-                    let Some(sid) = session_of(&m.name) else { continue };
-                    let _ = self.member_call(&fan, m, Method::DELETE, Some(sid), Bytes::new()).await;
+                let ending: Vec<(&Member, &str)> = fed.members.iter().filter_map(|m| Some((m, session_of(&m.name)?))).collect();
+                let ended = join_all(ending.iter().map(|(m, sid)| self.member_call(&fan, m, Method::DELETE, Some(sid), Bytes::new()))).await;
+                for ((m, _), ended) in ending.iter().zip(ended) {
+                    if let Err(e) = ended {
+                        warn!("federation {}: member {} session end failed: {e}", fed.id, m.name);
+                    }
                 }
                 return status_response(StatusCode::OK);
             }
@@ -107,8 +113,11 @@ impl ProxyService {
         let id = request_id.unwrap_or("null");
 
         if method.starts_with("notifications/") {
-            for m in &fed.members {
-                let _ = self.member_call(&fan, m, Method::POST, session_of(&m.name), body.clone()).await;
+            let sent = fed.members.iter().map(|m| self.member_call(&fan, m, Method::POST, session_of(&m.name), body.clone()));
+            for (m, done) in fed.members.iter().zip(join_all(sent).await) {
+                if let Err(e) = done {
+                    warn!("federation {}: member {} notification failed: {e}", fed.id, m.name);
+                }
             }
             return status_response(StatusCode::ACCEPTED);
         }
@@ -116,8 +125,9 @@ impl ProxyService {
             "initialize" => {
                 let mut sessions_out: Vec<(String, String)> = Vec::with_capacity(fed.members.len());
                 let mut results: Vec<(String, Value)> = Vec::with_capacity(fed.members.len());
-                for m in &fed.members {
-                    match self.member_call(&fan, m, Method::POST, None, body.clone()).await {
+                let replies = join_all(fed.members.iter().map(|m| self.member_call(&fan, m, Method::POST, None, body.clone()))).await;
+                for (m, reply) in fed.members.iter().zip(replies) {
+                    match reply {
                         Ok(reply) if reply.message.as_ref().and_then(result_of).is_some() => {
                             if let Some(sid) = reply.session {
                                 sessions_out.push((m.name.to_string(), sid));
@@ -143,8 +153,9 @@ impl ProxyService {
             }
             "tools/list" => {
                 let mut results: Vec<(String, Value)> = Vec::with_capacity(fed.members.len());
-                for m in &fed.members {
-                    match self.member_call(&fan, m, Method::POST, session_of(&m.name), body.clone()).await {
+                let replies = join_all(fed.members.iter().map(|m| self.member_call(&fan, m, Method::POST, session_of(&m.name), body.clone()))).await;
+                for (m, reply) in fed.members.iter().zip(replies) {
+                    match reply {
                         Ok(reply) => match reply.message.as_ref().and_then(result_of) {
                             Some(r) => results.push((m.name.to_string(), r.clone())),
                             None => warn!("federation {}: member {} answered tools/list with {} and no result; its tools are left out", fed.id, m.name, reply.status),
@@ -182,8 +193,22 @@ impl ProxyService {
         }
     }
 
-    /// One request to a member, its reply read whole and parsed.
+    /// One request to a member, its reply read whole and parsed, within the
+    /// member's deadline.
     async fn member_call(
+        &self,
+        fan: &FanOut<'_>,
+        member: &Member,
+        method: Method,
+        session: Option<&str>,
+        body: Bytes,
+    ) -> Result<MemberReply, String> {
+        tokio::time::timeout(fan.deadline, self.member_exchange(fan, member, method, session, body))
+            .await
+            .map_err(|_| format!("no answer within {:?}", fan.deadline))?
+    }
+
+    async fn member_exchange(
         &self,
         fan: &FanOut<'_>,
         member: &Member,
@@ -268,8 +293,7 @@ impl ProxyService {
             tls_key = (1u64 << 63) | (fxhash(member.sni.as_bytes()) >> 1);
         }
         let target = UpstreamTarget { addr: backend, tls: member.tls, tls_key, h2: false };
-        let _ = Protocol::HTTP;
-        let resp = self.attempt(req, target, fan.deadline).await.map_err(|e| format!("{e:?}"))?;
+        let resp = self.attempt(req, target, Some(fan.deadline)).await.map_err(|e| format!("{e:?}"))?;
         Ok((resp, backend))
     }
 }
@@ -286,4 +310,128 @@ fn http_value(v: &HeaderValue) -> http::HeaderValue {
 /// A small stable hash for the TLS connection key.
 fn fxhash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::time::{Duration, Instant};
+
+    use rama::http::body::util::BodyExt;
+    use rama::http::Request;
+    use rama::rt::Executor;
+    use rama::Service;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use portus_dataplane_core::config_receiver::{apply_config, ProxyState};
+    use portus_types::{BackendEndpoint, BackendGroup, CompiledConfig, McpFederation, McpMember, PathRule, RouteConfig};
+
+    /// An MCP server answering every request with one tool, `tool`.
+    async fn member(tool: &'static str) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"{tool}"}}]}}}}"#);
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                    let _ = sock.write_all(format!("{head}{body}").as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// An MCP server that accepts and never answers.
+    async fn stalled() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        addr
+    }
+
+    /// A federation route with a 1 s timeout over `members` (name, address).
+    /// The route's request timeout, so each member's deadline.
+    const MEMBER_DEADLINE: Duration = Duration::from_secs(2);
+
+    fn federated(exec: Executor, members: &[(&str, SocketAddr)]) -> crate::rama::proxy::ProxyService {
+        let state = ProxyState {
+            snapshot: Default::default(),
+            lbs: Default::default(),
+            l4_config: Default::default(),
+            tls_cert: Default::default(),
+            tls_cert_notify: Default::default(),
+            health_check_min_interval: Default::default(),
+        };
+        let group = |(name, addr): &(&str, SocketAddr)| BackendGroup {
+            service_name: (*name).into(),
+            port: u32::from(addr.port()),
+            endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port: u32::from(addr.port()) }],
+            health_check: None,
+            backend_tls: None,
+        };
+        apply_config(
+            CompiledConfig {
+                routes: vec![RouteConfig {
+                    host: "fed.test".into(),
+                    paths: vec![PathRule { path: "/mcp".into(), match_type: "Prefix".into() }],
+                    service_name: members[0].0.into(),
+                    port: u32::from(members[0].1.port()),
+                    ai_dialect: "mcp".into(),
+                    ai_provider: "fed".into(),
+                    ai_federation: "default/fed".into(),
+                    request_timeout_ms: MEMBER_DEADLINE.as_millis() as u64,
+                    ..Default::default()
+                }],
+                backends: members.iter().map(group).collect(),
+                mcp_federations: vec![McpFederation {
+                    name: "default/fed".into(),
+                    members: members
+                        .iter()
+                        .map(|(name, addr)| McpMember { name: (*name).into(), service_name: (*name).into(), port: u32::from(addr.port()), path: "/mcp".into(), ..Default::default() })
+                        .collect(),
+                }],
+                ..Default::default()
+            },
+            &state,
+        );
+        crate::rama::proxy::ProxyService::new(
+            std::sync::Arc::clone(&state.snapshot),
+            crate::rama::proxy::test_metrics(),
+            std::sync::Arc::new(portus_dataplane_core::outlier::Outliers::new(Default::default())),
+            crate::rama::client::Upstream::new(exec),
+            None,
+        )
+    }
+
+    /// Two stalled members cost one deadline, not two, and the answering
+    /// member's tools still come back.
+    #[tokio::test]
+    async fn stalled_members_delay_only_their_own_part() {
+        let (fast, slow_a, slow_b) = (member("search").await, stalled().await, stalled().await);
+        let proxy = federated(Executor::default(), &[("fast", fast), ("slow-a", slow_a), ("slow-b", slow_b)]);
+        let rpc = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let list = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "fed.test")
+            .header("content-type", "application/json")
+            .header("content-length", rpc.len())
+            .body(rama::http::Body::from(rpc))
+            .unwrap();
+        let started = Instant::now();
+        let answer = proxy.serve(list).await.unwrap();
+        let took = started.elapsed();
+        let body = String::from_utf8(answer.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(body.contains("fast.search"), "{body}");
+        // In turn would be two deadlines; the margin below that absorbs a loaded host.
+        assert!(took >= MEMBER_DEADLINE && took < MEMBER_DEADLINE * 7 / 4, "members were waited on in turn: {took:?}");
+    }
 }

@@ -122,7 +122,7 @@ impl Inner {
 /// the public roots, plus the PEM CA certificates in `extra_ca` (receivers
 /// with certificates from a private CA).
 pub fn http_client(extra_ca: Option<&[u8]>) -> Result<reqwest::Client, String> {
-    let mut b = portus_types::jwks::client_builder().timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none());
+    let mut b = portus_types::https::client_builder().timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none());
     if let Some(pem) = extra_ca {
         let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| format!("the back-channel logout CA file is not PEM ({e})"))?;
         if certs.is_empty() {
@@ -251,7 +251,7 @@ mod tests {
         h.lock().unwrap().get(path).copied().unwrap_or(0)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn deliveries_retry_only_when_the_client_could_not_answer_and_never_follow_a_redirect() {
         let (base, h) = receiver().await;
         let http = http_client(None).unwrap();
@@ -274,9 +274,13 @@ mod tests {
         }
         assert_eq!(hits(&fast_hits, "200"), 1, "the healthy receiver's token arrives within 5 s");
         assert_eq!(hits(&slow_hits, "hang"), PER_ORIGIN, "the slow receiver holds its own 2 slots");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        s.send(delivery(&slow, "hang"));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Once the healthy receiver's delivery has finished, a lookup drops
+        // its idle limit; the extra tokens only queue behind the slow one.
+        let start = Instant::now();
+        while s.inner.origins.lock().unwrap().len() != 1 && start.elapsed() < Duration::from_secs(5) {
+            s.send(delivery(&slow, "hang"));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(s.inner.origins.lock().unwrap().len(), 1, "the healthy receiver's idle limit is dropped at the next lookup");
     }
 

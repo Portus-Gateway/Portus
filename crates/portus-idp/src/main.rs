@@ -88,7 +88,9 @@ async fn watch_file(app: Arc<App>, path: PathBuf) {
 async fn watch_secret(app: Arc<App>, namespace: String, name: String) -> Result<(), Box<dyn std::error::Error>> {
     let client = kube::Client::try_default().await?;
     let api: kube::Api<Secret> = kube::Api::namespaced(client, &namespace);
-    let cfg = watcher::Config::default().fields(&format!("metadata.name={name}"));
+    // A 60 s watch call (the client gives up 5 s later): a connection cut
+    // without a reset is noticed in about a minute, not kube's default 295 s.
+    let cfg = watcher::Config::default().fields(&format!("metadata.name={name}")).timeout(60);
     let mut stream = std::pin::pin!(watcher(api, cfg).default_backoff().applied_objects());
     while let Some(event) = stream.next().await {
         match event {
@@ -104,10 +106,11 @@ async fn watch_secret(app: Arc<App>, namespace: String, name: String) -> Result<
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    portus_types::panic::abort_on_uncaught_panic();
+    portus_types::logging::init("info");
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let http = portus_types::jwks::client_builder().timeout(Duration::from_secs(10)).build()?;
+    let http = portus_types::https::client_builder().timeout(Duration::from_secs(10)).build()?;
     // Workload logins ask the API server (TokenReview); local runs have none.
     let workloads = match kube::Client::try_default().await {
         Ok(c) => workload::Workloads::Kube(c),

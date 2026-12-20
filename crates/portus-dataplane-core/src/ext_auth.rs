@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method};
+use http::{HeaderName, HeaderValue, Method, Uri};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
@@ -112,11 +112,13 @@ impl ExtAuth {
             log::warn!("ext auth: no ready endpoints for {}:{}", self.service_name, self.port);
             return self.unavailable();
         };
+        // A check request that cannot be built is a config error, not an
+        // unavailable service: refuse even when the policy fails open.
         let request = match self.request(endpoint, original) {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("ext auth: cannot build the check request for {}:{}: {e}", self.service_name, self.port);
-                return self.unavailable();
+                log::warn!("ext auth: cannot build the check request for {}:{} (path {:?}): {e}", self.service_name, self.port, self.path);
+                return Decision::Deny(Reply::text(500, "authorization check misconfigured"));
             }
         };
         let response = match tokio::time::timeout(self.timeout, CLIENT.request(request)).await {
@@ -171,10 +173,11 @@ impl ExtAuth {
     }
 
     fn gateway_request<H: RequestHeaders + ?Sized>(&self, endpoint: SocketAddr, original: &Original<'_, H>) -> Result<http::Request<Empty<Bytes>>, http::Error> {
-        let method = Method::from_bytes(original.method.as_bytes())?;
         let prefix = self.path.trim_end_matches('/');
-        let mut builder = http::Request::builder().method(method).uri(format!("http://{endpoint}{prefix}{}", original.path_and_query));
-        let headers = builder.headers_mut().expect("a fresh builder has headers");
+        let mut request = http::Request::new(Empty::new());
+        *request.method_mut() = Method::from_bytes(original.method.as_bytes())?;
+        *request.uri_mut() = Uri::try_from(format!("http://{endpoint}{prefix}{}", original.path_and_query))?;
+        let headers = request.headers_mut();
         let always = [http::header::AUTHORIZATION];
         let allowed = self.request_headers.as_deref().unwrap_or(&[]);
         original.headers.for_each(&mut |name, value| {
@@ -189,12 +192,13 @@ impl ExtAuth {
             headers.insert(http::header::HOST, v);
         }
         headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-        builder.body(Empty::new())
+        Ok(request)
     }
 
     fn forward_auth_request<H: RequestHeaders + ?Sized>(&self, endpoint: SocketAddr, original: &Original<'_, H>) -> Result<http::Request<Empty<Bytes>>, http::Error> {
-        let mut builder = http::Request::builder().method(Method::GET).uri(format!("http://{endpoint}{}", self.path));
-        let headers = builder.headers_mut().expect("a fresh builder has headers");
+        let mut request = http::Request::new(Empty::new());
+        *request.uri_mut() = Uri::try_from(format!("http://{endpoint}{}", self.path))?;
+        let headers = request.headers_mut();
         original.headers.for_each(&mut |name, value| {
             let wanted = match &self.request_headers {
                 Some(list) => list.iter().any(|h| h.as_str().eq_ignore_ascii_case(name)),
@@ -218,7 +222,7 @@ impl ExtAuth {
         if let Some(ip) = original.client_ip {
             set(X_FORWARDED_FOR, &ip.to_string());
         }
-        builder.body(Empty::new())
+        Ok(request)
     }
 }
 
@@ -412,5 +416,18 @@ mod tests {
         assert!(request.contains("cookie: _oauth2_proxy=abc"));
         assert!(!request.contains("authorization:"), "{request}");
         assert!(request.contains("x-forwarded-uri: /orders?id=7"), "the forwarded headers are always sent");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_check_path_is_refused_without_asking_the_service() {
+        for style in [CheckStyle::ForwardAuth, CheckStyle::Gateway] {
+            let (addr, seen) = service("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", Duration::ZERO).await;
+            let h = headers();
+            // Fails open on an unreachable service; a bad path is a config error and still refuses.
+            let auth = ExtAuth { path: "/check me".to_string(), style, ..ext_auth(1000, true) };
+            let Decision::Deny(reply) = auth.check(Some(&pool_for(addr)), &original(&h)).await else { panic!("{style:?}: expected deny") };
+            assert_eq!(reply.status, 500, "{style:?}");
+            assert!(seen.lock().unwrap().is_empty(), "{style:?}: the service was asked");
+        }
     }
 }

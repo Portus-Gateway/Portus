@@ -1,6 +1,6 @@
 # Portus Architecture
 
-Portus is a Kubernetes Gateway API implementation in Rust; its data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It ships as two binaries — a controller that watches Gateway API CRDs and compiles them into a protobuf config, and a dataplane that receives that config over gRPC and routes live traffic.
+Portus is a Kubernetes Gateway API implementation in Rust; its data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It ships as four binaries: a controller that watches Gateway API and Portus CRDs and compiles them into a protobuf config; a dataplane, one Deployment per Gateway, that receives its Gateway's slice of that config over mutual-TLS gRPC and routes live traffic; the ledger, which holds the AI gateway's keys, budgets and usage (deployed with `aiGateway.enabled`); and portus-idp, the OpenID provider behind `IdentityProvider` objects (deployed with `idp.enabled`). This page covers the controller and the dataplane.
 
 ## System Overview
 
@@ -145,6 +145,8 @@ A request arrives at the Rama HTTP service on the original client socket (the li
 
 Once a `HostRoutes` is found, `match_request` does multi-dimensional matching: path (exact > prefix longest-first > regex), then method, headers, and query parameters — all with AND logic per the Gateway API spec. The first matching `PathRoute` wins.
 
+A host with 16 or more prefix and regex rules finds its candidates through an index: prefix rules by the request path's segment boundaries, and regex rules that start with `^` and a literal (`^/v1/models/[a-z]+`) by that literal. Any other regex, unanchored or starting with a class or group, is tried in order on every request that reaches it, so anchor path regexes with `^` and a literal on hosts with many rules. Precedence is the same either way.
+
 ## Controller Architecture
 
 ### Three Isolated Runtimes
@@ -156,6 +158,14 @@ The controller runs three OS threads, each with its own single-threaded tokio ru
 **Compilation thread** (`std::thread::spawn` with `tokio::runtime::Builder::new_current_thread`): Runs the compilation loop exclusively. The isolation guarantees that even if the main runtime is saturated with reconciler tasks (common during initial cluster sync or mass resource updates), compilation still runs promptly. The debounce is trailing-edge only: an idle loop compiles immediately, and 100 ms is deliberately short — we'd rather compile a few extra times than delay config propagation.
 
 **gRPC server thread** (`std::thread::spawn` with `tokio::runtime::Builder::new_multi_thread` and 2 worker threads): Runs the tonic gRPC server. Isolated so that a slow dataplane or network issue can't block reconcilers or compilation.
+
+### Replicas and leadership
+
+The chart runs two controller replicas. Both start their health server (`:8082`: `/healthz`, `/readyz`, `/metrics`) at once, before leader election. The one that wins the Lease labels its own pod `portus-gateway.dev/controller-leader=true`, which the controller Service selects, so the dataplanes' config streams and metric scrapes reach only the leader; every replica removes the label from itself at start. Only the leader watches, compiles and serves gRPC. A replica that has not renewed the Lease for 10 s, or finds another holder, exits, dropping its streams, and the dataplanes reconnect to the new leader (backoff capped at 2 s). The leader's `/readyz` is 503 until every watched kind has listed and the first config is compiled; a standby is Ready.
+
+### Transport identity
+
+The chart generates a CA and a server certificate for the controller and ledger Services. For each Gateway the controller signs a client certificate (URI SAN `spiffe://portus/ns/<namespace>/gateway/<name>`) and writes it, its key and the CA bundle into a Gateway-owned Secret beside the dataplane; the CA key and the server key never leave the release namespace. `StreamConfig` and `ReportApplied` for any Gateway but the one the peer certificate names are refused with `PermissionDenied`. With each config the controller sends a grant, signed with its server key, listing the namespaces of the AIRoutes attached to the Gateway; the ledger accepts a dataplane's budget and usage calls only for its own namespace and those. Certificates are renewed with a third of their validity left and every component re-reads its files every 10 s. Details and CA rotation: [deployment.md](deployment.md#mtls-on-the-config-stream).
 
 ### ConfigStore and DashMap
 
@@ -176,7 +186,7 @@ Because the event is published after the store write, the dependent reconcile al
 
 Deletions come from the watch itself: `registry::controller` builds every controller from a `touched_objects` reflector stream (`Controller::for_stream`), so a delete triggers a reconcile request that the runtime reports as `ObjectNotFound` and the kind's `Gone` hook evicts the object and publishes its event. (`Controller::new` only reconciles applied objects; with timed requeues gone, a deleted route would otherwise have stayed compiled until the prune task ran.)
 
-`watches` on other kinds remain only where the dependency is a Kubernetes object we do not reconcile in dependency order (ConfigMap, Secret, the dataplane's own EndpointSlice), and they go through `registry::cache_then`, which writes the cache before naming the dependents.
+`watches` on other kinds remain only where the dependency is a Kubernetes object we do not reconcile in dependency order. The dataplane's own EndpointSlice goes through `registry::cache_then`, which writes the cache before naming the dependents. Secrets and ConfigMaps go through `reconcilers::referenced`: names are watched, data is fetched only for referenced objects, and the dependents (Gateways and BackendTLSPolicies on a ConfigMap) are named after the cache is written; a Secret change publishes `Event::Secret` instead.
 
 ### Store Pruning
 
@@ -184,11 +194,24 @@ There's a subtle problem with kube-rs: when an object is deleted and no requeue 
 
 The pruning covers HTTPRoutes, Gateways, ReferenceGrants, GRPCRoutes, TLSRoutes, TCPRoutes and UDPRoutes. ObjectNotFound errors from reconciler callbacks also trigger cleanup.
 
+### Listener Conflicts and Route Admission
+
+The Gateway reconciler (`reconcilers/gateway.rs` `evaluate_gateway`) and the ListenerSet reconciler decide which listeners are accepted. Routes then attach only to accepted listeners, and the compiler serves only those.
+
+- **A port shared with TCP.** A TCP listener and an HTTP, HTTPS or TLS listener on the same port are indistinct (Gateway API v1.7). All of them, the TCP listener included, report `Accepted: False` and `Conflicted: True` with reason `ProtocolConflict`. Nothing on that port is compiled, and the Gateway reports `ListenersNotValid`. No listener wins the port. A UDP listener may share the port number with a TCP one. On a ListenerSet, any two protocols on one port conflict.
+- **Hostname conflicts.** Listeners of one protocol on one port are distinct when their hostnames differ (Gateway API v1.7). A wildcard and a name it covers are distinct, and the most specific listener takes the request. Listeners with equal hostnames are indistinct; two unset hostnames are equal. All of them report `Accepted: False` and `Conflicted: True` with reason `HostnameConflict`. None is compiled, and the Gateway reports `ListenersNotValid`.
+- **`allowedRoutes.kinds`.** The listener keeps the kinds it names that its protocol carries (`AllowedRoutesState.kinds`). A kind the protocol does not carry makes `ResolvedRefs: False` with reason `InvalidRouteKinds`. When every kind named is invalid, no route attaches. Leaving the field unset allows the protocol's kinds: HTTPRoute and GRPCRoute on HTTP and HTTPS, TLSRoute on TLS, TCPRoute on TCP, UDPRoute on UDP. Every route reconciler and the compiler check the kind (`http_route::allowed_routes_admit`, `AllowedRoutesState::admits_kind`). An AIRoute is not a kind a listener can name, so it attaches only where `kinds` is unset.
+- **`allowedRoutes.namespaces`.** `Same` admits the listener's own namespace and `All` admits every namespace. `Selector` evaluates the full LabelSelector against the route namespace's labels, which every route kind reads from the Namespace reconciler's cache: every `matchLabels` pair, and every `matchExpressions` requirement (`In`, `NotIn`, `Exists`, `DoesNotExist`). An unknown operator matches no namespace. An empty selector matches every namespace; no selector matches none.
+- **Route binding.** HTTPRoute, GRPCRoute and AIRoute bind through one function (`http_route::bind_to_parents`). It checks the protocol, that the listener is accepted, kinds and namespaces, `parentRef` sectionName and port, hostname intersection, and Gateway and ListenerSet parents. A route's `Accepted` therefore matches what the compiler serves.
+- **`attachedRoutes`.** `gateway::attached_routes` counts the routes, of every kind, whose accepted parentRef selects the listener: the parent's kind (Gateway or ListenerSet), name, sectionName and port all match, and the listener admits the route (protocol, hostname, kinds and namespaces). Gateway and ListenerSet listeners share this count. TCP and UDP conflict losers still count, because the spec counts attachment, not programming.
+
 ## Dataplane Architecture
 
 ### Startup Sequence
 
-The dataplane `main()` starts by spawning the config receiver thread, then blocks the main thread waiting for the first config with a 60-second deadline. This ensures the proxy doesn't start accepting connections until routes are loaded. If the controller is unreachable for 60 seconds, the process exits (the pod restarts via Kubernetes).
+The dataplane `main()` starts by spawning the config receiver thread, then blocks the main thread waiting for the first config with a 60-second deadline. This ensures the proxy doesn't start accepting connections until routes are loaded. A container restarted inside a running pod (after an OOM kill, say) also has the last config it applied in `PORTUS_CONFIG_CACHE`, a memory-backed emptyDir: when the controller cannot be reached, or sends no config for 10 s, it serves that. A new pod has no cache; if the controller is unreachable for 60 seconds, the process exits (the pod restarts via Kubernetes). A dataplane the controller refuses (`PermissionDenied`, `Unauthenticated`) never serves the cache.
+
+Once it holds a config, a dataplane stays Ready however long the controller stream is down; it is unready only before its first config and while draining. A config that fails critical validation, or carries another schema major, is refused: the dataplane keeps the last good one and reports the refusal to the controller.
 
 Once the first config arrives:
 
@@ -328,13 +351,7 @@ The tradeoff is that wrapping-add has a theoretical collision risk: two differen
 
 ## Performance Characteristics
 
-Measured with the howardjohn/gateway-api-bench method on one 10-CPU k3d node, back to back with agentgateway
-v1.5.0 (see `benchmarks/`): peak 119k QPS at 256 connections (agentgateway 76k), p99 0.62 ms at a fixed
-30k QPS (1.90 ms), 3.2 cores for the three dataplane pods at 30k QPS (3.8). Control plane: 200 routes
-propagate at ~0.4 ms each with the controller at 64 m CPU; 500 pods and routes churning for ten minutes
-hold it at 50 m mean. A single blackholed endpoint out of four costs 0.03 % of requests with no policy
-(passive outlier ejection) and none with a Gateway retry policy. Absolute numbers depend on the machine;
-the method reproduces with `make bench-*`.
+Measured numbers, their method and their dates are in the README's Performance section and in [`benchmarks/`](../benchmarks/); `make bench-*` reproduces them. Absolute numbers depend on the machine.
 
 ## Key Design Decisions
 
@@ -349,7 +366,7 @@ For config distribution, the latest-wins semantic of watch is correct by definit
 Each isolated component (compilation loop, gRPC server, config receiver, SNI mux, L4 proxy) gets its own `std::thread::spawn` with a `new_current_thread` tokio runtime. We could have used `tokio::spawn` on a shared multi-threaded runtime, but:
 
 - **No starvation**: During initial cluster sync, the main runtime may have hundreds of reconciler tasks queued. A compilation loop running as just another task on that runtime could be delayed by seconds. On its own thread, it runs immediately.
-- **Panic isolation**: `catch_unwind` in the compilation loop catches panics without affecting reconcilers. On a shared runtime, a panic in one task can poison the runtime.
+- **Panic isolation**: release builds unwind, and `catch_unwind` around `compile_config` turns a panic into a logged, counted error (`portus_controller_compile_panics_total`) with the last good config kept. The dataplane does the same per request (a 500). Any other panic aborts the process, so a pod never runs on without the thread that panicked.
 - **Predictable scheduling**: The compilation thread does one thing — wake, compile (after the rest of the debounce window if one is running), fingerprint, maybe send. No competing work.
 
 The cost is a few extra OS threads, which is negligible.

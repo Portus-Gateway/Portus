@@ -246,13 +246,32 @@ pub trait Store: Send + Sync {
 
 /// One replica's store: a SQLite file.
 pub struct Sqlite {
-    db: Mutex<Connection>,
+    /// rusqlite blocks, so every statement runs on tokio's blocking pool,
+    /// never on an async worker thread. The lock is async and taken before a
+    /// blocking thread is, so a backlog waits as futures, holding no thread.
+    db: Arc<tokio::sync::Mutex<Connection>>,
     refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 fn e(err: impl std::fmt::Display) -> StoreError {
     StoreError::Failed(format!("store: {err}"))
 }
+
+/// What `purge` deletes, in order; each one is served by an index on its
+/// `expires` (or `family`) column.
+const SQLITE_PURGE: [&str; 10] = [
+    "DELETE FROM pending WHERE expires <= ?1",
+    "DELETE FROM sessions WHERE expires <= ?1",
+    "DELETE FROM codes WHERE expires <= ?1 - ?2",
+    "DELETE FROM grants WHERE expires <= ?1",
+    "DELETE FROM refresh WHERE family IN (SELECT family FROM families WHERE expires <= ?1)",
+    "DELETE FROM families WHERE expires <= ?1",
+    "DELETE FROM consent_pending WHERE expires <= ?1",
+    "DELETE FROM consents WHERE expires <= ?1",
+    "DELETE FROM assertions WHERE expires <= ?1",
+    "DELETE FROM session_clients WHERE expires <= ?1",
+];
+const SQLITE_REVOKE_FAMILY_GRANTS: &str = "UPDATE grants SET revoked = 1 WHERE family = ?1";
 
 impl Sqlite {
     pub fn open(path: &Path) -> R<Self> {
@@ -288,48 +307,67 @@ impl Sqlite {
                 return Err(e(err));
             }
         }
-        Ok(Self { db: Mutex::new(db), refreshing: Mutex::new(HashMap::new()) })
+        // After the columns they cover exist.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS grants_family ON grants (family);
+             CREATE INDEX IF NOT EXISTS pending_expires ON pending (expires);
+             CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires);
+             CREATE INDEX IF NOT EXISTS codes_expires ON codes (expires);
+             CREATE INDEX IF NOT EXISTS grants_expires ON grants (expires);
+             CREATE INDEX IF NOT EXISTS families_expires ON families (expires);
+             CREATE INDEX IF NOT EXISTS consent_pending_expires ON consent_pending (expires);
+             CREATE INDEX IF NOT EXISTS consents_expires ON consents (expires);
+             CREATE INDEX IF NOT EXISTS assertions_expires ON assertions (expires);
+             CREATE INDEX IF NOT EXISTS session_clients_expires ON session_clients (expires);",
+        )
+        .map_err(e)?;
+        Ok(Self { db: Arc::new(tokio::sync::Mutex::new(db)), refreshing: Mutex::new(HashMap::new()) })
     }
 
-    fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> R<T> {
-        let db = self.db.lock().map_err(|_| e("poisoned"))?;
-        f(&db).map_err(e)
+    async fn with<T: Send + 'static>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> R<T> {
+        let db = Arc::clone(&self.db).lock_owned().await;
+        tokio::task::spawn_blocking(move || f(&db).map_err(e))
+        .await
+        .map_err(|err| e(format!("statement task failed: {err}")))?
     }
 }
 
 #[async_trait]
 impl Store for Sqlite {
     async fn put_pending(&self, state: &str, p: &Pending) -> R<()> {
-        let body = serde_json::to_string(p).map_err(e)?;
-        self.with(|db| db.execute("INSERT INTO pending VALUES (?1, ?2, ?3)", params![sha256_hex(state), body, p.expires as i64]).map(drop))
+        let (hash, body, expires) = (sha256_hex(state), serde_json::to_string(p).map_err(e)?, p.expires as i64);
+        self.with(move |db| db.execute("INSERT INTO pending VALUES (?1, ?2, ?3)", params![hash, body, expires]).map(drop)).await
     }
 
     async fn take_pending(&self, state: &str, now: u64) -> R<Option<Pending>> {
-        let body: Option<String> = self.with(|db| {
-            db.query_row("DELETE FROM pending WHERE state_hash = ?1 AND expires > ?2 RETURNING body", params![sha256_hex(state), now as i64], |r| r.get(0)).optional()
-        })?;
+        let hash = sha256_hex(state);
+        let body: Option<String> = self
+            .with(move |db| db.query_row("DELETE FROM pending WHERE state_hash = ?1 AND expires > ?2 RETURNING body", params![hash, now as i64], |r| r.get(0)).optional())
+            .await?;
         body.map(|b| serde_json::from_str(&b).map_err(e)).transpose()
     }
 
     async fn put_session(&self, id: &str, s: &Session) -> R<()> {
-        let body = serde_json::to_string(s).map_err(e)?;
-        self.with(|db| db.execute("INSERT OR REPLACE INTO sessions (id_hash, body, expires) VALUES (?1, ?2, ?3)", params![sha256_hex(id), body, s.expires as i64]).map(drop))
+        let (hash, body, expires) = (sha256_hex(id), serde_json::to_string(s).map_err(e)?, s.expires as i64);
+        self.with(move |db| db.execute("INSERT OR REPLACE INTO sessions (id_hash, body, expires) VALUES (?1, ?2, ?3)", params![hash, body, expires]).map(drop)).await
     }
 
     async fn session(&self, id: &str, provider: &str, now: u64) -> R<Option<Session>> {
-        let body: Option<String> =
-            self.with(|db| db.query_row("SELECT body FROM sessions WHERE id_hash = ?1 AND expires > ?2", params![sha256_hex(id), now as i64], |r| r.get(0)).optional())?;
+        let hash = sha256_hex(id);
+        let body: Option<String> = self
+            .with(move |db| db.query_row("SELECT body FROM sessions WHERE id_hash = ?1 AND expires > ?2", params![hash, now as i64], |r| r.get(0)).optional())
+            .await?;
         Ok(body.and_then(|b| serde_json::from_str::<Session>(&b).ok()).filter(|s| s.provider == provider))
     }
 
     async fn put_code(&self, code: &str, c: &Code) -> R<()> {
-        let body = serde_json::to_string(c).map_err(e)?;
-        self.with(|db| db.execute("INSERT INTO codes (code_hash, body, expires) VALUES (?1, ?2, ?3)", params![sha256_hex(code), body, c.expires as i64]).map(drop))
+        let (hash, body, expires) = (sha256_hex(code), serde_json::to_string(c).map_err(e)?, c.expires as i64);
+        self.with(move |db| db.execute("INSERT INTO codes (code_hash, body, expires) VALUES (?1, ?2, ?3)", params![hash, body, expires]).map(drop)).await
     }
 
     async fn use_code(&self, code: &str, now: u64) -> R<CodeUse> {
         let hash = sha256_hex(code);
-        self.with(|db| {
+        self.with(move |db| {
             let fresh: Option<String> = db
                 .query_row("UPDATE codes SET used = 1 WHERE code_hash = ?1 AND used = 0 AND expires > ?2 RETURNING body", params![hash, now as i64], |r| r.get(0))
                 .optional()?;
@@ -344,33 +382,37 @@ impl Store for Sqlite {
                 None => CodeUse::Unknown,
             })
         })
+        .await
     }
 
     async fn code_issued(&self, code: &str, jtis: &[String], family: Option<&str>) -> R<bool> {
-        let list = serde_json::to_string(jtis).map_err(e)?;
-        let replayed: Option<bool> = self.with(|db| {
-            db.query_row("UPDATE codes SET jtis = ?2, family = ?3 WHERE code_hash = ?1 RETURNING replayed", params![sha256_hex(code), list, family], |r| r.get(0)).optional()
-        })?;
+        let (hash, list, family) = (sha256_hex(code), serde_json::to_string(jtis).map_err(e)?, family.map(str::to_string));
+        let replayed: Option<bool> = self
+            .with(move |db| db.query_row("UPDATE codes SET jtis = ?2, family = ?3 WHERE code_hash = ?1 RETURNING replayed", params![hash, list, family], |r| r.get(0)).optional())
+            .await?;
         Ok(replayed.unwrap_or(false))
     }
 
     async fn put_grant(&self, jti: &str, g: &Grant, family: Option<&str>) -> R<()> {
-        let body = serde_json::to_string(g).map_err(e)?;
-        self.with(|db| {
+        let (jti, body, expires, family) = (jti.to_string(), serde_json::to_string(g).map_err(e)?, g.expires as i64, family.map(str::to_string));
+        self.with(move |db| {
             db.execute(
                 "INSERT INTO grants (jti, body, expires, family, revoked) VALUES (?1, ?2, ?3, ?4, COALESCE((SELECT revoked FROM families WHERE family = ?4), 0))",
-                params![jti, body, g.expires as i64, family],
+                params![jti, body, expires, family],
             )
             .map(drop)
         })
+        .await
     }
 
     async fn delete_session(&self, id: &str) -> R<()> {
-        self.with(|db| db.execute("DELETE FROM sessions WHERE id_hash = ?1", params![sha256_hex(id)]).map(drop))
+        let hash = sha256_hex(id);
+        self.with(move |db| db.execute("DELETE FROM sessions WHERE id_hash = ?1", params![hash]).map(drop)).await
     }
 
     async fn add_session_client(&self, session_hash: &str, sid: &str, client_id: &str, expires: u64, now: u64) -> R<bool> {
-        self.with(|db| {
+        let (session_hash, sid, client_id) = (session_hash.to_string(), sid.to_string(), client_id.to_string());
+        self.with(move |db| {
             db.execute(
                 "INSERT INTO session_clients SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sessions WHERE id_hash = ?5 AND expires > ?4)
                  ON CONFLICT (sid, client_id) DO UPDATE SET expires = MAX(expires, excluded.expires)",
@@ -378,33 +420,41 @@ impl Store for Sqlite {
             )
             .map(|n| n == 1)
         })
+        .await
     }
 
     async fn take_session_clients(&self, sid: &str) -> R<Vec<String>> {
-        self.with(|db| {
+        let sid = sid.to_string();
+        self.with(move |db| {
             let mut stmt = db.prepare("DELETE FROM session_clients WHERE sid = ?1 RETURNING client_id")?;
             stmt.query_map(params![sid], |r| r.get(0))?.collect()
         })
+        .await
     }
 
     async fn put_family(&self, family: &str, expires: u64, upstream_refresh: Option<&str>, token: &str, grant: &RefreshGrant) -> R<()> {
         let body = serde_json::to_string(grant).map_err(e)?;
-        self.with(|db| {
+        let (family, upstream_refresh, hash) = (family.to_string(), upstream_refresh.map(str::to_string), sha256_hex(token));
+        self.with(move |db| {
             db.execute("INSERT INTO families (family, expires, upstream_refresh) VALUES (?1, ?2, ?3)", params![family, expires as i64, upstream_refresh])?;
-            db.execute("INSERT INTO refresh (token_hash, family, body) VALUES (?1, ?2, ?3)", params![sha256_hex(token), family, body])?;
+            db.execute("INSERT INTO refresh (token_hash, family, body) VALUES (?1, ?2, ?3)", params![hash, family, body])?;
             Ok(())
         })
+        .await
     }
 
     async fn peek_refresh(&self, token: &str, now: u64) -> R<RefreshState> {
-        let row: Option<(String, String, bool, i64, bool, Option<String>)> = self.with(|db| {
-            db.query_row(
-                "SELECT r.family, r.body, r.used, f.expires, f.revoked, f.upstream_refresh FROM refresh r JOIN families f ON f.family = r.family WHERE r.token_hash = ?1",
-                params![sha256_hex(token)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()
-        })?;
+        let hash = sha256_hex(token);
+        let row: Option<(String, String, bool, i64, bool, Option<String>)> = self
+            .with(move |db| {
+                db.query_row(
+                    "SELECT r.family, r.body, r.used, f.expires, f.revoked, f.upstream_refresh FROM refresh r JOIN families f ON f.family = r.family WHERE r.token_hash = ?1",
+                    params![hash],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()
+            })
+            .await?;
         Ok(match row {
             None => RefreshState::Unknown,
             Some((_, _, _, expires, revoked, _)) if revoked || expires as u64 <= now => RefreshState::Unknown,
@@ -418,66 +468,78 @@ impl Store for Sqlite {
 
     async fn rotate_refresh(&self, old: &str, new: &str, family: &str, grant: &RefreshGrant, upstream_refresh: Option<&str>) -> R<bool> {
         let body = serde_json::to_string(grant).map_err(e)?;
-        self.with(|db| {
+        let (old, new, family, upstream_refresh) = (sha256_hex(old), sha256_hex(new), family.to_string(), upstream_refresh.map(str::to_string));
+        self.with(move |db| {
             let used = db.execute(
                 "UPDATE refresh SET used = 1 WHERE token_hash = ?1 AND used = 0 AND NOT EXISTS (SELECT 1 FROM families f WHERE f.family = refresh.family AND f.revoked = 1)",
-                params![sha256_hex(old)],
+                params![old],
             )?;
             if used == 0 {
                 return Ok(false);
             }
-            db.execute("INSERT INTO refresh (token_hash, family, body) VALUES (?1, ?2, ?3)", params![sha256_hex(new), family, body])?;
+            db.execute("INSERT INTO refresh (token_hash, family, body) VALUES (?1, ?2, ?3)", params![new, family, body])?;
             if let Some(u) = upstream_refresh {
                 db.execute("UPDATE families SET upstream_refresh = ?2 WHERE family = ?1", params![family, u])?;
             }
             Ok(true)
         })
+        .await
     }
 
     async fn refresh_owner(&self, token: &str) -> R<Option<(String, String)>> {
-        let row: Option<(String, String)> =
-            self.with(|db| db.query_row("SELECT family, body FROM refresh WHERE token_hash = ?1", params![sha256_hex(token)], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        let hash = sha256_hex(token);
+        let row: Option<(String, String)> = self
+            .with(move |db| db.query_row("SELECT family, body FROM refresh WHERE token_hash = ?1", params![hash], |r| Ok((r.get(0)?, r.get(1)?))).optional())
+            .await?;
         Ok(row.and_then(|(family, body)| Some((family, serde_json::from_str::<RefreshGrant>(&body).ok()?.client_id))))
     }
 
     async fn revoke_family(&self, family: &str) -> R<Option<String>> {
-        self.with(|db| {
+        let family = family.to_string();
+        self.with(move |db| {
             let upstream: Option<String> =
                 db.query_row("SELECT upstream_refresh FROM families WHERE family = ?1", params![family], |r| r.get(0)).optional()?.flatten();
             db.execute("UPDATE families SET revoked = 1, upstream_refresh = NULL WHERE family = ?1", params![family])?;
-            db.execute("UPDATE grants SET revoked = 1 WHERE family = ?1", params![family])?;
+            db.execute(SQLITE_REVOKE_FAMILY_GRANTS, params![family])?;
             Ok(upstream)
         })
+        .await
     }
 
     async fn use_assertion(&self, key: &str, expires: u64) -> R<bool> {
-        self.with(|db| db.execute("INSERT OR IGNORE INTO assertions (key, expires) VALUES (?1, ?2)", params![sha256_hex(key), expires as i64]).map(|n| n == 1))
+        let hash = sha256_hex(key);
+        self.with(move |db| db.execute("INSERT OR IGNORE INTO assertions (key, expires) VALUES (?1, ?2)", params![hash, expires as i64]).map(|n| n == 1)).await
     }
 
     async fn grant(&self, jti: &str, now: u64) -> R<Option<Grant>> {
-        let body: Option<String> =
-            self.with(|db| db.query_row("SELECT body FROM grants WHERE jti = ?1 AND revoked = 0 AND expires > ?2", params![jti, now as i64], |r| r.get(0)).optional())?;
+        let jti = jti.to_string();
+        let body: Option<String> = self
+            .with(move |db| db.query_row("SELECT body FROM grants WHERE jti = ?1 AND revoked = 0 AND expires > ?2", params![jti, now as i64], |r| r.get(0)).optional())
+            .await?;
         Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
     }
 
     async fn revoke(&self, jtis: &[String]) -> R<()> {
-        self.with(|db| {
-            for jti in jtis {
+        let jtis = jtis.to_vec();
+        self.with(move |db| {
+            for jti in &jtis {
                 db.execute("UPDATE grants SET revoked = 1 WHERE jti = ?1", params![jti])?;
             }
             Ok(())
         })
+        .await
     }
 
     async fn put_consent_pending(&self, id: &str, c: &ConsentPending) -> R<()> {
-        let body = serde_json::to_string(c).map_err(e)?;
-        self.with(|db| db.execute("INSERT INTO consent_pending VALUES (?1, ?2, ?3)", params![sha256_hex(id), body, c.expires as i64]).map(drop))
+        let (hash, body, expires) = (sha256_hex(id), serde_json::to_string(c).map_err(e)?, c.expires as i64);
+        self.with(move |db| db.execute("INSERT INTO consent_pending VALUES (?1, ?2, ?3)", params![hash, body, expires]).map(drop)).await
     }
 
     async fn take_consent_pending(&self, id: &str, now: u64) -> R<Option<ConsentPending>> {
-        let body: Option<String> = self.with(|db| {
-            db.query_row("DELETE FROM consent_pending WHERE id_hash = ?1 AND expires > ?2 RETURNING body", params![sha256_hex(id), now as i64], |r| r.get(0)).optional()
-        })?;
+        let hash = sha256_hex(id);
+        let body: Option<String> = self
+            .with(move |db| db.query_row("DELETE FROM consent_pending WHERE id_hash = ?1 AND expires > ?2 RETURNING body", params![hash, now as i64], |r| r.get(0)).optional())
+            .await?;
         body.map(|b| serde_json::from_str(&b).map_err(e)).transpose()
     }
 
@@ -488,33 +550,35 @@ impl Store for Sqlite {
                 all.push(s.to_string());
             }
         }
-        self.with(|db| {
-            db.execute("INSERT OR REPLACE INTO consents VALUES (?1, ?2, ?3, ?4, ?5)", params![provider, sub, client_id, all.join(" "), expires as i64]).map(drop)
-        })
+        let (provider, sub, client_id, all) = (provider.to_string(), sub.to_string(), client_id.to_string(), all.join(" "));
+        self.with(move |db| db.execute("INSERT OR REPLACE INTO consents VALUES (?1, ?2, ?3, ?4, ?5)", params![provider, sub, client_id, all, expires as i64]).map(drop))
+            .await
     }
 
     async fn consented(&self, provider: &str, sub: &str, client_id: &str, now: u64) -> R<Vec<String>> {
-        let scopes: Option<String> = self.with(|db| {
-            db.query_row("SELECT scopes FROM consents WHERE provider = ?1 AND sub = ?2 AND client_id = ?3 AND expires > ?4", params![provider, sub, client_id, now as i64], |r| r.get(0)).optional()
-        })?;
+        let (provider, sub, client_id) = (provider.to_string(), sub.to_string(), client_id.to_string());
+        let scopes: Option<String> = self
+            .with(move |db| {
+                db.query_row(
+                    "SELECT scopes FROM consents WHERE provider = ?1 AND sub = ?2 AND client_id = ?3 AND expires > ?4",
+                    params![provider, sub, client_id, now as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .await?;
         Ok(scopes.map(|s| s.split(' ').filter(|s| !s.is_empty()).map(str::to_string).collect()).unwrap_or_default())
     }
 
     async fn purge(&self, now: u64, keep_used_codes_secs: u64) -> R<usize> {
-        self.with(|db| {
-            let now = now as i64;
-            let mut n = db.execute("DELETE FROM pending WHERE expires <= ?1", params![now])?;
-            n += db.execute("DELETE FROM sessions WHERE expires <= ?1", params![now])?;
-            n += db.execute("DELETE FROM codes WHERE expires <= ?1 - ?2", params![now, keep_used_codes_secs as i64])?;
-            n += db.execute("DELETE FROM grants WHERE expires <= ?1", params![now])?;
-            n += db.execute("DELETE FROM refresh WHERE family IN (SELECT family FROM families WHERE expires <= ?1)", params![now])?;
-            n += db.execute("DELETE FROM families WHERE expires <= ?1", params![now])?;
-            n += db.execute("DELETE FROM consent_pending WHERE expires <= ?1", params![now])?;
-            n += db.execute("DELETE FROM consents WHERE expires <= ?1", params![now])?;
-            n += db.execute("DELETE FROM assertions WHERE expires <= ?1", params![now])?;
-            n += db.execute("DELETE FROM session_clients WHERE expires <= ?1", params![now])?;
-            Ok(n)
+        self.with(move |db| {
+            let (now, keep) = (now as i64, keep_used_codes_secs as i64);
+            SQLITE_PURGE.iter().try_fold(0, |n, sql| {
+                let deleted = if sql.contains("?2") { db.execute(sql, params![now, keep]) } else { db.execute(sql, params![now]) }?;
+                Ok(n + deleted)
+            })
         })
+        .await
     }
 
     async fn lock_family(&self, family: &str) -> R<FamilyLock> {
@@ -528,7 +592,7 @@ impl Store for Sqlite {
     }
 
     async fn ping(&self) -> R<()> {
-        self.with(|db| db.query_row("SELECT 1", [], |_| Ok(())))
+        self.with(|db| db.query_row("SELECT 1", [], |_| Ok(()))).await
     }
 }
 
@@ -537,6 +601,7 @@ mod tests {
     //! One suite, run against every backend (R-3): `sqlite::*` always,
     //! `postgres::*` with `--ignored` and `IDP_TEST_POSTGRES_URL` set.
     use super::*;
+    use std::time::Duration;
 
     macro_rules! suite {
         ($($case:ident),* $(,)?) => {
@@ -811,7 +876,6 @@ mod tests {
     }
 
     async fn refreshes_of_one_family_take_turns(s: &dyn Store) {
-        use std::time::Duration;
         let held = s.lock_family("fam").await.unwrap();
         let other = tokio::time::timeout(Duration::from_secs(5), s.lock_family("other")).await.expect("another family is not held up");
         assert!(other.is_ok());
@@ -834,5 +898,79 @@ mod tests {
         assert_eq!(s.purge(150, 50).await.unwrap(), 1, "until the tokens it produced could no longer live");
         assert_eq!(s.use_code("used", 160).await.unwrap(), CodeUse::Unknown);
         assert_eq!(s.session("sid", "p", 10).await.unwrap(), None);
+    }
+
+    /// A statement waiting on the database does not hold the async thread:
+    /// on a one-thread runtime, a timer still fires on time meanwhile.
+    #[tokio::test]
+    async fn sqlite_statements_leave_the_async_thread_free() {
+        let s = Arc::new(Sqlite::memory().unwrap());
+        let db = Arc::clone(&s.db);
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _busy = db.blocking_lock();
+            held_tx.send(()).unwrap();
+            // Bounded, so a regression fails the assertion below instead of hanging.
+            let _ = released.recv_timeout(Duration::from_secs(5));
+        });
+        held.recv().unwrap();
+        let ping = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { s.ping().await }
+        });
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_millis(400), "the timer waited {:?} on the busy database", started.elapsed());
+        release.send(()).unwrap();
+        ping.await.unwrap().unwrap();
+        holder.join().unwrap();
+    }
+
+    /// Statements queued behind a busy database wait in async, so the
+    /// blocking pool stays free for everything else.
+    #[test]
+    fn a_backlog_on_the_database_does_not_occupy_the_blocking_pool() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let s = Arc::new(Sqlite::memory().unwrap());
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let slow = tokio::spawn({
+                let s = Arc::clone(&s);
+                async move {
+                    s.with(move |_| {
+                        let _ = released.recv_timeout(Duration::from_secs(5));
+                        Ok(())
+                    })
+                    .await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let backlog: Vec<_> = (0..8).map(|_| tokio::spawn({
+                let s = Arc::clone(&s);
+                async move { s.ping().await }
+            })).collect();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let started = std::time::Instant::now();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(started.elapsed() < Duration::from_millis(250), "other blocking work waited {:?}", started.elapsed());
+            release.send(()).unwrap();
+            slow.await.unwrap().unwrap();
+            for ping in backlog {
+                ping.await.unwrap().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn sqlite_purge_and_family_revocation_use_indexes() {
+        let s = Sqlite::memory().unwrap();
+        let db = s.db.try_lock().unwrap();
+        for sql in SQLITE_PURGE.iter().chain([&SQLITE_REVOKE_FAMILY_GRANTS]) {
+            let explain = format!("EXPLAIN QUERY PLAN {}", sql.replace("?1", "0").replace("?2", "0"));
+            let plan: Vec<String> = db.prepare(&explain).unwrap().query_map([], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+            eprintln!("{sql}\n  {}", plan.join("\n  "));
+            assert!(plan.iter().all(|l| !l.starts_with("SCAN")), "{sql}: {plan:?}");
+        }
     }
 }

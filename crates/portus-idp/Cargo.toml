@@ -1,6 +1,6 @@
 [package]
 name = "portus-idp"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version.workspace = true
 description = "Portus OpenID Connect provider: issues tokens for IdentityProviders, logins handed to an upstream OpenID provider"
@@ -10,10 +10,9 @@ keywords = ["oidc", "gateway-api", "oauth"]
 categories = ["network-programming", "authentication"]
 
 [dependencies]
-portus-types = { path = "../portus-types", features = ["jwks", "idp"] }
+portus-types = { path = "../portus-types", features = ["https-client", "idp", "logging"] }
 tokio = { workspace = true, features = ["fs"] }
 log = { workspace = true }
-env_logger = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
@@ -31,16 +30,18 @@ base64 = "0.22"
 rand = "0.10"
 subtle = "2"
 serde_urlencoded = "0.7"
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { workspace = true }
 x509-parser = { workspace = true }
 # Store methods are async (Postgres) and the store is a `dyn Store`; native async trait fns are not dyn-compatible.
 async-trait = { workspace = true }
 # The Postgres store for several replicas: tokio-postgres behind a bounded pool that reconnects after a database restart.
 deadpool-postgres = "0.15"
-# TLS to Postgres with rustls (already our TLS stack), so the server certificate is verified against the chart's CA.
-tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
+# Postgres connections, TLS and errors, shared with portus-ledger.
+portus-pg = { path = "../portus-pg" }
 
 [dev-dependencies]
+# Paused time (`start_paused`) for the tests that wait on timers.
+tokio = { workspace = true, features = ["test-util"] }
 rcgen = "0.14"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

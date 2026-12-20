@@ -16,6 +16,7 @@ pub mod endpointslice;
 pub mod ext_auth_policy;
 pub mod gateway;
 pub mod gateway_class;
+pub mod gateway_parameters;
 pub mod grpc_route;
 pub mod health_check_policy;
 pub mod http_route;
@@ -25,6 +26,7 @@ pub mod listener_filters;
 pub mod listener_set;
 pub mod namespace;
 pub mod reference_grant;
+pub mod referenced;
 pub mod request_body_size_limit_policy;
 pub mod request_filter;
 pub mod identity_provider;
@@ -115,8 +117,8 @@ pub fn parent_known(store: &crate::store::ConfigStore, pref: &crate::store::Pare
         name: pref.gateway_name.clone(),
     };
     match pref.parent_kind {
-        crate::store::ParentKind::Gateway => store.gateways.contains_key(&key),
-        crate::store::ParentKind::ListenerSet => store.listener_sets.contains_key(&key),
+        crate::store::ParentKind::Gateway => store.gw.gateways.contains_key(&key),
+        crate::store::ParentKind::ListenerSet => store.gw.listener_sets.contains_key(&key),
     }
 }
 
@@ -139,12 +141,12 @@ mod parent_known_tests {
             creation_timestamp: None,
             resolved_refs_reason: None,
         };
-        assert!(super::store_route(&store, &store.tcp_routes, RouteKind::Tcp, key.clone(), state("a")));
+        assert!(super::store_route(&store, &store.routes.tcp, RouteKind::Tcp, key.clone(), state("a")));
         assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents == vec![(ParentKind::Gateway, NamespacedName { namespace: "infra".into(), name: "a".into() })]));
-        assert!(!super::store_route(&store, &store.tcp_routes, RouteKind::Tcp, key.clone(), state("a")), "unchanged");
+        assert!(!super::store_route(&store, &store.routes.tcp, RouteKind::Tcp, key.clone(), state("a")), "unchanged");
         assert!(events.try_recv().is_err());
         // Re-pointed at Gateway b: a loses a route, b gains one; both are named.
-        assert!(super::store_route(&store, &store.tcp_routes, RouteKind::Tcp, key.clone(), state("b")));
+        assert!(super::store_route(&store, &store.routes.tcp, RouteKind::Tcp, key.clone(), state("b")));
         match events.try_recv().unwrap() {
             Event::Route { parents, .. } => {
                 let names: Vec<&str> = parents.iter().map(|(_, k)| k.name.as_str()).collect();
@@ -152,9 +154,9 @@ mod parent_known_tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert!(super::remove_route(&store, &store.tcp_routes, RouteKind::Tcp, &key));
+        assert!(super::remove_route(&store, &store.routes.tcp, RouteKind::Tcp, &key));
         assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1));
-        assert!(!super::remove_route(&store, &store.tcp_routes, RouteKind::Tcp, &key));
+        assert!(!super::remove_route(&store, &store.routes.tcp, RouteKind::Tcp, &key));
     }
 
     fn pref(kind: ParentKind, ns: &str, name: &str) -> ParentRefState {
@@ -175,7 +177,7 @@ mod parent_known_tests {
         // bench/agentgateway: a Gateway of another implementation's class is
         // never in our store, so the route gets no entry from us.
         let store = ConfigStore::new();
-        store.gateways.insert(
+        store.gw.gateways.insert(
             NamespacedName { namespace: "bench".into(), name: "portus".into() },
             GatewayState {
                 name: "portus".into(),

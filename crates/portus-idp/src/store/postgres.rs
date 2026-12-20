@@ -7,9 +7,8 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use deadpool_postgres::tokio_postgres::config::SslMode;
-use deadpool_postgres::tokio_postgres::{self, NoTls};
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::tokio_postgres;
+use deadpool_postgres::{Manager, Object, Pool};
 use sha2::{Digest, Sha256};
 
 use super::{e, Code, StoreError, CodeUse, ConsentPending, FamilyLock, Grant, Pending, RefreshGrant, RefreshRecord, RefreshState, Session, Store, R};
@@ -51,55 +50,56 @@ CREATE TABLE IF NOT EXISTS consent_pending (id_hash TEXT PRIMARY KEY, body TEXT 
 CREATE TABLE IF NOT EXISTS consents (provider TEXT NOT NULL, sub TEXT NOT NULL, client_id TEXT NOT NULL, scopes TEXT NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (provider, sub, client_id));
 CREATE TABLE IF NOT EXISTS assertions (key TEXT PRIMARY KEY, expires BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS session_clients (sid TEXT NOT NULL, client_id TEXT NOT NULL, expires BIGINT NOT NULL, PRIMARY KEY (sid, client_id));
+CREATE INDEX IF NOT EXISTS pending_expires ON pending (expires);
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires);
+CREATE INDEX IF NOT EXISTS codes_expires ON codes (expires);
+CREATE INDEX IF NOT EXISTS grants_expires ON grants (expires);
+CREATE INDEX IF NOT EXISTS families_expires ON families (expires);
+CREATE INDEX IF NOT EXISTS consent_pending_expires ON consent_pending (expires);
+CREATE INDEX IF NOT EXISTS consents_expires ON consents (expires);
+CREATE INDEX IF NOT EXISTS assertions_expires ON assertions (expires);
+CREATE INDEX IF NOT EXISTS session_clients_expires ON session_clients (expires);
 COMMIT;
 ";
+
+/// What `purge` deletes, in order; each one is served by an index on its
+/// `expires` (or `family`) column.
+const PURGE: [&str; 10] = [
+    "DELETE FROM pending WHERE expires <= $1",
+    "DELETE FROM sessions WHERE expires <= $1",
+    "DELETE FROM codes WHERE expires <= $1::BIGINT - $2::BIGINT",
+    "DELETE FROM grants WHERE expires <= $1",
+    "DELETE FROM refresh WHERE family IN (SELECT family FROM families WHERE expires <= $1)",
+    "DELETE FROM families WHERE expires <= $1",
+    "DELETE FROM consent_pending WHERE expires <= $1",
+    "DELETE FROM consents WHERE expires <= $1",
+    "DELETE FROM assertions WHERE expires <= $1",
+    "DELETE FROM session_clients WHERE expires <= $1",
+];
+const REVOKE_FAMILY_GRANTS: &str = "UPDATE grants SET revoked = TRUE WHERE family = $1";
 
 pub struct Postgres {
     pool: Pool,
     locks: Pool,
 }
 
-/// How the connection to Postgres is protected.
-pub enum Transport {
-    /// TLS, required, with the server's certificate verified (chain and host
-    /// name) against these PEM CA certificates only.
-    Tls { ca_pem: Vec<u8> },
-    /// Plain TCP: only when the operator asks for it (in-cluster test databases).
-    Plaintext,
-}
+pub use portus_pg::Transport;
 
 impl Postgres {
     /// Connect to `url` (`postgres://user@host:5432/db`) with `password`,
-    /// and create the tables. The password never comes in the URL, which
-    /// sits in the Deployment for anyone who can read it.
+    /// and create the tables.
     pub async fn connect(url: &str, password: &str, transport: Transport) -> R<Self> {
-        let mut cfg: tokio_postgres::Config =
-            url.parse().map_err(|err| format!("store: IDP_POSTGRES_URL is not a Postgres URL ({err}); expected postgres://user@host:5432/database"))?;
-        if cfg.get_password().is_some() {
-            return Err("store: IDP_POSTGRES_URL carries a password; put it in the Secret named by idp.storage.postgres.passwordSecret instead".into());
-        }
-        cfg.password(password)
-            .connect_timeout(POOL_WAIT)
-            .keepalives_idle(Duration::from_secs(30))
-            .options(format!("-c statement_timeout={STATEMENT_TIMEOUT}"));
-        let managers = match transport {
-            Transport::Tls { ca_pem } => {
-                // Require, whatever sslmode the URL names: a server that
-                // declines TLS is refused rather than spoken to in plain text.
-                cfg.ssl_mode(SslMode::Require);
-                let tls = tls_connector(&ca_pem)?;
-                [manager(&cfg, tls.clone()), manager(&cfg, tls)]
-            }
-            Transport::Plaintext => {
-                cfg.ssl_mode(SslMode::Disable);
-                [manager(&cfg, NoTls), manager(&cfg, NoTls)]
-            }
-        };
-        Self::with_managers(managers).await
+        let names = portus_pg::Names { url_env: "IDP_POSTGRES_URL", password_value: "idp.storage.postgres.passwordSecret", ca_value: "idp.storage.postgres.tls.caSecret" };
+        let managers = portus_pg::managers(url, password, transport, STATEMENT_TIMEOUT, POOL_WAIT, &names, 2).map_err(e)?;
+        let [statements, locks]: [Manager; 2] = managers.try_into().map_err(|_| e("two connection managers expected"))?;
+        Self::with_managers([statements, locks]).await
     }
 
     async fn with_managers([statements, locks]: [Manager; 2]) -> R<Self> {
-        let store = Self { pool: pool(statements, POOL_SIZE)?, locks: pool(locks, LOCK_POOL_SIZE)? };
+        let store = Self {
+            pool: portus_pg::pool(statements, POOL_SIZE, POOL_WAIT).map_err(e)?,
+            locks: portus_pg::pool(locks, LOCK_POOL_SIZE, POOL_WAIT).map_err(e)?,
+        };
         store.conn().await?.batch_execute(SCHEMA).await.map_err(pe)?;
         Ok(store)
     }
@@ -109,76 +109,10 @@ impl Postgres {
     }
 }
 
-fn manager<T>(cfg: &tokio_postgres::Config, tls: T) -> Manager
-where
-    T: tokio_postgres::tls::MakeTlsConnect<tokio_postgres::Socket> + Clone + Sync + Send + 'static,
-    T::Stream: Sync + Send,
-    T::TlsConnect: Sync + Send,
-    <T::TlsConnect as tokio_postgres::tls::TlsConnect<tokio_postgres::Socket>>::Future: Send,
-{
-    Manager::from_config(cfg.clone(), tls, ManagerConfig { recycling_method: RecyclingMethod::Fast })
-}
-
-fn pool(manager: Manager, size: usize) -> R<Pool> {
-    Pool::builder(manager)
-        .max_size(size)
-        .wait_timeout(Some(POOL_WAIT))
-        .create_timeout(Some(POOL_WAIT))
-        .recycle_timeout(Some(POOL_WAIT))
-        .runtime(Runtime::Tokio1)
-        .build()
-        .map_err(pe)
-}
-
-/// A TLS connector that trusts only the CA certificates in `ca_pem`.
-fn tls_connector(ca_pem: &[u8]) -> R<tokio_postgres_rustls::MakeRustlsConnect> {
-    use rustls::pki_types::{pem::PemObject as _, CertificateDer};
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(ca_pem) {
-        let cert = cert.map_err(|err| format!("store: the Postgres CA file is not PEM ({err})"))?;
-        roots.add(cert).map_err(|err| format!("store: the Postgres CA file holds a certificate rustls cannot use ({err})"))?;
-    }
-    if roots.is_empty() {
-        return Err("store: the Postgres CA file holds no certificate; check idp.storage.postgres.tls.caSecret".into());
-    }
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(e)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
-}
-
-/// A Postgres error with every cause under it: its Display alone is "db
-/// error" or "error performing TLS handshake", which says nothing of why.
+/// A Postgres or pool error with its causes; `Unavailable` when a retry may help.
 fn pe(err: impl std::error::Error + 'static) -> StoreError {
-    let mut out = format!("store: {err}");
-    let mut cause = err.source();
-    while let Some(c) = cause {
-        let msg = c.to_string();
-        if !out.ends_with(&msg) {
-            out = format!("{out}: {msg}");
-        }
-        cause = c.source();
-    }
-    if unavailable(&err) { StoreError::Unavailable(out) } else { StoreError::Failed(out) }
-}
-
-/// No connection within its bound, the server unreachable or going away, or
-/// a statement (a lock wait included) cancelled by its timeout: retrying later
-/// may work. Anything else is a fault in the request or in portus-idp.
-fn unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
-    use deadpool_postgres::PoolError;
-    if let Some(p) = err.downcast_ref::<PoolError>() {
-        return matches!(p, PoolError::Timeout(_) | PoolError::Backend(_) | PoolError::Closed);
-    }
-    let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() else { return false };
-    match pg.code() {
-        // Classes 08 connection exception, 53 insufficient resources, 57
-        // operator intervention (57014: statement or lock timeout).
-        Some(state) => ["08", "53", "57"].iter().any(|class| state.code().starts_with(class)),
-        None => pg.is_closed() || std::error::Error::source(pg).is_some_and(|s| s.is::<std::io::Error>()),
-    }
+    let out = format!("store: {}", portus_pg::describe(&err));
+    if portus_pg::is_unavailable(&err) { StoreError::Unavailable(out) } else { StoreError::Failed(out) }
 }
 
 fn json<T: serde::Serialize>(v: &T) -> R<String> {
@@ -404,7 +338,7 @@ impl Store for Postgres {
         let upstream: Option<String> =
             tx.query_opt("SELECT upstream_refresh FROM families WHERE family = $1 FOR UPDATE", &[&family]).await.map_err(pe)?.and_then(|r| r.get(0));
         tx.execute("UPDATE families SET revoked = TRUE, upstream_refresh = NULL WHERE family = $1", &[&family]).await.map_err(pe)?;
-        tx.execute("UPDATE grants SET revoked = TRUE WHERE family = $1", &[&family]).await.map_err(pe)?;
+        tx.execute(REVOKE_FAMILY_GRANTS, &[&family]).await.map_err(pe)?;
         tx.commit().await.map_err(pe)?;
         Ok(upstream)
     }
@@ -470,18 +404,8 @@ impl Store for Postgres {
         let c = self.conn().await?;
         let (now, keep) = (now as i64, keep_used_codes_secs as i64);
         let mut n = 0;
-        for (sql, args) in [
-            ("DELETE FROM pending WHERE expires <= $1", vec![now]),
-            ("DELETE FROM sessions WHERE expires <= $1", vec![now]),
-            ("DELETE FROM codes WHERE expires <= $1::BIGINT - $2::BIGINT", vec![now, keep]),
-            ("DELETE FROM grants WHERE expires <= $1", vec![now]),
-            ("DELETE FROM refresh WHERE family IN (SELECT family FROM families WHERE expires <= $1)", vec![now]),
-            ("DELETE FROM families WHERE expires <= $1", vec![now]),
-            ("DELETE FROM consent_pending WHERE expires <= $1", vec![now]),
-            ("DELETE FROM consents WHERE expires <= $1", vec![now]),
-            ("DELETE FROM assertions WHERE expires <= $1", vec![now]),
-            ("DELETE FROM session_clients WHERE expires <= $1", vec![now]),
-        ] {
+        for sql in PURGE {
+            let args = if sql.contains("$2") { vec![now, keep] } else { vec![now] };
             let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = args.iter().map(|a| a as _).collect();
             n += c.execute(sql, &params).await.map_err(pe)? as usize;
         }
@@ -496,6 +420,7 @@ impl Store for Postgres {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use deadpool_postgres::tokio_postgres::NoTls;
 
     /// `n` stores on one new schema of the Postgres named by
     /// `IDP_TEST_POSTGRES_URL` (e.g. `postgres://postgres:pw@localhost:5432/postgres`):
@@ -517,7 +442,7 @@ pub mod tests {
         cfg.options(format!("-c search_path={schema}"));
         let mut stores = Vec::new();
         for _ in 0..n {
-            stores.push(Postgres::with_managers([manager(&cfg, NoTls), manager(&cfg, NoTls)]).await.unwrap());
+            stores.push(Postgres::with_managers([portus_pg::plaintext_manager(&cfg), portus_pg::plaintext_manager(&cfg)]).await.unwrap());
         }
         TestDb { stores, url, schema }
     }
@@ -546,6 +471,22 @@ pub mod tests {
         ] {
             let err = pe(c.batch_execute(sql).await.unwrap_err());
             assert_eq!(matches!(err, StoreError::Unavailable(_)), retry, "{sql}: {err}");
+        }
+    }
+
+    /// With sequential scans priced out, each statement is planned on an
+    /// index; a statement no index serves still shows a `Seq Scan`.
+    #[tokio::test]
+    #[ignore = "needs Postgres: set IDP_TEST_POSTGRES_URL"]
+    async fn purge_and_family_revocation_use_indexes() {
+        let db = shared(1).await;
+        let c = db.client().await;
+        c.batch_execute("SET enable_seqscan = off").await.unwrap();
+        for sql in PURGE.iter().chain([&REVOKE_FAMILY_GRANTS]) {
+            let explain = format!("EXPLAIN {}", sql.replace("$1::BIGINT", "0::BIGINT").replace("$2::BIGINT", "0::BIGINT").replace("$1", "'0'"));
+            let plan: Vec<String> = c.query(&explain, &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
+            eprintln!("{sql}\n  {}", plan.join("\n  "));
+            assert!(plan.iter().all(|l| !l.contains("Seq Scan")), "{sql}: {plan:?}");
         }
     }
 

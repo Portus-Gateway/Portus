@@ -41,7 +41,6 @@ LEDGER_IMAGE     := $(LEDGER_REPO):$(LEDGER_TAG)
 IDP_REPO         := portus-gateway/idp
 IDP_TAG          ?= dev
 IDP_IMAGE        := $(IDP_REPO):$(IDP_TAG)
-PROXY_IMAGE      := portus/proxy:dev
 NODES       ?= 10
 RPS         ?= 1000
 PAYLOAD_KB  ?= 0
@@ -50,8 +49,8 @@ WORKERS     ?= 64
 
 
 .PHONY: bench-traffic-fortio bench-latency-fortio
-.PHONY: all k3d-up k3d-down build-controller build-dataplane build-proxy build deploy conformance-image conformance-run conformance-clean \
-       gateway-api-crds clean disk-check disk-report disk-prune \
+.PHONY: all k3d-up k3d-down build-controller build-dataplane build-ledger build-idp build deploy conformance-image conformance-run conformance-clean \
+       gateway-api-crds clean disk-check disk-report disk-prune values-reference values-reference-check compliance-matrix \
        bench-backend bench-portus bench-agentgateway bench-envoy-gateway bench-nginx bench-wait bench-traffic bench-latency bench-download bench-upload bench-https bench-h2 bench-teardown \
        bench-tools-image bench-attached-routes bench-probe bench-route-change bench-backend-failover bench-route-scale
 
@@ -123,27 +122,21 @@ k3d-down:
 
 # ── Build ──────────────────────────────────────────────────────────────────────
 
-build: build-controller build-dataplane
+build: build-controller build-dataplane build-ledger build-idp
 
 build-controller: disk-check
-	$(DOCKER) build -t $(CONTROLLER_IMAGE) -f deploy/docker/Dockerfile.controller .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(CONTROLLER_IMAGE) -f deploy/docker/Dockerfile.controller .
 
 build-dataplane: disk-check
-	$(DOCKER) build -t $(DATAPLANE_IMAGE) -f deploy/docker/Dockerfile.dataplane .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(DATAPLANE_IMAGE) -f deploy/docker/Dockerfile.dataplane .
 
 # The AI gateway ledger (deployed by the chart when aiGateway.enabled).
 build-ledger: disk-check
-	$(DOCKER) build -t $(LEDGER_IMAGE) -f deploy/docker/Dockerfile.ledger .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(LEDGER_IMAGE) -f deploy/docker/Dockerfile.ledger .
 
 # The OpenID provider (deployed by the chart when idp.enabled).
 build-idp: disk-check
-	$(DOCKER) build -t $(IDP_IMAGE) -f deploy/docker/Dockerfile.idp .
-
-build-proxy: disk-check
-	$(DOCKER) build -t $(PROXY_IMAGE) -f deploy/docker/Dockerfile.proxy .
-
-build-proxy-linux:
-	docker buildx build --platform linux/amd64 -t $(PROXY_IMAGE)-linux -f deploy/docker/Dockerfile.proxy .
+	$(DOCKER) build --build-arg WORKTREE="$(CURDIR)" -t $(IDP_IMAGE) -f deploy/docker/Dockerfile.idp .
 
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 
@@ -443,6 +436,20 @@ bench-teardown:
 # ── Clean ──────────────────────────────────────────────────────────────────────
 
 clean: k3d-down
+
+# ── Docs ───────────────────────────────────────────────────────────────────────
+# docs/helm-values.md is generated from the comments in deploy/helm/values.yaml;
+# CI fails when they drift apart. docs/compliance-matrix.md's conformance section
+# is generated from tests/conformance/conformance-report.yaml.
+
+values-reference:
+	python3 tests/docs/values-reference.py
+
+values-reference-check:
+	python3 tests/docs/values-reference.py --check
+
+compliance-matrix:
+	python3 tests/docs/compliance-matrix.py
 
 # ── Conformance (in-cluster) ─────────────────────────────────────────────────
 # The Gateway API suite runs from inside the cluster: Gateway addresses are the

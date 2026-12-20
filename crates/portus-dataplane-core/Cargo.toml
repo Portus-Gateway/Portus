@@ -1,6 +1,6 @@
 [package]
 name = "portus-dataplane-core"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version.workspace = true
 description = "Network-stack-independent core of the Portus data plane: config stream, route matching, policies, TLS material, L4/UDP proxies"
@@ -10,7 +10,9 @@ keywords = ["proxy", "gateway-api", "networking"]
 categories = ["network-programming"]
 
 [dependencies]
-portus-types = { path = "../portus-types" }
+portus-types = { path = "../portus-types", features = ["mtls"] }
+# Encode/decode the cached last-applied config (already in the tree via portus-types).
+prost = { workspace = true }
 arc-swap = { workspace = true }
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
 tokio = { workspace = true }
@@ -38,11 +40,22 @@ arrayvec = { workspace = true }
 bcrypt = "0.19"
 subtle = "2"
 ipnet = "2"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rand = "0.10"
 zeroize = { version = "1", features = ["derive"] }
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { workspace = true }
 instant-acme = "0.8.5"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
+
+[dev-dependencies]
+# The route-matching bench (benches/route_match.rs); the controller's benches use it already.
+criterion = "0.8"
+portus-types = { path = "../portus-types", features = ["mtls-testing"] }
+# Paused time (`start_paused`) for the tests that wait on timers.
+tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "route_match"
+harness = false

@@ -3103,13 +3103,12 @@ dependencies = [
 
 [[package]]
 name = "portus-controller"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "criterion",
  "dashmap",
- "env_logger",
  "form_urlencoded",
  "futures",
  "http",
@@ -3118,9 +3117,11 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "log",
+ "portus-dataplane-core",
  "portus-types",
  "prost",
  "rand",
+ "rcgen",
  "regex",
  "reqwest",
  "rustls",
@@ -3130,15 +3131,17 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "time",
  "tokio",
  "tokio-stream",
  "tonic",
  "tower",
+ "x509-parser",
 ]
 
 [[package]]
 name = "portus-dataplane"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -3167,13 +3170,14 @@ dependencies = [
 
 [[package]]
 name = "portus-dataplane-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arc-swap",
  "arrayvec",
  "base64 0.22.1",
  "bcrypt",
  "bytes",
+ "criterion",
  "crossbeam-queue",
  "dashmap",
  "hashbrown 0.17.2",
@@ -3189,6 +3193,7 @@ dependencies = [
  "notify",
  "portus-types",
  "prometheus",
+ "prost",
  "rand",
  "rcgen",
  "regex",
@@ -3209,7 +3214,7 @@ dependencies = [
 
 [[package]]
 name = "portus-idp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3217,7 +3222,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "deadpool-postgres",
- "env_logger",
  "futures",
  "http-body-util",
  "jsonwebtoken",
@@ -3225,6 +3229,7 @@ dependencies = [
  "kube",
  "log",
  "portus-dataplane-core",
+ "portus-pg",
  "portus-types",
  "prometheus",
  "rand",
@@ -3238,18 +3243,20 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tokio",
- "tokio-postgres-rustls",
  "tower",
  "x509-parser",
 ]
 
 [[package]]
 name = "portus-ledger"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
+ "async-trait",
  "axum",
- "env_logger",
+ "deadpool-postgres",
+ "futures",
  "log",
+ "portus-pg",
  "portus-types",
  "rand",
  "reqwest",
@@ -3266,25 +3273,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "portus-types"
-version = "0.9.0"
+name = "portus-pg"
+version = "0.10.0"
 dependencies = [
+ "deadpool-postgres",
+ "rustls",
+ "tokio-postgres-rustls",
+]
+
+[[package]]
+name = "portus-types"
+version = "0.10.0"
+dependencies = [
+ "arc-swap",
  "aws-lc-rs",
  "base64 0.22.1",
+ "env_logger",
+ "hyper-util",
+ "log",
  "prost",
- "prost-types",
  "rcgen",
  "reqwest",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
  "tonic",
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
  "webpki-root-certs",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3690,7 +3712,6 @@ dependencies = [
  "rama-core",
  "rama-net",
  "rama-utils",
- "rcgen",
  "rustls-pki-types",
  "schannel",
  "security-framework",
@@ -4134,7 +4155,6 @@ dependencies = [
  "rama-net",
  "rama-tls",
  "rama-utils",
- "rcgen",
  "rustls",
  "tokio",
  "tokio-rustls",

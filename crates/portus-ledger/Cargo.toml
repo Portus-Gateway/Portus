@@ -1,6 +1,6 @@
 [package]
 name = "portus-ledger"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version.workspace = true
 description = "Portus AI gateway ledger: receives usage records from data planes, stores them, exports them"
@@ -10,11 +10,10 @@ keywords = ["proxy", "gateway-api", "llm"]
 categories = ["network-programming"]
 
 [dependencies]
-portus-types = { path = "../portus-types", features = ["jwks"] }
+portus-types = { path = "../portus-types", features = ["https-client", "mtls", "logging"] }
 tonic = { workspace = true }
 tokio = { workspace = true }
 log = { workspace = true }
-env_logger = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
@@ -25,6 +24,17 @@ tokio-stream = { workspace = true }
 subtle = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { workspace = true }
+# Store methods are async (Postgres) and the store is a `dyn Store`; native async trait fns are not dyn-compatible.
+async-trait = { workspace = true }
+# A usage batch's inserts are sent to Postgres together (try_join_all) instead of one round trip each.
+futures = { workspace = true }
+# The Postgres store for several replicas: tokio-postgres behind a bounded pool that reconnects after a database restart.
+deadpool-postgres = "0.15"
+# Postgres connections, TLS and errors, shared with portus-idp.
+portus-pg = { path = "../portus-pg" }
 
 [dev-dependencies]
+portus-types = { path = "../portus-types", features = ["mtls-testing"] }
 tower = { version = "0.5", features = ["util"] }
+# Paused time, so the shutdown-bound test checks a 15 s bound without waiting 15 s.
+tokio = { workspace = true, features = ["test-util"] }

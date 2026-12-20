@@ -1,118 +1,37 @@
-//! ConfigMap reconciler.
-//!
-//! Caches every ConfigMap's data in `store.config_maps` so BackendTLSPolicy and
-//! Gateway frontend validation can resolve CA certificate references at
-//! reconcile and compile time.
+//! ConfigMaps: the controller caches the data of the ConfigMaps a Gateway's
+//! frontend validation or a BackendTLSPolicy names as a CA bundle. The watch
+//! and the cache are [`super::referenced`].
 
-use super::{ReconcileContext, ReconcileError};
+use super::referenced::Cached;
 use crate::store::{ConfigStore, NamespacedName, SecretState};
+use dashmap::DashMap;
 use k8s_openapi::api::core::v1::ConfigMap;
-use kube::runtime::controller::Action;
-use std::collections::HashMap;
-use std::sync::Arc;
 
-pub fn reconcile_configmap_inner(
-    cm: &ConfigMap,
-    store: &ConfigStore,
-) -> Result<(), ReconcileError> {
-    let namespace = cm
-        .metadata
-        .namespace
-        .as_deref()
-        .ok_or_else(|| ReconcileError::MissingField("metadata.namespace".to_string()))?;
-    let name = cm
-        .metadata
-        .name
-        .as_deref()
-        .ok_or_else(|| ReconcileError::MissingField("metadata.name".to_string()))?;
+impl Cached for ConfigMap {
+    const KIND: &'static str = "ConfigMap";
 
-    let key = NamespacedName {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-    };
+    fn cache(store: &ConfigStore) -> &DashMap<NamespacedName, SecretState> {
+        &store.referenced.config_maps
+    }
 
-    // Handle deletion
-    if cm.metadata.deletion_timestamp.is_some() {
-        if store.config_maps.remove(&key).is_some() {
+    fn data(&self) -> SecretState {
+        SecretState { data: self.data.iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect() }
+    }
+
+    /// A BackendTLSPolicy built from this CA no longer has it: its PEM is
+    /// cleared, so the compile denies the backend instead of trusting a copy
+    /// nothing refreshes. The policy's next reconcile fetches the CA again.
+    fn forgotten(store: &ConfigStore, key: &NamespacedName) {
+        let mut cleared = Vec::new();
+        for mut policy in store.policies.backend_tls.iter_mut() {
+            if policy.key().namespace == key.namespace && policy.ca_refs.contains(&key.name) && !policy.ca_cert_pem.is_empty() {
+                policy.ca_cert_pem.clear();
+                cleared.push(policy.key().to_string());
+            }
+        }
+        if !cleared.is_empty() {
+            log::warn!("ConfigMap {key}: its CA data was dropped; BackendTLSPolicy {} deny their backends until it is fetched again", cleared.join(", "));
             store.notify_change();
         }
-        return Ok(());
-    }
-
-    // Store every ConfigMap that could be a CA-cert source: the referencing
-    // BackendTLSPolicy may reconcile after the ConfigMap, so filtering by current
-    // policies here would drop certs. Entries are small (just ca.crt data) and
-    // the prune loop evicts deleted ones.
-    let data: HashMap<String, String> = cm
-        .data
-        .as_ref()
-        .map(|d| d.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
-
-    let is_new_or_changed = store.config_maps.get(&key)
-        .map(|existing| existing.data != data)
-        .unwrap_or(true);
-    store.config_maps.insert(key, SecretState { data });
-    // Only notify when data actually changed to avoid flooding the compilation loop
-    // with irrelevant ConfigMap updates (kube-system, helm releases, etc.)
-    if is_new_or_changed {
-        store.notify_change();
-    }
-    Ok(())
-}
-
-pub async fn reconcile_configmap(
-    cm: Arc<ConfigMap>,
-    ctx: Arc<ReconcileContext>,
-) -> Result<Action, ReconcileError> {
-    // Consumers (BackendTLSPolicy CA refs, Gateway frontend validation) watch
-    // ConfigMaps on their own controllers and re-reconcile themselves; this
-    // reconciler only keeps the store's copy of the data current.
-    reconcile_configmap_inner(&cm, &ctx.store)?;
-    Ok(Action::await_change())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::store::ConfigStore;
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-
-    fn make_configmap(name: &str, ns: &str, data: HashMap<String, String>) -> ConfigMap {
-        ConfigMap {
-            metadata: ObjectMeta {
-                name: Some(name.to_string()),
-                namespace: Some(ns.to_string()),
-                ..Default::default()
-            },
-            data: Some(data.into_iter().collect()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn test_configmap_stored() {
-        let store = ConfigStore::new();
-        let mut data = HashMap::new();
-        data.insert("ca.crt".to_string(), "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----".to_string());
-
-        let cm = make_configmap("tls-ca", "default", data);
-        reconcile_configmap_inner(&cm, &store).unwrap();
-
-        let key = NamespacedName { namespace: "default".to_string(), name: "tls-ca".to_string() };
-        let stored = store.config_maps.get(&key).unwrap();
-        assert!(stored.data.contains_key("ca.crt"));
-        assert!(stored.data["ca.crt"].contains("BEGIN CERTIFICATE"));
-    }
-
-    #[test]
-    fn test_empty_configmap_stored() {
-        let store = ConfigStore::new();
-        let cm = make_configmap("empty-cm", "default", HashMap::new());
-        reconcile_configmap_inner(&cm, &store).unwrap();
-
-        let key = NamespacedName { namespace: "default".to_string(), name: "empty-cm".to_string() };
-        let stored = store.config_maps.get(&key).unwrap();
-        assert!(stored.data.is_empty());
     }
 }

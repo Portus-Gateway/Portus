@@ -56,14 +56,18 @@ spec:
                     type: string
                 auth:
                   type: object
-                  description: "The credentials the route accepts: whichever of apiKeys and jwt are present. A route that names neither is open."
+                  description: "The credentials the route accepts: whichever of apiKeys and jwt are present, or none: {} for an open route. A route without auth, or whose auth names none of them, is not served (Accepted: False, reason AuthRequired)."
                   properties:
+                    none:
+                      type: object
+                      description: "No credential: the route is open to anyone who can reach it. Not combined with apiKeys, jwt or onBehalfOf."
                     apiKeys:
                       type: object
                       description: "Portus API keys issued by the ledger (x-api-key or Authorization: Bearer) are accepted. No settings: apiKeys: {} turns them on."
                     jwt:
                       type: object
-                      description: "OAuth bearer tokens from one issuer are accepted; verified on the data plane against the issuer's JWKS (ledger: aiGateway.jwt.issuers, or the controller for identityProviderRef). Name exactly one of issuer and identityProviderRef. An MCP route names where tool grants come from: toolsByGroup, toolsClaim or tools: Any."
+                      description: "OAuth bearer tokens from one issuer are accepted; verified on the data plane against the issuer's JWKS, which the controller fetches (or holds, for identityProviderRef). Name exactly one of issuer and identityProviderRef. An MCP route names where tool grants come from: toolsByGroup, toolsClaim or tools: Any."
+                      required: [audience]
                       properties:
                         issuer:
                           type: string
@@ -78,6 +82,8 @@ spec:
                               type: string
                         audience:
                           type: string
+                          minLength: 1
+                          description: "The aud a token must carry; required"
                         tenantClaim:
                           type: string
                           description: "Claim naming the tenant; default groups"
@@ -281,14 +287,18 @@ spec:
                     type: string
                 auth:
                   type: object
-                  description: "The credentials the route accepts: whichever of apiKeys and jwt are present. A route that names neither is open."
+                  description: "The credentials the route accepts: whichever of apiKeys and jwt are present, or none: {} for an open route. A route without auth, or whose auth names none of them, is not served (Accepted: False, reason AuthRequired)."
                   properties:
+                    none:
+                      type: object
+                      description: "No credential: the route is open to anyone who can reach it. Not combined with apiKeys, jwt or onBehalfOf."
                     apiKeys:
                       type: object
                       description: "Portus API keys issued by the ledger (x-api-key or Authorization: Bearer) are accepted. No settings: apiKeys: {} turns them on."
                     jwt:
                       type: object
-                      description: "OAuth bearer tokens from one issuer are accepted; verified on the data plane against the issuer's JWKS (ledger: aiGateway.jwt.issuers, or the controller for identityProviderRef). Name exactly one of issuer and identityProviderRef. An MCP route names where tool grants come from: toolsByGroup, toolsClaim or tools: Any."
+                      description: "OAuth bearer tokens from one issuer are accepted; verified on the data plane against the issuer's JWKS, which the controller fetches (or holds, for identityProviderRef). Name exactly one of issuer and identityProviderRef. An MCP route names where tool grants come from: toolsByGroup, toolsClaim or tools: Any."
+                      required: [audience]
                       properties:
                         issuer:
                           type: string
@@ -303,6 +313,8 @@ spec:
                               type: string
                         audience:
                           type: string
+                          minLength: 1
+                          description: "The aud a token must carry; required"
                         tenantClaim:
                           type: string
                           description: "Claim naming the tenant; default groups"

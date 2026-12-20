@@ -381,7 +381,7 @@ spec:
   audiences:                            # what its tokens may be for
     - https://mcp.example.com/mcp
     - agent:support/escalation          # may hand a delegated token on to this Agent
-  tools: ["github.read*", "jira.*"]     # a ceiling on the MCP tools its tokens grant
+  tools: ["github.read*", "jira.*"]     # a ceiling on the MCP tools its tokens grant; ["*"]: any, empty or absent: none
   delegation:
     enabled: true                       # needs the IdentityProvider's allowedDelegation
     groups: [support]                   # only for users in one of these groups
@@ -523,7 +523,7 @@ The result only narrows what the user's token allowed:
   user's token nor `delegation.maxScopes`. An explicit ask beyond either is
   `invalid_scope`.
 - `agent_tools`: the Agent's `tools`, intersected with those of every Agent
-  earlier in the chain.
+  earlier in the chain. Always present: `[]` means no tools.
 - `exp`: the Agent's `tokenTTL`, never later than the user's token.
 - the user must be in `delegation.groups` when it is set, and the user's token
   must not be revoked.
@@ -651,7 +651,9 @@ spec:
   ledger row's key is the Agent and its `on_behalf_of` is the user, as with
   `auth.onBehalfOf`.
 - `agent_tools` caps the tools a `tools/call` may name, whatever the token's
-  scopes or groups grant.
+  scopes or groups grant. An Agent's token (with `act`, or whose `sub` is an
+  Agent) without the claim, or with `[]`, may call no tool; the refusal names
+  `spec.tools`.
 - A disabled Agent, or one its IdentityProvider no longer allows, is refused
   at once: the controller sends the data planes its id, and a token whose
   `sub` or any `act` is that Agent is rejected, cached or not. Deleting an
@@ -681,7 +683,21 @@ spec:
           - {claim: sub, header: X-User}
 ```
 
-The keys come from the IdentityProvider, not from a fetch of `/keys`.
+In the IdentityProvider's own namespace the keys come from the
+IdentityProvider, not from a fetch of `/keys`. In any other namespace (as
+here) the controller fetches them from the issuer like any other issuer's
+(OpenID discovery, or `jwksUri`), into a key set of that namespace's own, so
+the controller must reach the issuer's URL. An IdentityProvider never changes
+the keys another namespace's routes trust. AIRoutes that name the
+IdentityProvider with `auth.jwt.identityProviderRef` get its keys directly,
+wherever they live: IdentityProviders live in the release namespace to be
+referenced, so the ref needs no ReferenceGrant. The route's owner opts in by
+naming it, and tokens still need the route's audience.
+
+Two IdentityProviders naming one issuer: the oldest serves it; the other is
+`Accepted: False` with reason `Conflicted`, and its `idp-<name>` HTTPRoute is
+deleted. When the one serving the issuer is deleted or names another issuer,
+the other is re-run at once and takes the issuer over.
 
 ## Security
 

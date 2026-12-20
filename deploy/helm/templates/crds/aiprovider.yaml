@@ -15,9 +15,9 @@ spec:
       subresources:
         status: {}
       additionalPrinterColumns:
-        - name: Kind
+        - name: Type
           type: string
-          jsonPath: .spec.kind
+          jsonPath: .spec.type
         - name: URL
           type: string
           jsonPath: .spec.url
@@ -30,9 +30,9 @@ spec:
           properties:
             spec:
               type: object
-              required: [kind]
+              required: [type]
               properties:
-                kind:
+                type:
                   type: string
                   enum: [anthropic, openai, openai-compatible, mcp, mcp-federation]
                 url:
@@ -50,7 +50,7 @@ spec:
                         description: "Tool-name prefix (letters, digits, - or _), unique in the federation"
                       provider:
                         type: string
-                        description: "The member AIProvider (kind mcp, same namespace); default: name"
+                        description: "The member AIProvider (type mcp, same namespace); default: name"
                       path:
                         type: string
                         description: "Where the member serves MCP; default /mcp"
@@ -161,9 +161,9 @@ spec:
       subresources:
         status: {}
       additionalPrinterColumns:
-        - name: Kind
+        - name: Type
           type: string
-          jsonPath: .spec.kind
+          jsonPath: .spec.type
         - name: URL
           type: string
           jsonPath: .spec.url
@@ -176,9 +176,9 @@ spec:
           properties:
             spec:
               type: object
-              required: [kind]
+              required: [type]
               properties:
-                kind:
+                type:
                   type: string
                   enum: [anthropic, openai, openai-compatible, mcp, mcp-federation]
                 url:
@@ -196,7 +196,7 @@ spec:
                         description: "Tool-name prefix (letters, digits, - or _), unique in the federation"
                       provider:
                         type: string
-                        description: "The member AIProvider (kind mcp, same namespace); default: name"
+                        description: "The member AIProvider (type mcp, same namespace); default: name"
                       path:
                         type: string
                         description: "Where the member serves MCP; default /mcp"

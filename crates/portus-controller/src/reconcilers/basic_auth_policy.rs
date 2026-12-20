@@ -1,11 +1,13 @@
 //! BasicAuthPolicy reconciler.
 //!
-//! Watches BasicAuthPolicy resources, validates targetRef, validates Secret
-//! existence, resolves conflicts (oldest-timestamp-wins), stores state in
-//! ConfigStore, writes status conditions.
+//! Resolves conflicts (oldest-timestamp-wins), stores state in ConfigStore
+//! and writes status. A Secret that is missing, or in another namespace
+//! without a ReferenceGrant, does not detach the policy: the route refuses
+//! every request (401) and `ResolvedRefs` says why. The compiler re-checks
+//! the Secret and the grant on every compile.
 
-use super::policy_common::{find_winner_key, resolve_conflicts};
-use super::{is_reference_allowed_from, ReconcileContext, ReconcileError};
+use super::policy_common::{find_winner_key, resolve_conflicts, secret_condition};
+use super::{ReconcileContext, ReconcileError};
 use crate::policy_types::BasicAuthPolicy;
 use crate::status;
 use crate::store::{BasicAuthPolicyState, ConfigStore, NamespacedName, PolicyTargetKey};
@@ -16,9 +18,8 @@ use std::sync::Arc;
 
 /// Core reconciliation logic (pure store manipulation, no async I/O).
 ///
-/// Validates that the referenced Secret exists in the ConfigStore. If missing,
-/// the policy is not accepted (InvalidSecret). Otherwise proceeds with normal
-/// conflict resolution.
+/// The policy is attached whether or not its Secret resolves; only losing a
+/// conflict detaches it. `ResolvedRefs` reports a missing or ungranted Secret.
 pub fn reconcile_inner(
     policy: &BasicAuthPolicy,
     store: &ConfigStore,
@@ -65,52 +66,8 @@ pub fn reconcile_inner(
         .as_deref()
         .unwrap_or("Restricted");
 
-    // Cross-namespace secret reference requires a ReferenceGrant
-    if secret_ns != namespace
-        && !is_reference_allowed_from(
-            &store.reference_grants,
-            "portus-gateway.dev",
-            namespace,
-            "BasicAuthPolicy",
-            secret_ns,
-            "Secret",
-            Some(secret_name),
-        )
-    {
-        let state = BasicAuthPolicyState {
-            target: target.clone(),
-            secret_namespace: secret_ns.to_string(),
-            secret_name: secret_name.to_string(),
-            realm: realm.to_string(),
-            generation,
-            creation_timestamp: creation_ts,
-            accepted: false,
-        };
-        store.basic_auth_policies.insert(my_key, state);
-
-        store.notify_change();
-
-        return Ok(vec![
-            status::build_condition(
-                "Accepted",
-                false,
-                "RefNotPermitted",
-                &format!(
-                    "Cross-namespace secret reference {}/{} not permitted by ReferenceGrant",
-                    secret_ns, secret_name
-                ),
-                generation,
-            ),
-        ]);
-    }
-
-    // Check if the referenced Secret exists in the store
-    let secret_key = NamespacedName {
-        namespace: secret_ns.to_string(),
-        name: secret_name.to_string(),
-    };
-    let secret_exists = store.secrets.get(&secret_key).is_some();
-
+    // An unresolved Secret leaves the policy attached: its routes refuse
+    // every request rather than serve unauthenticated.
     let state = BasicAuthPolicyState {
         target: target.clone(),
         secret_namespace: secret_ns.to_string(),
@@ -118,67 +75,21 @@ pub fn reconcile_inner(
         realm: realm.to_string(),
         generation,
         creation_timestamp: creation_ts,
-        accepted: false, // set below
+        accepted: true,
     };
-
-    store.basic_auth_policies.insert(my_key.clone(), state);
-
-    let mut conditions = Vec::new();
-
-    if !secret_exists {
-        // Secret not found -- reject the policy
-        if let Some(mut entry) = store.basic_auth_policies.get_mut(&my_key) {
-            entry.accepted = false;
-        }
-        conditions.push(status::build_condition(
-            "Accepted",
-            false,
-            "InvalidSecret",
-            &format!(
-                "Referenced Secret {}/{} not found",
-                secret_ns, secret_name
-            ),
-            generation,
-        ));
+    store.policies.basic_auth.insert(my_key.clone(), state);
+    resolve_conflicts(&my_key, &target, &store.policies.basic_auth);
+    let accepted = store.policies.basic_auth.get(&my_key).is_some_and(|s| s.accepted);
+    let accepted_condition = if accepted {
+        status::build_condition("Accepted", true, "Accepted", "Policy accepted", generation)
     } else {
-        // Secret exists -- proceed with conflict resolution
-        if let Some(mut entry) = store.basic_auth_policies.get_mut(&my_key) {
-            entry.accepted = true;
-        }
-        resolve_conflicts(&my_key, &target, &store.basic_auth_policies);
-
-        let accepted = store
-            .basic_auth_policies
-            .get(&my_key)
-            .map(|s| s.accepted)
-            .unwrap_or(false);
-
-        if accepted {
-            conditions.push(status::build_condition(
-                "Accepted",
-                true,
-                "Accepted",
-                "Policy accepted",
-                generation,
-            ));
-        } else {
-            let winner_msg = find_winner_key(&target, &my_key, &store.basic_auth_policies)
-                .map(|k| format!("Older BasicAuthPolicy {} takes precedence", k))
-                .unwrap_or_else(|| "Conflicted with another policy".to_string());
-            conditions.push(status::build_condition(
-                "Accepted",
-                false,
-                "Conflicted",
-                &winner_msg,
-                generation,
-            ));
-        }
-    }
-
+        let winner = find_winner_key(&target, &my_key, &store.policies.basic_auth)
+            .map(|k| format!("Older BasicAuthPolicy {k} takes precedence"))
+            .unwrap_or_else(|| "Conflicted with another policy".to_string());
+        status::build_condition("Accepted", false, "Conflicted", &winner, generation)
+    };
     store.notify_change();
-
-
-    Ok(conditions)
+    Ok(vec![accepted_condition, secret_condition(store, "BasicAuthPolicy", namespace, secret_ns, secret_name, generation)])
 }
 
 /// Main reconcile function for BasicAuthPolicy resources.
@@ -186,9 +97,12 @@ pub async fn reconcile_basic_auth_policy(
     policy: Arc<BasicAuthPolicy>,
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ReconcileError> {
+    let secret = &policy.spec.basic_auth.secret_ref;
+    let policy_ns = policy.metadata.namespace.as_deref().unwrap_or_default();
+    super::referenced::ensure::<k8s_openapi::api::core::v1::Secret>(&ctx.client, &ctx.store, secret.namespace.as_deref().unwrap_or(policy_ns), &secret.name).await?;
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
-        &ctx.store.basic_auth_policies,
+        &ctx.store.policies.basic_auth,
         "BasicAuthPolicy",
         &policy.metadata,
         || reconcile_inner(&policy, &ctx.store),
@@ -251,7 +165,7 @@ mod tests {
         use crate::store::{ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo};
         let reconcile_with_grant = |from_group: &str| {
             let store = ConfigStore::new();
-            store.secrets.insert(
+            store.referenced.secrets.insert(
                 NamespacedName { namespace: "creds".to_string(), name: "shared".to_string() },
                 SecretState { data: HashMap::new() },
             );
@@ -273,17 +187,16 @@ mod tests {
         };
 
         let granted = reconcile_with_grant("portus-gateway.dev");
-        assert_eq!((granted[0].type_.as_str(), granted[0].status.as_str()), ("Accepted", "True"));
+        assert_eq!((granted[1].type_.as_str(), granted[1].status.as_str()), ("ResolvedRefs", "True"));
 
         let wrong_group = reconcile_with_grant("gateway.networking.k8s.io");
-        assert_eq!(wrong_group[0].status, "False");
-        assert_eq!(wrong_group[0].reason, "RefNotPermitted");
+        assert_eq!((wrong_group[1].status.as_str(), wrong_group[1].reason.as_str()), ("False", "RefNotPermitted"));
     }
 
     #[test]
     fn test_accepted_when_secret_exists() {
         let store = ConfigStore::new();
-        store.secrets.insert(
+        store.referenced.secrets.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "my-secret".to_string(),
@@ -301,24 +214,10 @@ mod tests {
     }
 
     #[test]
-    fn test_rejected_when_secret_missing() {
-        let store = ConfigStore::new();
-        let policy = make_policy("ba1", "default", "my-route", "missing-secret");
-        let conditions = reconcile_inner(&policy, &store).unwrap();
-
-        assert_eq!(conditions[0].type_, "Accepted");
-        assert_eq!(conditions[0].status, "False");
-        assert_eq!(conditions[0].reason, "InvalidSecret");
-        assert!(conditions[0]
-            .message
-            .contains("default/missing-secret"));
-    }
-
-    #[test]
     fn test_conflict_older_wins() {
         let store = ConfigStore::new();
         // Need a secret for policies to be accepted
-        store.secrets.insert(
+        store.referenced.secrets.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "my-secret".to_string(),
@@ -353,8 +252,8 @@ mod tests {
             name: "ba-newer".to_string(),
         };
 
-        let older_state = store.basic_auth_policies.get(&older_key).unwrap();
-        let newer_state = store.basic_auth_policies.get(&newer_key).unwrap();
+        let older_state = store.policies.basic_auth.get(&older_key).unwrap();
+        let newer_state = store.policies.basic_auth.get(&newer_key).unwrap();
 
         assert!(older_state.accepted, "older policy should be accepted");
         assert!(!newer_state.accepted, "newer policy should NOT be accepted");
@@ -363,7 +262,7 @@ mod tests {
     #[test]
     fn test_default_realm() {
         let store = ConfigStore::new();
-        store.secrets.insert(
+        store.referenced.secrets.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "my-secret".to_string(),
@@ -380,7 +279,7 @@ mod tests {
             namespace: "default".to_string(),
             name: "ba1".to_string(),
         };
-        let stored = store.basic_auth_policies.get(&key).unwrap();
+        let stored = store.policies.basic_auth.get(&key).unwrap();
         assert_eq!(stored.realm, "Restricted");
     }
 }

@@ -20,7 +20,7 @@ use crate::circuit_breaker::{CircuitBreaker, ConnectionLimiter};
 use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::pool::Pool;
 use crate::rate_limiter::RateLimiterMode;
-use crate::ai::scan::{FieldScanner, Scalar};
+use crate::ai::scan::{FieldScanner, Progress, Scalar};
 use crate::router::{
     cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
     detect_misdirected_request, extract_client_ip, header_str, listener_scheme_and_port,
@@ -61,6 +61,9 @@ pub struct RequestFacts<'a, H: RequestHeaders + ?Sized> {
     /// Fields the body scanner extracted, on the second pass after a
     /// [`Plan::NeedsBody`]. `None` on the first pass.
     pub body_fields: Option<&'a BodyFields>,
+    /// The network stack knows the request body is empty: its stream ended
+    /// with the headers.
+    pub body_ended: bool,
 }
 
 /// The routes for this host match on request body fields: scan the body for
@@ -77,26 +80,43 @@ pub const OAUTH_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 
 /// Top-level JSON keys an AI route can match on: the LLM ones (`model`,
 /// `stream`, `max_tokens`) and the MCP ones (`method`, `id`, `params`, the
-/// last captured so `params.name` becomes the `tool` field).
+/// last read inside so `params.name` becomes the `tool` field).
 pub const AI_BODY_KEYS: &[&str] = &["model", "stream", "max_tokens", "method", "id", "params"];
 
 /// The scanner a network stack runs over a request body for [`BodyNeed`].
+/// Strict, so [`unreadable_body`] can tell when a server would read the
+/// body differently; `params` is read inside for `name` at any size.
 pub fn body_scanner(need: &BodyNeed) -> FieldScanner {
-    FieldScanner::new(need.keys).capturing_compounds().capture_limit(crate::ai::mcp::PARAMS_CAPTURE_LIMIT)
+    FieldScanner::new(need.keys).strict().reading_inside("params", &["name"])
+}
+
+/// Why a JSON-RPC server could read the scanned body differently from the
+/// fields the scanner extracted, naming the problem: a batch, not an
+/// object, invalid or cut-off JSON, data after the object, a key with an
+/// escape, or a repeated key, `params.name` included. An empty body has
+/// nothing to disagree on. Call once the scanner finished or the body ended.
+pub fn unreadable_body(scanner: &FieldScanner) -> Option<String> {
+    match scanner.progress() {
+        Progress::Invalid => Some(scanner.invalid_reason().unwrap_or("the body is not valid JSON").into()),
+        Progress::NeedMore if scanner.consumed() == 0 => None,
+        Progress::NeedMore => Some("the body ends before its JSON object closes".into()),
+        Progress::Complete => scanner.ambiguity().map(str::to_string),
+    }
 }
 
 /// Turn what the scanner found into the request's body fields: scalars as
 /// text, `id` as JSON text so a refusal can echo it verbatim, and `tool`
-/// derived from a captured `params` object. Compound values are otherwise
-/// not fields.
+/// from a `params` object that closed with a string `name`. Compound values
+/// are otherwise not fields.
 pub fn body_fields_from(scanner: &FieldScanner, need: &BodyNeed) -> BodyFields {
     let mut fields: BodyFields = Vec::with_capacity(need.keys.len());
     for &key in need.keys {
         let value = match (key, scanner.get(key)) {
             ("id", Some(Scalar::Str(s))) => serde_json::to_string(s).unwrap_or_default(),
-            ("params", Some(Scalar::Raw(raw))) => {
-                if let Some(tool) = crate::ai::mcp::tool_name(raw) {
-                    fields.push(("tool", tool));
+            ("params", _) => {
+                let params = scanner.inner().filter(|p| p.progress() == Progress::Complete);
+                if let Some(Scalar::Str(tool)) = params.and_then(|p| p.get("name")) {
+                    fields.push(("tool", tool.clone()));
                 }
                 continue;
             }
@@ -115,10 +135,11 @@ pub fn body_fields_from(scanner: &FieldScanner, need: &BodyNeed) -> BodyFields {
 /// `messages`, so a 200k-token prompt puts it ~800 KB in.
 pub const AI_BODY_SCAN_LIMIT: usize = 8 * 1024 * 1024;
 
-/// Whether the request carries a body worth scanning.
-fn has_request_body(headers: &(impl RequestHeaders + ?Sized)) -> bool {
-    headers.contains("transfer-encoding")
-        || header_str(headers, "content-length").is_some_and(|cl| cl.trim() != "0")
+/// Whether the request may carry a body. HTTP/2 makes Content-Length
+/// optional, so only a stream that already ended or a zero length rules one
+/// out.
+fn has_request_body<H: RequestHeaders + ?Sized>(facts: &RequestFacts<'_, H>) -> bool {
+    !facts.body_ended && header_str(facts.headers, "content-length").is_none_or(|cl| cl.trim() != "0")
 }
 
 /// A response the data plane sends itself instead of proxying.
@@ -328,6 +349,57 @@ pub enum Plan {
     NeedsBody(BodyNeed),
 }
 
+/// Where a request's routes are.
+pub enum RouteLookup<'a> {
+    /// HTTPS whose Host header claims another listener than its SNI chose:
+    /// answer 421 before any routing.
+    Misdirected,
+    /// The listener claiming the request (if any) and its routes for the
+    /// host (if any).
+    Found { bucket: Option<&'a ListenerBucket>, host_routes: Option<&'a HostRoutes> },
+}
+
+/// Find the routes a request to `host` (lowercase) on `local_port` is
+/// matched against: the most specific listener claiming the host, then its
+/// exact, wildcard or catch-all host routes.
+pub fn lookup_routes<'a>(snap: &'a ProxySnapshot, host: &str, local_port: u16, socket_is_tls: bool, sni: Option<&str>) -> RouteLookup<'a> {
+    // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
+    // compare the listener that the TLS handshake selected (by SNI) with the
+    // listener that the HTTP Host header claims. If they differ, 421 before
+    // any routing.
+    if socket_is_tls {
+        let port_buckets: &[ListenerBucket] =
+            snap.listeners_by_port.get(&local_port).map(|v| v.as_slice()).unwrap_or(&[]);
+        let sni = sni.map(|s| s.trim_end_matches('.'));
+        if detect_misdirected_request(sni, host, port_buckets) {
+            log::debug!("421 Misdirected: sni={sni:?} host={host} port={local_port}");
+            return RouteLookup::Misdirected;
+        }
+    }
+
+    // GatewayHTTPListenerIsolation: resolve the listener claiming this request
+    // first (most-specific listener hostname on the matching port), then match
+    // routes only within that listener.
+    let bucket = snap
+        .listeners_by_port
+        .get(&local_port)
+        .and_then(|bs| select_listener_bucket(host, bs))
+        .or_else(|| select_listener_bucket(host, &snap.any_port_listeners));
+    log::debug!(
+        "route lookup: host={} local_port={} chosen_listener={:?}",
+        host,
+        local_port,
+        bucket.map(|b| b.listener_hostname.as_ref())
+    );
+    let host_routes = bucket.and_then(|b| {
+        b.exact
+            .get(host)
+            .or_else(|| lookup_domain_wildcard_bucket(host, &b.domain_wildcards))
+            .or(b.catch_all.as_ref())
+    });
+    RouteLookup::Found { bucket, host_routes }
+}
+
 /// Decide what to do with one request.
 pub async fn plan_request<H: RequestHeaders + ?Sized>(
     snap: &ProxySnapshot,
@@ -366,43 +438,13 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     };
     let host = facts.host;
 
-    // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
-    // compare the listener that the TLS handshake selected (by SNI) with the
-    // listener that the HTTP Host header claims. If they differ, 421 before
-    // any routing.
-    if facts.socket_is_tls {
-        let port_buckets: &[ListenerBucket] =
-            snap.listeners_by_port.get(&local_port).map(|v| v.as_slice()).unwrap_or(&[]);
-        let sni = facts.sni.map(|s| s.trim_end_matches('.'));
-        if detect_misdirected_request(sni, host, port_buckets) {
-            log::debug!("421 Misdirected: sni={sni:?} host={host} port={local_port}");
-            return Plan::Respond(Reply::empty(421));
-        }
-    }
-
-    // GatewayHTTPListenerIsolation: resolve the listener claiming this request
-    // first (most-specific listener hostname on the matching port), then match
-    // routes only within that listener.
-    let bucket = snap
-        .listeners_by_port
-        .get(&local_port)
-        .and_then(|bs| select_listener_bucket(host, bs))
-        .or_else(|| select_listener_bucket(host, &snap.any_port_listeners));
-    log::debug!(
-        "route lookup: host={} local_port={} chosen_listener={:?}",
-        host,
-        local_port,
-        bucket.map(|b| b.listener_hostname.as_ref())
-    );
-    let host_routes = bucket.and_then(|b| {
-        b.exact
-            .get(host)
-            .or_else(|| lookup_domain_wildcard_bucket(host, &b.domain_wildcards))
-            .or(b.catch_all.as_ref())
-    });
+    let (bucket, host_routes) = match lookup_routes(snap, host, local_port, facts.socket_is_tls, facts.sni) {
+        RouteLookup::Misdirected => return Plan::Respond(Reply::empty(421)),
+        RouteLookup::Found { bucket, host_routes } => (bucket, host_routes),
+    };
     if facts.body_fields.is_none()
         && host_routes.is_some_and(|hr| hr.needs_body)
-        && has_request_body(facts.headers)
+        && has_request_body(&facts)
     {
         return Plan::NeedsBody(BodyNeed { keys: AI_BODY_KEYS, max_bytes: AI_BODY_SCAN_LIMIT });
     }
@@ -444,6 +486,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
                 peer_ip: facts.peer_ip,
                 client_cert: facts.client_cert,
                 body_fields: facts.body_fields,
+                body_ended: facts.body_ended,
             };
             let mutations = changes.clone().into_mutations();
             plan_matched(snap, facts, metrics, original_scheme, local_port, host_routes, Some(mutations)).await
@@ -616,27 +659,7 @@ async fn plan_matched<H: RequestHeaders + ?Sized>(
         }
     }
 
-    // Weighted backend selection; per-backend request headers override the
-    // rule's when present.
-    let (service_name, port, request_headers) =
-        match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
-            Some(selected) => {
-                let own_headers = !selected.request_headers_add.is_empty()
-                    || !selected.request_headers_set.is_empty()
-                    || !selected.request_headers_remove.is_empty();
-                let mutations = if own_headers {
-                    HeaderMutations {
-                        add: Arc::clone(&selected.request_headers_add),
-                        set: Arc::clone(&selected.request_headers_set),
-                        remove: Arc::clone(&selected.request_headers_remove),
-                    }
-                } else {
-                    route_request_headers(pr)
-                };
-                (Arc::clone(&selected.service_name), selected.port, mutations)
-            }
-            None => (Arc::clone(&pr.service_name), pr.port, route_request_headers(pr)),
-        };
+    let (service_name, port, request_headers) = pick_upstream(pr);
 
     // A route with no valid backends (e.g. a cross-namespace ref without a
     // ReferenceGrant) compiles to an empty service name: 500.
@@ -764,6 +787,30 @@ async fn plan_matched<H: RequestHeaders + ?Sized>(
         ai: pr.ai.clone(),
         trace,
     }))
+}
+
+/// The backend (service, port) a request matching `pr` goes to and the
+/// request header changes made on the way: a weighted pick when the route
+/// splits, whose own header changes override the rule's when it has any.
+pub fn pick_upstream(pr: &PathRoute) -> (Arc<str>, u16, HeaderMutations) {
+    match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
+        Some(selected) => {
+            let own_headers = !selected.request_headers_add.is_empty()
+                || !selected.request_headers_set.is_empty()
+                || !selected.request_headers_remove.is_empty();
+            let mutations = if own_headers {
+                HeaderMutations {
+                    add: Arc::clone(&selected.request_headers_add),
+                    set: Arc::clone(&selected.request_headers_set),
+                    remove: Arc::clone(&selected.request_headers_remove),
+                }
+            } else {
+                route_request_headers(pr)
+            };
+            (Arc::clone(&selected.service_name), selected.port, mutations)
+        }
+        None => (Arc::clone(&pr.service_name), pr.port, route_request_headers(pr)),
+    }
 }
 
 fn route_request_headers(pr: &PathRoute) -> HeaderMutations {
@@ -919,7 +966,7 @@ mod tests {
     use hashbrown::HashMap;
 
     fn messages_route(service: &str, model: Option<&str>) -> PathRoute {
-        let mut route = crate::router::test_support::path_route("/v1/messages", PathMatchType::Exact);
+        let mut route = crate::test_support::path_route("/v1/messages", PathMatchType::Exact);
         route.service_name = Arc::from(service);
         if let Some(model) = model {
             route.header_matches = vec![HeaderMatchEntry {
@@ -932,10 +979,9 @@ mod tests {
     }
 
     fn snapshot_with(routes: Vec<PathRoute>) -> ProxySnapshot {
-        let needs_body = routes.iter().any(crate::router::route_needs_body);
         let mut exact_map = HashMap::new();
         exact_map.insert(Arc::from("/v1/messages"), routes);
-        let host_routes = HostRoutes { exact_map, rules: Vec::new(), catch_all: None, needs_body, oauth: None };
+        let host_routes = HostRoutes::new(exact_map, Vec::new(), None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([("llm.example.com".to_string(), host_routes)]),
@@ -966,6 +1012,7 @@ mod tests {
             peer_ip: None,
             client_cert: None,
             body_fields,
+            body_ended: false,
         }
     }
 
@@ -974,6 +1021,46 @@ mod tests {
         let mut scanner = body_scanner(&need);
         scanner.feed(body.as_bytes());
         body_fields_from(&scanner, &need)
+    }
+
+    /// R-64: bodies a JSON-RPC server could read differently from the
+    /// fields extracted, fed whole and one byte at a time.
+    #[test]
+    fn a_body_a_server_could_read_differently_is_unreadable() {
+        let need = BodyNeed { keys: AI_BODY_KEYS, max_bytes: AI_BODY_SCAN_LIMIT };
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"name":"x"}}}"#;
+        let cases: [(&str, Option<&str>); 16] = [
+            (call, None),
+            ("", None),
+            (" ", Some("ends before")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell"}}"#, Some("data follows the JSON object")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}} x"#, Some("data follows the JSON object")),
+            (r#"{"model":"m","stream":true,"max_tokens":1,"method":"ping","id":1,"params":{}}"#, None),
+            (r#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}}]"#, Some("a JSON-RPC batch")),
+            ("\u{1f}\u{8b}\u{8}", Some("the body is not a JSON object")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell"}"#, Some("ends before")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call" "params":{}}"#, Some("not valid JSON")),
+            (r#"{"jsonrpc":"2.0","id":1,"me\u0074hod":"tools/call","params":{"name":"shell"}}"#, Some("contains an escape")),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"name":"shell"},"method":"tools/call"}"#, Some(r#"the key "method" appears twice"#)),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","id":2,"params":{"name":"echo"}}"#, Some(r#"the key "id" appears twice"#)),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"},"params":{"name":"shell"}}"#, Some(r#"the key "params" appears twice"#)),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","name":"shell"}}"#, Some(r#"params: the key "name" appears twice"#)),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"na\u006de":"shell"}}"#, Some("params: the key")),
+        ];
+        for (body, want) in cases {
+            for chunk in [body.len().max(1), 1] {
+                let mut scanner = body_scanner(&need);
+                for part in body.as_bytes().chunks(chunk) {
+                    scanner.feed(part);
+                }
+                let got = unreadable_body(&scanner);
+                match want {
+                    None => assert_eq!(got, None, "{body}"),
+                    Some(w) => assert!(got.as_deref().is_some_and(|g| g.contains(w)), "{body}: {got:?}"),
+                }
+            }
+        }
+        assert_eq!(fields_of(call).iter().find(|(k, _)| *k == "tool").map(|(_, v)| v.as_str()), Some("echo"));
     }
 
     #[test]
@@ -1000,9 +1087,19 @@ mod tests {
             fields_of(r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#),
             vec![("method", "notifications/initialized".to_string())]
         );
-        // Arguments past the capture limit still leave method routable.
-        let huge = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"big","arguments":{{"blob":"{}"}}}}}}"#, "z".repeat(crate::ai::mcp::PARAMS_CAPTURE_LIMIT + 10));
-        assert_eq!(fields_of(&huge), vec![("method", "tools/call".to_string()), ("id", "1".to_string())]);
+        // The tool is params.name at any size of arguments, before or after it.
+        let blob = "z".repeat(1 << 20);
+        for params in [format!(r#"{{"name":"big","arguments":{{"blob":"{blob}"}}}}"#), format!(r#"{{"arguments":{{"blob":"{blob}","name":"decoy"}},"name":"big"}}"#)] {
+            let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{params}}}"#);
+            assert_eq!(fields_of(&body), vec![("method", "tools/call".to_string()), ("id", "1".to_string()), ("tool", "big".to_string())]);
+        }
+        // An escaped name is decoded; a name that is not a string, or params
+        // that are not an object, give no tool.
+        let tool = |params: &str| fields_of(&format!(r#"{{"method":"tools/call","params":{params}}}"#)).into_iter().find(|(k, _)| *k == "tool").map(|(_, v)| v);
+        assert_eq!(tool(r#"{"name":"a\/b"}"#).as_deref(), Some("a/b"));
+        assert_eq!(tool(r#"{"name":7}"#), None);
+        assert_eq!(tool(r#"["echo"]"#), None);
+        assert_eq!(tool(r#"{"arguments":{}}"#), None);
     }
 
     #[tokio::test]
@@ -1014,7 +1111,7 @@ mod tests {
             api_keys: true,
             budget: None,
             session_affinity: true,
-            jwt: Some(crate::ai::jwt::JwtPolicy { issuer: Arc::from("https://dex.example.com"), audience: None, tenant_claim: Arc::from("groups"), tools_claim: Some(Arc::from("scope")), tools_any: false, scopes: Arc::from("openid profile email groups"), groups_claim: Arc::from("groups"), tools_by_group: Arc::from(Vec::new()) }),
+            jwt: Some(crate::ai::jwt::JwtPolicy { issuer: Arc::from("https://dex.example.com"), key_set: Arc::from("https://dex.example.com"), audience: Arc::from("portus"), tenant_claim: Arc::from("groups"), tools_claim: Some(Arc::from("scope")), tools_any: false, scopes: Arc::from("openid profile email groups"), groups_claim: Arc::from("groups"), tools_by_group: Arc::from(Vec::new()) }),
             on_behalf_of: None,
             federation: None,
             upstream_unavailable: None,
@@ -1031,6 +1128,7 @@ mod tests {
         facts.path = OAUTH_METADATA_PATH;
         facts.path_and_query = OAUTH_METADATA_PATH;
         facts.method = "GET";
+        facts.body_ended = true;
         match plan_request(&snap, facts, metrics()).await {
             Plan::Respond(r) => {
                 assert_eq!(r.status, 200);
@@ -1041,6 +1139,7 @@ mod tests {
         }
         // The path-suffixed form names the resource the challenge was for.
         let mut facts = facts_for(&headers);
+        facts.body_ended = true;
         facts.path = "/.well-known/oauth-protected-resource/mcp/";
         facts.path_and_query = facts.path;
         match plan_request(&snap, facts, metrics()).await {
@@ -1062,6 +1161,22 @@ mod tests {
 
     fn facts_for(headers: &HeaderMap) -> RequestFacts<'_, HeaderMap> {
         facts(headers, None)
+    }
+
+    /// HTTP/2 makes Content-Length optional: a body route scans unless the
+    /// stream already ended or the length is zero.
+    #[tokio::test]
+    async fn a_body_route_scans_any_body_not_known_to_be_empty() {
+        let snap = snapshot_with(vec![messages_route("opus", Some("claude-opus-5")), messages_route("fallback", None)]);
+        let none = HeaderMap::new();
+        let mut zero = HeaderMap::new();
+        zero.insert("content-length", "0".parse().unwrap());
+        let mut chunked = HeaderMap::new();
+        chunked.insert("transfer-encoding", "chunked".parse().unwrap());
+        for (headers, body_ended, scans) in [(&none, false, true), (&chunked, false, true), (&none, true, false), (&zero, false, false)] {
+            let plan = plan_request(&snap, RequestFacts { body_ended, ..facts(headers, None) }, metrics()).await;
+            assert_eq!(matches!(plan, Plan::NeedsBody(_)), scans, "{headers:?} ended {body_ended}");
+        }
     }
 
     #[tokio::test]
@@ -1098,7 +1213,7 @@ mod tests {
         let snap = snapshot_with(vec![messages_route("opus", Some("claude-opus-5")), messages_route("fallback", None)]);
         let metrics = metrics();
         let headers = HeaderMap::new();
-        match plan_request(&snap, facts(&headers, None), metrics).await {
+        match plan_request(&snap, RequestFacts { body_ended: true, ..facts(&headers, None) }, metrics).await {
             Plan::Forward(f) => assert_eq!(f.service_name.as_ref(), "fallback"),
             _ => panic!("expected the fallback route"),
         }
@@ -1151,9 +1266,9 @@ mod tests {
     /// A snapshot with one host routing everything to `service`, the shape of
     /// cert-manager's HTTP-01 solver route in Kubernetes mode.
     fn catch_all_snapshot(host: &str, service: &str) -> ProxySnapshot {
-        let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        let mut route = crate::test_support::path_route("/", PathMatchType::Prefix);
         route.service_name = Arc::from(service);
-        let host_routes = HostRoutes { exact_map: HashMap::new(), rules: vec![route], catch_all: None, needs_body: false, oauth: None };
+        let host_routes = HostRoutes::new(HashMap::new(), vec![route], None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([(host.to_string(), host_routes)]),
@@ -1180,6 +1295,7 @@ mod tests {
             peer_ip: None,
             client_cert: None,
             body_fields: None,
+            body_ended: true,
         }
     }
 
@@ -1216,14 +1332,13 @@ mod tests {
         snap.jwks = Arc::new(crate::jwt::Jwks::from_entries([("https://dex.example.com", jwks.as_str())]));
         let auth = Arc::new(crate::jwt::JwtAuth::new(vec![crate::jwt::Provider {
             issuer: Arc::from("https://dex.example.com"),
+            key_set: Arc::from("https://dex.example.com"),
             audiences: vec!["api".into()],
             claim_headers: vec![("sub".into(), HeaderName::from_static("x-user"))],
         }]));
         for bucket in snap.listeners_by_port.get_mut(&80).unwrap() {
             for hr in bucket.exact.values_mut() {
-                for r in &mut hr.rules {
-                    r.auth_config = Some(AuthConfig::Jwt(Arc::clone(&auth)));
-                }
+                hr.edit_rules(|r| r.auth_config = Some(AuthConfig::Jwt(Arc::clone(&auth))));
             }
         }
         let plan_with = |authorization: Option<String>| {
@@ -1266,11 +1381,11 @@ mod tests {
         // A token without the claim still removes the client's copy.
         let auth_no_sub_header = crate::jwt::JwtAuth::new(vec![crate::jwt::Provider {
             issuer: Arc::from("https://dex.example.com"),
-            audiences: vec![],
+            key_set: Arc::from("https://dex.example.com"),
+            audiences: vec!["api".into()],
             claim_headers: vec![("email".into(), HeaderName::from_static("x-user"))],
         }]);
         let set = auth_no_sub_header.authenticate(Some(format!("Bearer {t}").as_bytes()), None, &snap.jwks, now()).unwrap();
-        assert!(auth_no_sub_header.authenticate(Some(format!("Bearer {no_aud}").as_bytes()), None, &snap.jwks, now()).is_ok(), "no audience configured: a token without aud passes");
         let mut upstream = headers.clone();
         HeaderMutations { add: Arc::clone(&NO_HEADERS), set, remove: Arc::clone(&auth_no_sub_header.owned_headers) }.apply(&mut upstream);
         assert!(!upstream.contains_key("x-user"));
@@ -1310,9 +1425,7 @@ mod tests {
             });
             for bucket in snap.listeners_by_port.get_mut(&80).unwrap() {
                 for hr in bucket.exact.values_mut() {
-                    for r in &mut hr.rules {
-                        r.ext_auth = Some(Arc::clone(&ext));
-                    }
+                    hr.edit_rules(|r| r.ext_auth = Some(Arc::clone(&ext)));
                 }
             }
             snap
@@ -1365,7 +1478,7 @@ mod tests {
     /// svc-two, anything else → svc-default.
     fn env_split_snapshot(filters: Vec<crate::listener_filter::ListenerFilter>) -> ProxySnapshot {
         let env_route = |value: &str, service: &str| {
-            let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+            let mut route = crate::test_support::path_route("/", PathMatchType::Prefix);
             route.service_name = Arc::from(service);
             route.header_matches = vec![HeaderMatchEntry {
                 name: HeaderName::from_static("x-env"),
@@ -1374,15 +1487,9 @@ mod tests {
             }];
             route
         };
-        let mut fallback = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        let mut fallback = crate::test_support::path_route("/", PathMatchType::Prefix);
         fallback.service_name = Arc::from("svc-default");
-        let host_routes = HostRoutes {
-            exact_map: HashMap::new(),
-            rules: vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback],
-            catch_all: None,
-            needs_body: false,
-            oauth: None,
-        };
+        let host_routes = HostRoutes::new(HashMap::new(), vec![env_route("one", "svc-one"), env_route("two", "svc-two"), fallback], None);
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([("acme.example.com".to_string(), host_routes)]),

@@ -12,7 +12,10 @@
 //! Only scalars at depth one are extracted: strings (unescaped), `true`,
 //! `false`, `null` and numbers (kept as text). A wanted key whose value is an
 //! object or array is reported as [`Scalar::Compound`] and skipped. The first
-//! occurrence of a key wins; scanning stops before any duplicate is reached.
+//! occurrence of a key wins; scanning stops before any duplicate is reached,
+//! unless the scanner is [`FieldScanner::strict`]. One wanted key's object
+//! value can be scanned the same way for its own keys
+//! ([`FieldScanner::reading_inside`]), whatever its size.
 
 use memchr::{memchr, memchr2, memchr3};
 
@@ -54,7 +57,8 @@ pub enum Progress {
     /// object is still open.
     NeedMore,
     /// Every wanted key has a value, or the root object closed. Further bytes
-    /// are not scanned.
+    /// are not scanned, except by a [`FieldScanner::strict`] scanner, which
+    /// reads on to see that only whitespace follows.
     Complete,
     /// The body is not a JSON object, or is malformed before the scanner
     /// could finish. Further bytes are not scanned.
@@ -81,6 +85,8 @@ enum State {
     InNested { depth: u32, in_string: bool, escaped: bool },
     /// After a value; before `,` or `}`.
     AfterValue,
+    /// Strict only: the root object closed; only whitespace may follow.
+    Trailing,
     /// Terminal: `Complete` or `Invalid` was returned.
     Done(Progress),
 }
@@ -100,11 +106,20 @@ pub struct FieldScanner {
     consumed: usize,
     /// Copy the raw bytes of a wanted key's object or array value.
     capture_compound: bool,
-    /// Largest compound value copied; beyond it the value is reported as
-    /// [`Scalar::Compound`] and the copy is dropped.
-    capture_limit: usize,
     /// The wanted key whose compound value is being copied into `token`.
     capturing: Option<usize>,
+    /// The wanted key whose object value `inner` scans, and the keys it wants.
+    inside: Option<(usize, &'static [&'static str])>,
+    /// The scan of `inside`'s value, once it began.
+    inner: Option<Box<FieldScanner>>,
+    /// The nested value being skipped is `inside`'s: feed it to `inner`.
+    feeding_inner: bool,
+    /// Read to the end of the root object and note keys a server could read
+    /// differently: see [`FieldScanner::strict`].
+    strict: bool,
+    ambiguity: Option<String>,
+    /// Why the scan ended [`Progress::Invalid`].
+    invalid: Option<&'static str>,
 }
 
 impl FieldScanner {
@@ -118,8 +133,46 @@ impl FieldScanner {
             current: None,
             consumed: 0,
             capture_compound: false,
-            capture_limit: usize::MAX,
             capturing: None,
+            inside: None,
+            inner: None,
+            feeding_inner: false,
+            strict: false,
+            ambiguity: None,
+            invalid: None,
+        }
+    }
+
+    /// Scan to the end of the body and report, through
+    /// [`FieldScanner::ambiguity`], a key that contains an escape or a wanted
+    /// key that appears twice. Servers decode escapes and most keep the last
+    /// duplicate, so such a body can mean something other than what this
+    /// scanner extracted. Anything but whitespace after the root object is
+    /// [`Progress::Invalid`]. `feed` never returns `Complete`: read
+    /// [`FieldScanner::progress`] once the body ended.
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
+    /// Why a [`FieldScanner::strict`] scan could disagree with a server about
+    /// the body, if it could.
+    pub fn ambiguity(&self) -> Option<&str> {
+        self.ambiguity.as_deref()
+    }
+
+    /// Why the body is [`Progress::Invalid`]: a batch, not an object, not
+    /// valid JSON, or data after the object.
+    pub fn invalid_reason(&self) -> Option<&'static str> {
+        self.invalid
+    }
+
+    /// Where the scan stands: `NeedMore` until it finished.
+    pub fn progress(&self) -> Progress {
+        match self.state {
+            State::Done(p) => p,
+            State::Trailing => Progress::Complete,
+            _ => Progress::NeedMore,
         }
     }
 
@@ -131,12 +184,18 @@ impl FieldScanner {
         self
     }
 
-    /// Cap the bytes kept for one captured compound value. A request body's
-    /// `params` can be anything a client sends; beyond `bytes` it is skipped
-    /// like an unwanted value and reported as [`Scalar::Compound`].
-    pub fn capture_limit(mut self, bytes: usize) -> Self {
-        self.capture_limit = bytes;
+    /// Scan the object value of the wanted `key` for its own top-level
+    /// `keys` with a strict scanner ([`FieldScanner::inner`]), holding none of
+    /// its bytes. Its ambiguities are this scanner's, prefixed with `key`.
+    pub fn reading_inside(mut self, key: &str, keys: &'static [&'static str]) -> Self {
+        self.inside = self.keys.iter().position(|k| *k == key).map(|i| (i, keys));
         self
+    }
+
+    /// The scan of the [`FieldScanner::reading_inside`] value, if it was an
+    /// object or array.
+    pub fn inner(&self) -> Option<&FieldScanner> {
+        self.inner.as_deref()
     }
 
     /// The value extracted for `key`, if it has been seen.
@@ -168,8 +227,10 @@ impl FieldScanner {
                     if i >= chunk.len() {
                         break;
                     }
-                    if chunk[i] != b'{' {
-                        return self.finish(Progress::Invalid);
+                    match chunk[i] {
+                        b'{' => {}
+                        b'[' => return self.reject("the body is a JSON array (a JSON-RPC batch); send one request per POST"),
+                        _ => return self.reject("the body is not a JSON object"),
                     }
                     i += 1;
                     self.state = State::ExpectKey;
@@ -184,8 +245,9 @@ impl FieldScanner {
                             self.token.clear();
                             self.state = State::InKey { escaped: false };
                         }
+                        b'}' if self.strict => self.state = State::Trailing,
                         b'}' => return self.finish(Progress::Complete),
-                        _ => return self.finish(Progress::Invalid),
+                        _ => return self.reject("the body is not valid JSON"),
                     }
                     i += 1;
                 }
@@ -194,7 +256,7 @@ impl FieldScanner {
                     i = next;
                     self.state = match end {
                         StringEnd::Closed => {
-                            self.current = self.wanted_index();
+                            self.current = self.key_read();
                             State::ExpectColon
                         }
                         StringEnd::Pending { escaped } => State::InKey { escaped },
@@ -206,7 +268,7 @@ impl FieldScanner {
                         break;
                     }
                     if chunk[i] != b':' {
-                        return self.finish(Progress::Invalid);
+                        return self.reject("the body is not valid JSON");
                     }
                     i += 1;
                     self.state = State::ExpectValue;
@@ -225,6 +287,14 @@ impl FieldScanner {
                         }
                         b'{' | b'[' => {
                             match wanted {
+                                Some(w) if self.inside.is_some_and(|(k, _)| k == w) => {
+                                    let keys = self.inside.map_or(&[][..], |(_, keys)| keys);
+                                    let mut inner = FieldScanner::new(keys).strict();
+                                    inner.feed(&chunk[i..=i]);
+                                    self.inner = Some(Box::new(inner));
+                                    self.feeding_inner = true;
+                                    self.record(w, Scalar::Compound);
+                                }
                                 Some(w) if self.capture_compound => {
                                     self.token.push(chunk[i]);
                                     self.capturing = Some(w);
@@ -235,7 +305,7 @@ impl FieldScanner {
                             i += 1;
                             self.state = State::InNested { depth: 1, in_string: false, escaped: false };
                         }
-                        b',' | b'}' | b']' | b':' => return self.finish(Progress::Invalid),
+                        b',' | b'}' | b']' | b':' => return self.reject("the body is not valid JSON"),
                         _ => self.state = State::InBare { wanted },
                     }
                 }
@@ -250,10 +320,10 @@ impl FieldScanner {
                         StringEnd::Closed => {
                             if let Some(w) = wanted {
                                 let Some(s) = unescape(&self.token) else {
-                                    return self.finish(Progress::Invalid);
+                                    return self.reject("the body is not valid JSON");
                                 };
                                 self.record(w, Scalar::Str(s));
-                                if self.found == self.keys.len() {
+                                if self.all_found() {
                                     return self.finish(Progress::Complete);
                                 }
                             }
@@ -275,11 +345,11 @@ impl FieldScanner {
                         break;
                     }
                     let Some(value) = bare_value(&self.token) else {
-                        return self.finish(Progress::Invalid);
+                        return self.reject("the body is not valid JSON");
                     };
                     if let Some(w) = wanted {
                         self.record(w, value);
-                        if self.found == self.keys.len() {
+                        if self.all_found() {
                             return self.finish(Progress::Complete);
                         }
                     }
@@ -287,23 +357,26 @@ impl FieldScanner {
                 }
                 State::InNested { depth, in_string, escaped } => {
                     let (next, state) = skip_nested_part(chunk, i, depth, in_string, escaped);
-                    if let Some(w) = self.capturing {
+                    if self.capturing.is_some() {
                         self.token.extend_from_slice(&chunk[i..next]);
-                        if self.token.len() > self.capture_limit {
-                            self.capturing = None;
-                            self.token.clear();
-                            self.record(w, Scalar::Compound);
-                        }
+                    }
+                    if self.feeding_inner
+                        && let Some(inner) = self.inner.as_mut()
+                    {
+                        inner.feed(&chunk[i..next]);
                     }
                     i = next;
                     self.state = match state {
                         Some((depth, in_string, escaped)) => State::InNested { depth, in_string, escaped },
                         None => {
+                            if std::mem::take(&mut self.feeding_inner) {
+                                self.note_inner_ambiguity();
+                            }
                             if let Some(w) = self.capturing.take() {
                                 let raw = std::mem::take(&mut self.token);
                                 self.record(w, Scalar::Raw(raw));
                             }
-                            if self.found == self.keys.len() {
+                            if self.all_found() {
                                 return self.finish(Progress::Complete);
                             }
                             State::AfterValue
@@ -317,15 +390,34 @@ impl FieldScanner {
                     }
                     match chunk[i] {
                         b',' => self.state = State::ExpectKey,
+                        b'}' if self.strict => self.state = State::Trailing,
                         b'}' => return self.finish(Progress::Complete),
-                        _ => return self.finish(Progress::Invalid),
+                        _ => return self.reject("the body is not valid JSON"),
                     }
                     i += 1;
+                }
+                State::Trailing => {
+                    i = skip_ws(chunk, i);
+                    if i < chunk.len() {
+                        return self.reject("data follows the JSON object");
+                    }
                 }
                 State::Done(p) => return p,
             }
         }
         Progress::NeedMore
+    }
+
+    fn note_inner_ambiguity(&mut self) {
+        let (Some((key, _)), Some(inner)) = (self.inside, self.inner.as_deref()) else { return };
+        if let (Some(why), None) = (inner.ambiguity(), self.ambiguity.as_ref()) {
+            self.ambiguity = Some(format!("{}: {why}", self.keys[key]));
+        }
+    }
+
+    fn reject(&mut self, why: &'static str) -> Progress {
+        self.invalid = Some(why);
+        self.finish(Progress::Invalid)
     }
 
     fn finish(&mut self, p: Progress) -> Progress {
@@ -336,14 +428,26 @@ impl FieldScanner {
 
     /// Index of the wanted key equal to the key just read, if it is still
     /// missing a value. Keys with escapes never match.
-    fn wanted_index(&self) -> Option<usize> {
+    fn key_read(&mut self) -> Option<usize> {
         if memchr(b'\\', &self.token).is_some() {
+            if self.strict && self.ambiguity.is_none() {
+                self.ambiguity = Some(format!("the key {:?} contains an escape", String::from_utf8_lossy(&self.token)));
+            }
             return None;
         }
-        self.keys
-            .iter()
-            .position(|k| k.as_bytes() == self.token.as_slice())
-            .filter(|&i| self.values[i].is_none())
+        let i = self.keys.iter().position(|k| k.as_bytes() == self.token.as_slice())?;
+        if self.values[i].is_some() {
+            if self.strict && self.ambiguity.is_none() {
+                self.ambiguity = Some(format!("the key {:?} appears twice", self.keys[i]));
+            }
+            return None;
+        }
+        Some(i)
+    }
+
+    /// Every wanted key has a value and the scan may stop early.
+    fn all_found(&self) -> bool {
+        !self.strict && self.found == self.keys.len()
     }
 
     fn record(&mut self, index: usize, value: Scalar) {
@@ -645,27 +749,37 @@ mod tests {
         }
     }
 
+    /// Strict scans: the inner object is read for its own keys at any size,
+    /// and only whitespace may follow the root object.
     #[test]
-    fn a_captured_compound_over_the_limit_is_dropped_and_scanning_goes_on() {
+    fn a_strict_scan_reads_inside_one_value_at_any_size_and_refuses_trailing_data() {
         const KEYS: &[&str] = &["params", "method"];
-        let big = format!(r#"{{"params":{{"name":"x","arguments":{{"blob":"{}"}}}},"method":"tools/call"}}"#, "y".repeat(200));
-        for split in [1usize, 13, big.len()] {
-            let mut s = FieldScanner::new(KEYS).capturing_compounds().capture_limit(64);
-            let mut p = Progress::NeedMore;
-            for c in big.as_bytes().chunks(split) {
-                p = s.feed(c);
-                if p != Progress::NeedMore {
-                    break;
+        const INNER: &[&str] = &["name"];
+        let big = format!(r#"{{"params":{{"arguments":{{"blob":"{}","name":"decoy"}},"name":"x"}},"method":"tools/call"}} "#, "y".repeat(1 << 20));
+        let cases: [(&str, Progress, Option<&str>, Option<&str>); 7] = [
+            (&big, Progress::Complete, Some("x"), None),
+            (r#"{"params":{"name":"x"}}"#, Progress::Complete, Some("x"), None),
+            (r#"{"params":{"name":"x"}}{"params":{"name":"y"}}"#, Progress::Invalid, Some("x"), None),
+            (r#"{"params":{"name":"x"}} x"#, Progress::Invalid, Some("x"), None),
+            (r#"{"params":{"name":"x","name":"y"}}"#, Progress::Complete, Some("x"), Some(r#"params: the key "name" appears twice"#)),
+            (r#"{"params":[1,{"name":"x"}]}"#, Progress::Complete, None, None),
+            (r#"{"params":{"name":"x"}"#, Progress::NeedMore, Some("x"), None),
+        ];
+        for (body, progress, name, ambiguity) in cases {
+            for split in [1usize, 4096, body.len()] {
+                let mut s = FieldScanner::new(KEYS).strict().reading_inside("params", INNER);
+                for c in body.as_bytes().chunks(split) {
+                    if s.feed(c) != Progress::NeedMore {
+                        break;
+                    }
                 }
+                let label = &body[..body.len().min(60)];
+                assert_eq!(s.progress(), progress, "{label} split {split}");
+                assert_eq!(s.inner().and_then(|i| i.get("name")).and_then(Scalar::as_str), name, "{label} split {split}");
+                assert_eq!(s.ambiguity(), ambiguity, "{label} split {split}");
+                assert!(s.token.capacity() < 4096, "{label}: the inner value is not held");
             }
-            assert_eq!(p, Progress::Complete, "split {split}");
-            assert_eq!(s.get("params"), Some(&Scalar::Compound), "split {split}");
-            assert_eq!(s.get("method").unwrap().as_str(), Some("tools/call"), "split {split}");
         }
-        // Under the limit the bytes come out whole.
-        let mut s = FieldScanner::new(KEYS).capturing_compounds().capture_limit(64);
-        assert_eq!(s.feed(br#"{"params":{"name":"x"},"method":"m"}"#), Progress::Complete);
-        assert_eq!(s.get("params"), Some(&Scalar::Raw(br#"{"name":"x"}"#.to_vec())));
     }
 
     #[test]
