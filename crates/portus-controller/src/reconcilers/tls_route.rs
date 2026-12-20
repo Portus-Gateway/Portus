@@ -31,12 +31,17 @@ use std::sync::Arc;
 /// - port matches a listener (if specified)
 /// - Listener protocol is "TLS"
 /// - Listener hostname is compatible with route hostnames
+/// - `allowedRoutes` admits the route (kinds; namespaces, with the route
+///   namespace's labels for `Selector`)
 fn bind_to_parents_tls(
     parent_refs: &[ParentReference],
     route_namespace: &str,
     route_hostnames: &[String],
     store: &ConfigStore,
 ) -> Vec<ParentRefState> {
+    // Labels of the route's namespace, for `namespaces.from: Selector`, from
+    // the Namespace reconciler's cache (a label change re-runs the route).
+    let route_ns_labels = store.namespace_labels.get(route_namespace).map(|v| v.value().clone()).unwrap_or_default();
     let mut results = Vec::new();
 
     for pref in parent_refs {
@@ -119,15 +124,12 @@ fn bind_to_parents_tls(
                 }
             has_hostname_match = true;
 
-            // AllowedRoutes namespace check. TLSRoute does not currently
-            // evaluate Selector mode — pass empty labels (Same/All unaffected).
-            let empty_labels = std::collections::BTreeMap::new();
             if !allowed_routes_admit(
                 &l.allowed_routes,
                 "TLSRoute",
                 route_namespace,
                 &listeners_namespace,
-                &empty_labels,
+                &route_ns_labels,
             ) {
                 continue;
             }
@@ -642,6 +644,28 @@ mod tests {
 
     /// A parentRef binds through a ListenerSet's listeners, and a parentRef
     /// `port` only to a listener on that port.
+    /// R-68: a TLS listener with `namespaces.from: Selector` admits TLSRoutes
+    /// from namespaces whose labels match and refuses the others.
+    #[test]
+    fn test_tls_route_bind_reads_namespace_labels_for_a_selector() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+        let store = ConfigStore::new();
+        let mut listener = listener("tls", "TLS", 8443, None, "Selector");
+        listener.allowed_routes.namespace_selector =
+            Some(LabelSelector { match_labels: Some([("env".to_string(), "prod".to_string())].into()), match_expressions: None });
+        store.gw.gateways.insert(
+            NamespacedName { namespace: "infra".to_string(), name: "gw".to_string() },
+            make_gateway("gw", "infra", vec![listener]),
+        );
+        store.namespace_labels.insert("prod-app".into(), [("env".to_string(), "prod".to_string())].into());
+        store.namespace_labels.insert("dev-app".into(), [("env".to_string(), "dev".to_string())].into());
+        for (ns, want) in [("prod-app", true), ("dev-app", false), ("unlabelled", false)] {
+            let parent = ParentReference { name: "gw".to_string(), namespace: Some("infra".to_string()), ..Default::default() };
+            let parents = bind_to_parents_tls(&[parent], ns, &["secure.example.com".to_string()], &store);
+            assert_eq!(parents[0].accepted, want, "{ns}");
+        }
+    }
+
     /// A listener's `allowedRoutes.kinds` is checked when a TLSRoute attaches.
     #[test]
     fn test_tls_route_bind_honours_allowed_route_kinds() {
