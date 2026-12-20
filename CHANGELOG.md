@@ -4,7 +4,7 @@ All notable changes to Portus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.10.0] - YYYY-MM-DD
+## [0.10.0] - 2026-12-20
 
 ### Security
 - **An MCP body could get a tool past the allow list.** The body scanner kept the first `method` and `params.name` and skipped keys with escapes, while servers decode escapes and most keep the last duplicate, and a JSON-RPC batch was not read at all. So `"method":"ping",…,"method":"tools/call"`, `"me\u0074hod"` and batches reached `tools/call` without the tool check, and `"name":"echo","name":"shell"` ran `shell` on a key allowed only `echo`. A body with no Content-Length (optional in HTTP/2) was not scanned at all, so its tool went unchecked, and a federated route forwarded `initialize`, `tools/list` and notification bodies whole. Every MCP route, federated included, now scans any body not known to be empty and refuses with 400 and JSON-RPC error `-32600` a body that is an array, invalid or cut-off JSON, followed by anything but whitespace, has a key containing an escape, or repeats `method`, `id`, `params` or `params.name`. `params.name` is read at any size of `params` (it was lost past 64 KiB, refusing large legitimate calls on keys without `*`), and an `auth.jwt` route answers a `tools/call` without a readable name with 403 in words for a token. Present in every release with MCP routes.
