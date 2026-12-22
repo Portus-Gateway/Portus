@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 
-use super::keys::KeyInfo;
+use super::keys::{KeyInfo, Vouched};
 use crate::jwt::{verify_claims, Binding, Jwks};
 
 /// What an AIRoute accepts: tokens from `issuer` for `audience`, verified
@@ -152,6 +152,7 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
         .unwrap_or(sub);
     // A delegated token is the agent's (the outermost actor) acting for the
     // user: the agent is charged, the user is the row's subject.
+    let chain = crate::jwt::acting_chain(&claims);
     let actor = claims.get("act").and_then(|a| a.get("sub")).and_then(|s| s.as_str()).filter(|s| !s.is_empty());
     let (key_sub, key_name, acting_for) = match actor {
         Some(agent) => (agent, agent, Some(Arc::from(name))),
@@ -177,8 +178,9 @@ fn verify_chain(token: &str, policy: &JwtPolicy, jwks: &Jwks, now_unix_secs: u64
             None => None,
         },
         grants_seen: Some(Arc::new(GrantsSeen { tools_claim: claimed, groups })),
+        vouched: Some(Arc::new(Vouched { issuer: Arc::clone(&policy.issuer), actors: chain.get(1..).unwrap_or_default().into() })),
     };
-    Some(Verified { info, exp, chain: crate::jwt::acting_chain(&claims), iat: crate::jwt::issued_at(&claims), binding: Binding::of(&claims) })
+    Some(Verified { info, exp, chain, iat: crate::jwt::issued_at(&claims), binding: Binding::of(&claims) })
 }
 
 /// What a token's tools claim and groups claim held, so a refusal can say.
@@ -520,6 +522,22 @@ mod tests {
         let denied = vec!["agent:apps/helper".to_string()];
         let disabled = Jwks::from_issuers([(iss, jwks.as_str(), denied.as_slice())]);
         assert!(cache.get_or_verify(&t, None, &policy(), &disabled, now()).is_none(), "disabled after it was cached");
+    }
+
+    #[test]
+    fn a_token_names_every_agent_that_acted_outermost_first_and_its_issuer() {
+        let (key, jwks) = issuer_keys("k1");
+        let iss = "https://dex.example.com";
+        let set = Jwks::from_entries([(iss, jwks.as_str())]);
+        let who = |claims: serde_json::Value| {
+            let (info, _) = verify(&token(&key, "k1", claims), &policy(), &set, now()).unwrap();
+            let v = info.vouched.unwrap();
+            (v.actors.iter().map(|a| a.to_string()).collect::<Vec<_>>(), Some(v.issuer.to_string()))
+        };
+        let chained = serde_json::json!({"iss":iss,"sub":"u-1","aud":"portus","exp":now()+60,"act":{"sub":"agent:a/two","act":{"sub":"agent:a/one"}}});
+        assert_eq!(who(chained), (vec!["agent:a/two".to_string(), "agent:a/one".to_string()], Some(iss.to_string())));
+        let user = serde_json::json!({"iss":iss,"sub":"u-1","aud":"portus","exp":now()+60});
+        assert_eq!(who(user), (Vec::new(), Some(iss.to_string())), "a user's own token names no agent");
     }
 
     #[test]

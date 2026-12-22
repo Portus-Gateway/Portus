@@ -204,6 +204,8 @@ pub fn refusal_event(r: &UsageRecord, labels: Option<&crate::keys::Labels>) -> V
         "subject": r.subject,
         "on_behalf_of": r.on_behalf_of,
         "upstream_client": r.upstream_client,
+        "actors": r.actors,
+        "issuer": r.issuer,
         "route_host": r.route_host,
         "provider": r.provider,
         "dialect": r.dialect,
@@ -332,5 +334,8 @@ mod tests {
         let e = refusal_event(&r, None);
         assert_eq!((e["refusal"].as_str(), e["method"].as_str(), e["tool"].as_str(), e["request_id"].as_str()), (Some("tool_not_allowed"), Some("tools/call"), Some("qompass.fleet_report"), Some("00000000000000ff")));
         assert!(e.get("model").is_none() && e.get("key_labels").is_none());
+        let delegated = UsageRecord { actors: vec!["agent:a/two".into(), "agent:a/one".into()], issuer: "https://login.a.example".into(), ..r };
+        let e = refusal_event(&delegated, None);
+        assert_eq!((e["actors"].clone(), e["issuer"].as_str()), (serde_json::json!(["agent:a/two", "agent:a/one"]), Some("https://login.a.example")));
     }
 }

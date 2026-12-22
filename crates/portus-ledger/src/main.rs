@@ -337,14 +337,18 @@ impl Scope {
     }
 
     /// A usage row this Gateway may report: on one of its AI routes' hosts,
-    /// for a key that exists with the row's tenant (key_id 0: an OAuth
-    /// subject, which the ledger has no record of), and, for a refusal whose
+    /// for a key that exists with the row's tenant, or for no key (0) or a
+    /// JWT subject (its id a hash of issuer and `sub`, the row naming the
+    /// issuer), which the ledger has no record of; and, for a refusal whose
     /// `rule` names an AIUsagePolicy (else "key"/"jwt"), in its scope.
     /// It can still put usage of a real key on its own routes.
     fn keeps(&self, row: &portus_types::proto::portus::ledger::v1::UsageRecord, tenants: &std::collections::HashMap<u64, &str>) -> bool {
         let host = row.route_host.rsplit_once(':').map_or(row.route_host.as_str(), |(h, _)| h);
         let on_my_routes = !host.is_empty() && self.hosts.iter().any(|p| host_matches(p, host));
-        let key_ok = row.key_id == 0 || tenants.get(&row.key_id).is_some_and(|t| *t == row.tenant);
+        let key_ok = match tenants.get(&row.key_id) {
+            Some(tenant) => *tenant == row.tenant,
+            None => row.key_id == 0 || !row.issuer.is_empty(),
+        };
         on_my_routes && key_ok && (!row.rule.contains('/') || self.allows(&row.rule))
     }
 
@@ -1349,6 +1353,7 @@ mod tests {
         let grant = controller.sign_grant(("infra", "gw"), vec!["apps".into()], vec!["llm.example.com".into(), "*.ai.example.com".into()], now + 3600).unwrap();
         let ingest = Ingest(Arc::clone(&shared), Arc::new(Grants { tls: ledger, signer: "controller".into() }));
         let row = |host: &str, key_id: u64, tenant: &str, rule: &str| UsageRecord { ts_unix_micros: 1, route_host: host.into(), key_id, tenant: tenant.into(), rule: rule.into(), ..Default::default() };
+        let jwt = |key_id: u64, tenant: &str| UsageRecord { issuer: "https://login.example.com".into(), ..row("llm.example.com", key_id, tenant, "") };
         let good = row("llm.example.com", 0, "", "");
         let cases = [
             ("OAuth row on the route host", good.clone(), true),
@@ -1363,6 +1368,9 @@ mod tests {
             ("refused by a granted budget", row("llm.example.com", 0, "", "apps/daily"), true),
             ("refused by a budget outside the grant", row("llm.example.com", 0, "", "victim/daily"), false),
             ("refused by an allow list", row("llm.example.com", 0, "", "key"), true),
+            ("a JWT subject: a hashed id and its issuer", jwt(0x1234_5678, "team-x"), true),
+            ("a hashed id without an issuer", row("llm.example.com", 0x1234_5678, "team-x", ""), false),
+            ("a JWT row claiming a real key of another tenant", jwt(7, "team-b"), false),
         ];
         for (what, r, kept) in cases {
             let batch = UsageBatch { node: "pod".into(), records: vec![r, good.clone()], dropped_total: 0, batch_id: String::new() };

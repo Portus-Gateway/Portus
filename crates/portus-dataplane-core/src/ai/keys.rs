@@ -46,6 +46,17 @@ pub struct KeyInfo {
     pub tool_ceiling: Option<Arc<[String]>>,
     /// A JWT's tools and groups claims, for refusals to name. None for keys.
     pub grants_seen: Option<Arc<super::jwt::GrantsSeen>>,
+    /// Who vouched for a JWT and which agents acted; None for keys.
+    pub vouched: Option<Arc<Vouched>>,
+}
+
+/// The issuer of a verified token and the agents in its `act` chain,
+/// outermost first: the one presenting it, then each that handed it on.
+/// One shared pointer, so a usage record grows by a word, not four.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Vouched {
+    pub issuer: Arc<str>,
+    pub actors: Box<[Arc<str>]>,
 }
 
 impl KeyInfo {
@@ -130,6 +141,7 @@ impl KeySet {
                     acting_for: None,
                     tool_ceiling: None,
                     grants_seen: None,
+                    vouched: None,
                 },
             );
         }
@@ -279,6 +291,12 @@ pub fn authorize<'k>(
     let info = keys.lookup(presented).filter(|k| k.live_at(now_unix_secs)).ok_or(Refusal::Unauthenticated)?;
     check_access(info, access)?;
     Ok(info)
+}
+
+/// Whether `info` may call every tool, so its `tools/list` needs no cut.
+pub fn may_call_any_tool(info: &KeyInfo) -> bool {
+    let any = |list: &[String]| list.iter().any(|a| a == "*");
+    any(&info.allowed_tools) && info.tool_ceiling.as_deref().is_none_or(any)
 }
 
 /// Whether a known subject may do what the request wants.

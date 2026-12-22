@@ -13,6 +13,7 @@ use rama::http::body::{Frame, SizeHint};
 use rama::http::{Body, StreamingBody};
 
 use portus_dataplane_core::ai::budget::Reservation;
+use portus_dataplane_core::ai::keys::KeyInfo;
 use portus_dataplane_core::ai::usage::{Dialect, RefusalKind, UsageRecord, UsageRing, UsageTracker};
 use portus_dataplane_core::router::{AiBackend, BodyFields};
 
@@ -38,6 +39,8 @@ pub struct RequestSide<'a> {
     pub rule: Option<&'a str>,
     /// The budget reservation to settle with the response's tokens.
     pub reservation: Option<Reservation>,
+    /// Who called, when known: its act chain and issuer go on the record.
+    pub caller: Option<&'a KeyInfo>,
 }
 
 /// Record a request the gateway refused itself: no tokens, the key when
@@ -84,6 +87,7 @@ fn base_record(status: u16, req: &RequestSide<'_>) -> UsageRecord {
         first_byte_micros: 0,
         on_behalf_of: UsageRecord::name(req.on_behalf_of.unwrap_or("")),
         upstream_client: UsageRecord::name(req.ai.upstream_client.as_deref().unwrap_or("")),
+        vouched: req.caller.and_then(|k| k.vouched.clone()),
     }
 }
 
@@ -177,11 +181,12 @@ impl Drop for Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use portus_dataplane_core::ai::keys::Vouched;
     use portus_dataplane_core::ai::usage::{Dialect, Tokens};
     use rama::http::body::util::{BodyExt, Full};
 
     fn side<'a>(ai: &'a AiBackend, fields: &'a BodyFields) -> RequestSide<'a> {
-        RequestSide { ai, host: "llm.bench", body_fields: Some(fields), request_bytes: 321, start: Instant::now(), key_id: 9, tenant: Some("team-a"), subject: Some("ci"), on_behalf_of: None, request_id: 77, client_request_id: Some("turn-3"), rule: None, reservation: None }
+        RequestSide { ai, host: "llm.bench", body_fields: Some(fields), request_bytes: 321, start: Instant::now(), key_id: 9, tenant: Some("team-a"), subject: Some("ci"), on_behalf_of: None, request_id: 77, client_request_id: Some("turn-3"), rule: None, reservation: None, caller: None }
     }
 
     #[test]
@@ -214,6 +219,40 @@ mod tests {
         assert_eq!((r.request_id, r.client_request_id.as_str(), r.on_behalf_of.as_str(), r.subject.as_str(), r.key_id), (77, "turn-3", "alice@example.com", "alice@example.com", 9));
         assert!(r.first_byte_micros > 0 && r.first_byte_micros <= r.duration_micros, "{} <= {}", r.first_byte_micros, r.duration_micros);
         assert_eq!(r.rule.as_str(), "");
+        assert!(r.vouched.is_none(), "no caller, no one named");
+    }
+
+    #[test]
+    fn a_record_names_the_caller_s_agents_and_issuer_and_a_key_names_neither() {
+        let ring = UsageRing::new(8);
+        let ai = AiBackend { dialect: Dialect::Mcp, provider: Arc::from("tools"), api_keys: false, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: None };
+        let fields: BodyFields = vec![("method", "tools/call".into())];
+        let key = KeyInfo {
+            id: 1,
+            tenant: Arc::from(""),
+            name: Arc::from("agent:a/two"),
+            allowed_models: Arc::from(Vec::new()),
+            allowed_tools: Arc::from(Vec::new()),
+            expires_unix_secs: 0,
+            token_limit: 0,
+            call_limit: 0,
+            labels: Arc::from(Vec::new()),
+            acting_for: None,
+            tool_ceiling: None,
+            grants_seen: None,
+            vouched: None,
+        };
+        let vouched = Vouched { issuer: Arc::from("https://login.a.example"), actors: vec![Arc::from("agent:a/two"), Arc::from("agent:a/one")].into() };
+        let token = KeyInfo { vouched: Some(Arc::new(vouched)), ..key.clone() };
+        for caller in [&token, &key] {
+            let side = RequestSide { caller: Some(caller), ..side(&ai, &fields) };
+            record_refusal(403, RefusalKind::ToolNotAllowed, side, &ring);
+        }
+        let mut out = Vec::new();
+        assert_eq!(ring.drain_into(&mut out, 10), 2);
+        let named = |r: &UsageRecord| (r.vouched.as_ref().map(|v| v.actors.iter().map(|s| s.to_string()).collect::<Vec<_>>()), r.vouched.as_ref().map(|v| v.issuer.to_string()));
+        assert_eq!(named(&out[0]), (Some(vec!["agent:a/two".to_string(), "agent:a/one".to_string()]), Some("https://login.a.example".to_string())));
+        assert_eq!(named(&out[1]), (None, None), "a key names no agent and no issuer");
     }
 
     #[tokio::test]
@@ -221,7 +260,7 @@ mod tests {
         let ring = Arc::new(UsageRing::new(8));
         let ai = AiBackend { dialect: Dialect::Mcp, provider: Arc::from("github-mcp"), api_keys: false, budget: None, session_affinity: false, jwt: None, on_behalf_of: None, federation: None, upstream_unavailable: None, upstream_client: None };
         let fields: BodyFields = vec![("method", "tools/call".into()), ("id", "3".into()), ("tool", "github.search".into())];
-        let side = RequestSide { ai: &ai, host: "mcp.example.com", body_fields: Some(&fields), request_bytes: 120, start: Instant::now(), key_id: 42, tenant: Some("team-mcp"), subject: Some("agent"), on_behalf_of: None, request_id: 1, client_request_id: None, rule: None, reservation: None };
+        let side = RequestSide { ai: &ai, host: "mcp.example.com", body_fields: Some(&fields), request_bytes: 120, start: Instant::now(), key_id: 42, tenant: Some("team-mcp"), subject: Some("agent"), on_behalf_of: None, request_id: 1, client_request_id: None, rule: None, reservation: None, caller: None };
         let body = observe(Body::from(r#"{"jsonrpc":"2.0","id":3,"result":{"content":[]}}"#), 200, side, Arc::clone(&ring), true);
         let _ = body.collect().await.unwrap();
         let mut out = Vec::new();

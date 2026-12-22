@@ -8,12 +8,14 @@
 //! queue whose overflow is a counter, never back-pressure.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use arrayvec::ArrayString;
 use crossbeam_queue::ArrayQueue;
 use memchr::{memchr, memmem};
 use serde::Deserialize;
 
+use super::keys::Vouched;
 use super::scan::{FieldScanner, Scalar};
 
 /// The API shape a provider speaks.
@@ -294,7 +296,8 @@ impl From<OpenAiUsage> for Tokens {
 /// Inline string capacity for names and models in a record.
 pub const NAME_LEN: usize = 64;
 
-/// One request, fixed size, no heap: what the ledger is told.
+/// One request, fixed size: what the ledger is told. The only heap it points
+/// at is the verified token's issuer and act chain, shared, never copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageRecord {
     pub ts_unix_micros: u64,
@@ -331,6 +334,9 @@ pub struct UsageRecord {
     /// The OAuth client of the credential Portus minted for the provider;
     /// empty for a static key.
     pub upstream_client: ArrayString<NAME_LEN>,
+    /// The issuer of the caller's JWT and the agents that acted, shared
+    /// with the token cache; None for keys.
+    pub vouched: Option<Arc<Vouched>>,
 }
 
 /// Why the gateway refused a request itself.
@@ -520,7 +526,8 @@ mod tests {
 
     #[test]
     fn records_are_fixed_size_and_names_truncate_on_char_boundaries() {
-        assert!(std::mem::size_of::<UsageRecord>() <= 768, "{}", std::mem::size_of::<UsageRecord>());
+        // Names inline; who vouched is one shared pointer, never a copy.
+        assert!(std::mem::size_of::<UsageRecord>() <= 776, "{}", std::mem::size_of::<UsageRecord>());
         assert_eq!(UsageRecord::name("claude-opus-5").as_str(), "claude-opus-5");
         let long = format!("{}é", "a".repeat(63));
         assert_eq!(UsageRecord::name(&long).as_str(), "a".repeat(63));
@@ -550,6 +557,7 @@ mod tests {
             first_byte_micros: 0,
             on_behalf_of: ArrayString::new(),
             upstream_client: ArrayString::new(),
+            vouched: None,
         }
     }
 

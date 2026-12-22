@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS usage (
     on_behalf_of TEXT NOT NULL,
     upstream_client TEXT NOT NULL
 );
+ALTER TABLE usage ADD COLUMN IF NOT EXISTS actors TEXT NOT NULL DEFAULT '';
+ALTER TABLE usage ADD COLUMN IF NOT EXISTS issuer TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS usage_ts ON usage (ts_unix_micros);
 CREATE INDEX IF NOT EXISTS usage_key_ts ON usage (key_id, ts_unix_micros);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BIGINT NOT NULL);
@@ -215,7 +217,7 @@ const MIGRATED: [(&str, &str, &[&str]); 5] = [
     ("spend", "policy, subject, window_end_unix_micros, spent, subject_limit, alerted", &[]),
     (
         "usage",
-        "id, node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host, requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, request_bytes, response_bytes, key_id, request_id, refusal, tenant, subject, rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client",
+        "id, node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host, requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, request_bytes, response_bytes, key_id, request_id, refusal, tenant, subject, rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client, actors, issuer",
         &["stream", "has_usage"],
     ),
     ("outbox", "id, created_unix_micros, body, attempts, next_attempt_unix_micros", &[]),
@@ -483,8 +485,8 @@ impl Store for Postgres {
                 "INSERT INTO usage (node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host,
                  requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens,
                  cache_creation_tokens, request_bytes, response_bytes, key_id, request_id, refusal, tenant, subject,
-                 rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)",
+                 rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client, actors, issuer)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)",
             )
             .await
             .map_err(pe)?;
@@ -495,13 +497,14 @@ impl Store for Postgres {
                 (i64::from(r.status), i64::from(r.input_tokens), i64::from(r.output_tokens), i64::from(r.cache_read_tokens), i64::from(r.cache_creation_tokens));
             let (ts, duration, req_b, resp_b, key, rid, first) =
                 (n(r.ts_unix_micros), n(r.duration_micros), n(r.request_bytes), n(r.response_bytes), n(r.key_id), n(r.request_id), n(r.first_byte_micros));
+            let actors = super::actors_column(&r.actors);
             let tx = &tx;
             let stmt = &stmt;
             let node = &node;
             async move {
-                let p: [Param; 27] = [
+                let p: [Param; 29] = [
                     node, &ts, &duration, &status, &r.dialect, &r.stream, &r.provider, &r.route_host, &r.requested_model, &r.served_model, &r.has_usage, &input, &output, &cache_read,
-                    &cache_creation, &req_b, &resp_b, &key, &rid, &r.refusal, &r.tenant, &r.subject, &r.rule, &r.client_request_id, &first, &r.on_behalf_of, &r.upstream_client,
+                    &cache_creation, &req_b, &resp_b, &key, &rid, &r.refusal, &r.tenant, &r.subject, &r.rule, &r.client_request_id, &first, &r.on_behalf_of, &r.upstream_client, &actors, &r.issuer,
                 ];
                 tx.execute(stmt, &p).await
             }
@@ -527,11 +530,11 @@ impl Store for Postgres {
         let from = after_id.unwrap_or(n(since));
         let labels = labels_by_id(&c).await?;
         let rows = c.query(&sql, &[&from, &(limit as i64)]).await.map_err(pe)?;
-        Ok(rows
-            .iter()
+        rows.iter()
             .map(|r| {
                 let key_id = u(r.get(18));
-                Row {
+                let actors = super::actors_from_column(r.get(28)).map_err(|e| failed(format!("usage row {}: actors column is not a JSON list: {e}", r.get::<_, i64>(0))))?;
+                Ok(Row {
                     id: r.get(0),
                     node: r.get(1),
                     ts_unix_micros: u(r.get(2)),
@@ -560,10 +563,12 @@ impl Store for Postgres {
                     first_byte_micros: u(r.get(25)),
                     on_behalf_of: r.get(26),
                     upstream_client: r.get(27),
+                    actors,
+                    issuer: r.get(29),
                     key_labels: labels.get(&key_id).cloned().unwrap_or_default(),
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 
     async fn summary(&self, since: u64, by: GroupBy) -> R<Vec<Summary>> {

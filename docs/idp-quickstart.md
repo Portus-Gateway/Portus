@@ -73,7 +73,7 @@ something else on your machine holds port 80 or 443. Stop it, run
 `idp.enabled` adds portus-idp, the service that serves every IdentityProvider:
 
 ```sh
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.2 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.0 \
   --namespace portus --create-namespace --set idp.enabled=true --wait
 kubectl get pods -n portus
 ```
