@@ -264,6 +264,12 @@ pub struct Row {
     /// (AIProvider `credential.oauth2`); empty for a static key.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub upstream_client: String,
+    /// A delegated token's agents, outermost first; empty for keys.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actors: Vec<String>,
+    /// The issuer of the caller's JWT; empty for keys.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub issuer: String,
     /// The key's labels, when it has any.
     #[serde(skip_serializing_if = "Labels::is_empty")]
     pub key_labels: Labels,
@@ -298,7 +304,9 @@ CREATE TABLE IF NOT EXISTS usage (
     client_request_id TEXT NOT NULL DEFAULT '',
     first_byte_micros INTEGER NOT NULL DEFAULT 0,
     on_behalf_of TEXT NOT NULL DEFAULT '',
-    upstream_client TEXT NOT NULL DEFAULT ''
+    upstream_client TEXT NOT NULL DEFAULT '',
+    actors TEXT NOT NULL DEFAULT '',
+    issuer TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS usage_ts ON usage (ts_unix_micros);
 CREATE INDEX IF NOT EXISTS usage_key_ts ON usage (key_id, ts_unix_micros);
@@ -326,7 +334,7 @@ CREATE INDEX IF NOT EXISTS spend_syncs_stored ON spend_syncs (stored_unix_micros
 const EXPORT_COLUMNS: &str = "SELECT id, node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host,
      requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens,
      cache_creation_tokens, request_bytes, response_bytes, key_id, request_id, refusal, tenant, subject,
-     rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client FROM usage";
+     rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client, actors, issuer FROM usage";
 
 /// The export query: `$1` the cursor or the time, `$2` the limit.
 fn export_sql(after_id: bool, p: &dyn Fn(u8) -> String) -> String {
@@ -607,6 +615,10 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_column("usage", "upstream_client")? {
         conn.execute_batch("ALTER TABLE usage ADD COLUMN upstream_client TEXT NOT NULL DEFAULT ''")?;
     }
+    // Ledgers created before 0.11.0 lack who acted.
+    if !has_column("usage", "actors")? {
+        conn.execute_batch("ALTER TABLE usage ADD COLUMN actors TEXT NOT NULL DEFAULT ''; ALTER TABLE usage ADD COLUMN issuer TEXT NOT NULL DEFAULT ''")?;
+    }
     conn.execute_batch(keys::SCHEMA)?;
     // Ledgers created before MCP lack the tool list on keys.
     if !has_column("api_keys", "allowed_tools")? {
@@ -685,8 +697,8 @@ fn sqlite_insert(conn: &mut Connection, events: Option<&EventConfig>, node: &str
             "INSERT INTO usage (node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host,
              requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens,
              cache_creation_tokens, request_bytes, response_bytes, key_id, request_id, refusal, tenant, subject,
-             rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+             rule, client_request_id, first_byte_micros, on_behalf_of, upstream_client, actors, issuer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
         )?;
         for r in records {
             stmt.execute(params![
@@ -717,6 +729,8 @@ fn sqlite_insert(conn: &mut Connection, events: Option<&EventConfig>, node: &str
                 r.first_byte_micros as i64,
                 r.on_behalf_of,
                 r.upstream_client,
+                actors_column(&r.actors),
+                r.issuer,
             ])?;
         }
         // Refusals of the configured kinds become events in the same
@@ -734,6 +748,16 @@ fn sqlite_insert(conn: &mut Connection, events: Option<&EventConfig>, node: &str
     }
     tx.commit()?;
     Ok(records.len())
+}
+
+/// `actors` as the usage table stores it: a JSON array, '' for none.
+pub(crate) fn actors_column(actors: &[String]) -> String {
+    if actors.is_empty() { String::new() } else { serde_json::to_string(actors).unwrap_or_default() }
+}
+
+/// The usage table's `actors` column read back.
+pub(crate) fn actors_from_column(column: &str) -> Result<Vec<String>, serde_json::Error> {
+    if column.is_empty() { Ok(Vec::new()) } else { serde_json::from_str(column) }
 }
 
 fn sqlite_export(conn: &Connection, since: u64, after_id: Option<i64>, limit: usize) -> rusqlite::Result<Vec<Row>> {
@@ -771,6 +795,8 @@ fn sqlite_export(conn: &Connection, since: u64, after_id: Option<i64>, limit: us
             first_byte_micros: r.get::<_, i64>(25)? as u64,
             on_behalf_of: r.get(26)?,
             upstream_client: r.get(27)?,
+            actors: actors_from_column(&r.get::<_, String>(28)?).map_err(|e| rusqlite::Error::FromSqlConversionFailure(28, rusqlite::types::Type::Text, e.into()))?,
+            issuer: r.get(29)?,
             key_labels: labels.get(&(r.get::<_, i64>(18)? as u64)).cloned().unwrap_or_default(),
         })
     })?;
@@ -1018,6 +1044,7 @@ mod tests {
         the_summary_groups_by_subject_model_tool_tenant_or_route_and_breaks_refusals_down,
         the_series_buckets_by_time_and_keeps_the_grouping_inside_each_bucket,
         the_new_row_fields_round_trip_through_export,
+        a_delegated_row_names_every_agent_and_the_issuer,
         oauth_subjects_are_named_in_the_summary_from_their_rows,
         refusals_are_stored_and_exported_with_their_reason,
         the_summary_totals_per_key_and_counts_refusals_separately,
@@ -1257,6 +1284,8 @@ mod tests {
             first_byte_micros: 0,
             on_behalf_of: String::new(),
             upstream_client: String::new(),
+            actors: Vec::new(),
+            issuer: String::new(),
         }
     }
 
@@ -1360,6 +1389,20 @@ mod tests {
         assert!(line.contains("\"on_behalf_of\":\"alice@example.com\"") && line.contains("\"first_byte_micros\":321"), "{line}");
         assert_eq!(rows[0].upstream_client, "tools-client");
         assert!(line.contains("\"upstream_client\":\"tools-client\""), "{line}");
+        assert!(!line.contains("\"actors\"") && !line.contains("\"issuer\""), "a key's row names no agent: {line}");
+    }
+
+    async fn a_delegated_row_names_every_agent_and_the_issuer(b: Backend) {
+        let store = b.open(None).await;
+        let mut r = record(5, "tools/call", None);
+        // A name from another cluster's issuer can hold anything JSON can.
+        r.actors = vec!["agent:a/two".into(), "agent:a/one \"quoted\", comma".into()];
+        r.issuer = "https://login.a.example".into();
+        store.insert_report("pod".into(), String::new(), vec![r.clone()]).await.unwrap();
+        let rows = store.export(0, None, 10).await.unwrap();
+        assert_eq!((&rows[0].actors, rows[0].issuer.as_str()), (&r.actors, "https://login.a.example"));
+        let line = serde_json::to_string(&rows[0]).unwrap();
+        assert!(line.contains(r#""actors":["agent:a/two","agent:a/one \"quoted\", comma"]"#) && line.contains(r#""issuer":"https://login.a.example""#), "{line}");
     }
 
     async fn oauth_subjects_are_named_in_the_summary_from_their_rows(b: Backend) {
@@ -1416,6 +1459,28 @@ mod tests {
         let anon = s.iter().find(|k| k.key_id == 0).unwrap();
         assert_eq!((anon.name.as_str(), anon.requests), ("", 1));
         assert_eq!(store.summary(25, GroupBy::Key).await.unwrap().iter().find(|k| k.key_id == row.id).unwrap().requests, 0, "since filters");
+    }
+
+    #[tokio::test]
+    async fn a_0_10_ledger_file_gains_the_actors_and_issuer_columns_and_keeps_its_rows() {
+        let dir = std::env::temp_dir().join(format!("portus-ledger-actors-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            let old = SCHEMA.replace(",\n    actors TEXT NOT NULL DEFAULT '',\n    issuer TEXT NOT NULL DEFAULT ''", "");
+            assert!(!old.contains("actors") && !old.contains("issuer"), "{old}");
+            c.execute_batch(&old).unwrap();
+            c.execute_batch(keys::SCHEMA).unwrap();
+            c.execute("INSERT INTO usage (node, ts_unix_micros, duration_micros, status, dialect, stream, provider, route_host, requested_model, served_model, has_usage, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, request_bytes, response_bytes, key_id, request_id) VALUES ('p',1,1,200,'mcp',0,'a','h','tools/list','',0,0,0,0,0,0,0,0,1)", []).unwrap();
+        }
+        let store = Sqlite::open(&path, None).unwrap();
+        let mut r = record(2, "tools/call", None);
+        r.actors = vec!["agent:a/helper".into()];
+        store.insert_report("pod".into(), String::new(), vec![r]).await.unwrap();
+        let rows = store.export(0, None, 10).await.unwrap();
+        assert_eq!(rows.iter().map(|r| (r.ts_unix_micros, r.actors.clone())).collect::<Vec<_>>(), vec![(1, vec![]), (2, vec!["agent:a/helper".to_string()])]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

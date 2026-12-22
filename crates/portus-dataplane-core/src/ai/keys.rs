@@ -46,6 +46,17 @@ pub struct KeyInfo {
     pub tool_ceiling: Option<Arc<[String]>>,
     /// A JWT's tools and groups claims, for refusals to name. None for keys.
     pub grants_seen: Option<Arc<super::jwt::GrantsSeen>>,
+    /// Who vouched for a JWT and which agents acted; None for keys.
+    pub vouched: Option<Arc<Vouched>>,
+}
+
+/// The issuer of a verified token and the agents in its `act` chain,
+/// outermost first: the one presenting it, then each that handed it on.
+/// One shared pointer, so a usage record grows by a word, not four.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Vouched {
+    pub issuer: Arc<str>,
+    pub actors: Box<[Arc<str>]>,
 }
 
 impl KeyInfo {
@@ -130,6 +141,7 @@ impl KeySet {
                     acting_for: None,
                     tool_ceiling: None,
                     grants_seen: None,
+                    vouched: None,
                 },
             );
         }

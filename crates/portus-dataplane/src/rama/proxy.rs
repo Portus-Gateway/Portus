@@ -319,6 +319,9 @@ impl ProxyService {
         // the caller proved itself with a JWT rather than a Portus key.
         let mut on_behalf_of: Option<String> = None;
         let mut via_jwt = false;
+        // The caller, once allowed: its act chain and issuer go on the
+        // record, and its grants filter tools/list.
+        let mut caller: Option<KeyInfo> = None;
         // A key's own budgets replace the route policy's limit for its
         // counters: one for token policies, one for call policies.
         let (mut key_token_limit, mut key_call_limit) = (0u64, 0u64);
@@ -388,6 +391,7 @@ impl ProxyService {
                     if on_behalf_of.is_none() {
                         on_behalf_of = info.acting_for.as_deref().map(str::to_string);
                     }
+                    caller = Some(info);
                 }
                 Err(refusal) => {
                     let mut reply = match (refusal, ai.jwt.as_ref(), known.as_ref(), subject) {
@@ -448,6 +452,7 @@ impl ProxyService {
                             client_request_id: client_request_id.as_deref(),
                             rule: known.as_ref().map(|_| if via_jwt { "jwt" } else { "key" }),
                             reservation: None,
+                            caller: known.as_ref(),
                         };
                         record_refusal(status, refusal.kind(), side, &ledger.ring);
                     }
@@ -492,6 +497,7 @@ impl ProxyService {
                     client_request_id: client_request_id.as_deref(),
                     rule: None,
                     reservation: None,
+                    caller: caller.as_ref(),
                 };
                 record_refusal(status, RefusalKind::UpstreamCredentialUnavailable, side, &ledger.ring);
             }
@@ -553,7 +559,7 @@ impl ProxyService {
                 let status = reply.status;
                 plan.finish(status);
                 if let Some(ledger) = self.ledger.as_ref() {
-                    let side = RequestSide { ai, host, body_fields: body_fields.as_ref(), request_bytes, start, key_id, tenant: tenant.as_deref(), subject: acting.as_deref(), on_behalf_of: on_behalf_of.as_deref(), request_id: gateway_request_id, client_request_id: client_request_id.as_deref(), rule: Some(budget.id.as_ref()), reservation: None };
+                    let side = RequestSide { ai, host, body_fields: body_fields.as_ref(), request_bytes, start, key_id, tenant: tenant.as_deref(), subject: acting.as_deref(), on_behalf_of: on_behalf_of.as_deref(), request_id: gateway_request_id, client_request_id: client_request_id.as_deref(), rule: Some(budget.id.as_ref()), reservation: None, caller: caller.as_ref() };
                     record_refusal(status, RefusalKind::BudgetExhausted, side, &ledger.ring);
                 }
                 if let Some((method, path)) = &logged {
@@ -602,7 +608,7 @@ impl ProxyService {
             response.headers_mut().insert(n, v);
         }
         if let (Some(ai), Some(ledger)) = (plan.ai.as_ref(), self.ledger.as_ref()) {
-            let side = RequestSide { ai, host, body_fields: body_fields.as_ref(), request_bytes, start, key_id, tenant: tenant.as_deref(), subject: acting.as_deref(), on_behalf_of: on_behalf_of.as_deref(), request_id: gateway_request_id, client_request_id: client_request_id.as_deref(), rule: fallback.as_ref().map(|(_, rule)| rule.as_str()), reservation };
+            let side = RequestSide { ai, host, body_fields: body_fields.as_ref(), request_bytes, start, key_id, tenant: tenant.as_deref(), subject: acting.as_deref(), on_behalf_of: on_behalf_of.as_deref(), request_id: gateway_request_id, client_request_id: client_request_id.as_deref(), rule: fallback.as_ref().map(|(_, rule)| rule.as_str()), reservation, caller: caller.as_ref() };
             let body = std::mem::replace(response.body_mut(), Body::empty());
             // A provider that compressed anyway cannot be metered; say so once.
             let readable = response

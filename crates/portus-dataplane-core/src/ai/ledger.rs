@@ -282,6 +282,8 @@ pub fn to_wire(r: &UsageRecord) -> WireRecord {
         first_byte_micros: r.first_byte_micros,
         on_behalf_of: r.on_behalf_of.to_string(),
         upstream_client: r.upstream_client.to_string(),
+        actors: r.vouched.as_ref().map(|v| v.actors.iter().map(|a| a.to_string()).collect()).unwrap_or_default(),
+        issuer: r.vouched.as_ref().map(|v| v.issuer.to_string()).unwrap_or_default(),
     }
 }
 
@@ -589,6 +591,7 @@ mod tests {
             first_byte_micros: 0,
             on_behalf_of: ArrayString::new(),
             upstream_client: ArrayString::new(),
+            vouched: None,
         }
     }
 
@@ -618,6 +621,7 @@ mod tests {
             first_byte_micros: 0,
             on_behalf_of: ArrayString::new(),
             upstream_client: ArrayString::new(),
+            vouched: None,
         });
         let (drain, keys) = (
             tokio::spawn(drain_loop(dead_ledger(), "n".into(), Arc::clone(&ring), test_endpoint)),
@@ -669,6 +673,7 @@ mod tests {
             first_byte_micros: 1,
             on_behalf_of: UsageRecord::name("bob@example.com"),
             upstream_client: UsageRecord::name("tools-client"),
+            vouched: Some(Arc::new(crate::ai::keys::Vouched { issuer: Arc::from("https://login.a.example"), actors: vec![Arc::from("agent:a/two"), Arc::from("agent:a/one")].into() })),
         };
         let w = to_wire(&r);
         assert_eq!(w.refusal, "");
@@ -679,6 +684,7 @@ mod tests {
         assert_eq!((w.request_bytes, w.response_bytes, w.key_id, w.request_id), (100, 200, 7, 42));
         assert_eq!((w.rule.as_str(), w.client_request_id.as_str(), w.first_byte_micros, w.on_behalf_of.as_str()), ("", "turn-7", 1, "bob@example.com"));
         assert_eq!(w.upstream_client, "tools-client");
+        assert_eq!((w.actors.as_slice(), w.issuer.as_str()), (["agent:a/two".to_string(), "agent:a/one".to_string()].as_slice(), "https://login.a.example"));
         r.tokens = None;
         r.refusal = Some(crate::ai::usage::RefusalKind::BudgetExhausted);
         r.rule = UsageRecord::name("llm/daily");
