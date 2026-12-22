@@ -2,8 +2,8 @@ apiVersion: v2
 name: portus-gateway
 description: Portus Gateway - Kubernetes Gateway API implementation in Rust
 type: application
-version: 0.10.2
-appVersion: "0.10.2"
+version: 0.11.0
+appVersion: "0.11.0"
 home: https://github.com/Portus-Gateway/Portus
 sources:
   - https://github.com/Portus-Gateway/Portus

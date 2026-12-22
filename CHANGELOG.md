@@ -4,6 +4,19 @@ All notable changes to Portus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.0] - 2026-12-22
+
+### Added
+- **`tools/list` shows a caller only the tools it may call.** On an MCP route, a caller limited by a key's `allowed_tools`, `toolsByGroup`, `toolsClaim` or an Agent's `agent_tools` gets a `tools/list` without the tools its `tools/call` would be refused; a federation cuts its merged list the same way. The gateway reads the server's answer whole (JSON or SSE, at most 4 MiB, within the route's timeout or 30 s) and answers with JSON, keeping `nextCursor`, the status and `Mcp-Session-Id`. An answer it cannot read becomes JSON-RPC error `-32603`, never the unfiltered list. A caller allowed every tool, and a route without auth, get the server's answer unchanged and unbuffered.
+- **Usage rows and refusal events name who acted.** A request made with a JWT records its `issuer`, and a delegated token's `actors`: every agent in its RFC 8693 `act` chain, outermost first. Both appear in `/export.jsonl` and the events webhook; keys leave them out. The ledger adds the columns to an existing SQLite or Postgres ledger on start.
+
+### Changed
+- Notifications an MCP server sends ahead of its `tools/list` answer no longer reach a limited caller: the answer is read whole to cut it.
+- `migrate` (SQLite to Postgres) refuses a file a 0.11.0 ledger has not opened: start the ledger once on it first, as the error says.
+
+### Fixed
+- **The ledger kept no usage rows from JWT callers.** Since 0.10.0 it dropped every row whose subject id it had no key for, which is every JWT subject (`dropped N usage rows … an unknown key`, counted in `ledger_records_out_of_scope_total`). It now keeps a row that names its issuer, as it keeps one with no key; a row with a key the ledger has must still match its tenant. Rows from 0.10.x data planes name no issuer and are still dropped, so upgrade the ledger and the data planes together.
+
 ## [0.10.2] - 2026-12-20
 
 ### Changed
