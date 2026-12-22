@@ -24,6 +24,7 @@ use portus_dataplane_core::ai::federation::{
     decode_sessions, encode_sessions, local_result, merge_initialize, merge_tools_list, response_message, result_of, rewrite_tool_call,
     Federation, Member, CODE_INVALID_PARAMS, CODE_MEMBER_UNAVAILABLE, CODE_METHOD_NOT_FOUND,
 };
+use portus_dataplane_core::ai::keys::KeyInfo;
 use portus_dataplane_core::ai::mcp::{error_body, split_session, tag_session};
 use portus_dataplane_core::plan::{Forward, Reply};
 use portus_dataplane_core::pool::{endpoint_tag, Pool};
@@ -32,8 +33,8 @@ use portus_dataplane_core::router::BodyFields;
 use super::client::UpstreamTarget;
 use super::proxy::{reply_response, status_response, ProxyService};
 
-/// Largest member reply the gateway reads into memory to merge.
-const MEMBER_REPLY_MAX: usize = 4 * 1024 * 1024;
+/// Largest MCP reply the gateway reads into memory to merge or cut.
+pub(super) const MEMBER_REPLY_MAX: usize = 4 * 1024 * 1024;
 /// How long one member may take to answer when the route sets no timeout.
 const MEMBER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Request headers the client sent that members should see too.
@@ -59,7 +60,8 @@ struct MemberReply {
 impl ProxyService {
     /// Serve one request on a federated route. `sessions` are the member
     /// sessions from the client's `Mcp-Session-Id`; `fields` the scanned
-    /// body fields; `request_id` the JSON-RPC id as JSON text.
+    /// body fields; `request_id` the JSON-RPC id as JSON text; `lister` a
+    /// caller limited to some tools, whose `tools/list` lists only those.
     pub(super) async fn federate(
         &self,
         req: Request,
@@ -68,9 +70,10 @@ impl ProxyService {
         lbs: &hashbrown::HashMap<(Arc<str>, u16), Arc<Pool>>,
         fields: Option<&BodyFields>,
         request_id: Option<&str>,
+        lister: Option<&KeyInfo>,
     ) -> Response {
         let field = |key: &str| fields.and_then(|f| f.iter().find(|(k, _)| *k == key)).map(|(_, v)| v.as_str());
-        let deadline = plan.request_timeout.or(plan.read_timeout).or(plan.connect_timeout).unwrap_or(MEMBER_TIMEOUT);
+        let deadline = reply_deadline(plan);
         let sessions: Vec<(String, String)> = req
             .headers()
             .get("mcp-session-id")
@@ -164,7 +167,7 @@ impl ProxyService {
                     }
                 }
                 let refs: Vec<(&str, &Value)> = results.iter().map(|(n, v)| (n.as_str(), v)).collect();
-                reply_response(Reply::json(200, merge_tools_list(id, &refs)))
+                reply_response(Reply::json(200, merge_tools_list(id, &refs, lister)))
             }
             "tools/call" => {
                 let Some((member, tool)) = field("tool").and_then(|t| fed.route_tool(t)) else {
@@ -296,6 +299,12 @@ impl ProxyService {
         let resp = self.attempt(req, target, Some(fan.deadline)).await.map_err(|e| format!("{e:?}"))?;
         Ok((resp, backend))
     }
+}
+
+/// How long the gateway waits for an MCP reply it reads whole: the route's
+/// timeout, or `MEMBER_TIMEOUT`.
+pub(super) fn reply_deadline(plan: &Forward) -> Duration {
+    plan.request_timeout.or(plan.read_timeout).or(plan.connect_timeout).unwrap_or(MEMBER_TIMEOUT)
 }
 
 async fn collect_body(body: Body, limit: u64) -> Result<Bytes, StatusCode> {

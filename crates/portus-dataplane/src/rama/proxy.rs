@@ -17,7 +17,7 @@ use rama::extensions::ExtensionsRef;
 use rama::http::body::util::{BodyExt, Full};
 use rama::http::io::upgrade::handle_upgrade;
 use rama::http::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, RETRY_AFTER, CONTENT_ENCODING, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE,
+    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, RETRY_AFTER, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING, UPGRADE,
     X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
 };
 use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, StreamingBody, Version};
@@ -45,11 +45,12 @@ use super::client::{Upstream, UpstreamTarget};
 use super::usage::{observe, record_refusal, RequestSide};
 use portus_dataplane_core::ai::usage::RefusalKind;
 use portus_dataplane_core::ai::budget::{cost, exhausted_reply, now_micros, remaining_header, rewrite_model, BudgetPolicy, Scope, Verdict, FALLBACK_HEADER};
-use portus_dataplane_core::ai::keys::{authorize, check_access, key_model_refusal, key_tool_refusal, presented_key, upstream_unavailable_reply, Access, KeyInfo, Refusal};
+use portus_dataplane_core::ai::keys::{authorize, check_access, key_model_refusal, key_tool_refusal, may_call_any_tool, presented_key, upstream_unavailable_reply, Access, KeyInfo, Refusal};
 use portus_dataplane_core::ai::jwt::{challenge_header, step_up_header, tool_refusal, UNNAMED_TOOL_REFUSAL};
 use portus_dataplane_core::readiness::unix_now;
 use portus_dataplane_core::ai::usage::Dialect;
-use portus_dataplane_core::ai::mcp::{error_body as mcp_error_body, split_session, tag_session, CODE_INVALID_REQUEST};
+use portus_dataplane_core::ai::mcp::{callable_tools_reply, error_body as mcp_error_body, split_session, tag_session, CODE_INTERNAL, CODE_INVALID_REQUEST};
+use super::federation::{reply_deadline, MEMBER_REPLY_MAX};
 use portus_dataplane_core::pool::endpoint_tag;
 use portus_dataplane_core::ai::ledger::LedgerReporter;
 use super::tls::{client_auth_for, upstream_tls_for, ClientCert};
@@ -585,9 +586,19 @@ impl ProxyService {
             let snap = self.snapshot.load_full();
             snap.federations.get(id).cloned().map(|f| (f, snap))
         });
+        // A caller limited to some tools is shown only those.
+        let lister = caller
+            .as_ref()
+            .filter(|c| plan.ai.as_ref().is_some_and(|ai| ai.dialect == Dialect::Mcp) && field("method") == Some("tools/list") && !may_call_any_tool(c));
         let mut response = match federation {
-            Some((fed, snap)) => self.federate(req, &plan, &fed, &snap.lbs, body_fields.as_ref(), request_id).await,
-            None => self.forward(req, &plan, peer_ip, socket_is_tls, authority, start).await,
+            Some((fed, snap)) => self.federate(req, &plan, &fed, &snap.lbs, body_fields.as_ref(), request_id, lister).await,
+            None => {
+                let forwarded = self.forward(req, &plan, peer_ip, socket_is_tls, authority, start).await;
+                match lister {
+                    Some(info) => callable_tools_only(forwarded, info, request_id, reply_deadline(&plan)).await,
+                    None => forwarded,
+                }
+            }
         };
         if let Some((model, _)) = &fallback
             && let (Some(n), Ok(v)) = (rama_name_str(FALLBACK_HEADER), HeaderValue::from_str(model))
@@ -1072,6 +1083,37 @@ fn classify(err: &BoxError) -> AttemptError {
         cur = e.source();
     }
     AttemptError::Exchange(err.to_string())
+}
+
+/// An MCP server's `tools/list` answer cut to the tools `caller` may call.
+/// It is read whole (JSON or SSE, at most `MEMBER_REPLY_MAX`, within
+/// `deadline`); one that cannot be read becomes a JSON-RPC error, never the
+/// unfiltered list. A non-2xx answer lists no tools and passes as it is.
+async fn callable_tools_only(response: Response, caller: &KeyInfo, id: Option<&str>, deadline: Duration) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let content_type = parts.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let cut = match tokio::time::timeout(deadline, body.limited(MEMBER_REPLY_MAX).collect()).await {
+        Ok(Ok(read)) => callable_tools_reply(&content_type, &read.to_bytes(), caller).ok_or("it is not a JSON-RPC tools/list result"),
+        Ok(Err(_)) => Err("it is over 4 MiB or broke off"),
+        Err(_) => Err("it did not arrive in time"),
+    };
+    match cut {
+        Ok(json) => {
+            parts.headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            parts.headers.remove(TRANSFER_ENCODING);
+            parts.headers.remove(CONTENT_ENCODING);
+            parts.headers.insert(CONTENT_LENGTH, HeaderValue::from(json.len()));
+            Response::from_parts(parts, Body::from(json))
+        }
+        Err(why) => {
+            warn!("an MCP server's tools/list answer was not passed on: {why}");
+            let message = format!("the MCP server's tools/list answer could not be checked against this caller's tools ({why}), so it is not passed on");
+            reply_response(Reply::json(200, mcp_error_body(id, CODE_INTERNAL, &message)))
+        }
+    }
 }
 
 pub(super) fn reply_response(reply: Reply) -> Response {
@@ -1565,6 +1607,98 @@ mod tests {
                     assert_eq!((v["id"].as_i64(), v["error"]["code"].as_i64()), (Some(7), Some(-32002)), "{case}: {reply}");
                 }
             }
+        }
+
+        /// An MCP server that answers every request with `body`.
+        async fn tools_backend(content_type: &'static str, body: &'static str) -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                while let Ok((mut conn, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        let _ = conn.read(&mut buf).await;
+                        let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\nmcp-session-id: s-1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                        let _ = conn.write_all(head.as_bytes()).await;
+                        let _ = conn.write_all(body.as_bytes()).await;
+                    });
+                }
+            });
+            port
+        }
+
+        /// A caller limited to some tools sees only those in tools/list, on a
+        /// plain route (JSON or SSE answer) and a federated one; a caller
+        /// allowed any tool, and a route without auth, see the server's
+        /// answer as it was; an answer that cannot be read is never passed on.
+        #[tokio::test]
+        async fn a_tools_list_shows_a_limited_caller_only_the_tools_it_may_call() {
+            const LISTED: &str = r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[{"name":"echo"},{"name":"shell"}],"nextCursor":"p2"}}"#;
+            const SSE: &str = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"echo\"},{\"name\":\"shell\"}]}}\n\n";
+            let json = u32::from(tools_backend("application/json", LISTED).await);
+            let sse = u32::from(tools_backend("text/event-stream", SSE).await);
+            let gate = Gate::new().await;
+            let broken = u32::from(gate.port);
+            // (host, backend port, keys required, federated)
+            let routes = [("plain.example.com", json, true, false), ("sse.example.com", sse, true, false), ("broken.example.com", broken, true, false), ("open.example.com", json, false, false), ("fed.example.com", json, true, true)];
+            apply_config(
+                CompiledConfig {
+                    routes: routes
+                        .iter()
+                        .map(|(host, port, api_keys, federated)| RouteConfig {
+                            host: host.to_string(),
+                            paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                            service_name: format!("tools-{port}"),
+                            port: *port,
+                            ai_dialect: "mcp".into(),
+                            ai_provider: "apps/tools".into(),
+                            ai_api_keys: *api_keys,
+                            ai_federation: if *federated { "apps/fed".into() } else { String::new() },
+                            ..Default::default()
+                        })
+                        .collect(),
+                    backends: [json, sse, broken]
+                        .iter()
+                        .map(|port| BackendGroup { service_name: format!("tools-{port}"), port: *port, endpoints: vec![BackendEndpoint { address: "127.0.0.1".into(), port: *port }], health_check: None, backend_tls: None })
+                        .collect(),
+                    mcp_federations: vec![portus_types::McpFederation {
+                        name: "apps/fed".into(),
+                        members: vec![portus_types::McpMember { name: "a".into(), service_name: format!("tools-{json}"), port: json, host: "tools".into(), path: "/mcp".into(), ..Default::default() }],
+                    }],
+                    ..Default::default()
+                },
+                &gate.state,
+            );
+            use portus_dataplane_core::ai::keys::{hash_key, KeySet};
+            use portus_types::proto::portus::ledger::v1::{KeyEntry, KeySnapshot};
+            const ECHO: &str = "portus_sk_echo0000000000000000000000000000000000";
+            const ANY: &str = "portus_sk_any00000000000000000000000000000000000";
+            const FED: &str = "portus_sk_fed00000000000000000000000000000000000";
+            let entry = |id, key: &str, tools: &[&str]| KeyEntry { id, hash_sha256: hash_key(key).to_vec(), tenant: "t".into(), name: key.into(), allowed_tools: tools.iter().map(|t| t.to_string()).collect(), ..Default::default() };
+            let keys = vec![entry(1, ECHO, &["echo"]), entry(2, ANY, &["*"]), entry(3, FED, &["a.shell"])];
+            gate.proxy.ledger.as_ref().expect("ledger").keys.store(Arc::new(KeySet::from_snapshot(&KeySnapshot { version: 1, keys })));
+
+            let list = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+            let names = |reply: &str| -> Vec<String> {
+                let v: serde_json::Value = serde_json::from_str(reply).unwrap_or_else(|e| panic!("{e}: {reply}"));
+                v["result"]["tools"].as_array().unwrap_or_else(|| panic!("no tools: {reply}")).iter().map(|t| t["name"].as_str().unwrap_or_default().to_string()).collect()
+            };
+            for (case, host, credential, want) in [
+                ("JSON answer, limited key", "plain.example.com", Some(ECHO), vec!["echo"]),
+                ("SSE answer, limited key", "sse.example.com", Some(ECHO), vec!["echo"]),
+                ("federation, limited key", "fed.example.com", Some(FED), vec!["a.shell"]),
+                ("federation, any tool", "fed.example.com", Some(ANY), vec!["a.echo", "a.shell"]),
+            ] {
+                let (status, _, reply) = call_on(&gate.proxy, host, credential, list).await;
+                assert_eq!((status, names(&reply)), (200, want.iter().map(|s| s.to_string()).collect()), "{case}: {reply}");
+            }
+            assert_eq!(call_on(&gate.proxy, "plain.example.com", Some(ANY), list).await, (200, None, LISTED.to_string()), "any tool: the answer as it was");
+            assert_eq!(call_on(&gate.proxy, "sse.example.com", Some(ANY), list).await, (200, None, SSE.to_string()), "any tool: the SSE stream as it was");
+            assert_eq!(call_on(&gate.proxy, "open.example.com", None, list).await, (200, None, LISTED.to_string()), "no auth: the answer as it was");
+            let (status, _, reply) = call_on(&gate.proxy, "broken.example.com", Some(ECHO), list).await;
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{e}: {reply}"));
+            assert_eq!((status, v["id"].as_i64(), v["error"]["code"].as_i64()), (200, Some(7), Some(-32603)), "an unreadable answer is not passed on: {reply}");
+            assert!(v.get("result").is_none(), "{reply}");
         }
 
         /// R-11: an AIRoute refuses a token naming no audience or another

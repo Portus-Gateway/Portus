@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::keys::KeyInfo;
+
 /// A federation as the data plane knows it. Members carry everything a
 /// request to them needs except the pool, which the stack looks up in the
 /// snapshot by `(service_name, port)`.
@@ -154,8 +156,9 @@ pub fn merge_initialize(id: &str, results: &[(&str, &Value)]) -> String {
 }
 
 /// The federation's `tools/list`: every member's tools with the member's
-/// name in front. `results` are the members' `result` objects.
-pub fn merge_tools_list(id: &str, results: &[(&str, &Value)]) -> String {
+/// name in front, cut to those `caller` may call when it is limited.
+/// `results` are the members' `result` objects.
+pub fn merge_tools_list(id: &str, results: &[(&str, &Value)], caller: Option<&KeyInfo>) -> String {
     let mut tools: Vec<Value> = Vec::new();
     for (name, r) in results {
         if let Some(list) = r.get("tools").and_then(Value::as_array) {
@@ -169,7 +172,11 @@ pub fn merge_tools_list(id: &str, results: &[(&str, &Value)]) -> String {
             }
         }
     }
-    response(id, serde_json::json!({"tools": tools}))
+    let mut result = serde_json::json!({"tools": tools});
+    if let Some(info) = caller {
+        super::mcp::retain_callable(&mut result, info);
+    }
+    response(id, result)
 }
 
 /// The request body a member sees for a `tools/call`: the same call with
@@ -257,12 +264,16 @@ mod tests {
         assert_eq!(init["result"]["instructions"], "[gh] Use echo.", "blank instructions are dropped");
         let ta = serde_json::json!({"tools":[{"name":"echo","description":"e","inputSchema":{"type":"object"}},{"name":"add"}]});
         let tb = serde_json::json!({"tools":[{"name":"echo"}]});
-        let list: Value = serde_json::from_str(&merge_tools_list("\"x\"", &[("gh", &ta), ("wiki", &tb)])).unwrap();
+        let list: Value = serde_json::from_str(&merge_tools_list("\"x\"", &[("gh", &ta), ("wiki", &tb)], None)).unwrap();
         assert_eq!(list["id"], "x");
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["gh.echo", "gh.add", "wiki.echo"], "same tool names on two members no longer clash");
         assert_eq!(list["result"]["tools"][0]["description"], "e", "the rest of the tool is untouched");
-        let empty: Value = serde_json::from_str(&merge_tools_list("1", &[])).unwrap();
+        let limited = crate::ai::mcp::tests::caller(&["gh.*"], None);
+        let cut: Value = serde_json::from_str(&merge_tools_list("1", &[("gh", &ta), ("wiki", &tb)], Some(&limited))).unwrap();
+        let names: Vec<&str> = cut["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["gh.echo", "gh.add"], "a limited caller sees only the namespaced tools it may call");
+        let empty: Value = serde_json::from_str(&merge_tools_list("1", &[], None)).unwrap();
         assert_eq!(empty["result"]["tools"], serde_json::json!([]));
     }
 

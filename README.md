@@ -46,7 +46,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # 2. Portus: the controller, the GatewayClass `portus-gateway`, Portus's CRDs and the config stream's mTLS material
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.2 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.0 \
   --namespace portus --create-namespace --wait
 
 # 3. An echo backend, a Gateway listening on 8080 and a route from one to the other
@@ -224,7 +224,8 @@ spec:
   `none: {}` to serve it open); one without it is not served.
 - **Who is behind a call.** A hub holding one key for many users names the user in
   `x-portus-on-behalf-of` (`auth.onBehalfOf`, believed from listed keys only); the ledger records
-  the user, budgets can be per subject, and the header never reaches the provider.
+  the user, budgets can be per subject, and the header never reaches the provider. A delegated
+  token's rows and refusal events name every agent that acted (`actors`) and the `issuer`.
 - **Metering and budgets.** Input, output and cache tokens are read from JSON and SSE responses of
   both dialects. Budgets are local counters per key, subject, tenant or route, reserved before the
   request and settled after, synced with the ledger once a second; every response carries
@@ -234,7 +235,8 @@ spec:
   `/v1/limits` is every budget with what is left.
 - **MCP federation.** Several MCP servers behind one endpoint as `<server>.<tool>`: the gateway
   merges `tools/list`, routes `tools/call` by prefix and keeps every member session inside the
-  client's session id, so no gateway pod holds state.
+  client's session id, so no gateway pod holds state. A caller limited to some tools sees only
+  those in `tools/list`, federated or not.
 - **Refusals in the provider's shape**: 401 `authentication_error`, 403 `permission_error`, 429
   with `Retry-After`. Every refusal is recorded with its reason and the rule behind it.
 - **Ordinary policies apply**: `TrafficPolicy`, `IPAllowlistPolicy` and the rest target an
@@ -447,7 +449,7 @@ snapshots, budget syncs and usage records on the ledger stream.
 ### Helm Values
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.2 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.0 \
   --namespace portus --create-namespace -f my-values.yaml
 ```
 

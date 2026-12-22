@@ -293,6 +293,12 @@ pub fn authorize<'k>(
     Ok(info)
 }
 
+/// Whether `info` may call every tool, so its `tools/list` needs no cut.
+pub fn may_call_any_tool(info: &KeyInfo) -> bool {
+    let any = |list: &[String]| list.iter().any(|a| a == "*");
+    any(&info.allowed_tools) && info.tool_ceiling.as_deref().is_none_or(any)
+}
+
 /// Whether a known subject may do what the request wants.
 pub fn check_access(info: &KeyInfo, access: Access<'_>) -> Result<(), Refusal> {
     match access {

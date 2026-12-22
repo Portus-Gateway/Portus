@@ -11,7 +11,7 @@ the request path.
 ## Install
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.10.2 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.0 \
   --namespace portus --create-namespace --set aiGateway.enabled=true
 ```
 
@@ -161,7 +161,7 @@ included, until it is fixed. The route's `ResolvedRefs` condition says why
 | `tools` | `Any` | Every authenticated subject may call every tool. Not with `toolsClaim` or `toolsByGroup` |
 | `scopes` | list, default `[openid, profile, email, groups]` | What clients are told to request: `scopes_supported` in the metadata document and `scope` in the 401 challenge. Dex behind an upstream connector needs `federated:id` added when the token's `federated_claims` matter |
 | `groupsClaim` | claim name, default `groups` | The subject's groups, for `toolsByGroup` |
-| `toolsByGroup` | `{group: [tools]}` | MCP tools per group, exact or `prefix.*`. A subject may call the union of what its groups grant and what `toolsClaim` lists; a subject granted nothing may call no tool (`tools/list` and `initialize` still work), so dex users are restricted per tool without a key |
+| `toolsByGroup` | `{group: [tools]}` | MCP tools per group, exact or `prefix.*`. A subject may call the union of what its groups grant and what `toolsClaim` lists; a subject granted nothing may call no tool and its `tools/list` is empty (`initialize` still works), so dex users are restricted per tool without a key |
 
 An MCP route with `auth.jwt` names where tool grants come from: `toolsByGroup`,
 `toolsClaim` or `tools: Any`. There is no default: with none, every `tools/call` is
@@ -299,7 +299,7 @@ tenants and subjects. `aiGateway.ledger.openReads: true` serves `/export.jsonl` 
 | `GET /v1/summary?hours=N&by=` | Totals per group: `by=key` (default: a key's tenant and name, or an OAuth token's tenant claim and `sub`), `subject` (the user behind each key), `model` (per key and model; MCP: method), `tool` (per key, method and tool), `tenant`, `route` (host and provider). Each row: requests, refusals broken down by reason (`refused_unauthenticated`, `refused_model_not_allowed`, `refused_tool_not_allowed`, `refused_budget_exhausted`, `refused_upstream_credential_unavailable`), `upstream_errors` (5xx from the provider), tokens, `duration_micros_total` and `first_byte_micros_total`/`first_byte_samples` for averages, `last_seen_unix_micros` |
 | `GET /v1/series?hours=N&bucket_secs=S&by=` | The same rows per time bucket (`bucket_start_unix_micros`; default 3600 s, 60 s to 7 d, epoch-aligned) for charts and spike detection |
 | `GET /v1/limits` | The effective limits: every AIUsagePolicy the data planes hold (`limit`, `unit`, `window`, `per`, `fail_open`, `window_end_unix_micros`), listed from the moment it is configured (data planes declare their policies within seconds of a config change and every minute; one no data plane holds for ten minutes drops out), with the current window's `spent`, `limit` and `remaining` per subject (a key override shows as that subject's limit), plus `key_budgets`: the live keys with a `token_limit` or `call_limit`, and their labels |
-| `GET /export.jsonl?after_id=&limit=` (or `?since_us=`) | Page with `after_id`: the rows stored after that row id, in id order, never repeated or skipped; `x-portus-next-after-id` on the response is the cursor for the next page (start at `0`). One JSON row per request: status, dialect, provider, model or method, tool, tokens, bytes, key id, tenant, subject, `on_behalf_of`, refusal and `rule` (the AIUsagePolicy that refused, or `key`/`jwt` for an allow list), `request_id`, `client_request_id`, `duration_micros`, `first_byte_micros`, and `key_labels` when the key has labels |
+| `GET /export.jsonl?after_id=&limit=` (or `?since_us=`) | Page with `after_id`: the rows stored after that row id, in id order, never repeated or skipped; `x-portus-next-after-id` on the response is the cursor for the next page (start at `0`). One JSON row per request: status, dialect, provider, model or method, tool, tokens, bytes, key id, tenant, subject, `on_behalf_of`, refusal and `rule` (the AIUsagePolicy that refused, or `key`/`jwt` for an allow list), `request_id`, `client_request_id`, `duration_micros`, `first_byte_micros`, `key_labels` when the key has labels, and for a JWT `issuer` and, when agents acted, `actors` (every agent in the token's `act` chain, outermost first: the one that called, then each that handed the token on) |
 | `GET /metrics` | Prometheus; no token |
 
 Both allow lists take exact names, `prefix*`, or `["*"]` for any; empty or absent grants
@@ -384,7 +384,7 @@ With `aiGateway.ledger.webhook.url` set, the ledger POSTs one JSON event per req
 | `type` | When | Fields |
 |---|---|---|
 | `budget.threshold` | A subject's spend crosses a threshold (`webhook.thresholds`, default `[80, 100]` percent of its limit); each fires once per subject and window, whichever pod's sync crossed it | `policy`, `subject`, `window`, `window_end_unix_micros`, `unit`, `threshold_pct`, `spent`, `limit`, and for key subjects `key_id`, `tenant`, `key_name`, `key_labels`, `user` (the on-behalf-of user under `per: Subject`) |
-| `refusal` | The gateway refused a request of a kind in `webhook.refusals` (default `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`) | `refusal`, `rule`, `status`, `key_id`, `tenant`, `subject`, `on_behalf_of`, `upstream_client`, `route_host`, `provider`, `model` or `method` and `tool`, `request_id`, `client_request_id`, `key_labels` |
+| `refusal` | The gateway refused a request of a kind in `webhook.refusals` (default `model_not_allowed`, `tool_not_allowed`, `budget_exhausted`) | `refusal`, `rule`, `status`, `key_id`, `tenant`, `subject`, `on_behalf_of`, `upstream_client`, `actors`, `issuer`, `route_host`, `provider`, `model` or `method` and `tool`, `request_id`, `client_request_id`, `key_labels` |
 
 Every event carries `id` and `ts_unix_micros`; `x-portus-event-id` repeats the id. Delivery
 is at least once: events are written to an outbox in the same transaction as the spend or
@@ -412,7 +412,16 @@ opens the server-to-client event stream, `DELETE` ends the session. The gateway:
 - passes `Mcp-Session-Id`, `MCP-Protocol-Version`, `Last-Event-ID` and `Accept` through
   untouched, rewrites `Host` to the provider;
 - records one usage row per request with the method in the model column and the tool in
-  the served-model column, no tokens; a `calls` budget counts them.
+  the served-model column, no tokens; a `calls` budget counts them;
+- shows a caller only the tools it may call. When the caller is limited (a key's
+  `allowed_tools`, `toolsByGroup`, `toolsClaim` or an Agent's `agent_tools`), the gateway
+  reads the server's `tools/list` answer whole, JSON or SSE, at most 4 MiB within the
+  route's timeout (30 s without one), drops every tool a `tools/call` would be refused,
+  and answers with JSON. `nextCursor`, the status and `Mcp-Session-Id` are kept;
+  notifications the server sent ahead of the answer are dropped. An answer it cannot read
+  (too large, late, not a JSON-RPC `tools/list` result) becomes JSON-RPC error `-32603`,
+  never the unfiltered list. A caller allowed every tool, and a route without auth, get
+  the server's answer as it was.
 
 The older HTTP+SSE transport (2024-11-05) flows through an ordinary path rule: its
 `POST`s route and are recorded like any other, but sessions are not pinned.
