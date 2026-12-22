@@ -13,7 +13,7 @@ use rama::http::body::{Frame, SizeHint};
 use rama::http::{Body, StreamingBody};
 
 use portus_dataplane_core::ai::budget::Reservation;
-use portus_dataplane_core::ai::keys::{KeyInfo, Vouched};
+use portus_dataplane_core::ai::keys::KeyInfo;
 use portus_dataplane_core::ai::usage::{Dialect, RefusalKind, UsageRecord, UsageRing, UsageTracker};
 use portus_dataplane_core::router::{AiBackend, BodyFields};
 
@@ -181,6 +181,7 @@ impl Drop for Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use portus_dataplane_core::ai::keys::Vouched;
     use portus_dataplane_core::ai::usage::{Dialect, Tokens};
     use rama::http::body::util::{BodyExt, Full};
 

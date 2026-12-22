@@ -60,8 +60,8 @@ struct MemberReply {
 impl ProxyService {
     /// Serve one request on a federated route. `sessions` are the member
     /// sessions from the client's `Mcp-Session-Id`; `fields` the scanned
-    /// body fields; `request_id` the JSON-RPC id as JSON text; `lister` a
-    /// caller limited to some tools, whose `tools/list` lists only those.
+    /// body fields (`id` is the JSON-RPC id as JSON text); `lister` a caller
+    /// limited to some tools, whose `tools/list` lists only those.
     pub(super) async fn federate(
         &self,
         req: Request,
@@ -69,10 +69,10 @@ impl ProxyService {
         fed: &Federation,
         lbs: &hashbrown::HashMap<(Arc<str>, u16), Arc<Pool>>,
         fields: Option<&BodyFields>,
-        request_id: Option<&str>,
         lister: Option<&KeyInfo>,
     ) -> Response {
         let field = |key: &str| fields.and_then(|f| f.iter().find(|(k, _)| *k == key)).map(|(_, v)| v.as_str());
+        let request_id = field("id");
         let deadline = reply_deadline(plan);
         let sessions: Vec<(String, String)> = req
             .headers()

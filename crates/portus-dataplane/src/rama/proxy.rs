@@ -591,7 +591,7 @@ impl ProxyService {
             .as_ref()
             .filter(|c| plan.ai.as_ref().is_some_and(|ai| ai.dialect == Dialect::Mcp) && field("method") == Some("tools/list") && !may_call_any_tool(c));
         let mut response = match federation {
-            Some((fed, snap)) => self.federate(req, &plan, &fed, &snap.lbs, body_fields.as_ref(), request_id, lister).await,
+            Some((fed, snap)) => self.federate(req, &plan, &fed, &snap.lbs, body_fields.as_ref(), lister).await,
             None => {
                 let forwarded = self.forward(req, &plan, peer_ip, socket_is_tls, authority, start).await;
                 match lister {
