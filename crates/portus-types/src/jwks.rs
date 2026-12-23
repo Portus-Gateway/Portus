@@ -146,6 +146,15 @@ pub fn check_redirect(next: &reqwest::Url, previous: usize) -> Result<(), String
     check_url(next)
 }
 
+/// `builder`, refusing at connect time any name that resolves to an address
+/// [`forbidden_ip`] refuses, and with no proxy (which would resolve the name
+/// itself). For a client whose URLs are checked when they are configured,
+/// such as back-channel logout URIs; it does not check IP literals in URLs:
+/// [`check_url`] does.
+pub fn connect_guard(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder.no_proxy().dns_resolver(NoMetadataResolver)
+}
+
 /// Resolves names as the system does, and refuses a name that resolves to
 /// any address [`forbidden_ip`] refuses (a public name pointing at the
 /// metadata service, or rebound to it).
@@ -180,24 +189,43 @@ pub struct JwksClient(reqwest::Client);
 impl JwksClient {
     /// Follows up to [`MAX_REDIRECTS`] redirects, each within the rules.
     pub fn new() -> Result<Self, String> {
-        Self::build(reqwest::redirect::Policy::custom(|attempt| match check_redirect(attempt.url(), attempt.previous().len()) {
-            Ok(()) => attempt.follow(),
-            Err(e) => attempt.error(e),
-        }))
+        Self::trusting(None)
     }
 
     /// Follows no redirect: for requests that carry credentials, which a
     /// redirect would hand to another server. A 3xx is returned as is.
     pub fn without_redirects() -> Result<Self, String> {
-        Self::build(reqwest::redirect::Policy::none())
+        Self::without_redirects_trusting(None)
     }
 
-    fn build(redirects: reqwest::redirect::Policy) -> Result<Self, String> {
-        crate::https::client_builder()
-            .timeout(FETCH_TIMEOUT)
-            .no_proxy()
-            .redirect(redirects)
-            .dns_resolver(NoMetadataResolver)
+    /// [`Self::new`], also trusting the PEM CA certificates in `extra_ca`
+    /// (servers with certificates from a private CA).
+    pub fn trusting(extra_ca: Option<&[u8]>) -> Result<Self, String> {
+        Self::build(
+            reqwest::redirect::Policy::custom(|attempt| match check_redirect(attempt.url(), attempt.previous().len()) {
+                Ok(()) => attempt.follow(),
+                Err(e) => attempt.error(e),
+            }),
+            extra_ca,
+        )
+    }
+
+    /// [`Self::without_redirects`], also trusting the PEM CA certificates in
+    /// `extra_ca`.
+    pub fn without_redirects_trusting(extra_ca: Option<&[u8]>) -> Result<Self, String> {
+        Self::build(reqwest::redirect::Policy::none(), extra_ca)
+    }
+
+    fn build(redirects: reqwest::redirect::Policy, extra_ca: Option<&[u8]>) -> Result<Self, String> {
+        let mut builder = connect_guard(crate::https::client_builder()).timeout(FETCH_TIMEOUT).redirect(redirects);
+        if let Some(pem) = extra_ca {
+            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| format!("the extra CA file is not PEM ({e})"))?;
+            if certs.is_empty() {
+                return Err("the extra CA file holds no certificate".into());
+            }
+            builder = builder.tls_certs_merge(certs);
+        }
+        builder
             .build()
             .map(Self)
             .map_err(|e| format!("building the HTTP client for user-named URLs: {e}"))

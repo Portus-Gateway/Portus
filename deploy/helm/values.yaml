@@ -322,6 +322,13 @@ idp:
   # Service (*.svc, *.svc.cluster.local).
   backchannelLogout:
     caSecret: ""
+  # Upstream OpenID providers (IdentityProvider spec.upstream.oidc.issuer):
+  # https, or plain http only to an in-cluster Service (*.svc,
+  # *.svc.cluster.local). An upstream whose certificate is not from a publicly
+  # trusted CA needs its CA in caSecret: a Secret in the release namespace
+  # holding `ca.crt`, trusted in addition to the public roots.
+  upstream:
+    caSecret: ""
   # Resources of each portus-idp pod.
   resources:
     requests:

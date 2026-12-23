@@ -1515,7 +1515,9 @@ async fn write_gateway_status(
             || s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
     });
 
-    let conditions_changed = !status::conditions_equal(&all_current_conditions, &all_desired_conditions);
+    let written_key = status::status_key::<Gateway>(name, &desired_status);
+    let conditions_changed = !status::conditions_equal(&all_current_conditions, &all_desired_conditions)
+        || status::written_differs(&written_key, &all_desired_conditions);
     // Addresses can change with no condition change (they appear once the
     // dataplane Service has a ready endpoint), so they need their own check.
     let desired_addresses: Vec<(String, String)> = addresses
@@ -1547,7 +1549,10 @@ async fn write_gateway_status(
         )
         .await
         {
-            Ok(_) => log::info!("Gateway {}/{}: status patched successfully", namespace, name),
+            Ok(_) => {
+                status::record_written(written_key, &all_desired_conditions);
+                log::info!("Gateway {}/{}: status patched successfully", namespace, name)
+            }
             Err(e) => {
                 log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
                 return Err(e.into());

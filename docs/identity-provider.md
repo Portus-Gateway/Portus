@@ -79,6 +79,8 @@ spec:
         key: client-secret
       scopes: [openid, profile, email, groups, offline_access]   # openid is always sent
       revalidateOnRefresh: true   # default: each refresh asks the upstream again
+      # issuer: https, or plain http only to a Service in the cluster (*.svc).
+      # A private CA: set the chart's idp.upstream.caSecret.
   claims:
     groups:
       from: groups                # the upstream claim with the user's groups

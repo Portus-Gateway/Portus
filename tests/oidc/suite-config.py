@@ -22,7 +22,7 @@ def client(name):
     return {"client_id": dec("client_id"), "client_secret": dec("client_secret")}
 
 
-UPSTREAM = "http://oidc-upstream:8080/default"
+UPSTREAM = "http://oidc-upstream.portus.svc:8080/default"
 # The mock signs in without a page unless asked to re-authenticate
 # (prompt=login, max_age): then its form, as alice.
 CLAIMS = json.load(open("mock-upstream.json"))["tokenCallbacks"][0]["requestMappings"][0]["claims"]

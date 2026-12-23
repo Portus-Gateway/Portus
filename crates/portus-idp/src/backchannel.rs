@@ -122,7 +122,9 @@ impl Inner {
 /// the public roots, plus the PEM CA certificates in `extra_ca` (receivers
 /// with certificates from a private CA).
 pub fn http_client(extra_ca: Option<&[u8]>) -> Result<reqwest::Client, String> {
-    let mut b = portus_types::https::client_builder().timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none());
+    // The URI was checked when the OIDCClient was accepted; its name is
+    // checked again on every connect, so DNS cannot turn it inward later.
+    let mut b = portus_types::jwks::connect_guard(portus_types::https::client_builder()).timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none());
     if let Some(pem) = extra_ca {
         let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|e| format!("the back-channel logout CA file is not PEM ({e})"))?;
         if certs.is_empty() {

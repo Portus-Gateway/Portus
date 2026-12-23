@@ -111,8 +111,58 @@ pub fn own_parent_conditions(existing: &[RouteParentStatus]) -> Vec<Condition> {
         .collect()
 }
 
+/// Which object a status write was for: its Rust type, namespace and name.
+pub type StatusKey = (&'static str, String, String);
+
+/// The conditions this controller last wrote to each object's status, so a
+/// reconcile reading a cached object that predates that write still sees the
+/// write. Watches skip status-only updates (`registry::spec_controller`), so
+/// without this a status written as X, then wanted back as the cached Y before
+/// the cache caught up, stays X: seen live 2026-12-23, a Gateway left
+/// `Programmed: False` after its data plane reconnected.
+static WRITTEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<StatusKey, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Bound on [`WRITTEN`]. When full it is cleared: a forgotten entry only
+/// means trusting the cache again for that object.
+const WRITTEN_MAX: usize = 16_384;
+
+/// The key of the object `desired_status` names (its `metadata.namespace`,
+/// empty for a cluster-scoped kind).
+pub fn status_key<K>(name: &str, desired_status: &serde_json::Value) -> StatusKey {
+    let namespace = desired_status.pointer("/metadata/namespace").and_then(|v| v.as_str()).unwrap_or_default();
+    (std::any::type_name::<K>(), namespace.to_string(), name.to_string())
+}
+
+/// What [`conditions_equal`] compares, as one hash.
+fn conditions_hash(conditions: &[Condition]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in conditions {
+        (&c.type_, &c.status, &c.reason, &c.message, c.observed_generation).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Whether this controller's last write to `key` holds other conditions than
+/// `desired`: the cached object may predate that write.
+pub fn written_differs(key: &StatusKey, desired: &[Condition]) -> bool {
+    let written = WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    written.get(key).is_some_and(|h| *h != conditions_hash(desired))
+}
+
+/// Remember that `key`'s status now holds `conditions`.
+pub fn record_written(key: StatusKey, conditions: &[Condition]) {
+    let mut written = WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if written.len() >= WRITTEN_MAX && !written.contains_key(&key) {
+        written.clear();
+    }
+    written.insert(key, conditions_hash(conditions));
+}
+
 /// Patch the status subresource only if the desired conditions differ from
-/// current conditions (diff-before-write to prevent reconciler feedback loops).
+/// the cached object's or from what this controller last wrote
+/// (diff-before-write to prevent reconciler feedback loops).
 /// Uses server-side apply with field manager "portus-gateway".
 pub async fn patch_status_if_changed<K>(
     api: &Api<K>,
@@ -124,7 +174,8 @@ pub async fn patch_status_if_changed<K>(
 where
     K: Resource + Serialize + DeserializeOwned + Clone + Debug,
 {
-    if conditions_equal(current_conditions, desired_conditions) {
+    let key = status_key::<K>(name, &desired_status);
+    if conditions_equal(current_conditions, desired_conditions) && !written_differs(&key, desired_conditions) {
         return Ok(());
     }
     let pp = PatchParams::apply("portus-gateway").force();
@@ -133,6 +184,7 @@ where
         api.patch_status(name, &pp, &Patch::Apply(desired_status)),
     )
     .await?;
+    record_written(key, desired_conditions);
     Ok(())
 }
 
@@ -184,6 +236,24 @@ mod tests {
         let cond = build_condition("Programmed", false, "NotReady", "Waiting for data plane", 1);
         assert_eq!(cond.status, "False");
         assert_eq!(cond.reason, "NotReady");
+    }
+
+    /// The 2026-12-23 sequence: the cache says Programmed=True, we write
+    /// False, and want True again before the cache has seen the False.
+    #[test]
+    fn a_write_the_cache_has_not_seen_yet_still_counts() {
+        let key: StatusKey = ("test::Gateway", "ns".into(), "a_write_the_cache_has_not_seen_yet".into());
+        let programmed = |ok| vec![build_condition("Programmed", ok, if ok { "Programmed" } else { "Pending" }, "m", 3)];
+        let cached = programmed(true);
+        assert!(!written_differs(&key, &cached), "nothing written yet: trust the cache");
+        record_written(key.clone(), &programmed(false));
+        let desired = programmed(true);
+        assert!(conditions_equal(&cached, &desired) && written_differs(&key, &desired), "the stale cache matches, the write does not: patch");
+        record_written(key.clone(), &desired);
+        assert!(!written_differs(&key, &desired), "once written, equal");
+        assert!(written_differs(&key, &programmed(false)));
+        let other: StatusKey = ("test::HTTPRoute", "ns".into(), "a_write_the_cache_has_not_seen_yet".into());
+        assert!(!written_differs(&other, &programmed(false)), "another kind of the same name is another object");
     }
 
     #[test]

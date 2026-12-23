@@ -11,8 +11,8 @@
 #       # built from this checkout (deploy/docker/Dockerfile.*), imported into the cluster
 #
 # Needs docker, k3d, kubectl, helm, openssl, curl, python3, and host ports 80
-# and 443 free. Refuses to start if the cluster portus-quickstart, or sso.key
-# or sso.crt here, already exist: they are yours, from following the page by
+# and 443 free. Refuses to start if the cluster portus-quickstart, or sso.key,
+# sso.crt, ca.key or ca.crt here, already exist: they are yours, from following the page by
 # hand. Deletes the cluster it created at exit unless KEEP=1. On a failure it
 # prints the logs of whoami (with oauth2-proxy), Grafana, portus-idp and the
 # Gateway's dataplane, and the sso namespace's pods and endpoints, first.
@@ -25,7 +25,7 @@ if k3d cluster get "$CLUSTER" >/dev/null 2>&1; then
   echo "FAIL: a cluster $CLUSTER exists already; check.sh needs a new one. Delete it first: k3d cluster delete $CLUSTER"
   exit 1
 fi
-for f in sso.key sso.crt; do
+for f in sso.key sso.crt ca.key ca.crt; do
   [[ ! -e $f ]] || { echo "FAIL: $PWD/$f exists already (from following the page by hand?); move or delete it first"; exit 1; }
 done
 WORK=$(mktemp -d)
@@ -46,7 +46,7 @@ diagnose() {
 }
 cleanup() {
   local status=$?
-  rm -rf sso.key sso.crt
+  rm -f sso.key sso.crt sso.csr sso.ext ca.key ca.crt ca.srl
   if ((created)); then
     ((status == 0)) || diagnose
     if [[ ${KEEP:-} == 1 ]]; then
@@ -114,20 +114,25 @@ k3d cluster create portus-quickstart --image rancher/k3s:v1.36.4-k3s1 -p "80:80@
 kubectl apply --server-side --request-timeout=60s -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml | tail -1
 
 step "2. Install Portus with the identity provider"
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=sso.localhost CA" -keyout ca.key -out ca.crt
+openssl req -newkey rsa:2048 -nodes -subj "/CN=sso.localhost" -keyout sso.key -out sso.csr
+printf 'subjectAltName=DNS:*.sso.localhost\n' > sso.ext
+openssl x509 -req -in sso.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile sso.ext -out sso.crt
+kubectl create namespace portus
+kubectl create secret generic sso-ca -n portus --from-file=ca.crt=ca.crt
 if [[ -z ${PORTUS_TAG:-} ]]; then
-  helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.0 --namespace portus --create-namespace --set idp.enabled=true --wait
+  helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.1 --namespace portus --set idp.enabled=true --set idp.upstream.caSecret=sso-ca --wait
 else
   timeout 300 k3d image import -c "$CLUSTER" portus-gateway/controller:"$PORTUS_TAG" portus-gateway/dataplane:"$PORTUS_TAG" portus-gateway/idp:"$PORTUS_TAG"
-  helm install portus ../../helm --namespace portus --create-namespace --set idp.enabled=true --wait \
+  helm install portus ../../helm --namespace portus --set idp.enabled=true --set idp.upstream.caSecret=sso-ca --wait \
     $(for c in controller dataplane idp; do echo "--set $c.image.repository=portus-gateway/$c --set $c.image.tag=$PORTUS_TAG --set $c.image.pullPolicy=Never"; done)
 fi
 kubectl get pods -n portus
 
 step "3. Make the Gateway"
 kubectl apply -f gateway.yaml
-openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=sso.localhost" -addext "subjectAltName=DNS:*.sso.localhost" -keyout sso.key -out sso.crt
 kubectl create secret tls sso-tls -n sso --cert sso.crt --key sso.key
-kubectl create configmap sso-ca -n sso --from-file=ca.crt=sso.crt
+kubectl create configmap sso-ca -n sso --from-file=ca.crt=ca.crt
 kubectl apply -f cluster-dns.yaml
 kubectl rollout restart deployment coredns -n kube-system
 kubectl rollout status deployment coredns -n kube-system --timeout=120s

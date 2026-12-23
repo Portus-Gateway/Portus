@@ -378,13 +378,18 @@ pub async fn reconcile_ai_provider(provider: Arc<AIProvider>, ctx: Arc<Reconcile
     }
     let accepted = desired_conditions.iter().any(|c| c.type_ == "Accepted" && c.status == "True");
     let credential_ready = desired_conditions.iter().all(|c| c.type_ != "CredentialReady" || c.status == "True");
-    if !(status::conditions_equal(&current_conditions, &desired_conditions) && current_credential == desired_credential) {
+    let written_key = status::status_key::<AIProvider>(name, &desired_status);
+    if !(status::conditions_equal(&current_conditions, &desired_conditions)
+        && !status::written_differs(&written_key, &desired_conditions)
+        && current_credential == desired_credential)
+    {
         let api: Api<AIProvider> = Api::namespaced(ctx.client.clone(), namespace);
         let pp = kube::api::PatchParams::apply("portus-gateway").force();
         if let Err(e) = status::with_write_timeout("status patch", api.patch_status(name, &pp, &kube::api::Patch::Apply(desired_status))).await {
             log::warn!("failed to write AIProvider status for {namespace}/{name}: {e}; retrying");
             return Err(e.into());
         }
+        status::record_written(written_key, &desired_conditions);
     }
     // A provider rejected for a Secret that has not been seen yet (the
     // Secret cache may fill after the provider on a cold start) is looked

@@ -24,7 +24,7 @@ use k8s_openapi::api::autoscaling::v2::{
 };
 use k8s_openapi::api::core::v1::{
     Affinity, Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, HTTPGetAction, PodAffinityTerm, PodAntiAffinity,
-    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource,
+    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource,
     SecurityContext, Service, ServicePort, ServiceSpec, TopologySpreadConstraint, Volume, VolumeMount,
     WeightedPodAffinityTerm,
 };
@@ -766,10 +766,13 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                     topology_spread_constraints,
                     service_account_name: tpl.service_account.clone(),
                     automount_service_account_token: Some(false),
+                    // Meets Pod Security "restricted", so a Gateway may live in
+                    // a namespace that enforces it.
                     security_context: Some(PodSecurityContext {
                         run_as_non_root: Some(true),
                         run_as_user: Some(1000),
                         fs_group: Some(1000),
+                        seccomp_profile: Some(SeccompProfile { type_: "RuntimeDefault".into(), ..Default::default() }),
                         ..Default::default()
                     }),
                     containers: vec![container],
@@ -1245,9 +1248,16 @@ pub(crate) mod tests {
         assert_ne!(mount.read_only, Some(true));
         let names: Vec<String> = c.ports.clone().unwrap().into_iter().filter_map(|p| p.name).collect();
         assert_eq!(names, vec!["tcp-80", "tcp-443", "tcp-8080", "health", "metrics"]);
+        // Pod Security "restricted": no escalation, non-root, all capabilities
+        // dropped but NET_BIND_SERVICE, and a seccomp profile.
         let sc = c.security_context.as_ref().unwrap();
         assert_eq!(sc.read_only_root_filesystem, Some(true));
-        assert_eq!(sc.capabilities.as_ref().unwrap().add.as_ref().unwrap(), &vec!["NET_BIND_SERVICE".to_string()]);
+        assert_eq!(sc.allow_privilege_escalation, Some(false));
+        let caps = sc.capabilities.as_ref().unwrap();
+        assert_eq!((caps.drop.as_deref(), caps.add.as_deref()), (Some(&["ALL".to_string()][..]), Some(&["NET_BIND_SERVICE".to_string()][..])));
+        let pod_sc = pod.security_context.as_ref().unwrap();
+        assert_eq!(pod_sc.run_as_non_root, Some(true));
+        assert_eq!(pod_sc.seccomp_profile.as_ref().map(|p| p.type_.as_str()), Some("RuntimeDefault"));
         // Selector labels are a subset of pod labels.
         let pod_labels = spec.template.metadata.unwrap().labels.unwrap();
         for (k, v) in spec.selector.match_labels.unwrap() {

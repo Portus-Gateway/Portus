@@ -12,7 +12,7 @@ spec:
   issuer: https://login.sso.localhost
   upstream:
     oidc:
-      issuer: http://mock.sso.localhost/default   # yours: e.g. https://example.okta.com
+      issuer: https://mock.sso.localhost/default  # yours: e.g. https://example.okta.com
       clientID: portus                            # yours: the client id it gave you
       clientSecretRef:
         name: upstream-client

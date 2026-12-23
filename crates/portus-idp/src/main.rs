@@ -16,6 +16,8 @@
 //! - `IDP_BACKCHANNEL_CA_FILE` (PEM, optional): CA certificates that
 //!   back-channel logout receivers' certificates may chain to, besides the
 //!   public roots.
+//! - `IDP_UPSTREAM_CA_FILE` (PEM, optional): the same for upstream OpenID
+//!   providers.
 //! - `IDP_CONFIG_SECRET` (default `portus-idp-config`) in `IDP_NAMESPACE`:
 //!   the Secret the controller writes; watched. Or `IDP_CONFIG_FILE`: a file
 //!   with the same JSON, re-read every few seconds (local runs and tests).
@@ -110,7 +112,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     portus_types::logging::init("info");
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let http = portus_types::https::client_builder().timeout(Duration::from_secs(10)).build()?;
     // Workload logins ask the API server (TokenReview); local runs have none.
     let workloads = match kube::Client::try_default().await {
         Ok(c) => workload::Workloads::Kube(c),
@@ -119,12 +120,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             workload::Workloads::Off
         }
     };
-    let backchannel_ca = match std::env::var("IDP_BACKCHANNEL_CA_FILE").ok().filter(|v| !v.is_empty()) {
-        Some(path) => Some(std::fs::read(&path).map_err(|e| format!("reading the back-channel logout CA file {path}: {e}"))?),
-        None => None,
+    let ca_file = |var: &str, what: &str| -> Result<Option<Vec<u8>>, String> {
+        match std::env::var(var).ok().filter(|v| !v.is_empty()) {
+            Some(path) => std::fs::read(&path).map(Some).map_err(|e| format!("reading the {what} CA file {path} ({var}): {e}")),
+            None => Ok(None),
+        }
     };
+    let backchannel_ca = ca_file("IDP_BACKCHANNEL_CA_FILE", "back-channel logout")?;
     let backchannel = backchannel::Sender::new(backchannel::http_client(backchannel_ca.as_deref())?);
-    let app = Arc::new(App::new(open_store().await?, upstream::Upstreams::new(http), workloads, backchannel));
+    let upstream_ca = ca_file("IDP_UPSTREAM_CA_FILE", "upstream")?;
+    let upstreams = upstream::Upstreams::new(upstream_ca.as_deref()).map_err(|e| format!("upstream HTTP client: {e}; check idp.upstream.caSecret"))?;
+    let app = Arc::new(App::new(open_store().await?, upstreams, workloads, backchannel));
 
     match std::env::var("IDP_CONFIG_FILE").ok().filter(|v| !v.is_empty()) {
         Some(path) => {

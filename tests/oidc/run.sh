@@ -12,7 +12,7 @@ mkdir -p "$WORK/results"
 
 # Mock upstream OpenID provider: signs in as alice without a login page.
 docker rm -f oidc-upstream >/dev/null 2>&1 || true
-docker run -d --name oidc-upstream --network "$NET" -e JSON_CONFIG="$(cat mock-upstream.json)" ghcr.io/navikt/mock-oauth2-server:2.1.10 >/dev/null
+docker run -d --name oidc-upstream --network "$NET" --network-alias oidc-upstream.portus.svc -e JSON_CONFIG="$(cat mock-upstream.json)" ghcr.io/navikt/mock-oauth2-server:2.1.10 >/dev/null
 UPSTREAM_IP=$(docker inspect oidc-upstream -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}")
 LOGIN_IP=$(docker inspect k3d-portus-local-server-0 -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}")
 export LOGIN_IP
@@ -23,9 +23,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 7 -subj /CN=login.oidc.test -add
 kubectl apply -f fixtures.yaml >/dev/null
 kubectl create secret tls login-tls -n oidc-test --cert "$WORK/tls.crt" --key "$WORK/tls.key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-# portus-idp resolves the upstream's name on the k3d network.
+# portus-idp resolves the upstream's name on the k3d network: a *.svc name,
+# since portus-idp calls plain http upstreams only inside the cluster.
 IDP=$(kubectl get deploy -n portus -l app.kubernetes.io/component=idp -o name)
-kubectl patch -n portus "$IDP" --type merge -p "{\"spec\":{\"template\":{\"spec\":{\"hostAliases\":[{\"ip\":\"$UPSTREAM_IP\",\"hostnames\":[\"oidc-upstream\"]}]}}}}" >/dev/null
+kubectl patch -n portus "$IDP" --type merge -p "{\"spec\":{\"template\":{\"spec\":{\"hostAliases\":[{\"ip\":\"$UPSTREAM_IP\",\"hostnames\":[\"oidc-upstream.portus.svc\"]}]}}}}" >/dev/null
 kubectl rollout status -n portus "$IDP" --timeout=120s >/dev/null
 
 kubectl wait -n portus identityprovider/login --for=condition=Programmed --timeout=120s >/dev/null

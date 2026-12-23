@@ -1,6 +1,6 @@
 [package]
 name = "portus-idp"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 rust-version.workspace = true
 description = "Portus OpenID Connect provider: issues tokens for IdentityProviders, logins handed to an upstream OpenID provider"
@@ -10,7 +10,8 @@ keywords = ["oidc", "gateway-api", "oauth"]
 categories = ["network-programming", "authentication"]
 
 [dependencies]
-portus-types = { path = "../portus-types", features = ["https-client", "idp", "logging"] }
+# jwks: upstream issuers and back-channel receivers are fetched within the controller's rules for user-named URLs.
+portus-types = { path = "../portus-types", features = ["https-client", "idp", "jwks", "logging"] }
 tokio = { workspace = true, features = ["fs"] }
 log = { workspace = true }
 serde = { workspace = true }
@@ -46,3 +47,5 @@ rcgen = "0.14"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 portus-dataplane-core = { path = "../portus-dataplane-core" }
+# Serves the mock upstream's *.test.svc names from loopback.
+portus-types = { path = "../portus-types", features = ["test-util"] }

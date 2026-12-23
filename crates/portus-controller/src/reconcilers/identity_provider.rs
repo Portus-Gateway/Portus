@@ -174,6 +174,12 @@ pub fn validate(spec: &IdentityProviderSpec) -> Result<ValidSpec, String> {
     let up = &spec.upstream.oidc;
     let upstream_issuer = up.issuer.trim_end_matches('/').to_string();
     let upstream_parts = split_url(&upstream_issuer).ok_or_else(|| format!("upstream issuer {:?} is not an http(s) URL", up.issuer))?;
+    // portus-idp fetches the upstream within the rules for user-named URLs;
+    // refuse here what it would refuse at the first login.
+    reqwest::Url::parse(&upstream_issuer)
+        .map_err(|e| e.to_string())
+        .and_then(|u| portus_types::jwks::check_url(&u))
+        .map_err(|e| format!("upstream issuer: {e}"))?;
     if upstream_parts == (host.clone(), path.clone()) {
         return Err("the upstream issuer cannot be this issuer".into());
     }
@@ -961,6 +967,12 @@ mod tests {
         assert!(bad(&|s| s.issuer = "https://login.example.com/?x=1".into()).contains("query"));
         assert!(bad(&|s| s.parent_refs.clear()).contains("parentRefs"));
         assert!(bad(&|s| s.upstream.oidc.issuer = "https://login.example.com".into()).contains("cannot be this issuer"));
+        for issuer in ["http://dex.example.com", "https://169.254.169.254", "http://10.0.0.7:5556"] {
+            assert!(bad(&|s| s.upstream.oidc.issuer = issuer.into()).starts_with("upstream issuer: "), "{issuer}");
+        }
+        let mut in_cluster = spec();
+        in_cluster.upstream.oidc.issuer = "http://dex.auth.svc:5556".into();
+        assert!(validate(&in_cluster).is_ok(), "plain http to a Service is allowed");
         assert!(bad(&|s| s.upstream.oidc.client_secret_ref.key = String::new()).contains("clientSecretRef"));
         assert!(bad(&|s| s.upstream.oidc.scopes = vec!["a b".into()]).contains("single scope"));
         assert!(bad(&|s| s.tokens = Some(TokensSpec { access_ttl: Some("2d".into()), ..Default::default() })).contains("accessTTL"));

@@ -1,6 +1,6 @@
 # A mock upstream OpenID provider (mock-oauth2-server, the one tests/oidc
 # uses). It signs everyone in as alice, in group staff, without a login form.
-# Served at http://mock.sso.localhost/default through the Gateway, so your
+# Served at https://mock.sso.localhost/default through the Gateway, so your
 # browser and portus-idp reach it at the same address.
 apiVersion: apps/v1
 kind: Deployment
@@ -42,7 +42,7 @@ metadata:
   namespace: portus
 spec:
   parentRefs:
-    - {name: sso, namespace: sso, sectionName: mock}
+    - {name: sso, namespace: sso, sectionName: https}
   hostnames: [mock.sso.localhost]
   rules:
     - backendRefs:

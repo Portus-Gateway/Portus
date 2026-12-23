@@ -663,8 +663,10 @@ pub async fn reconcile_listener_set(
     });
 
     let api: Api<ListenerSet> = Api::namespaced(ctx.client.clone(), &namespace);
+    let written_key = status::status_key::<ListenerSet>(&name, &desired_status);
     if attached_routes_changed
         || !status::conditions_equal(current_conditions, &top_conditions)
+        || status::written_differs(&written_key, &top_conditions)
     {
         let pp = kube::api::PatchParams::apply("portus-gateway").force();
         status::with_write_timeout(
@@ -672,6 +674,7 @@ pub async fn reconcile_listener_set(
             api.patch_status(&name, &pp, &kube::api::Patch::Apply(desired_status)),
         )
         .await?;
+        status::record_written(written_key, &top_conditions);
     }
 
     // Parent Gateway, siblings, attached routes, Namespace labels and data

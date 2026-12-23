@@ -50,7 +50,7 @@ spec:
   issuer: https://login.oidc.test:30443
   upstream:
     oidc:
-      issuer: http://oidc-upstream:8080/default
+      issuer: http://oidc-upstream.portus.svc:8080/default
       clientID: portus
       clientSecretRef:
         name: oidc-upstream
