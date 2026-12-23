@@ -8,7 +8,7 @@ What Portus supports, what is planned and what is not. "Supported" means impleme
 
 <!-- generated:conformance begin -->
 
-Portus v0.11.1 against Gateway API v1.7.0, experimental channel, run in-cluster on 2026-12-23: **227 passed, 0 failed, 0 skipped** profile results (a test in several profiles counts once in each). Report: [`tests/conformance/conformance-report.yaml`](../tests/conformance/conformance-report.yaml).
+Portus v0.11.2 against Gateway API v1.7.0, experimental channel, run in-cluster on 2026-12-23: **227 passed, 0 failed, 0 skipped** profile results (a test in several profiles counts once in each). Report: [`tests/conformance/conformance-report.yaml`](../tests/conformance/conformance-report.yaml).
 
 | Profile | Core | Extended |
 |---|---|---|
