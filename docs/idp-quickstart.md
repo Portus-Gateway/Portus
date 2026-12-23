@@ -91,7 +91,7 @@ the cluster), so give it the CA as well (`idp.upstream.caSecret`):
 ```sh
 kubectl create namespace portus
 kubectl create secret generic sso-ca -n portus --from-file=ca.crt=ca.crt
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.2 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.3 \
   --namespace portus --set idp.enabled=true --set idp.upstream.caSecret=sso-ca --wait
 kubectl get pods -n portus
 ```

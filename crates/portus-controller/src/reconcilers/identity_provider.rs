@@ -803,7 +803,14 @@ pub fn build_config(store: &ConfigStore) -> IdpConfig {
             let idp_key = e.key().clone();
             p.clients = store.idp.oidc_clients.iter().filter(|c| c.identity_provider == idp_key).map(|c| c.client.clone()).collect();
             p.clients.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+            let holders = super::agent::subject_audience_holders(store, &idp_key, None);
             p.agents = store.idp.agents.iter().filter(|a| a.identity_provider == idp_key && a.enabled).map(|a| a.agent.clone()).collect();
+            // portus-idp sees each subject audience on its holder only.
+            for a in &mut p.agents {
+                if let Some(d) = a.delegation.as_mut() {
+                    d.subject_audiences.retain(|url| holders.get(url).is_some_and(|h| h.id == a.id));
+                }
+            }
             p.agents.sort_by(|a, b| a.id.cmp(&b.id));
             Some(p)
         })

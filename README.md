@@ -46,7 +46,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # 2. Portus: the controller, the GatewayClass `portus-gateway`, Portus's CRDs and the config stream's mTLS material
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.2 \
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.3 \
   --namespace portus --create-namespace --wait
 
 # 3. An echo backend, a Gateway listening on 8080 and a route from one to the other
@@ -449,7 +449,7 @@ snapshots, budget syncs and usage records on the ledger stream.
 ### Helm Values
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.2 \
+helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.3 \
   --namespace portus --create-namespace -f my-values.yaml
 ```
 

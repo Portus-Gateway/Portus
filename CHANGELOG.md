@@ -4,6 +4,11 @@ All notable changes to Portus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.3] - 2026-12-23
+
+### Added
+- **An Agent that serves an MCP server can act for that server's users.** MCP clients ask for their token with `resource` set to the server's URL (RFC 8707), so an Agent behind that URL could not exchange the tokens it received: exchange took only tokens whose audience was the Agent's id. Agent `spec.delegation.subjectAudiences` lists https URLs whose user tokens the Agent may also exchange. Each URL belongs to one Agent per IdentityProvider, the oldest claim winning; a younger claim reports `SubjectAudiences: False`, reason `Conflicted`, and portus-idp never sees it. Everything else about exchange is unchanged: a live user token from this issuer, `maxDepth`, `maxScopes`, the resource among the Agent's `audiences`, and the lifetime cap.
+
 ## [0.11.2] - 2026-12-23
 
 ### Fixed

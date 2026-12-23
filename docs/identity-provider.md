@@ -389,6 +389,8 @@ spec:
     groups: [support]                   # only for users in one of these groups
     maxScopes: [github.read, jira.write]
     maxDepth: 1                         # most nested act claims; default 1, at most 5
+    subjectAudiences:                   # also exchange user tokens issued for these URLs (see below)
+      - https://triage.example.com/mcp
   tokenTTL: 5m                          # default 5m, at most 1h
   disabled: false                       # the kill switch
 ```
@@ -506,8 +508,8 @@ the cut-off ends the older tokens of all its workloads; they log in again.
 ### Acting for a user
 
 A user's access token can be exchanged only by the Agent it was issued for:
-the user's client asks for it with `resource=agent:<namespace>/<name>`. The
-Agent trades it:
+the user's client asks for it with `resource=agent:<namespace>/<name>`, or
+with a URL the Agent claims (below). The Agent trades it:
 
 ```sh
 curl -s https://login.example.com/token \
@@ -518,6 +520,19 @@ curl -s https://login.example.com/token \
   -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
   --data-urlencode client_assertion@/var/run/portus/token
 ```
+
+**An Agent that is itself an MCP server.** MCP clients ask for their token
+with `resource` set to the server's URL (RFC 8707), so the token an MCP
+server receives names its URL, not `agent:<namespace>/<name>`. An Agent that
+serves that URL lists it in `delegation.subjectAudiences`, and exchanges user
+tokens issued for it as above. Entries are https URLs. Each URL belongs to
+one Agent per IdentityProvider: the oldest claim wins, and a younger Agent
+claiming it reports `SubjectAudiences: False`, reason `Conflicted`, naming
+the holder. Only an Agent the IdentityProvider's `allowedDelegation` admits
+claims any. The server must receive the user's token: put an HTTPRoute with a
+JWTAuthPolicy in front of it. An AIRoute strips the client's `Authorization`
+before the request reaches its provider, so a server behind one has no token
+to exchange.
 
 The result only narrows what the user's token allowed:
 
