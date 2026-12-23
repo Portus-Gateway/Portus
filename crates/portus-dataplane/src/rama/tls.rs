@@ -15,7 +15,6 @@ use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt, Ru
 use rama::tls::server::TlsServerConfig;
 use rama::Service;
 use rustls::client::danger::ServerCertVerifier;
-use rustls::client::WebPkiServerVerifier;
 use rustls::{RootCertStore, ServerConfig};
 
 use portus_dataplane_core::bootstrap::FrontendTls;
@@ -159,8 +158,8 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
                 log::warn!("backend TLS: CA certificate refused for {:?}: {e}", info.subject_alt_names);
             }
         }
-        match WebPkiServerVerifier::builder(Arc::new(roots)).build() {
-            Ok(delegate) => Some(Arc::new(SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names))) as Arc<dyn ServerCertVerifier>),
+        match SanCheckingVerifier::new(Arc::new(roots), Arc::clone(&info.subject_alt_names)) {
+            Ok(verifier) => Some(Arc::new(verifier) as Arc<dyn ServerCertVerifier>),
             Err(e) => {
                 // Without a verifier the SAN requirement would go unchecked:
                 // refuse the backend instead.
