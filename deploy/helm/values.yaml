@@ -47,6 +47,8 @@ controller:
     runAsNonRoot: true
     runAsUser: 1000
     fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
   # Container security context of the controller.
   containerSecurityContext:
     allowPrivilegeEscalation: false

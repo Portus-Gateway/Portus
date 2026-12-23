@@ -38,7 +38,7 @@ The controller: watches Gateway API and Portus objects, compiles them and stream
 | `controller.image.tag` | `""` | Image tag; empty is the chart's appVersion. |
 | `controller.image.pullPolicy` | `IfNotPresent` | Image pull policy; Never for images imported into a local cluster. |
 | `controller.replicas` | `2` | One leader serves and carries the label the controller Service selects; the others are warm standbys (Running, Ready) that take over within the 15 s Lease when it goes. Two or more spread across nodes (preferred) and get a PodDisruptionBudget. |
-| `controller.securityContext` | `{runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000}` | Pod security context of the controller. |
+| `controller.securityContext` | `{runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}` | Pod security context of the controller. |
 | `controller.containerSecurityContext` | `{allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}` | Container security context of the controller. |
 | `controller.resources` | `{requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}` | Controller resources. No CPU limit, so a compile burst is not throttled. |
 | `controller.grpcPort` | `50051` | Port the controller serves the config stream on (gRPC, mutual TLS); the controller Service and the address the dataplanes dial follow it. |
