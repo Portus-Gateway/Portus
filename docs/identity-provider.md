@@ -529,7 +529,10 @@ tokens issued for it as above. Entries are https URLs. Each URL belongs to
 one Agent per IdentityProvider: the oldest claim wins, and a younger Agent
 claiming it reports `SubjectAudiences: False`, reason `Conflicted`, naming
 the holder. Only an Agent the IdentityProvider's `allowedDelegation` admits
-claims any.
+claims any. The server must receive the user's token: put an HTTPRoute with a
+JWTAuthPolicy in front of it. An AIRoute strips the client's `Authorization`
+before the request reaches its provider, so a server behind one has no token
+to exchange.
 
 The result only narrows what the user's token allowed:
 
