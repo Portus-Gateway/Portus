@@ -919,11 +919,17 @@ pub fn load_balancer_pending(svc: &Service) -> bool {
 /// Server-side-apply the generated objects for a Gateway and return the
 /// Service as the API server now has it (for address reporting). The TLS
 /// Secret is written before the Deployment so the pods never start against a
-/// missing volume.
-pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTemplate) -> Result<Service, ProvisionError> {
+/// missing volume. With `create: false`, a Gateway with no data plane
+/// Deployment yet is left without one (`Ok(None)`).
+pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTemplate, create: bool) -> Result<Option<Service>, ProvisionError> {
     let pp = PatchParams::apply(FIELD_MANAGER).force();
     let ns = gw.namespace.as_str();
     let name = object_name(&gw.name, &gw.uid);
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), ns);
+    let live = with_write_timeout("dataplane Deployment get", deployments.get_opt(&name)).await?;
+    if live.is_none() && !create {
+        return Ok(None);
+    }
 
     let source: Api<Secret> = Api::namespaced(client.clone(), &tpl.controller_namespace);
     let source = with_write_timeout("gRPC TLS Secret get", source.get(&tpl.grpc_tls_secret)).await?;
@@ -933,8 +939,6 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     let data = issuer.secret_data(&gw.namespace, &gw.name, existing.as_ref().and_then(|s| s.data.as_ref()), std::time::SystemTime::now())?;
     with_write_timeout("data plane TLS Secret apply", secrets.patch(&name, &pp, &Patch::Apply(desired_identity_secret(gw, data)))).await?;
 
-    let deployments: Api<Deployment> = Api::namespaced(client.clone(), ns);
-    let live = with_write_timeout("dataplane Deployment get", deployments.get_opt(&name)).await?;
     let handover = replica_handover(live.as_ref(), gw.params.autoscaling.is_some());
     if let ReplicaHandover::KeepLive(replicas) = handover {
         let keep = serde_json::json!({
@@ -956,11 +960,9 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     apply_hpa(client, gw, &pp, handover == ReplicaHandover::DeleteHpa).await?;
 
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
-    Ok(with_write_timeout(
-        "Gateway Service apply",
-        services.patch(&name, &pp, &Patch::Apply(desired_service(gw, tpl))),
-    )
-    .await?)
+    Ok(Some(
+        with_write_timeout("Gateway Service apply", services.patch(&name, &pp, &Patch::Apply(desired_service(gw, tpl)))).await?,
+    ))
 }
 
 /// The Deployment to apply. Created for an autoscaled Gateway, it starts at

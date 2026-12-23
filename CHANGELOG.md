@@ -4,6 +4,12 @@ All notable changes to Portus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.2] - 2026-12-23
+
+### Fixed
+- **A Gateway that was not Accepted could still say `Programmed: True`.** Programmed came only from the data plane's acknowledgement, so a Gateway with no accepted listener read as healthy to anything that checks Programmed alone. A Gateway that is not Accepted is now `Programmed: False`, reason `Invalid`, with the reason it was not accepted.
+- **A Gateway that stopped being Accepted kept its old data plane through upgrades.** The controller wrote data plane objects only for accepted Gateways, so one that lost its last valid listener kept the image and pod spec of the release that last accepted it (seen after the 0.11.1 rollout: a 0.11.0 data plane without the seccomp profile, refused by Pod Security "restricted" on restart). The controller now brings an existing data plane of such a Gateway to the current template. It still creates none for a Gateway that was never accepted, and reports no address for it.
+
 ## [0.11.1] - 2026-12-23
 
 ### Fixed

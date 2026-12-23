@@ -159,6 +159,48 @@ pub(crate) fn attached_routes(
 /// `UnsupportedAddress`; otherwise the Gateway is accepted iff at least one
 /// listener is accepted, and the reason is `ListenersNotValid` whenever any
 /// listener was rejected (even when the Gateway itself is still accepted).
+/// What a reconcile does with a Gateway's data plane objects.
+#[derive(Debug, PartialEq, Eq)]
+enum DataPlaneAction {
+    /// Write them (creating any that are missing) and report the address.
+    Provision,
+    /// Not accepted, but its class is ours and its parameters resolve: bring
+    /// data plane objects that exist to the current template, create none,
+    /// report no address. Without this a Gateway that loses its last valid
+    /// listener keeps the image and pod spec of the release that last
+    /// accepted it, through every upgrade (2026-12-23: a 0.11.0 data plane
+    /// with no seccomp profile outlived the 0.11.1 rollout).
+    RefreshExisting,
+    /// Parameters stopped resolving: leave the objects as last written,
+    /// still serving, so the address stays.
+    Keep,
+    /// The class is not accepted: no data plane.
+    Nothing,
+}
+
+fn data_plane_action(gc_accepted: bool, params_ok: bool, gw_accepted: bool) -> DataPlaneAction {
+    match (gc_accepted, params_ok, gw_accepted) {
+        (_, _, true) => DataPlaneAction::Provision,
+        (false, _, false) => DataPlaneAction::Nothing,
+        (true, false, false) => DataPlaneAction::Keep,
+        (true, true, false) => DataPlaneAction::RefreshExisting,
+    }
+}
+
+/// The Gateway's Programmed condition (status, reason, message). A data
+/// plane's ack alone is not enough: a Gateway that is not Accepted has
+/// nothing ready to serve, and readers that check only Programmed must not
+/// take it as healthy.
+fn programmed_condition(gw_accepted: bool, gw_message: &str, data_plane_applied: bool) -> (bool, &'static str, String) {
+    if !gw_accepted {
+        (false, "Invalid", format!("The Gateway is not accepted: {gw_message}"))
+    } else if data_plane_applied {
+        (true, "Programmed", "Configuration applied by the data plane".into())
+    } else {
+        (false, "Pending", "Waiting for a data plane to apply the current configuration".into())
+    }
+}
+
 fn gateway_accepted_condition(
     gc_accepted: bool,
     gc_reject_msg: &str,
@@ -1085,15 +1127,11 @@ pub async fn reconcile_gateway(
     // cannot be (or is not yet) honoured, or the dataplane objects could not
     // be written.
     let (load_balancer_ip, mut address_problem) = honoured_static_address(&gw.spec.addresses, allow_static);
-    let provisioned = if gw_accepted {
-        provision(&ctx, &gw, &params, load_balancer_ip, template).await
-    } else if params.is_err() {
-        // Parameters that stopped resolving leave the dataplane as last
-        // provisioned, serving, so its address stays.
-        Provisioned { addresses: current_addresses(&gw), ..Default::default() }
-    } else {
-        // A Gateway that is not accepted gets no dataplane and therefore no address.
-        Provisioned::default()
+    let provisioned = match data_plane_action(evaluated.gc_accepted, params.is_ok(), gw_accepted) {
+        DataPlaneAction::Provision => provision(&ctx, &gw, &params, load_balancer_ip, template, true).await,
+        DataPlaneAction::RefreshExisting => provision(&ctx, &gw, &params, None, template, false).await,
+        DataPlaneAction::Keep => Provisioned { addresses: current_addresses(&gw), ..Default::default() },
+        DataPlaneAction::Nothing => Provisioned::default(),
     };
     address_problem = provisioned.problem.or(address_problem);
 
@@ -1282,17 +1320,10 @@ fn gateway_conditions(
             &gw_message,
             generation,
         ),
-        status::build_condition(
-            "Programmed",
-            is_programmed,
-            if is_programmed { "Programmed" } else { "Pending" },
-            if is_programmed {
-                "Configuration applied by the data plane"
-            } else {
-                "Waiting for a data plane to apply the current configuration"
-            },
-            generation,
-        )];
+        {
+            let (programmed, reason, message) = programmed_condition(gw_accepted, &gw_message, is_programmed);
+            status::build_condition("Programmed", programmed, reason, &message, generation)
+        }];
     // spec.tls.backend.clientCertificateRef → Gateway ResolvedRefs.
     if let Some((ok, reason, message)) = evaluated.backend_resolved_refs.as_ref() {
         gateway_conditions.push(status::build_condition(
@@ -1331,13 +1362,15 @@ struct Provisioned {
 }
 
 /// Write the Gateway's dataplane objects and say which addresses its status
-/// reports.
+/// reports. `accepted: false` only refreshes objects that exist and reports
+/// no address ([`DataPlaneAction::RefreshExisting`]).
 async fn provision(
     ctx: &ReconcileContext,
     gw: &Gateway,
     params: &Result<crate::policy_types::GatewayParametersSpec, String>,
     load_balancer_ip: Option<String>,
     template: &super::provisioner::DataplaneTemplate,
+    accepted: bool,
 ) -> Provisioned {
     use super::provisioner::{L4Protocol, ListenerPort};
     let namespace = gw.metadata.namespace.as_deref().unwrap_or_default();
@@ -1368,8 +1401,9 @@ async fn provision(
     let Some(gw_ref) = super::provisioner::gateway_ref(gw, ports, params, load_balancer_ip.clone()) else {
         return Provisioned::default();
     };
-    let svc = match super::provisioner::apply(&ctx.client, &gw_ref, template).await {
-        Ok(svc) => svc,
+    let svc = match super::provisioner::apply(&ctx.client, &gw_ref, template, accepted).await {
+        Ok(Some(svc)) if accepted => svc,
+        Ok(_) => return Provisioned::default(),
         Err(e) => {
             log::error!("Gateway {}/{}: provisioning failed: {}", namespace, name, e);
             return Provisioned {
@@ -1584,6 +1618,40 @@ mod tests {
     use super::*;
     use crate::store::ConfigStore;
     use crate::store::GatewayClassState;
+
+    #[test]
+    fn data_plane_action_table() {
+        use DataPlaneAction::*;
+        // (class accepted, parameters resolve, Gateway accepted) → action
+        let cases = [
+            ((true, true, true), Provision),
+            ((true, true, false), RefreshExisting), // e.g. no listener accepted: keep its data plane current
+            ((true, false, false), Keep),
+            ((false, true, false), Nothing),
+            ((false, false, false), Nothing),
+        ];
+        for ((gc, params, gw), want) in cases {
+            assert_eq!(data_plane_action(gc, params, gw), want, "class={gc} params={params} gateway={gw}");
+        }
+    }
+
+    #[test]
+    fn programmed_is_false_whenever_the_gateway_is_not_accepted() {
+        // (accepted, data plane applied) → (status, reason)
+        let cases = [
+            ((true, true), (true, "Programmed")),
+            ((true, false), (false, "Pending")),
+            ((false, true), (false, "Invalid")), // dev-euw2 agentkit/peers on 0.11.1 said True here
+            ((false, false), (false, "Invalid")),
+        ];
+        for ((accepted, applied), (status, reason)) in cases {
+            let (s, r, m) = programmed_condition(accepted, "No listener is accepted", applied);
+            assert_eq!((s, r), (status, reason), "accepted={accepted} applied={applied}");
+            if !accepted {
+                assert!(m.ends_with("No listener is accepted"), "{m}");
+            }
+        }
+    }
 
     #[test]
     fn gateway_accepted_condition_matrix() {
