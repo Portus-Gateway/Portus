@@ -555,21 +555,34 @@ pub fn generate_self_signed_cert() -> Result<(String, String), Box<dyn std::erro
 // ---------------------------------------------------------------------------
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::WebPkiServerVerifier;
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::client::{verify_server_cert_signed_by_trust_anchor, WebPkiServerVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::server::ParsedCertificate;
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use rustls_pki_types::{ServerName, UnixTime};
 
-/// Standard WebPKI validation (chain + hostname) followed by a check that
-/// the end-entity certificate carries at least one required SubjectAltName.
+/// BackendTLSPolicy with `subjectAltNames`: the chain must lead to one of the
+/// policy's CAs, and the certificate must carry one of the listed SANs. The
+/// policy's `hostname` is then only the SNI and is not matched against the
+/// certificate (Gateway API: "If SubjectAltNames are specified, Hostname is
+/// not used for authentication"), so a backend whose certificate holds only a
+/// URI SAN (a SPIFFE id) is reachable.
 #[derive(Debug)]
 pub struct SanCheckingVerifier {
-    delegate: Arc<WebPkiServerVerifier>,
+    roots: Arc<RootCertStore>,
+    algs: WebPkiSupportedAlgorithms,
+    signatures: Arc<WebPkiServerVerifier>,
     required_sans: Arc<Vec<(String, String)>>, // (type, value)
 }
 
 impl SanCheckingVerifier {
-    pub fn new(delegate: Arc<WebPkiServerVerifier>, required_sans: Arc<Vec<(String, String)>>) -> Self {
-        Self { delegate, required_sans }
+    pub fn new(roots: Arc<RootCertStore>, required_sans: Arc<Vec<(String, String)>>) -> Result<Self, String> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let algs = provider.signature_verification_algorithms;
+        let signatures = WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), provider)
+            .build()
+            .map_err(|e| format!("backend certificate verifier: {e}"))?;
+        Ok(Self { roots, algs, signatures, required_sans })
     }
 }
 
@@ -578,11 +591,12 @@ impl ServerCertVerifier for SanCheckingVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp: &[u8],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        self.delegate.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+        let cert = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(&cert, &self.roots, intermediates, now, self.algs.all)?;
         if san_matches(end_entity.as_ref(), &self.required_sans) {
             Ok(ServerCertVerified::assertion())
         } else {
@@ -599,7 +613,7 @@ impl ServerCertVerifier for SanCheckingVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.delegate.verify_tls12_signature(message, cert, dss)
+        self.signatures.verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -608,11 +622,11 @@ impl ServerCertVerifier for SanCheckingVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.delegate.verify_tls13_signature(message, cert, dss)
+        self.signatures.verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.delegate.supported_verify_schemes()
+        self.signatures.supported_verify_schemes()
     }
 }
 
@@ -635,7 +649,10 @@ pub fn san_matches(cert_der: &[u8], required: &[(String, String)]) -> bool {
                 .collect()
         })
         .unwrap_or_default();
-    required.iter().any(|(t, v)| cert_sans.iter().any(|(ct, cv)| ct == t && cv == v))
+    // DNS names compare without case (RFC 4343); URIs exactly.
+    required.iter().any(|(t, v)| {
+        cert_sans.iter().any(|(ct, cv)| ct == t && if *ct == "Hostname" { cv.eq_ignore_ascii_case(v) } else { cv == v })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -789,6 +806,36 @@ mod tests {
         assert!(!san_matches(&leaf, &[("Hostname".into(), "other".into())]));
         assert!(!san_matches(&leaf, &[("URI".into(), "localhost".into())]), "type must match too");
         assert!(!san_matches(b"not a cert", &[("Hostname".into(), "localhost".into())]));
+    }
+
+    /// BackendTLSPolicy with subjectAltNames: the hostname is only the SNI.
+    /// A certificate holding only a URI SAN (a Kubernetes pod certificate)
+    /// must pass when the URI is listed (2026-12-23: agentkit-hub 502'd).
+    #[test]
+    fn san_verifier_checks_the_chain_and_the_sans_but_not_the_hostname() {
+        use portus_types::mtls::testing::TestCa;
+        use rustls_pki_types::pem::PemObject;
+        let ca = TestCa::new("backend CA");
+        let other_ca = TestCa::new("another CA");
+        let hub = "spiffe://agentkit.example/ns/agentkit/sa/agentkit-hub";
+        let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(der(&ca.pem)).unwrap();
+        let roots = Arc::new(roots);
+        let sni = ServerName::try_from("agentkit-hub.agentkit.svc").unwrap();
+        let uri_only = ca.leaf(&[], &[hub]).0;
+        let dns_only = ca.leaf(&["Agentkit-Hub.agentkit.svc"], &[]).0;
+        let cases: &[(&str, String, (&str, &str), bool)] = &[
+            ("URI SAN listed, hostname not in the cert", uri_only.clone(), ("URI", hub), true),
+            ("URI SAN not listed", uri_only.clone(), ("URI", "spiffe://agentkit.example/ns/agentkit/sa/other"), false),
+            ("Hostname SAN listed, case differs", dns_only.clone(), ("Hostname", "agentkit-hub.agentkit.svc"), true),
+            ("listed SAN, but signed by a CA not in the policy", other_ca.leaf(&[], &[hub]).0, ("URI", hub), false),
+        ];
+        for (name, leaf, (t, v), ok) in cases {
+            let verifier = SanCheckingVerifier::new(Arc::clone(&roots), Arc::new(vec![(t.to_string(), v.to_string())])).unwrap();
+            let got = verifier.verify_server_cert(&der(leaf), &[], &sni, &[], UnixTime::now());
+            assert_eq!(got.is_ok(), *ok, "{name}: {got:?}");
+        }
     }
 
 

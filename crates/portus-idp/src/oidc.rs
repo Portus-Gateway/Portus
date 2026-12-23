@@ -1337,7 +1337,9 @@ mod tests {
     /// checks portus-idp's client credentials.
     async fn mock_upstream(ctl: Arc<std::sync::Mutex<MockCtl>>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        // Upstream fetches follow the rules for user-named URLs: plain http
+        // only to a Service name, which the tests resolve to loopback.
+        let base = format!("http://upstream.test.svc:{}", listener.local_addr().unwrap().port());
         let mut signer_cfg = provider(&base, "unused");
         signer_cfg.key = "upstream".into();
         let signer = Arc::new(ProviderRt::build(&signer_cfg).unwrap());
@@ -1377,7 +1379,7 @@ mod tests {
                 }
             }))
             .route("/client.json", get({
-                let doc = json!({ "client_id": format!("{base}/client.json"), "client_name": "Mock <MCP>", "redirect_uris": [MCP_REDIRECT] });
+                let doc = json!({ "client_id": format!("{}/client.json", loopback(&base)), "client_name": "Mock <MCP>", "redirect_uris": [MCP_REDIRECT] });
                 move || { let d = doc.clone(); async move { axum::Json(d) } }
             }))
             .route(
@@ -1469,7 +1471,7 @@ mod tests {
                     .map(|(t, sa)| (t.to_string(), crate::workload::Workload { id: sa.into(), pod: Some(format!("{t}-pod")), client_cert: None }))
                     .collect(),
             );
-            let mut app = App::new(store, Upstreams::new(portus_types::https::client().unwrap()), workloads, backchannel());
+            let mut app = App::new(store, Upstreams::new(None).unwrap(), workloads, backchannel());
             app.cimd = crate::cimd::Fetcher::allowing_private();
             let app = Arc::new(app);
             app.runtime.store(Arc::new(Runtime::build(&IdpConfig { providers: vec![p] })));
@@ -1479,7 +1481,7 @@ mod tests {
 
         /// Another replica: same configuration and upstream, its own store.
         fn replica(&self, store: Box<dyn Store>) -> Self {
-            let app = Arc::new(App::new(store, Upstreams::new(portus_types::https::client().unwrap()), crate::workload::Workloads::Off, backchannel()));
+            let app = Arc::new(App::new(store, Upstreams::new(None).unwrap(), crate::workload::Workloads::Off, backchannel()));
             app.runtime.store(self.app.runtime.load_full());
             let router = Router::new().fallback(handle).with_state(app.clone());
             Self { app, router, upstream: self.upstream.clone(), ctl: self.ctl.clone() }
@@ -1499,6 +1501,12 @@ mod tests {
             let headers = if cookies.is_empty() { vec![] } else { vec![("cookie", cookies.to_string())] };
             self.send(Method::GET, path_and_query, &headers, "").await
         }
+    }
+
+    /// The mock upstream by address, for what reaches it without portus-idp's
+    /// upstream client: a metadata document URL, the test itself.
+    fn loopback(upstream: &str) -> String {
+        upstream.replace("upstream.test.svc", "127.0.0.1")
     }
 
     fn location(h: &HeaderMap) -> String {
@@ -2336,7 +2344,7 @@ mod tests {
     // ---- Clients known by their metadata documents ----
 
     fn mcp_client(h: &Harness) -> String {
-        format!("{}/client.json", h.upstream)
+        format!("{}/client.json", loopback(&h.upstream))
     }
 
     fn mcp_authorize(h: &Harness, scope: &str, extra: &str, verifier: &str) -> String {
@@ -3043,7 +3051,7 @@ mod tests {
     }
 
     async fn jag(h: &Harness, claims: Value) -> String {
-        let resp = reqwest::Client::new().post(format!("{}/sign-jag", h.upstream)).body(claims.to_string()).send().await.unwrap();
+        let resp = reqwest::Client::new().post(format!("{}/sign-jag", loopback(&h.upstream))).body(claims.to_string()).send().await.unwrap();
         resp.text().await.unwrap()
     }
 

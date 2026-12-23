@@ -1,2 +1,7 @@
 sso.key
 sso.crt
+sso.csr
+sso.ext
+ca.key
+ca.crt
+ca.srl

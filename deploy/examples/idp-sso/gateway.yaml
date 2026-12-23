@@ -1,6 +1,6 @@
 # The Gateway every host in the quickstart is served on (docs/idp-quickstart.md).
-# HTTPS on 443 for the issuer and the apps (*.sso.localhost), and plain HTTP
-# on 80 for the mock upstream only.
+# HTTPS on 443 for every host: the issuer, the mock upstream and the apps
+# (*.sso.localhost).
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -29,18 +29,9 @@ spec:
           selector:
             matchExpressions:
               - {key: kubernetes.io/metadata.name, operator: In, values: [portus, sso]}
-    - name: mock
-      protocol: HTTP
-      port: 80
-      hostname: mock.sso.localhost
-      allowedRoutes:
-        namespaces:
-          from: Selector   # only the mock upstream's route
-          selector:
-            matchLabels: {kubernetes.io/metadata.name: portus}
 ---
 # A fixed in-cluster name for the Gateway's pods. Grafana, oauth2-proxy and
-# portus-idp reach https://login.sso.localhost and http://mock.sso.localhost
+# portus-idp reach https://login.sso.localhost and https://mock.sso.localhost
 # through it (see cluster-dns.yaml); the Service Portus provisions for the
 # Gateway has a generated name. The two labels are stable (docs/deployment.md).
 apiVersion: v1
@@ -54,4 +45,3 @@ spec:
     gateway.portus.dev/namespace: sso
   ports:
     - {name: https, port: 443}
-    - {name: http, port: 80}

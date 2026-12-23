@@ -47,6 +47,8 @@ controller:
     runAsNonRoot: true
     runAsUser: 1000
     fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
   # Container security context of the controller.
   containerSecurityContext:
     allowPrivilegeEscalation: false
@@ -321,6 +323,13 @@ idp:
   # addition to the public roots. http is allowed only to an in-cluster
   # Service (*.svc, *.svc.cluster.local).
   backchannelLogout:
+    caSecret: ""
+  # Upstream OpenID providers (IdentityProvider spec.upstream.oidc.issuer):
+  # https, or plain http only to an in-cluster Service (*.svc,
+  # *.svc.cluster.local). An upstream whose certificate is not from a publicly
+  # trusted CA needs its CA in caSecret: a Secret in the release namespace
+  # holding `ca.crt`, trusted in addition to the public roots.
+  upstream:
     caSecret: ""
   # Resources of each portus-idp pod.
   resources:

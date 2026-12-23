@@ -4,6 +4,18 @@ All notable changes to Portus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.11.1] - 2026-12-23
+
+### Fixed
+- **A Gateway could stay `Programmed: False` while its data plane ran the current config.** A status written in the instant a data plane reconnected (its config stream ends every ~30 minutes) said Pending; the next reconcile compared against a cached object that did not yet hold that write, saw no change, and never corrected it, since status-only updates do not wake the controller. Seen on a Gateway whose config changed every 30 s. The controller now remembers what it last wrote to each object's status and compares against that too, for every kind it writes status to.
+- **portus-idp fetched from upstream providers without the rules other user-named URLs follow.** URLs come from the upstream's own discovery document, so a hostile or compromised upstream could point them at a cloud metadata or link-local address or answer without bound. Discovery, keys, token, revocation and userinfo requests now refuse link-local and metadata addresses (checked on every connect), read at most 1 MiB, and follow redirects only within the same rules; requests carrying credentials follow none. Back-channel logout deliveries also check, on every connect, what the receiver's name resolves to.
+- **BackendTLSPolicy with `subjectAltNames` still required the certificate to match `hostname`.** The spec makes `hostname` only the SNI once `subjectAltNames` is set, so a backend whose certificate holds only a URI SAN (a SPIFFE id, as Kubernetes pod certificates do) got 502. The data plane now checks the chain against the policy's CAs and requires one listed SAN, and nothing else; Hostname SANs compare without case.
+- **Data plane pods were refused in namespaces enforcing Pod Security "restricted".** They set no seccomp profile; every data plane pod now runs with `RuntimeDefault`, and meets "restricted" in full. So do the controller, portus-idp, portus-ledger and the storage migration Job. Upgrading with `helm upgrade --reuse-values` keeps the old `controller.securityContext`: use `--reset-then-reuse-values`, or pass your values again.
+
+### Changed
+- **Upstream issuers must be `https`** (plain `http` only to a Service in the cluster, `*.svc` or `*.svc.cluster.local`). An IdentityProvider naming another `http` issuer is not accepted, with the reason. An upstream whose certificate is not from a public CA needs the new chart value `idp.upstream.caSecret` (a Secret holding `ca.crt`). portus-idp no longer uses a proxy from the environment for upstreams.
+- The SSO quickstart serves its mock upstream over HTTPS from a throwaway CA, which it gives portus-idp through `idp.upstream.caSecret`.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added

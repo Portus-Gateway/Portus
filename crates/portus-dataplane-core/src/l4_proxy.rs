@@ -252,13 +252,10 @@ pub fn l4_upstream_tls(
     let builder = if info.subject_alt_names.is_empty() {
         builder.with_root_certificates(roots)
     } else {
-        let delegate = rustls::client::WebPkiServerVerifier::builder(roots)
-            .build()
-            .map_err(|e| format!("backend certificate verifier: {e}"))?;
         builder.dangerous().with_custom_certificate_verifier(Arc::new(crate::tls::SanCheckingVerifier::new(
-            delegate,
+            roots,
             Arc::clone(&info.subject_alt_names),
-        )))
+        )?))
     };
     let config = match identity {
         Some(id) => {

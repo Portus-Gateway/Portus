@@ -70,11 +70,29 @@ something else on your machine holds port 80 or 443. Stop it, run
 
 ## 2. Install Portus with the identity provider
 
-`idp.enabled` adds portus-idp, the service that serves every IdentityProvider:
+Every host on this page, the mock upstream included, is served over HTTPS
+with a certificate for `*.sso.localhost`. Make a small CA and that
+certificate, signed by it:
 
 ```sh
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.0 \
-  --namespace portus --create-namespace --set idp.enabled=true --wait
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=sso.localhost CA" -keyout ca.key -out ca.crt
+openssl req -newkey rsa:2048 -nodes -subj "/CN=sso.localhost" -keyout sso.key -out sso.csr
+printf 'subjectAltName=DNS:*.sso.localhost\n' > sso.ext
+openssl x509 -req -in sso.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -extfile sso.ext -out sso.crt
+```
+
+`openssl` prints a line of `.+++` progress dots for each key, and a
+`Certificate request self-signature ok` line.
+
+`idp.enabled` adds portus-idp, the service that serves every IdentityProvider.
+portus-idp calls upstreams only over HTTPS (plain HTTP only to a Service in
+the cluster), so give it the CA as well (`idp.upstream.caSecret`):
+
+```sh
+kubectl create namespace portus
+kubectl create secret generic sso-ca -n portus --from-file=ca.crt=ca.crt
+helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.1 \
+  --namespace portus --set idp.enabled=true --set idp.upstream.caSecret=sso-ca --wait
 kubectl get pods -n portus
 ```
 
@@ -96,11 +114,11 @@ pull resolves itself.
 
 ## 3. Make the Gateway
 
-`gateway.yaml` creates the namespace `sso` and a Gateway with two listeners:
-HTTPS on port 443 for `*.sso.localhost` (the issuer and the apps), and plain
-HTTP on port 80 for the mock upstream. Each listener accepts routes only from
-the namespaces that need it (`allowedRoutes`): `portus`, where the issuer's
-and the mock's routes live, and `sso`, where the apps' routes live. It also
+`gateway.yaml` creates the namespace `sso` and a Gateway with one listener:
+HTTPS on port 443 for `*.sso.localhost` (the issuer, the mock upstream and the
+apps). It accepts routes only from the namespaces that need it
+(`allowedRoutes`): `portus`, where the issuer's and the mock's routes live,
+and `sso`, where the apps' routes live. It also
 adds the Service `sso-gateway`, a fixed name inside the cluster for the
 Gateway's pods, which it selects by the labels Portus puts on every Gateway's
 pods.
@@ -115,15 +133,12 @@ gateway.gateway.networking.k8s.io/sso created
 service/sso-gateway created
 ```
 
-The HTTPS listener needs a certificate. Make a self-signed one for
-`*.sso.localhost`, store it as the listener's Secret, and give the apps a copy
-so they trust it when they call the issuer:
+Store the certificate from step 2 as the listener's Secret, and give the apps
+the CA so they trust it when they call the issuer:
 
 ```sh
-openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=sso.localhost" \
-  -addext "subjectAltName=DNS:*.sso.localhost" -keyout sso.key -out sso.crt
 kubectl create secret tls sso-tls -n sso --cert sso.crt --key sso.key
-kubectl create configmap sso-ca -n sso --from-file=ca.crt=sso.crt
+kubectl create configmap sso-ca -n sso --from-file=ca.crt=ca.crt
 ```
 
 ```text
@@ -131,9 +146,7 @@ secret/sso-tls created
 configmap/sso-ca created
 ```
 
-`openssl` also prints a line of `.+++` progress dots while it makes the key.
-
-A self-signed certificate is fine for trying Portus out. Your browser warns
+A certificate from your own throwaway CA is fine for trying Portus out. Your browser warns
 about it on each host the first time ("Your connection is not private" in
 Chrome, "Warning: Potential Security Risk Ahead" in Firefox); choose
 **Advanced**, then **Proceed** or **Accept the Risk and Continue**. On a real
@@ -194,7 +207,7 @@ Pick one option.
 ### Option A: the mock upstream (10 minutes)
 
 The mock upstream signs everyone in as `alice`, in the group `staff`, without
-asking for a password. Portus serves it at `http://mock.sso.localhost/default`.
+asking for a password. Portus serves it at `https://mock.sso.localhost/default`.
 `mock-upstream/` also holds the Secret `upstream-client` with a dummy client
 secret, which the mock accepts.
 
@@ -244,8 +257,9 @@ secret/upstream-client created
 ```
 
 Then open `identityprovider.yaml` and change two lines to your provider's
-issuer URL and client id. A real upstream's issuer is `https`; the mock's
-plain `http` is only for this local cluster:
+issuer URL and client id. The issuer must be `https` (plain `http` only to a
+Service in the cluster); if its certificate is not from a public CA, set
+`idp.upstream.caSecret` as in step 2:
 
 ```yaml
       issuer: https://example.okta.com   # your provider's issuer, without a trailing slash
@@ -476,8 +490,6 @@ as described in step 3. If an app shows an error after the login, find it in
 
 This page cuts corners that a real deployment must not:
 
-- **An `https` upstream.** The mock is plain `http` on a local cluster. A real
-  upstream's issuer is `https`.
 - **A real certificate** from your CA or cert-manager, instead of the
   self-signed one, and real DNS names instead of `cluster-dns.yaml`.
 - **Narrow `allowedRoutes`** on every listener to the namespaces that need it,

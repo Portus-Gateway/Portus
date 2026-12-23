@@ -130,7 +130,7 @@ spec:
   issuer: https://login.ha.test
   upstream:
     oidc:
-      issuer: http://oidc-upstream:8080/default
+      issuer: http://oidc-upstream.portus.svc:8080/default
       clientID: portus
       clientSecretRef:
         name: oidc-upstream

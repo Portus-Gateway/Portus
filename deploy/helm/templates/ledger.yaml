@@ -93,6 +93,8 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: ledger
           image: {{ include "portus-gateway.ledgerImage" . | quote }}

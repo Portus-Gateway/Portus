@@ -14,6 +14,7 @@ belongs to (TokenReview) when an Agent logs in.
 {{- $pgTLS := $pg.tls | default dict }}
 {{- $pgCA := $pgTLS.caSecret | default dict }}
 {{- $bclCA := (.Values.idp.backchannelLogout | default dict).caSecret }}
+{{- $upCA := (.Values.idp.upstream | default dict).caSecret }}
 {{- if and (gt $replicas 1) (not $pg.url) }}
 {{- fail (printf "idp.replicas is %d, but SQLite has one writer: set idp.storage.postgres.url and idp.storage.postgres.passwordSecret to share state in Postgres, or set idp.replicas to 1" $replicas) }}
 {{- end }}
@@ -161,6 +162,8 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: idp
           image: {{ include "portus-gateway.idpImage" . | quote }}
@@ -211,6 +214,10 @@ spec:
             - name: IDP_BACKCHANNEL_CA_FILE
               value: /etc/portus-idp/backchannel-ca/ca.crt
             {{- end }}
+            {{- if $upCA }}
+            - name: IDP_UPSTREAM_CA_FILE
+              value: /etc/portus-idp/upstream-ca/ca.crt
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -225,7 +232,7 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.idp.resources | nindent 12 }}
-          {{- if or (not $pg.url) $pgCA.name $bclCA }}
+          {{- if or (not $pg.url) $pgCA.name $bclCA $upCA }}
           volumeMounts:
             {{- if not $pg.url }}
             - name: data
@@ -240,8 +247,13 @@ spec:
               mountPath: /etc/portus-idp/backchannel-ca
               readOnly: true
             {{- end }}
+            {{- if $upCA }}
+            - name: upstream-ca
+              mountPath: /etc/portus-idp/upstream-ca
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if or (not $pg.url) $pgCA.name $bclCA }}
+      {{- if or (not $pg.url) $pgCA.name $bclCA $upCA }}
       volumes:
         {{- if not $pg.url }}
         - name: data
@@ -259,6 +271,14 @@ spec:
         - name: backchannel-ca
           secret:
             secretName: {{ $bclCA }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- if $upCA }}
+        - name: upstream-ca
+          secret:
+            secretName: {{ $upCA }}
             items:
               - key: ca.crt
                 path: ca.crt

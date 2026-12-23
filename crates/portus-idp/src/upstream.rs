@@ -8,6 +8,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use portus_types::idp::{Upstream, UpstreamLogout};
+use portus_types::jwks::{JwksClient, MAX_BODY_BYTES};
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -35,8 +37,14 @@ struct Cached {
 }
 
 /// Discovery and keys per upstream issuer.
+///
+/// The upstream's discovery document names the other URLs fetched, so every
+/// request is held to the rules for user-named URLs (`portus_types::jwks`):
+/// https (http only to a `*.svc` Service), never a link-local or metadata
+/// address, a bounded answer. Requests carrying credentials follow no redirect.
 pub struct Upstreams {
-    http: reqwest::Client,
+    open: JwksClient,
+    credentialed: JwksClient,
     cache: Mutex<HashMap<String, std::sync::Arc<Cached>>>,
 }
 
@@ -75,16 +83,22 @@ pub enum RefreshError {
 }
 
 impl Upstreams {
-    pub fn new(http: reqwest::Client) -> Self {
-        Self { http, cache: Mutex::new(HashMap::new()) }
+    /// `extra_ca`: PEM CA certificates upstreams' certificates may chain to,
+    /// besides the public roots.
+    pub fn new(extra_ca: Option<&[u8]>) -> Result<Self, String> {
+        Ok(Self {
+            open: JwksClient::trusting(extra_ca)?,
+            credentialed: JwksClient::without_redirects_trusting(extra_ca)?,
+            cache: Mutex::new(HashMap::new()),
+        })
     }
 
     async fn get_json(&self, url: &str) -> Result<Value, String> {
-        let resp = self.http.get(url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("GET {url}: HTTP {}", resp.status()));
+        let (status, body) = self.open.execute(self.open.request(Method::GET, url), MAX_BODY_BYTES).await.map_err(|e| format!("GET {url}: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("GET {url}: HTTP {status}"));
         }
-        serde_json::from_str(&resp.text().await.map_err(|e| format!("GET {url}: {e}"))?).map_err(|e| format!("GET {url}: {e}"))
+        serde_json::from_slice(&body).map_err(|e| format!("GET {url}: {e}"))
     }
 
     async fn load(&self, issuer: &str, force: bool) -> Result<std::sync::Arc<Cached>, String> {
@@ -114,16 +128,14 @@ impl Upstreams {
     /// POST to the upstream's token endpoint as its client. Ok carries the
     /// HTTP status and the JSON body; Err means no usable answer.
     async fn token_request(&self, cached: &Cached, up: &Upstream, form: &[(&str, &str)]) -> Result<(reqwest::StatusCode, Value), String> {
-        let resp = self
-            .http
-            .post(&cached.discovery.token_endpoint)
+        let request = self
+            .credentialed
+            .request(Method::POST, &cached.discovery.token_endpoint)
             .basic_auth(form_encode(&up.client_id), Some(form_encode(&up.client_secret)))
-            .form(form)
-            .send()
-            .await
-            .map_err(|e| format!("upstream token endpoint: {e}"))?;
-        let status = resp.status();
-        let body = serde_json::from_str(&resp.text().await.map_err(|e| e.to_string())?).map_err(|e| format!("upstream token response (HTTP {status}): {e}"))?;
+            .form(form);
+        let (status, body) = self.credentialed.execute(request, MAX_BODY_BYTES).await.map_err(|e| format!("upstream token endpoint: {e}"))?;
+        let status = reqwest::StatusCode::from_u16(status).map_err(|e| format!("upstream token endpoint: {e}"))?;
+        let body = serde_json::from_slice(&body).map_err(|e| format!("upstream token response (HTTP {status}): {e}"))?;
         Ok((status, body))
     }
 
@@ -132,17 +144,14 @@ impl Upstreams {
     pub async fn revoke(&self, up: &Upstream, token: &str) -> Result<(), String> {
         let cached = self.load(&up.issuer, false).await?;
         let url = cached.discovery.revocation_endpoint.as_deref().ok_or("the upstream advertises no revocation_endpoint")?;
-        let resp = self
-            .http
-            .post(url)
+        let request = self
+            .credentialed
+            .request(Method::POST, url)
             .basic_auth(form_encode(&up.client_id), Some(form_encode(&up.client_secret)))
-            .form(&[("token", token), ("token_type_hint", "refresh_token")])
-            .send()
-            .await
-            .map_err(|e| format!("upstream revocation endpoint: {e}"))?;
-        match resp.status() {
-            s if s.is_success() => Ok(()),
-            s => Err(format!("upstream revocation endpoint answered HTTP {s}")),
+            .form(&[("token", token), ("token_type_hint", "refresh_token")]);
+        match self.credentialed.execute(request, MAX_BODY_BYTES).await.map_err(|e| format!("upstream revocation endpoint: {e}"))? {
+            (s, _) if (200..300).contains(&s) => Ok(()),
+            (s, _) => Err(format!("upstream revocation endpoint answered HTTP {s}")),
         }
     }
 
@@ -218,11 +227,12 @@ impl Upstreams {
     /// userinfo for `access_token`, if it answers for `sub`; best effort.
     async fn userinfo(&self, cached: &Cached, access_token: &str, sub: &str) -> Option<serde_json::Map<String, Value>> {
         let url = cached.discovery.userinfo_endpoint.as_ref()?;
-        let resp = self.http.get(url).bearer_auth(access_token).send().await.ok()?;
-        if !resp.status().is_success() {
+        let request = self.credentialed.request(Method::GET, url).bearer_auth(access_token);
+        let (status, body) = self.credentialed.execute(request, MAX_BODY_BYTES).await.ok()?;
+        if !(200..300).contains(&status) {
             return None;
         }
-        match serde_json::from_str::<Value>(&resp.text().await.ok()?).ok()? {
+        match serde_json::from_slice::<Value>(&body).ok()? {
             Value::Object(info) if info.get("sub").and_then(Value::as_str) == Some(sub) => Some(info),
             _ => None,
         }
@@ -402,6 +412,46 @@ pub fn authorize_url(d: &Discovery, up: &Upstream, redirect_uri: &str, state: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The upstream's discovery document names the URLs fetched next, so a
+    /// hostile or compromised upstream must not turn them inward or make
+    /// portus-idp read without bound.
+    #[tokio::test]
+    async fn upstream_fetches_stay_within_the_rules_for_user_named_urls() {
+        use axum::{routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://upstream.test.svc:{port}");
+        let jwks_uri = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (b, uri) = (base.clone(), jwks_uri.clone());
+        let router = Router::new()
+            .route("/.well-known/openid-configuration", get(move || {
+                let doc = serde_json::json!({ "issuer": b, "authorization_endpoint": format!("{b}/auth"), "token_endpoint": format!("{b}/token"), "jwks_uri": *uri.lock().unwrap() });
+                async move { axum::Json(doc) }
+            }))
+            .route("/keys", get(|| async { axum::Json(serde_json::json!({ "keys": [] })) }))
+            .route("/big", get(|| async { "x".repeat(MAX_BODY_BYTES + 1) }));
+        tokio::spawn(axum::serve(listener, router).into_future());
+        let cases = [
+            ("the upstream's own keys", format!("{base}/keys"), None),
+            ("a metadata address", "https://169.254.169.254/latest/meta-data".to_string(), Some("refused")),
+            ("a metadata address as a decimal", "https://2852039166/latest/meta-data".to_string(), Some("refused")),
+            ("plain http outside the cluster", "http://keys.example.com/keys".to_string(), Some("refused")),
+            ("plain http to an address", format!("http://127.0.0.1:{port}/keys"), Some("refused")),
+            ("an answer over the bound", format!("{base}/big"), Some("larger than")),
+        ];
+        for (what, uri, refused) in cases {
+            *jwks_uri.lock().unwrap() = uri;
+            let got = Upstreams::new(None).unwrap().load(&base, true).await.map(|_| ()).map_err(|e| e.to_string());
+            match refused {
+                None => assert_eq!(got, Ok(()), "{what}"),
+                Some(why) => assert!(got.as_ref().is_err_and(|e| e.contains(why)), "{what}: {got:?}"),
+            }
+        }
+        let issuer = format!("http://127.0.0.1:{port}");
+        let got = Upstreams::new(None).unwrap().load(&issuer, true).await.map(|_| ()).map_err(|e| e.to_string());
+        assert!(got.as_ref().is_err_and(|e| e.contains("refused")), "an issuer at a plain http address: {got:?}");
+    }
 
     #[test]
     fn the_upstream_logout_url_follows_the_configured_kind() {

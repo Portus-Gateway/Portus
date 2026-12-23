@@ -149,7 +149,7 @@ step "on 0.8.3: alice logs in through app1 with offline_access"
 r=$(req gw "/authorize?client_id=$(secret_field upgrade-test app1-oidc client_id)&redirect_uri=https%3A%2F%2Fapp1.upgrade.test%2Fcb&response_type=code&scope=openid%20email%20offline_access&state=s1&nonce=n1" </dev/null)
 [[ $(status "$r") == 302 ]] || fail "authorize: $(head -1 <<<"$r")"
 up=$(location "$r"); binding=$(cookies "$r")
-[[ $up == http://oidc-upstream:8080/* ]] || fail "authorize did not go to the upstream: $up"
+[[ $up == http://oidc-upstream.portus.svc:8080/* ]] || fail "authorize did not go to the upstream: $up"
 r=$(req up "$up" </dev/null); back=$(location "$r")
 r=$(printf 'header = "Cookie: %s"\n' "$binding" | req gw "${back#https://login.upgrade.test}")
 [[ $(status "$r") == 302 ]] || fail "callback: $(head -1 <<<"$r") $(body "$r" | redact)"
