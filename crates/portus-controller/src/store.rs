@@ -1560,6 +1560,8 @@ pub struct AgentState {
     pub identity_provider: NamespacedName,
     pub agent: portus_types::idp::Agent,
     pub enabled: bool,
+    /// Its creation time: the oldest claim to a subject audience wins.
+    pub created: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
 }
 
 /// Which namespaces may register OIDCClients (or Agents) with an

@@ -100,6 +100,14 @@ spec:
                       minimum: 1
                       maximum: 5
                       description: Most nested act claims a delegated token may carry. Default 1.
+                    subjectAudiences:
+                      type: array
+                      description: Besides the Agent's id, the aud values of user tokens it may exchange, such as the MCP server URL its clients request tokens for (RFC 8707). https URLs; each belongs to one Agent per IdentityProvider, the oldest claim winning.
+                      maxItems: 16
+                      items:
+                        type: string
+                        pattern: '^https://[^#\s]+$'
+                        maxLength: 2048
                 tokenTTL:
                   type: string
                   description: Lifetime of its tokens. Default 5m, at most 1h.
@@ -225,6 +233,14 @@ spec:
                       minimum: 1
                       maximum: 5
                       description: Most nested act claims a delegated token may carry. Default 1.
+                    subjectAudiences:
+                      type: array
+                      description: Besides the Agent's id, the aud values of user tokens it may exchange, such as the MCP server URL its clients request tokens for (RFC 8707). https URLs; each belongs to one Agent per IdentityProvider, the oldest claim winning.
+                      maxItems: 16
+                      items:
+                        type: string
+                        pattern: '^https://[^#\s]+$'
+                        maxLength: 2048
                 tokenTTL:
                   type: string
                   description: Lifetime of its tokens. Default 5m, at most 1h.

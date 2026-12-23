@@ -114,6 +114,10 @@ pub struct Delegation {
     pub max_scopes: Vec<String>,
     /// Most `act` claims a delegated token may nest.
     pub max_depth: u32,
+    /// Besides the agent's id, the `aud` values of user tokens it may
+    /// exchange (https URLs). The controller sends each to one agent only.
+    #[serde(default)]
+    pub subject_audiences: Vec<String>,
 }
 
 fn default_groups_claim() -> String {

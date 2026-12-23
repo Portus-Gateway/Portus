@@ -2476,6 +2476,7 @@ mod tests {
             identity_provider: idp.clone(),
             agent: portus_types::idp::Agent { id: format!("agent:apps/{name}"), ..Default::default() },
             enabled,
+            created: None,
         };
         store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: "on".into() }, agent("on", true));
         store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: "off".into() }, agent("off", false));
@@ -2500,6 +2501,7 @@ mod tests {
                 ..Default::default()
             },
             enabled,
+            created: None,
         };
         store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: "expert".into() }, agent("expert", true, &[("spiffe://td/ns/apps/sa/a", 100), ("spiffe://td/ns/apps/sa/b", 200)]));
         store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: "clean".into() }, agent("clean", true, &[]));

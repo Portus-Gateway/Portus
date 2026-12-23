@@ -121,7 +121,7 @@ openssl x509 -req -in sso.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 
 kubectl create namespace portus
 kubectl create secret generic sso-ca -n portus --from-file=ca.crt=ca.crt
 if [[ -z ${PORTUS_TAG:-} ]]; then
-  helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.2 --namespace portus --set idp.enabled=true --set idp.upstream.caSecret=sso-ca --wait
+  helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.11.3 --namespace portus --set idp.enabled=true --set idp.upstream.caSecret=sso-ca --wait
 else
   timeout 300 k3d image import -c "$CLUSTER" portus-gateway/controller:"$PORTUS_TAG" portus-gateway/dataplane:"$PORTUS_TAG" portus-gateway/idp:"$PORTUS_TAG"
   helm install portus ../../helm --namespace portus --set idp.enabled=true --set idp.upstream.caSecret=sso-ca --wait \

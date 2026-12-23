@@ -328,6 +328,12 @@ pub struct AgentDelegation {
     /// Most `act` claims a delegated token may nest. Default 1, at most 5.
     #[serde(rename = "maxDepth", default, skip_serializing_if = "Option::is_none")]
     pub max_depth: Option<u32>,
+    /// Besides the Agent's id, the `aud` values of user tokens it may
+    /// exchange: https URLs such as the MCP server URL its clients request
+    /// tokens for (RFC 8707). Each belongs to one Agent per
+    /// IdentityProvider; the oldest claim wins.
+    #[serde(rename = "subjectAudiences", default, skip_serializing_if = "Vec::is_empty")]
+    pub subject_audiences: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kube::api::Api;
 use kube::runtime::controller::Action;
 use portus_types::idp::{Agent, Delegation};
@@ -157,7 +157,15 @@ pub fn validate(spec: &AgentSpec, namespace: &str, name: &str) -> Result<(Namesp
             if let Some(s) = d.max_scopes.iter().find(|s| s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\')) {
                 return Err(format!("delegation.maxScopes: {s:?} is not a scope"));
             }
-            Some(Delegation { groups: d.groups.clone(), max_scopes: d.max_scopes.clone(), max_depth })
+            for a in &d.subject_audiences {
+                if !a.starts_with("https://") || valid_audience(a).is_err() {
+                    return Err(format!("delegation.subjectAudiences: {a:?} must be an https URL without a fragment"));
+                }
+            }
+            let mut subject_audiences = d.subject_audiences.clone();
+            subject_audiences.sort();
+            subject_audiences.dedup();
+            Some(Delegation { groups: d.groups.clone(), max_scopes: d.max_scopes.clone(), max_depth, subject_audiences })
         }
     };
     let mut audiences = spec.audiences.clone();
@@ -197,7 +205,15 @@ fn store_agent(store: &ConfigStore, key: NamespacedName, state: AgentState) {
 
 /// What the store should hold for an Agent and the conditions to report.
 /// `None` state: nothing to remember (invalid, or no such IdentityProvider).
-pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str, labels: &std::collections::BTreeMap<String, String>, generation: i64) -> (Option<AgentState>, Vec<Condition>) {
+pub fn decide(
+    store: &ConfigStore,
+    spec: &AgentSpec,
+    namespace: &str,
+    name: &str,
+    created: &Option<Time>,
+    labels: &std::collections::BTreeMap<String, String>,
+    generation: i64,
+) -> (Option<AgentState>, Vec<Condition>) {
     let cond = |t: &str, ok: bool, reason: &str, msg: &str| status::build_condition(t, ok, reason, msg, generation);
     let (idp_key, agent) = match validate(spec, namespace, name) {
         Ok(v) => v,
@@ -207,7 +223,7 @@ pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str
         return (None, super::identity_provider::not_found_conditions(store, &idp_key, generation));
     };
     let deny = |agent: Agent, reason: &str, msg: &str| {
-        (Some(AgentState { identity_provider: idp_key.clone(), agent, enabled: false }), vec![cond("Accepted", false, reason, msg)])
+        (Some(AgentState { identity_provider: idp_key.clone(), agent, enabled: false, created: created.clone() }), vec![cond("Accepted", false, reason, msg)])
     };
     if !client_allowed(&idp.allowed_agents, &idp_key.namespace, namespace, labels) {
         return deny(agent, "NotAllowed", &format!("IdentityProvider {idp_key} does not allow Agents from namespace {namespace} (allowedAgents)"));
@@ -239,7 +255,45 @@ pub fn decide(store: &ConfigStore, spec: &AgentSpec, namespace: &str, name: &str
             Err((reason, msg)) => cond("ClientCertificates", false, reason, &msg),
         });
     }
-    (Some(AgentState { identity_provider: idp_key, agent, enabled }), conditions)
+    let me = NamespacedName { namespace: namespace.to_string(), name: name.to_string() };
+    let taken: Vec<String> = subject_audience_holders(store, &idp_key, Some((&me, created, &agent)))
+        .into_iter()
+        .filter(|(url, holder)| holder.id != agent.id && agent.delegation.as_ref().is_some_and(|d| d.subject_audiences.contains(url)))
+        .map(|(url, holder)| format!("{url} is claimed by {}", holder.id))
+        .collect();
+    if !taken.is_empty() {
+        let msg = format!("{}: this Agent cannot exchange tokens for them. Each URL belongs to the oldest Agent that claims it; remove it here or from that Agent", taken.join("; "));
+        conditions.push(cond("SubjectAudiences", false, "Conflicted", &msg));
+    }
+    (Some(AgentState { identity_provider: idp_key, agent, enabled, created: created.clone() }), conditions)
+}
+
+/// Which enabled Agent of `idp` each `delegation.subjectAudiences` URL
+/// belongs to: the oldest claim, ties by namespace/name. `candidate` is an
+/// Agent being decided, counted in place of its stored state.
+pub fn subject_audience_holders(
+    store: &ConfigStore,
+    idp: &NamespacedName,
+    candidate: Option<(&NamespacedName, &Option<Time>, &Agent)>,
+) -> std::collections::BTreeMap<String, Agent> {
+    let stored: Vec<(NamespacedName, Option<Time>, Agent)> = store
+        .idp
+        .agents
+        .iter()
+        .filter(|e| e.identity_provider == *idp && e.enabled && candidate.is_none_or(|(k, _, _)| e.key() != k))
+        .map(|e| (e.key().clone(), e.created.clone(), e.agent.clone()))
+        .collect();
+    let all = stored.iter().map(|(k, c, a)| (k, c, a)).chain(candidate);
+    let mut holders: std::collections::BTreeMap<String, (NamespacedName, Option<Time>, Agent)> = std::collections::BTreeMap::new();
+    for (key, created, agent) in all {
+        for url in agent.delegation.iter().flat_map(|d| &d.subject_audiences) {
+            let wins = holders.get(url).is_none_or(|(k, c, _)| !crate::policy_types::is_policy_winner(c, k, created, key));
+            if wins {
+                holders.insert(url.clone(), (key.clone(), created.clone(), agent.clone()));
+            }
+        }
+    }
+    holders.into_iter().map(|(url, (_, _, a))| (url, a)).collect()
 }
 
 /// Certificate-bound tokens need the client's certificate at the issuer, and
@@ -311,7 +365,7 @@ pub async fn reconcile_agent(a: Arc<AgentResource>, ctx: Arc<ReconcileContext>) 
     let generation = a.metadata.generation.unwrap_or(0);
     let key = NamespacedName { namespace: namespace.clone(), name: name.clone() };
     let labels = super::oidc_client::namespace_labels(&ctx, &namespace).await;
-    let (state, conditions) = decide(&ctx.store, &a.spec, &namespace, &name, &labels, generation);
+    let (state, conditions) = decide(&ctx.store, &a.spec, &namespace, &name, &a.metadata.creation_timestamp, &labels, generation);
     match state {
         Some(state) => store_agent(&ctx.store, key, state),
         None => {
@@ -422,29 +476,76 @@ mod tests {
         assert!(bad(&|s| s.delegation = Some(AgentDelegation { enabled: true, max_depth: Some(6), ..Default::default() })).contains("maxDepth"));
         assert!(bad(&|s| s.delegation = Some(AgentDelegation { enabled: true, max_scopes: vec!["a b".into()], ..Default::default() })).contains("maxScopes"));
         assert!(bad(&|s| s.identity_provider_ref.name.clear()).contains("identityProviderRef"));
+        for wrong in ["http://hub.example.com/mcp", "agent:apps/other", "https://hub.example.com/mcp#f", "/mcp"] {
+            let e = bad(&|s| s.delegation = Some(AgentDelegation { enabled: true, subject_audiences: vec![wrong.into()], ..Default::default() }));
+            assert!(e.contains("subjectAudiences") && e.contains("https URL"), "{wrong}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_subject_audience_belongs_to_the_oldest_agent_that_claims_it() {
+        use k8s_openapi::jiff::Timestamp;
+        let labels = BTreeMap::new();
+        let store = store_with(AllowedClientsState::All, AllowedClientsState::All);
+        let idp = NamespacedName { namespace: "portus".into(), name: "corp".into() };
+        if let Some(mut p) = store.idp.providers.get_mut(&idp) {
+            p.provider = Some(Default::default());
+        }
+        let at = |secs: i64| Some(Time(Timestamp::from_second(secs).unwrap()));
+        let claiming = |sa: &str, urls: &[&str]| AgentSpec {
+            workloads: vec![AgentWorkload { service_account: Some(sa.into()), spiffe_id: None, revoked_before: None }],
+            delegation: Some(AgentDelegation { enabled: true, subject_audiences: urls.iter().map(|u| u.to_string()).collect(), ..Default::default() }),
+            ..spec()
+        };
+        let mcp = "https://hub.example.com/mcp";
+        let sent = |store: &ConfigStore| -> Vec<(String, Vec<String>)> {
+            super::super::identity_provider::build_config(store).providers[0].agents.iter().map(|a| (a.id.clone(), a.delegation.clone().unwrap_or_default().subject_audiences)).collect()
+        };
+        let put = |name: &str, spec: &AgentSpec, created: &Option<Time>| {
+            let (state, conds) = decide(&store, spec, "apps", name, created, &labels, 1);
+            store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: name.into() }, state.unwrap());
+            conds.into_iter().find(|c| c.type_ == "SubjectAudiences")
+        };
+
+        assert!(put("hub", &claiming("hub", &[mcp]), &at(100)).is_none());
+        let late = put("late", &claiming("late", &[mcp, "https://late.example.com/mcp"]), &at(200)).expect("a conflict is reported");
+        assert_eq!((late.status.as_str(), late.reason.as_str()), ("False", "Conflicted"));
+        assert!(late.message.contains("https://hub.example.com/mcp is claimed by agent:apps/hub"), "{}", late.message);
+        assert_eq!(
+            sent(&store),
+            vec![("agent:apps/hub".into(), vec![mcp.to_string()]), ("agent:apps/late".into(), vec!["https://late.example.com/mcp".to_string()])],
+            "portus-idp sees the URL on its holder only"
+        );
+
+        let older = put("older", &claiming("older", &[mcp]), &at(50));
+        assert!(older.is_none(), "an older claim wins even when it arrives later");
+        assert_eq!(sent(&store)[0], ("agent:apps/hub".into(), vec![]), "{:?}", sent(&store));
+
+        store.idp.agents.remove(&NamespacedName { namespace: "apps".into(), name: "older".into() });
+        assert_eq!(sent(&store)[0], ("agent:apps/hub".into(), vec![mcp.to_string()]), "the URL goes back when the holder goes");
     }
 
     #[test]
     fn agents_need_allowed_agents_and_delegation_needs_allowed_delegation() {
         let labels = BTreeMap::new();
         let none = store_with(AllowedClientsState::None, AllowedClientsState::None);
-        let (state, conds) = decide(&none, &spec(), "apps", "helper", &labels, 1);
+        let (state, conds) = decide(&none, &spec(), "apps", "helper", &None, &labels, 1);
         let state = state.expect("remembered so its live tokens are refused");
         assert!(!state.enabled);
         assert_eq!((conds[0].status.as_str(), conds[0].reason.as_str()), ("False", "NotAllowed"));
 
         let agents_only = store_with(AllowedClientsState::All, AllowedClientsState::None);
-        let (state, conds) = decide(&agents_only, &spec(), "apps", "helper", &labels, 1);
+        let (state, conds) = decide(&agents_only, &spec(), "apps", "helper", &None, &labels, 1);
         assert!(state.unwrap().enabled);
         assert_eq!(conds[0].status, "True");
         let mut delegating = spec();
         delegating.delegation = Some(AgentDelegation { enabled: true, ..Default::default() });
-        let (state, conds) = decide(&agents_only, &delegating, "apps", "helper", &labels, 1);
+        let (state, conds) = decide(&agents_only, &delegating, "apps", "helper", &None, &labels, 1);
         assert!(!state.unwrap().enabled);
         assert!(conds[0].message.contains("allowedDelegation"));
 
         let both = store_with(AllowedClientsState::All, AllowedClientsState::All);
-        assert!(decide(&both, &delegating, "apps", "helper", &labels, 1).0.unwrap().enabled);
+        assert!(decide(&both, &delegating, "apps", "helper", &None, &labels, 1).0.unwrap().enabled);
     }
 
     #[test]
@@ -458,7 +559,7 @@ mod tests {
         }
 
         let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
-        let (state, conds) = decide(&store, &site_a, "agentkit", "site-a", &labels, 1);
+        let (state, conds) = decide(&store, &site_a, "agentkit", "site-a", &None, &labels, 1);
         assert!(!state.expect("remembered so its live tokens are refused").enabled, "no grant: denied");
         assert_eq!((conds[0].status.as_str(), conds[0].reason.as_str()), ("False", "NotAllowed"));
         assert!(conds[0].message.contains("spiffeIDPrefixes") && conds[0].message.contains("site/a"), "{}", conds[0].message);
@@ -468,14 +569,14 @@ mod tests {
             idp.spiffe_id_prefixes = vec![("agentkit".into(), "spiffe://agentkit.qumulo.com/site/".into())];
             idp
         });
-        let (state, conds) = decide(&store, &site_a, "agentkit", "site-a", &labels, 1);
+        let (state, conds) = decide(&store, &site_a, "agentkit", "site-a", &None, &labels, 1);
         assert!(state.unwrap().enabled, "granted to its namespace: {}", conds[0].message);
         let mixed = AgentSpec { workloads: [site_a.workloads.clone(), site("spiffe://agentkit.qumulo.com/ns/agentkit/sa/expert").workloads].concat(), ..spec() };
-        assert!(decide(&store, &mixed, "agentkit", "both", &labels, 1).0.unwrap().enabled, "its own namespace's ids still need no grant");
+        assert!(decide(&store, &mixed, "agentkit", "both", &None, &labels, 1).0.unwrap().enabled, "its own namespace's ids still need no grant");
 
-        assert!(!decide(&store, &site_a, "apps", "site-a", &labels, 1).0.unwrap().enabled, "the grant is for agentkit only");
+        assert!(!decide(&store, &site_a, "apps", "site-a", &None, &labels, 1).0.unwrap().enabled, "the grant is for agentkit only");
         for outside in ["spiffe://agentkit.qumulo.com/sites/a", "spiffe://other.example/site/a", "spiffe://agentkit.qumulo.com/hub"] {
-            let (state, _) = decide(&store, &site(outside), "agentkit", "x", &labels, 1);
+            let (state, _) = decide(&store, &site(outside), "agentkit", "x", &None, &labels, 1);
             assert!(!state.unwrap().enabled, "{outside}: not under the granted prefix");
         }
     }
@@ -484,14 +585,14 @@ mod tests {
     fn agents_sharing_a_service_account_say_so() {
         let labels = BTreeMap::new();
         let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
-        let (state, conds) = decide(&store, &spec(), "apps", "helper", &labels, 1);
+        let (state, conds) = decide(&store, &spec(), "apps", "helper", &None, &labels, 1);
         assert!(conds.iter().all(|c| c.type_ != "WorkloadShared"), "alone: no condition");
         store.idp.agents.insert(NamespacedName { namespace: "apps".into(), name: "helper".into() }, state.unwrap());
-        let (_, conds) = decide(&store, &spec(), "apps", "other", &labels, 1);
+        let (_, conds) = decide(&store, &spec(), "apps", "other", &None, &labels, 1);
         let shared = conds.iter().find(|c| c.type_ == "WorkloadShared").expect("condition");
         assert_eq!((shared.status.as_str(), shared.reason.as_str()), ("True", "SharedServiceAccount"));
         assert!(shared.message.contains("apps/helper is also agent:apps/helper"), "{}", shared.message);
-        let (_, conds) = decide(&store, &spec(), "apps", "helper", &labels, 1);
+        let (_, conds) = decide(&store, &spec(), "apps", "helper", &None, &labels, 1);
         assert!(conds.iter().all(|c| c.type_ != "WorkloadShared"), "an Agent does not share with itself");
     }
 
@@ -499,12 +600,12 @@ mod tests {
     fn a_disabled_agent_is_accepted_but_not_enabled_and_a_missing_provider_forgets_it() {
         let labels = BTreeMap::new();
         let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
-        let (state, conds) = decide(&store, &AgentSpec { disabled: Some(true), ..spec() }, "apps", "helper", &labels, 1);
+        let (state, conds) = decide(&store, &AgentSpec { disabled: Some(true), ..spec() }, "apps", "helper", &None, &labels, 1);
         assert!(!state.unwrap().enabled);
         assert_eq!(conds.iter().map(|c| (c.type_.as_str(), c.status.as_str())).collect::<Vec<_>>(), [("Accepted", "True"), ("Enabled", "False")]);
         let mut elsewhere = spec();
         elsewhere.identity_provider_ref.name = "nope".into();
-        let (state, conds) = decide(&store, &elsewhere, "apps", "helper", &labels, 1);
+        let (state, conds) = decide(&store, &elsewhere, "apps", "helper", &None, &labels, 1);
         assert!(state.is_none());
         assert_eq!(conds.iter().map(|c| (c.type_.as_str(), c.status.as_str(), c.reason.as_str())).collect::<Vec<_>>(), [("Accepted", "False", "IdentityProviderNotFound"), ("ResolvedRefs", "False", "IdentityProviderNotFound")]);
         assert_eq!(conds[1].message, "identityProviderRef names IdentityProvider portus/nope, which does not exist or is not accepted; accepted IdentityProviders: portus/corp. The ref names an IdentityProvider object (kubectl get identityproviders -A), not the portus-idp Deployment");
@@ -516,7 +617,7 @@ mod tests {
         let labels = BTreeMap::new();
         let store = store_with(AllowedClientsState::All, AllowedClientsState::None);
         let bound = AgentSpec { certificate_bound: Some(true), ..spec() };
-        let condition = |s: &AgentSpec| decide(&store, s, "apps", "helper", &labels, 1).1.into_iter().find(|c| c.type_ == "ClientCertificates").map(|c| (c.status, c.reason, c.message));
+        let condition = |s: &AgentSpec| decide(&store, s, "apps", "helper", &None, &labels, 1).1.into_iter().find(|c| c.type_ == "ClientCertificates").map(|c| (c.status, c.reason, c.message));
         assert_eq!(condition(&spec()), None, "bearer tokens need no client certificate");
         let (status, reason, message) = condition(&bound).unwrap();
         assert_eq!((status.as_str(), reason.as_str()), ("False", "IssuerNotBound"));
@@ -562,7 +663,7 @@ mod tests {
         });
         let labels = BTreeMap::new();
         for (name, disabled) in [("on", None), ("off", Some(true))] {
-            let (state, _) = decide(&store, &AgentSpec { disabled, ..spec() }, "apps", name, &labels, 1);
+            let (state, _) = decide(&store, &AgentSpec { disabled, ..spec() }, "apps", name, &None, &labels, 1);
             store_agent(&store, NamespacedName { namespace: "apps".into(), name: name.into() }, state.unwrap());
         }
         let config = build_config(&store);

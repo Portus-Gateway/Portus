@@ -2487,7 +2487,7 @@ mod tests {
     }
 
     fn delegating(max_depth: u32) -> Option<Delegation> {
-        Some(Delegation { groups: Vec::new(), max_scopes: Vec::new(), max_depth })
+        Some(Delegation { groups: Vec::new(), max_scopes: Vec::new(), max_depth, subject_audiences: Vec::new() })
     }
 
     async fn agent_harness(agents: Vec<Agent>) -> Harness {
@@ -2998,6 +2998,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_exchanges_user_tokens_for_the_url_it_serves_and_no_other() {
+        const PEERS: &str = "https://peers.b.example.com";
+        let serving = Delegation { subject_audiences: vec![MCP.into()], ..delegating(1).unwrap() };
+        let h = agent_harness(vec![agent("helper", &[PEERS], Some(serving)), agent("second", &[PEERS], delegating(1))]).await;
+        let why = |r: &(StatusCode, Value)| r.1["error_description"].as_str().unwrap_or_default().to_string();
+        let for_mcp = user_token(&h, MCP, "openid github.read", &[]).await;
+
+        let (status, v) = exchange_as(&h, "sa-helper", &for_mcp, "").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let c = claims_of(&v["access_token"]);
+        assert_eq!((c["sub"].as_str(), c["aud"].as_str()), (Some("alice"), Some(PEERS)));
+        assert_eq!(c["act"], json!({ "sub": "agent:apps/helper" }));
+
+        let refused = exchange_as(&h, "sa-second", &for_mcp, "").await;
+        assert_eq!((refused.0, refused.1["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "an Agent that does not claim the URL");
+        let elsewhere = user_token(&h, "https://elsewhere.example.com/mcp", "openid", &[]).await;
+        let refused = exchange_as(&h, "sa-helper", &elsewhere, "").await;
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST, "a URL the hub does not claim");
+        assert!(why(&refused).contains("not agent:apps/helper or one of https://mcp.example.com/mcp"), "{}", why(&refused));
+        let own = exchange_as(&h, "sa-helper", v["access_token"].as_str().unwrap(), "").await;
+        assert_eq!(own.0, StatusCode::BAD_REQUEST, "its own delegated token is not for the URL");
+    }
+
+    #[tokio::test]
     async fn exchange_refusals_name_what_was_expected_what_was_found_and_the_setting() {
         let mut helper = agent("helper", &[MCP, "agent:apps/second"], delegating(1));
         if let Some(d) = helper.delegation.as_mut() {
@@ -3021,7 +3045,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{for_mcp}");
         assert_eq!(
             why(exchange_as(&h, "sa-second", for_mcp["access_token"].as_str().unwrap(), "").await),
-            "subject_token's aud is https://mcp.example.com/mcp, not agent:apps/second: the token passed to agent:apps/second must be requested with resource=agent:apps/second, which the Agent or client requesting it must list in its audiences"
+            "subject_token's aud is https://mcp.example.com/mcp, not agent:apps/second: the token passed to agent:apps/second must be requested with resource=agent:apps/second, which the Agent or client requesting it must list in its audiences, or with a resource in the Agent's delegation.subjectAudiences"
         );
         assert_eq!(why(exchange_as(&h, "sa-helper", &user, "").await), "resource is required: agent:apps/helper has several audiences (https://mcp.example.com/mcp, agent:apps/second); name one");
         assert_eq!(

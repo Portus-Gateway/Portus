@@ -395,9 +395,13 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
     let Some(user_grant) = user_grant else {
         return bad("subject_token was revoked");
     };
+    // The Agent's id, or a resource it serves whose clients ask for tokens
+    // by its URL (delegation.subjectAudiences, held by this Agent alone).
+    let subject_audiences = agent.delegation.as_ref().map_or(&[][..], |d| d.subject_audiences.as_slice());
+    let accepted = |a: &str| a == agent.id || subject_audiences.iter().any(|s| s == a);
     let aud_is_agent = match claims.get("aud") {
-        Some(Value::String(a)) => *a == agent.id,
-        Some(Value::Array(a)) => a.iter().any(|v| v.as_str() == Some(agent.id.as_str())),
+        Some(Value::String(a)) => accepted(a),
+        Some(Value::Array(a)) => a.iter().any(|v| v.as_str().is_some_and(accepted)),
         _ => false,
     };
     if !aud_is_agent {
@@ -407,8 +411,9 @@ pub async fn exchange(app: &App, p: &ProviderRt, form: &HashMap<String, String>,
             _ => "(none)".to_string(),
         };
         return bad(&format!(
-            "subject_token's aud is {aud}, not {id}: the token passed to {id} must be requested with resource={id}, which the Agent or client requesting it must list in its audiences",
-            id = agent.id
+            "subject_token's aud is {aud}, not {id}{also}: the token passed to {id} must be requested with resource={id}, which the Agent or client requesting it must list in its audiences, or with a resource in the Agent's delegation.subjectAudiences",
+            id = agent.id,
+            also = if subject_audiences.is_empty() { String::new() } else { format!(" or one of {}", subject_audiences.join(", ")) }
         ));
     }
     let sub = claims.get("sub").and_then(Value::as_str).unwrap_or_default();
